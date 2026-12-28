@@ -13,12 +13,14 @@ extern crate alloc;
 pub mod cbor;
 pub mod consensus;
 pub mod economics;
+pub mod executor;
 pub mod fec;
 pub mod lean_canon;
 pub mod merkle;
 pub mod params;
 pub mod patch_dag;
 pub mod settlement;
+pub mod state_leaves;
 pub mod state_view;
 pub mod types;
 

@@ -57,8 +57,12 @@ pub enum BlockError {
     NonMonotonicTimestamp,
     InvalidLedgerPartitionOrder,
     ProductionDevnetAirdropForbidden,
+    UnknownLipUpgradeRequired { lip_id: u32 },
+    InvalidSignature(&'static str),
+    InvalidBlsReveal,
+    HeaderCacheMismatch(&'static str),
     StateRootMismatch { tree: StateTreeId },
-    ConservationViolation,
+    ConservationViolation { delta_assets: i128, net_supply: i128 },
     ProtocolRule(&'static str),
 }
 

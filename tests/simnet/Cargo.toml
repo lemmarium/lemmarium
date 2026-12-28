@@ -1,0 +1,15 @@
+[package]
+name = "lemmarium-simnet"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+lemmarium-crypto.workspace = true
+lemmarium-protocol.workspace = true
+lemmarium-verifier.workspace = true
+lemmarium-node = { path = "../../crates/lemmarium-node" }
+hex.workspace = true

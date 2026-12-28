@@ -1,0 +1,14 @@
+[package]
+name = "lemmarium-node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version = "1.87"
+
+[dependencies]
+lemmarium-crypto.workspace = true
+lemmarium-protocol.workspace = true
+lemmarium-verifier.workspace = true
+rusqlite.workspace = true
+hex.workspace = true

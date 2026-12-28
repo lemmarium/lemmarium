@@ -1,0 +1,11 @@
+#![forbid(unsafe_code)]
+
+//! Lemmarium full-node core:
+//! - `wal`: External crash-safe sign-before-WAL (`SPEC-01 §3.3` & `SPEC-03 §3.2`)
+//! - `storage`: SQLite ACID atomic block storage (`BEGIN IMMEDIATE ... COMMIT` before WAL cleanup)
+//! - `bft`: Tendermint-Lite BFT engine (`witnesses[r % W]`, `0x65` lock sync, zero NIL resign, `0x66` double-sign detection)
+
+pub mod bft;
+pub mod committee;
+pub mod storage;
+pub mod wal;

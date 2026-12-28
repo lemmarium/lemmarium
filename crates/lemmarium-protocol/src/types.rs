@@ -13,6 +13,7 @@ use lemmarium_crypto::{
 };
 
 use crate::cbor::{CanonicalCbor, CborError, CborValue, decode_strict_cbor, encode_cbor};
+use crate::params::GenesisSeed;
 
 /// Token unit (`u64`, `1 QED = 1_000_000_000 lemma`).
 pub type Lemma = u64;
@@ -1368,6 +1369,27 @@ pub struct ReviewRuling {
     pub offending_nodes: Vec<NodeId>,
 }
 
+impl ReviewRuling {
+    pub fn ruling_hash(&self) -> Hash32 {
+        sha256(&self.encode_canonical())
+    }
+
+    pub fn vote_digest(
+        &self,
+        network: Network,
+        chain_context_hash: &Hash32,
+        reviewer_node_id: &NodeId,
+    ) -> Hash32 {
+        let rh = self.ruling_hash();
+        sign_digest(
+            DOMAIN_REVIEW_VOTE_V1,
+            network,
+            chain_context_hash,
+            CborValue::Array(vec![CborValue::hash32(&rh), CborValue::hash32(reviewer_node_id)]),
+        )
+    }
+}
+
 impl CanonicalCbor for ReviewRuling {
     fn to_cbor(&self) -> CborValue {
         CborValue::Array(vec![
@@ -2069,6 +2091,711 @@ impl CanonicalCbor for BlockShardSync {
             other => Err(CborError::InvalidVariant(other as u64)),
         }
     }
+}
+
+/// 11-slot `CommitteeOutcome` (`SPEC-01 §3.2`, `<= 32 KiB`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitteeOutcome {
+    pub tx_cid: Hash32,
+    pub block_ref: u64,
+    pub verdict_kind: u8,
+    pub reject_kind: u8,
+    pub verdict_hash: Hash32,
+    pub stub_cid: Option<Hash32>,
+    pub goal_match: u8,
+    pub matched_decl: Option<String>,
+    pub used_dep_cids: Vec<Hash32>,
+    pub transitive_axioms: Vec<String>,
+    pub exported_decls: Vec<ExportedDecl>,
+}
+
+impl CommitteeOutcome {
+    pub const VERDICT_PASS: u8 = 1;
+    pub const VERDICT_REJECT: u8 = 2;
+
+    pub const REJECT_NONE: u8 = 0;
+    pub const REJECT_HEARTBEAT_EXCEEDED: u8 = 1;
+    pub const REJECT_TYPE_ERROR: u8 = 2;
+    pub const REJECT_AXIOM_VIOLATION: u8 = 3;
+    pub const REJECT_SYNTAX_OR_CANONICAL: u8 = 4;
+    pub const REJECT_INVALID_GOAL_OR_BRIDGE: u8 = 5;
+    pub const REJECT_RESOURCE_LIMIT_EXCEEDED: u8 = 6;
+
+    pub const GOAL_MATCH_NONE: u8 = 0;
+    pub const GOAL_MATCH_PROVED: u8 = 1;
+    pub const GOAL_MATCH_REFUTED: u8 = 2;
+
+    pub fn outcome_hash(&self) -> Hash32 {
+        sha256(&self.encode_canonical())
+    }
+
+    /// `SHA256(CanonicalCBOR(["LMR_VERDICT_V1", network, genesis_hash, foundation, tx_cid, used_dep_cids, exported_decls, transitive_axioms, stub_cid_opt, goal_match, matched_decl_opt, verdict_kind, reject_kind]))`.
+    pub fn calc_verdict_hash(
+        &self,
+        network: Network,
+        genesis_hash: &Hash32,
+        foundation: &str,
+    ) -> Hash32 {
+        sha256(&encode_cbor(&CborValue::Array(vec![
+            CborValue::text("LMR_VERDICT_V1"),
+            CborValue::uint(network as u8 as u64),
+            CborValue::hash32(genesis_hash),
+            CborValue::text(foundation),
+            CborValue::hash32(&self.tx_cid),
+            CborValue::Array(self.used_dep_cids.iter().map(CborValue::hash32).collect()),
+            CborValue::Array(self.exported_decls.iter().map(CanonicalCbor::to_cbor).collect()),
+            CborValue::Array(
+                self.transitive_axioms
+                    .iter()
+                    .cloned()
+                    .map(CborValue::Text)
+                    .collect(),
+            ),
+            CborValue::opt(self.stub_cid, |h| CborValue::hash32(&h)),
+            CborValue::uint(self.goal_match as u64),
+            CborValue::opt(self.matched_decl.as_deref(), CborValue::text),
+            CborValue::uint(self.verdict_kind as u64),
+            CborValue::uint(self.reject_kind as u64),
+        ])))
+    }
+
+    pub fn validate_invariants(&self) -> Result<(), CborError> {
+        if self.transitive_axioms.len() > 16 {
+            return Err(CborError::ConstraintViolation("transitive_axioms > 16"));
+        }
+        if self.transitive_axioms.iter().any(|s| s.len() > 128) {
+            return Err(CborError::ConstraintViolation("axiom name > 128 B"));
+        }
+        if self.exported_decls.len() > 128 {
+            return Err(CborError::ConstraintViolation("exported_decls > 128"));
+        }
+        if self.goal_match > 2 {
+            return Err(CborError::InvalidVariant(self.goal_match as u64));
+        }
+        match self.verdict_kind {
+            Self::VERDICT_PASS => {
+                if self.reject_kind != Self::REJECT_NONE {
+                    return Err(CborError::ConstraintViolation("PASS with non-zero reject_kind"));
+                }
+                if (self.goal_match != 0) != self.matched_decl.is_some() {
+                    return Err(CborError::ConstraintViolation("goal_match/matched_decl mismatch"));
+                }
+            }
+            Self::VERDICT_REJECT => {
+                if !(1..=6).contains(&self.reject_kind) {
+                    return Err(CborError::InvalidVariant(self.reject_kind as u64));
+                }
+                if self.stub_cid.is_some()
+                    || self.goal_match != 0
+                    || self.matched_decl.is_some()
+                    || !self.used_dep_cids.is_empty()
+                    || !self.exported_decls.is_empty()
+                {
+                    return Err(CborError::ConstraintViolation("REJECT with non-empty PASS fields"));
+                }
+                if self.reject_kind != Self::REJECT_AXIOM_VIOLATION
+                    && !self.transitive_axioms.is_empty()
+                {
+                    return Err(CborError::ConstraintViolation(
+                        "non-axiom REJECT with transitive_axioms",
+                    ));
+                }
+            }
+            other => return Err(CborError::InvalidVariant(other as u64)),
+        }
+        Ok(())
+    }
+}
+
+impl CanonicalCbor for CommitteeOutcome {
+    fn to_cbor(&self) -> CborValue {
+        CborValue::Array(vec![
+            CborValue::hash32(&self.tx_cid),
+            CborValue::uint(self.block_ref),
+            CborValue::uint(self.verdict_kind as u64),
+            CborValue::uint(self.reject_kind as u64),
+            CborValue::hash32(&self.verdict_hash),
+            CborValue::opt(self.stub_cid, |h| CborValue::hash32(&h)),
+            CborValue::uint(self.goal_match as u64),
+            CborValue::opt(self.matched_decl.as_deref(), CborValue::text),
+            CborValue::Array(self.used_dep_cids.iter().map(CborValue::hash32).collect()),
+            CborValue::Array(
+                self.transitive_axioms
+                    .iter()
+                    .cloned()
+                    .map(CborValue::Text)
+                    .collect(),
+            ),
+            CborValue::Array(self.exported_decls.iter().map(CanonicalCbor::to_cbor).collect()),
+        ])
+    }
+
+    fn from_cbor(v: &CborValue) -> Result<Self, CborError> {
+        let a = v.as_array_exact(11)?;
+        let out = Self {
+            tx_cid: a[0].as_hash32()?,
+            block_ref: a[1].as_u64()?,
+            verdict_kind: a[2].as_u8()?,
+            reject_kind: a[3].as_u8()?,
+            verdict_hash: a[4].as_hash32()?,
+            stub_cid: a[5].as_opt(CborValue::as_hash32)?,
+            goal_match: a[6].as_u8()?,
+            matched_decl: a[7].as_opt(|x| Ok(x.as_str()?.to_string()))?,
+            used_dep_cids: decode_vec_hash32(&a[8])?,
+            transitive_axioms: decode_vec_string(&a[9])?,
+            exported_decls: a[10]
+                .as_array()?
+                .iter()
+                .map(ExportedDecl::from_cbor)
+                .collect::<Result<_, _>>()?,
+        };
+        out.validate_invariants()?;
+        Ok(out)
+    }
+}
+
+/// 4-slot `CommitteeAttestation` (`SPEC-01 §4.1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitteeAttestation {
+    pub checker_node_id: NodeId,
+    pub nonce: Hash32,
+    pub heartbeats_raw: u64,
+    pub sig: AuthSig,
+}
+
+impl CommitteeAttestation {
+    /// `LMR_REVEAL_V1` signing digest over `[tx_cid, attempt, outcome_hash, checker_node_id, nonce, heartbeats_raw]`.
+    pub fn reveal_digest(
+        &self,
+        network: Network,
+        chain_context_hash: &Hash32,
+        tx_cid: &Hash32,
+        attempt: u8,
+        outcome_hash: &Hash32,
+    ) -> Hash32 {
+        sign_digest(
+            DOMAIN_REVEAL_V1,
+            network,
+            chain_context_hash,
+            CborValue::Array(vec![
+                CborValue::hash32(tx_cid),
+                CborValue::uint(attempt as u64),
+                CborValue::hash32(outcome_hash),
+                CborValue::hash32(&self.checker_node_id),
+                CborValue::hash32(&self.nonce),
+                CborValue::uint(self.heartbeats_raw),
+            ]),
+        )
+    }
+}
+
+impl CanonicalCbor for CommitteeAttestation {
+    fn to_cbor(&self) -> CborValue {
+        CborValue::Array(vec![
+            CborValue::hash32(&self.checker_node_id),
+            CborValue::hash32(&self.nonce),
+            CborValue::uint(self.heartbeats_raw),
+            self.sig.to_cbor(),
+        ])
+    }
+
+    fn from_cbor(v: &CborValue) -> Result<Self, CborError> {
+        let a = v.as_array_exact(4)?;
+        Ok(Self {
+            checker_node_id: a[0].as_hash32()?,
+            nonce: a[1].as_hash32()?,
+            heartbeats_raw: a[2].as_u64()?,
+            sig: AuthSig::from_cbor(&a[3])?,
+        })
+    }
+}
+
+/// 3-slot `CommitteeOutcomeCert` (`SPEC-01 §4.1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitteeOutcomeCert {
+    pub attempt: u8,
+    pub outcome: CommitteeOutcome,
+    pub attestations: Vec<CommitteeAttestation>,
+}
+
+impl CommitteeOutcomeCert {
+    pub fn cert_hash(&self) -> Hash32 {
+        sha256(&self.encode_canonical())
+    }
+}
+
+impl CanonicalCbor for CommitteeOutcomeCert {
+    fn to_cbor(&self) -> CborValue {
+        CborValue::Array(vec![
+            CborValue::uint(self.attempt as u64),
+            self.outcome.to_cbor(),
+            CborValue::Array(self.attestations.iter().map(CanonicalCbor::to_cbor).collect()),
+        ])
+    }
+
+    fn from_cbor(v: &CborValue) -> Result<Self, CborError> {
+        let a = v.as_array_exact(3)?;
+        let attempt = a[0].as_u8()?;
+        if attempt > 2 {
+            return Err(CborError::InvalidVariant(attempt as u64));
+        }
+        Ok(Self {
+            attempt,
+            outcome: CommitteeOutcome::from_cbor(&a[1])?,
+            attestations: a[2]
+                .as_array()?
+                .iter()
+                .map(CommitteeAttestation::from_cbor)
+                .collect::<Result<_, _>>()?,
+        })
+    }
+}
+
+/// 4-slot `TxExecutionRecord` (`0x80 COMMITTEE_CONFIRM` / `0x81 COMMITTEE_REJECT` / `0x71`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TxExecutionRecord {
+    pub tx_header: TxHeader,
+    pub outcome_cert: CommitteeOutcomeCert,
+    pub stub_lean_zstd: Option<Vec<u8>>,
+    pub goal_statements_zstd: Vec<Vec<u8>>,
+}
+
+impl CanonicalCbor for TxExecutionRecord {
+    fn to_cbor(&self) -> CborValue {
+        CborValue::Array(vec![
+            self.tx_header.to_cbor(),
+            self.outcome_cert.to_cbor(),
+            CborValue::opt(self.stub_lean_zstd.as_deref(), CborValue::bytes),
+            CborValue::Array(
+                self.goal_statements_zstd
+                    .iter()
+                    .cloned()
+                    .map(CborValue::Bytes)
+                    .collect(),
+            ),
+        ])
+    }
+
+    fn from_cbor(v: &CborValue) -> Result<Self, CborError> {
+        let a = v.as_array_exact(4)?;
+        let goal_statements_zstd = a[3]
+            .as_array()?
+            .iter()
+            .map(|b| Ok(b.as_bytes()?.to_vec()))
+            .collect::<Result<Vec<_>, CborError>>()?;
+        Ok(Self {
+            tx_header: TxHeader::from_cbor(&a[0])?,
+            outcome_cert: CommitteeOutcomeCert::from_cbor(&a[1])?,
+            stub_lean_zstd: a[2].as_opt(|b| Ok(b.as_bytes()?.to_vec()))?,
+            goal_statements_zstd,
+        })
+    }
+}
+
+/// Signed Channel-2 node control envelope (`0x31 NODE_LEAVE` / `0x32 NODE_HEARTBEAT`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeControlEnvelope {
+    pub node_id: NodeId,
+    pub block_ref: u64,
+    pub control: NodeControl,
+    pub sig: AuthSig,
+}
+
+impl NodeControlEnvelope {
+    pub fn sign_digest(&self, network: Network, chain_context_hash: &Hash32) -> Hash32 {
+        sign_digest(
+            DOMAIN_NODE_CTRL_V1,
+            network,
+            chain_context_hash,
+            CborValue::Array(vec![
+                CborValue::hash32(&self.node_id),
+                CborValue::uint(self.block_ref),
+                self.control.to_cbor(),
+            ]),
+        )
+    }
+}
+
+impl CanonicalCbor for NodeControlEnvelope {
+    fn to_cbor(&self) -> CborValue {
+        CborValue::Array(vec![
+            CborValue::hash32(&self.node_id),
+            CborValue::uint(self.block_ref),
+            self.control.to_cbor(),
+            self.sig.to_cbor(),
+        ])
+    }
+
+    fn from_cbor(v: &CborValue) -> Result<Self, CborError> {
+        let a = v.as_array_exact(4)?;
+        Ok(Self {
+            node_id: a[0].as_hash32()?,
+            block_ref: a[1].as_u64()?,
+            control: NodeControl::from_cbor(&a[2])?,
+            sig: AuthSig::from_cbor(&a[3])?,
+        })
+    }
+}
+
+/// 9-slot `0x76 ARCHIVE_AUDIT_PROOF` (`SPEC-01 §3.4`, `<= 8 KiB`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchiveAuditProof {
+    pub block_height: u64,
+    pub archive_node_id: NodeId,
+    pub target_tx_cid: Hash32,
+    pub blob_index: u16,
+    pub content_role: u8,
+    pub chunk_index: u32,
+    pub chunk_bytes: Vec<u8>,
+    pub merkle_proof: Vec<Hash32>,
+    pub sig: AuthSig,
+}
+
+impl ArchiveAuditProof {
+    pub fn sign_digest(&self, network: Network, chain_context_hash: &Hash32) -> Hash32 {
+        sign_digest(
+            DOMAIN_AUDIT_PROOF_V1,
+            network,
+            chain_context_hash,
+            CborValue::Array(vec![
+                CborValue::uint(self.block_height),
+                CborValue::hash32(&self.archive_node_id),
+                CborValue::hash32(&self.target_tx_cid),
+                CborValue::uint(self.blob_index as u64),
+                CborValue::uint(self.content_role as u64),
+                CborValue::uint(self.chunk_index as u64),
+                CborValue::bytes(self.chunk_bytes.clone()),
+                CborValue::Array(self.merkle_proof.iter().map(CborValue::hash32).collect()),
+            ]),
+        )
+    }
+}
+
+impl CanonicalCbor for ArchiveAuditProof {
+    fn to_cbor(&self) -> CborValue {
+        CborValue::Array(vec![
+            CborValue::uint(self.block_height),
+            CborValue::hash32(&self.archive_node_id),
+            CborValue::hash32(&self.target_tx_cid),
+            CborValue::uint(self.blob_index as u64),
+            CborValue::uint(self.content_role as u64),
+            CborValue::uint(self.chunk_index as u64),
+            CborValue::bytes(self.chunk_bytes.clone()),
+            CborValue::Array(self.merkle_proof.iter().map(CborValue::hash32).collect()),
+            self.sig.to_cbor(),
+        ])
+    }
+
+    fn from_cbor(v: &CborValue) -> Result<Self, CborError> {
+        let a = v.as_array_exact(9)?;
+        let chunk_bytes = a[6].as_bytes()?.to_vec();
+        if chunk_bytes.is_empty() || chunk_bytes.len() > 4096 {
+            return Err(CborError::ConstraintViolation("audit chunk_bytes length"));
+        }
+        let merkle_proof = decode_vec_hash32(&a[7])?;
+        if merkle_proof.len() > 6 {
+            return Err(CborError::ConstraintViolation("audit merkle_proof > 6"));
+        }
+        Ok(Self {
+            block_height: a[0].as_u64()?,
+            archive_node_id: a[1].as_hash32()?,
+            target_tx_cid: a[2].as_hash32()?,
+            blob_index: a[3].as_u16()?,
+            content_role: a[4].as_u8()?,
+            chunk_index: a[5].as_u32()?,
+            chunk_bytes,
+            merkle_proof,
+            sig: AuthSig::from_cbor(&a[8])?,
+        })
+    }
+}
+
+/// 4-slot `0x78 DA_RECEIPT` (`SPEC-01 §3.4`, `<= 8 KiB`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DaReceipt {
+    pub tx_cid: Hash32,
+    pub manifest_hash: Hash32,
+    pub archive_node_id: NodeId,
+    pub sig: AuthSig,
+}
+
+impl DaReceipt {
+    pub fn sign_digest(&self, network: Network, chain_context_hash: &Hash32) -> Hash32 {
+        sign_digest(
+            DOMAIN_DA_RECEIPT_V1,
+            network,
+            chain_context_hash,
+            CborValue::Array(vec![
+                CborValue::hash32(&self.tx_cid),
+                CborValue::hash32(&self.manifest_hash),
+                CborValue::hash32(&self.archive_node_id),
+            ]),
+        )
+    }
+}
+
+impl CanonicalCbor for DaReceipt {
+    fn to_cbor(&self) -> CborValue {
+        CborValue::Array(vec![
+            CborValue::hash32(&self.tx_cid),
+            CborValue::hash32(&self.manifest_hash),
+            CborValue::hash32(&self.archive_node_id),
+            self.sig.to_cbor(),
+        ])
+    }
+
+    fn from_cbor(v: &CborValue) -> Result<Self, CborError> {
+        let a = v.as_array_exact(4)?;
+        Ok(Self {
+            tx_cid: a[0].as_hash32()?,
+            manifest_hash: a[1].as_hash32()?,
+            archive_node_id: a[2].as_hash32()?,
+            sig: AuthSig::from_cbor(&a[3])?,
+        })
+    }
+}
+
+/// 3-slot `ProposeEvidence` carried inside `0x61 BLOCK_PROPOSE` (`SPEC-01 §3.3`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProposeEvidence {
+    pub node_controls: Vec<NodeControlEnvelope>,
+    pub archive_audits: Vec<ArchiveAuditProof>,
+    pub da_receipts: Vec<DaReceipt>,
+}
+
+impl CanonicalCbor for ProposeEvidence {
+    fn to_cbor(&self) -> CborValue {
+        CborValue::Array(vec![
+            CborValue::Array(self.node_controls.iter().map(CanonicalCbor::to_cbor).collect()),
+            CborValue::Array(self.archive_audits.iter().map(CanonicalCbor::to_cbor).collect()),
+            CborValue::Array(self.da_receipts.iter().map(CanonicalCbor::to_cbor).collect()),
+        ])
+    }
+
+    fn from_cbor(v: &CborValue) -> Result<Self, CborError> {
+        let a = v.as_array_exact(3)?;
+        Ok(Self {
+            node_controls: a[0]
+                .as_array()?
+                .iter()
+                .map(NodeControlEnvelope::from_cbor)
+                .collect::<Result<_, _>>()?,
+            archive_audits: a[1]
+                .as_array()?
+                .iter()
+                .map(ArchiveAuditProof::from_cbor)
+                .collect::<Result<_, _>>()?,
+            da_receipts: a[2]
+                .as_array()?
+                .iter()
+                .map(DaReceipt::from_cbor)
+                .collect::<Result<_, _>>()?,
+        })
+    }
+}
+
+/// 8-slot `0x61 BLOCK_PROPOSE` (`SPEC-01 §3.3`, `<= 8 MiB`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockPropose {
+    pub block_height: u64,
+    pub round: u32,
+    pub sender_id: NodeId,
+    pub header: BlockHeader,
+    pub body: BlockBody,
+    pub locked_qc: Option<PrevoteQc>,
+    pub evidence: ProposeEvidence,
+    pub sig: AuthSig,
+}
+
+impl BlockPropose {
+    pub fn sign_digest(&self, network: Network, chain_context_hash: &Hash32) -> Hash32 {
+        let qc_hash = self
+            .locked_qc
+            .as_ref()
+            .map(|qc| sha256(&qc.encode_canonical()));
+        self.header.propose_digest(
+            network,
+            chain_context_hash,
+            self.round,
+            &self.sender_id,
+            qc_hash,
+        )
+    }
+}
+
+impl CanonicalCbor for BlockPropose {
+    fn to_cbor(&self) -> CborValue {
+        CborValue::Array(vec![
+            CborValue::uint(self.block_height),
+            CborValue::uint(self.round as u64),
+            CborValue::hash32(&self.sender_id),
+            self.header.to_cbor(),
+            self.body.to_cbor(),
+            CborValue::opt(self.locked_qc.as_ref(), CanonicalCbor::to_cbor),
+            self.evidence.to_cbor(),
+            self.sig.to_cbor(),
+        ])
+    }
+
+    fn from_cbor(v: &CborValue) -> Result<Self, CborError> {
+        let a = v.as_array_exact(8)?;
+        Ok(Self {
+            block_height: a[0].as_u64()?,
+            round: a[1].as_u32()?,
+            sender_id: a[2].as_hash32()?,
+            header: BlockHeader::from_cbor(&a[3])?,
+            body: BlockBody::from_cbor(&a[4])?,
+            locked_qc: a[5].as_opt(PrevoteQc::from_cbor)?,
+            evidence: ProposeEvidence::from_cbor(&a[6])?,
+            sig: AuthSig::from_cbor(&a[7])?,
+        })
+    }
+}
+
+/// 3-slot `0x60 GENESIS_READY` (`SPEC-01 §3.3`, `<= 8 KiB`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GenesisReady {
+    pub chain_context_hash: Hash32,
+    pub seed_node_id: NodeId,
+    pub sig: AuthSig,
+}
+
+impl GenesisReady {
+    pub fn sign_digest(&self, network: Network) -> Hash32 {
+        sign_digest(
+            DOMAIN_GENESIS_READY_V1,
+            network,
+            &self.chain_context_hash,
+            CborValue::Array(vec![CborValue::hash32(&self.seed_node_id)]),
+        )
+    }
+}
+
+impl CanonicalCbor for GenesisReady {
+    fn to_cbor(&self) -> CborValue {
+        CborValue::Array(vec![
+            CborValue::hash32(&self.chain_context_hash),
+            CborValue::hash32(&self.seed_node_id),
+            self.sig.to_cbor(),
+        ])
+    }
+
+    fn from_cbor(v: &CborValue) -> Result<Self, CborError> {
+        let a = v.as_array_exact(3)?;
+        Ok(Self {
+            chain_context_hash: a[0].as_hash32()?,
+            seed_node_id: a[1].as_hash32()?,
+            sig: AuthSig::from_cbor(&a[2])?,
+        })
+    }
+}
+
+/// 6-slot public social-recovery `recovery.toml` tuple (`SPEC-01 §3.3 & §6.1 Phase 0`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecoveryTuple {
+    pub version: u8,
+    pub network: Network,
+    pub prev_chain_hash: Hash32,
+    pub halt_block: u64,
+    pub halt_block_hash: Hash32,
+    pub recovery_seeds: Vec<GenesisSeed>,
+}
+
+impl RecoveryTuple {
+    /// `recovery_hash = SHA256(CanonicalCBOR(["LMR_RECOVERY_V1", recovery_tuple]))`.
+    pub fn recovery_hash(&self) -> Hash32 {
+        sha256(&encode_cbor(&CborValue::Array(vec![
+            CborValue::text("LMR_RECOVERY_V1"),
+            self.to_cbor(),
+        ])))
+    }
+}
+
+impl CanonicalCbor for RecoveryTuple {
+    fn to_cbor(&self) -> CborValue {
+        CborValue::Array(vec![
+            CborValue::uint(self.version as u64),
+            CborValue::uint(self.network as u8 as u64),
+            CborValue::hash32(&self.prev_chain_hash),
+            CborValue::uint(self.halt_block),
+            CborValue::hash32(&self.halt_block_hash),
+            CborValue::Array(self.recovery_seeds.iter().map(CanonicalCbor::to_cbor).collect()),
+        ])
+    }
+
+    fn from_cbor(v: &CborValue) -> Result<Self, CborError> {
+        let a = v.as_array_exact(6)?;
+        let version = a[0].as_u8()?;
+        if version != 1 {
+            return Err(CborError::ConstraintViolation("RecoveryTuple version != 1"));
+        }
+        Ok(Self {
+            version,
+            network: Network::try_from(a[1].as_u8()?)?,
+            prev_chain_hash: a[2].as_hash32()?,
+            halt_block: a[3].as_u64()?,
+            halt_block_hash: a[4].as_hash32()?,
+            recovery_seeds: a[5]
+                .as_array()?
+                .iter()
+                .map(GenesisSeed::from_cbor)
+                .collect::<Result<_, _>>()?,
+        })
+    }
+}
+
+/// 5-slot `ArchivableList` deterministic metadata item (`SPEC-03 §2.3 & §4.1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchivableItem {
+    pub tx_cid: Hash32,
+    pub blob_index: u16,
+    pub content_role: u8,
+    pub raw_bytes: u32,
+    pub chunk_root: Hash32,
+}
+
+impl CanonicalCbor for ArchivableItem {
+    fn to_cbor(&self) -> CborValue {
+        CborValue::Array(vec![
+            CborValue::hash32(&self.tx_cid),
+            CborValue::uint(self.blob_index as u64),
+            CborValue::uint(self.content_role as u64),
+            CborValue::uint(self.raw_bytes as u64),
+            CborValue::hash32(&self.chunk_root),
+        ])
+    }
+
+    fn from_cbor(v: &CborValue) -> Result<Self, CborError> {
+        let a = v.as_array_exact(5)?;
+        Ok(Self {
+            tx_cid: a[0].as_hash32()?,
+            blob_index: a[1].as_u16()?,
+            content_role: a[2].as_u8()?,
+            raw_bytes: a[3].as_u32()?,
+            chunk_root: a[4].as_hash32()?,
+        })
+    }
+}
+
+/// Deterministic `0x76 ARCHIVE_AUDIT_PROOF` draw (`SPEC-01 §3.4`).
+pub fn calc_archive_audit_draw(
+    prev_block_seed: &Hash32,
+    archive_node_id: &NodeId,
+    archivable_len: u64,
+    item_raw_bytes: u32,
+) -> Option<(u64, u32)> {
+    if archivable_len == 0 || item_raw_bytes == 0 {
+        return None;
+    }
+    let d = sha256(&encode_cbor(&CborValue::Array(vec![
+        CborValue::text("LMR_AUDIT_DRAW_V1"),
+        CborValue::hash32(prev_block_seed),
+        CborValue::hash32(archive_node_id),
+    ])));
+    let item_idx = u64::from_be_bytes(d[0..8].try_into().unwrap()) % archivable_len;
+    let num_chunks = (item_raw_bytes as u64).div_ceil(4096);
+    let chunk_idx = (u64::from_be_bytes(d[8..16].try_into().unwrap()) % num_chunks) as u32;
+    Some((item_idx, chunk_idx))
 }
 
 // ---------------------------------------------------------------------------
