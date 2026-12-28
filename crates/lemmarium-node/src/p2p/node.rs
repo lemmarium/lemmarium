@@ -18,27 +18,40 @@ use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey};
 use iroh_gossip::{Event, Gossip, GossipSender, JoinOptions, TopicId};
 use lemmarium_crypto::{AuthKeypair, AuthPubKey, BlsSecretKey, Hash32, NodeId, sha256};
-use lemmarium_protocol::cbor::CanonicalCbor;
+use lemmarium_protocol::cbor::{CanonicalCbor, CborValue, encode_cbor};
 use lemmarium_protocol::executor::{
     BlockHistoryView, LipRegistry, apply_block, bls_seed_reveal_digest, build_candidate_block,
-    select_witnesses,
+    compute_archive_audit_slice, select_witnesses, verify_archive_audit_proof, verify_da_receipt,
+    verify_propose_evidence,
 };
 use lemmarium_protocol::params::{GenesisConfig, GenesisGoalEntry, ProtocolParams};
-use lemmarium_protocol::state_leaves::PREFIX_ROSTER_NODE;
+use lemmarium_protocol::snapshot::StateSnapshotManifest;
+use lemmarium_protocol::state_leaves::{
+    GasSingletonLeaf, PREFIX_DA_CONFIRMED, PREFIX_REJECT, PREFIX_ROSTER_NODE, PREFIX_STUB,
+    key_gas_singleton, key_hash32,
+};
 use lemmarium_protocol::state_view::{StateTreeId, StateView};
 use lemmarium_protocol::types::{
-    Block, BlockBody, BlockFinalizedAnnounce, BlockPropose, BlockResponse, BlockShardPush,
-    BlockShardSync, DoubleSignReport, GOSSIP_BLK_MAX_MESSAGE_BYTES, GOSSIP_MIN_SUBSCRIPTION_CAPACITY,
-    GOSSIP_TX_MAX_MESSAGE_BYTES, LedgerTxForward, Network, ProposeEvidence, StreamStatus,
-    TAG_BLOCK_FINALIZED_ANNOUNCE, TAG_BLOCK_PRECOMMIT, TAG_BLOCK_PREVOTE, TAG_BLOCK_PROPOSE,
-    TAG_BLOCK_RESPONSE, TAG_BLOCK_SHARD_PUSH, TAG_BLOCK_SHARD_SYNC, TAG_COMMITTEE_CONFIRM,
-    TAG_DOUBLE_SIGN_REPORT, TAG_LEDGER_TX_FORWARD, TAG_WANT_BLOCK, TAG_WANT_PROPOSAL,
-    TxExecutionRecord, TxHeader, Vote, WIRE_ALPN, WantBlock, WantProposal, gossip_blk_topic_id,
-    gossip_tx_topic_id,
+    ArchivableItem, ArchiveAuditProof, Block, BlockBody, BlockFinalizedAnnounce, BlockPropose,
+    BlockResponse, BlockShardPush, BlockShardSync, CommitteeOutcome, DaPushSource, DaReceipt,
+    DoubleSignReport, GOSSIP_BLK_MAX_MESSAGE_BYTES, GOSSIP_MIN_SUBSCRIPTION_CAPACITY,
+    GOSSIP_TX_MAX_MESSAGE_BYTES, LedgerTxForward, Network, ProposeEvidence, SourceResponse,
+    StreamStatus, TAG_ARCHIVE_AUDIT_PROOF, TAG_BLOCK_FINALIZED_ANNOUNCE, TAG_BLOCK_PRECOMMIT,
+    TAG_BLOCK_PREVOTE, TAG_BLOCK_PROPOSE, TAG_BLOCK_RESPONSE, TAG_BLOCK_SHARD_PUSH,
+    TAG_BLOCK_SHARD_SYNC, TAG_COMMITTEE_CONFIRM, TAG_COMMITTEE_REJECT, TAG_DA_PUSH_SOURCE,
+    TAG_DA_RECEIPT, TAG_DOUBLE_SIGN_REPORT, TAG_LEDGER_TX_FORWARD, TAG_SOURCE_RESPONSE,
+    TAG_TX_RECORD_RESPONSE, TAG_WANT_BLOCK, TAG_WANT_PROPOSAL, TAG_WANT_SOURCE,
+    TAG_WANT_TX_RECORD, TxExecutionRecord, TxHeader, TxRecordResponse, Vote, WIRE_ALPN, WantBlock,
+    WantProposal, WantSource, WantTxRecord, gossip_blk_topic_id, gossip_tx_topic_id,
 };
-use tokio::sync::{RwLock, Semaphore};
+use tokio::sync::{Notify, RwLock, Semaphore};
 
+use crate::archive::{
+    ArchiveDaStore, DEFAULT_HOT_CACHE_MAX_BYTES, DaPushOutcome, SourceLookupOutcome,
+    decode_wire_zstd, encode_wire_zstd, sign_da_receipt,
+};
 use crate::bft::{BftAction, BftEngine, BftHeightConfig, BftStep};
+use crate::snapshot::{export_checkpoint_snapshot, import_checkpoint_snapshot};
 use crate::p2p::handshake::{
     build_peer_hello, perform_inbound_handshake, perform_outbound_handshake,
 };
@@ -122,6 +135,13 @@ pub struct NodeMetrics {
     pub gossip_tx_received: AtomicU64,
     pub gossip_tx_lagged: AtomicU64,
     pub tx_lane0_throttles: AtomicU64,
+    pub da_pushes_received: AtomicU64,
+    pub da_receipts_signed: AtomicU64,
+    pub da_receipts_received: AtomicU64,
+    pub archive_audits_sent: AtomicU64,
+    pub archive_audits_verified: AtomicU64,
+    pub source_pulls_0x72: AtomicU64,
+    pub tx_record_pulls_0x70: AtomicU64,
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
@@ -145,6 +165,13 @@ pub struct NodeMetricsSnapshot {
     pub gossip_tx_received: u64,
     pub gossip_tx_lagged: u64,
     pub tx_lane0_throttles: u64,
+    pub da_pushes_received: u64,
+    pub da_receipts_signed: u64,
+    pub da_receipts_received: u64,
+    pub archive_audits_sent: u64,
+    pub archive_audits_verified: u64,
+    pub source_pulls_0x72: u64,
+    pub tx_record_pulls_0x70: u64,
     pub connected_peers: usize,
 }
 
@@ -154,14 +181,23 @@ struct PeerSession {
 
 struct NodeCore {
     genesis_cbor: Vec<u8>,
+    genesis_goals_zstd: Vec<u8>,
     lips: LipRegistry,
     store: SqliteChainStore,
     wal: ConsensusWal,
+    archive: ArchiveDaStore,
     bft: BftEngine,
     s2d: S2dAssembler,
     geo: GeoRttSelector,
     pending_ledger_txs: Vec<TxHeader>,
     pending_records: BTreeMap<Hash32, TxExecutionRecord>,
+    tx_manifest_hashes: BTreeMap<Hash32, Hash32>,
+    pending_da_receipts: BTreeMap<Hash32, BTreeMap<NodeId, DaReceipt>>,
+    /// Recently promoted `0x78` receipts so an open `0x77` stream waiting on `confirm_notify` can reply once!
+    local_promoted_receipts: BTreeMap<Hash32, DaReceipt>,
+    pending_archive_audits: BTreeMap<u64, BTreeMap<NodeId, ArchiveAuditProof>>,
+    emitted_audit_heights: BTreeSet<u64>,
+    archive_peers: BTreeSet<NodeId>,
     /// Optional explicit bodies queued for specific heights (used by stress tests to inject 4 MiB blocks!).
     queued_bodies: BTreeMap<u64, BlockBody>,
     double_signs: Vec<DoubleSignReport>,
@@ -184,7 +220,7 @@ struct NodeInner {
     round_timeout: Duration,
     block_interval: Duration,
     auto_produce_blocks: bool,
-    max_auto_height: u64,
+    max_auto_height: AtomicU64,
     endpoint: Endpoint,
     gossip_blk_tx: GossipSender,
     gossip_tx_tx: GossipSender,
@@ -198,6 +234,7 @@ struct NodeInner {
     shard_push_sem: Arc<Semaphore>,
     block_sync_sem: Arc<Semaphore>,
     sync_in_flight: AtomicBool,
+    confirm_notify: Arc<Notify>,
     metrics: NodeMetrics,
     stopped: AtomicBool,
     nonce_counter: AtomicU64,
@@ -219,10 +256,14 @@ impl LiveP2pNode {
     ) -> Result<Self, String> {
         let genesis_hash = cfg.genesis.genesis_hash();
         let genesis_cbor = cfg.genesis.encode_canonical();
+        let genesis_goals_cbor = encode_cbor(&CborValue::Array(
+            cfg.genesis_goals.iter().map(CanonicalCbor::to_cbor).collect(),
+        ));
+        let genesis_goals_zstd = encode_wire_zstd(&genesis_goals_cbor).unwrap_or_default();
         let node_id = cfg.auth_keypair.public_key().derive_node_id();
         let endpoint_id = cfg.iroh_secret.public();
 
-        let (store, wal) = if let Some(dir) = &cfg.data_dir {
+        let (store, wal, archive) = if let Some(dir) = &cfg.data_dir {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
             let db_path = dir.join("state.sqlite");
             let wal_path = dir.join("consensus.wal");
@@ -236,7 +277,10 @@ impl LiveP2pNode {
             .map_err(|e| e.to_string())?;
             let h_db = store.latest_height();
             let wal = ConsensusWal::open_and_recover(&wal_path, h_db).map_err(|e| e.to_string())?;
-            (store, wal)
+            let archive =
+                ArchiveDaStore::open(dir, cfg.is_archive, DEFAULT_HOT_CACHE_MAX_BYTES)
+                    .map_err(|e| e.to_string())?;
+            (store, wal, archive)
         } else {
             let store = SqliteChainStore::open_in_memory(
                 &cfg.genesis,
@@ -246,7 +290,9 @@ impl LiveP2pNode {
             )
             .map_err(|e| e.to_string())?;
             let wal = ConsensusWal::in_memory();
-            (store, wal)
+            let archive = ArchiveDaStore::open_in_memory(cfg.is_archive, DEFAULT_HOT_CACHE_MAX_BYTES)
+                .map_err(|e| e.to_string())?;
+            (store, wal, archive)
         };
 
         let next_h = store.latest_height() + 1;
@@ -322,20 +368,28 @@ impl LiveP2pNode {
             round_timeout: cfg.round_timeout,
             block_interval: cfg.block_interval,
             auto_produce_blocks: cfg.auto_produce_blocks,
-            max_auto_height: cfg.max_auto_height,
+            max_auto_height: AtomicU64::new(cfg.max_auto_height),
             endpoint: endpoint.clone(),
             gossip_blk_tx,
             gossip_tx_tx,
             core: StdMutex::new(NodeCore {
                 genesis_cbor,
+                genesis_goals_zstd,
                 lips: cfg.lips,
                 store,
                 wal,
+                archive,
                 bft,
                 s2d: S2dAssembler::new(64),
                 geo: GeoRttSelector::default(),
                 pending_ledger_txs: Vec::new(),
                 pending_records: BTreeMap::new(),
+                tx_manifest_hashes: BTreeMap::new(),
+                pending_da_receipts: BTreeMap::new(),
+                local_promoted_receipts: BTreeMap::new(),
+                pending_archive_audits: BTreeMap::new(),
+                emitted_audit_heights: BTreeSet::new(),
+                archive_peers: BTreeSet::new(),
                 queued_bodies: BTreeMap::new(),
                 double_signs: Vec::new(),
                 proposed_rounds: BTreeSet::new(),
@@ -351,6 +405,7 @@ impl LiveP2pNode {
             shard_push_sem: Arc::new(Semaphore::new(MAX_SHARD_PUSH_CONCURRENCY)),
             block_sync_sem: Arc::new(Semaphore::new(1)),
             sync_in_flight: AtomicBool::new(false),
+            confirm_notify: Arc::new(Notify::new()),
             metrics: NodeMetrics::default(),
             stopped: AtomicBool::new(false),
             nonce_counter: AtomicU64::new(1),
@@ -397,8 +452,9 @@ impl LiveP2pNode {
                 while !node.stopped.load(Ordering::Acquire) {
                     let next = tokio::time::timeout(Duration::from_millis(200), rx.next()).await;
                     match next {
-                        Ok(Some(Ok(Event::Received(_msg)))) => {
+                        Ok(Some(Ok(Event::Received(msg)))) => {
                             node.metrics.gossip_tx_received.fetch_add(1, Ordering::Relaxed);
+                            handle_gossip_tx_bytes(node.clone(), &msg.content).await;
                         }
                         Ok(Some(Ok(Event::Lagged))) => {
                             node.metrics.gossip_tx_lagged.fetch_add(1, Ordering::Relaxed);
@@ -437,12 +493,16 @@ impl LiveP2pNode {
                     }
 
                     // Auto-propose & BFT round timeout tick
+                    if node.is_archive {
+                        let next_h = node.core.lock().unwrap().store.latest_height() + 1;
+                        maybe_emit_archive_audit_for_height(node.clone(), next_h).await;
+                    }
                     if node.auto_produce_blocks && node.byzantine != ByzantineMode::Silent {
                         let (should_propose, should_timeout, cur_round) = {
                             let core = node.core.lock().unwrap();
                             let h = core.bft.cfg.height;
                             let r = core.bft.round;
-                            if h > node.max_auto_height
+                            if h > node.max_auto_height.load(Ordering::Acquire)
                                 || core.bft.step == BftStep::Finalized
                                 || core.bft.step == BftStep::SafetyHalted
                             {
@@ -561,6 +621,10 @@ impl LiveP2pNode {
         self.inner.core.lock().unwrap().store.latest_height()
     }
 
+    pub fn set_max_auto_height(&self, max_h: u64) {
+        self.inner.max_auto_height.store(max_h, Ordering::Release);
+    }
+
     pub fn state_roots(&self) -> [Hash32; 4] {
         self.inner.core.lock().unwrap().store.current_roots()
     }
@@ -606,6 +670,353 @@ impl LiveP2pNode {
 
     pub fn submit_ledger_tx(&self, tx: TxHeader) {
         self.inner.core.lock().unwrap().pending_ledger_txs.push(tx);
+    }
+
+    /// Submit a verified `0x80 COMMITTEE_CONFIRM` / `0x81 COMMITTEE_REJECT` `TxExecutionRecord`:
+    /// ingests locally (promoting any earlier out-of-order `0x77` staging entry!) and broadcasts
+    /// on isolated `TopicId_tx`.
+    pub async fn submit_confirmed_tx_record(&self, record: TxExecutionRecord) -> Result<(), String> {
+        let tag = if record.outcome_cert.outcome.verdict_kind == CommitteeOutcome::VERDICT_PASS {
+            TAG_COMMITTEE_CONFIRM
+        } else {
+            TAG_COMMITTEE_REJECT
+        };
+        let mut raw = Vec::new();
+        raw.push(tag);
+        raw.extend_from_slice(&record.encode_canonical());
+        ingest_committee_record(self.inner.clone(), record).await;
+        self.broadcast_tx_gossip(raw).await
+    }
+
+    /// Push source blobs via `0x77 DA_PUSH_SOURCE` to `peer_node_id` over `/lemmarium/wire/1`.
+    /// Returns:
+    /// - `Ok(Ok(Some(receipt)))` when an Archive peer replied `0x00 || Frame(0x78 DA_RECEIPT)`
+    /// - `Ok(Ok(None))` when a non-archive peer replied single-byte `0x00` (e.g. `0x02` challenge ack)
+    /// - `Ok(Err(status))` when peer returned `0x01..0x04` (e.g. `0x01 NOT_FOUND` after 2s wait)
+    pub async fn push_source_da_to_peer(
+        &self,
+        peer_node_id: NodeId,
+        push: DaPushSource,
+    ) -> Result<Result<Option<DaReceipt>, StreamStatus>, String> {
+        let conn = get_or_connect_peer(self.inner.clone(), peer_node_id, None).await?;
+        let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
+        write_typed_frame_timeout(&mut send, TAG_DA_PUSH_SOURCE, &push, Duration::from_secs(8))
+            .await
+            .map_err(|e| e.to_string())?;
+        send.finish().map_err(|e| e.to_string())?;
+        let status = read_status(&mut recv, Duration::from_secs(8))
+            .await
+            .map_err(|e| e.to_string())?;
+        if status != StreamStatus::Ok {
+            return Ok(Err(status));
+        }
+        // Single-reply stream: either EOF immediately (single-byte `0x00` ack) OR `Frame(0x78)`.
+        match read_frame(&mut recv, Duration::from_secs(4)).await {
+            Ok((frame, val)) => {
+                if frame.msg_tag != TAG_DA_RECEIPT {
+                    return Err(format!("unexpected 0x77 response tag 0x{:02x}", frame.msg_tag));
+                }
+                let rcpt = DaReceipt::from_cbor(&val).map_err(|e| e.to_string())?;
+                Ok(Ok(Some(rcpt)))
+            }
+            Err(_) => Ok(Ok(None)),
+        }
+    }
+
+    /// Pull a single source blob via `0x72 WANT_SOURCE` -> `0x73 SOURCE_RESPONSE`.
+    pub async fn request_source_from_peer(
+        &self,
+        peer_node_id: NodeId,
+        tx_cid: Hash32,
+        blob_index: u16,
+    ) -> Result<Result<SourceResponse, StreamStatus>, String> {
+        let conn = get_or_connect_peer(self.inner.clone(), peer_node_id, None).await?;
+        send_want_source(&self.inner, &conn, tx_cid, blob_index).await
+    }
+
+    /// Pull `TxExecutionRecord`s via `0x70 WANT_TX_RECORD` -> `0x71 TX_RECORD_RESPONSE`.
+    pub async fn request_tx_records_from_peer(
+        &self,
+        peer_node_id: NodeId,
+        req: WantTxRecord,
+    ) -> Result<Result<TxRecordResponse, StreamStatus>, String> {
+        let conn = get_or_connect_peer(self.inner.clone(), peer_node_id, None).await?;
+        send_want_tx_records(&self.inner, &conn, &req).await
+    }
+
+    /// Full zero-trust sync from Genesis (`--sync-mode=full`, `SPEC-03 §2.4 & §4.1`):
+    /// 1. Pulls & verifies the `0x74(want_genesis = true)` genesis-only page (`blocks == []`, `has_more == true`)
+    /// 2. Paginates `0x74/0x75` (`want_genesis = false`) + `0x70/0x71` missing `TxExecutionRecord`s
+    ///    all the way to peer tip, verifying every `FinalityCert` & 4 JMT roots!
+    pub async fn sync_from_genesis_full(&self, peers: &[NodeId]) -> Result<u64, String> {
+        // Step 1: Verify `want_genesis = true` genesis-only page contract (`N02`)
+        let mut genesis_verified = false;
+        for attempt in 0..5u32 {
+            let mut saw_busy = false;
+            for &p in peers {
+                let req = WantBlock {
+                    from_block: 0,
+                    max_count: 1,
+                    want_genesis: true,
+                };
+                match self.request_blocks_from_peer(p, req).await {
+                    Ok(Ok(resp)) => {
+                        if !resp.blocks.is_empty() || !resp.has_more {
+                            return Err("peer violated 0x75 genesis-only page invariant (blocks must be empty, has_more=true)".into());
+                        }
+                        let Some(gen_cbor) = resp.genesis_cbor else {
+                            return Err("0x75 genesis page missing genesis_cbor".into());
+                        };
+                        let parsed_gen =
+                            GenesisConfig::decode_canonical(&gen_cbor).map_err(|e| e.to_string())?;
+                        if parsed_gen.genesis_hash() != self.inner.genesis_hash {
+                            return Err("0x75 genesis_cbor hash mismatch".into());
+                        }
+                        if let Some(goals_zstd) = resp.genesis_goals_zstd
+                            && !goals_zstd.is_empty()
+                        {
+                            let _ = decode_wire_zstd(&goals_zstd, 1024 * 1024)
+                                .map_err(|e| format!("invalid genesis_goals_zstd: {e}"))?;
+                        }
+                        genesis_verified = true;
+                        break;
+                    }
+                    Ok(Err(StreamStatus::BusyOrFull)) => {
+                        saw_busy = true;
+                    }
+                    _ => {}
+                }
+            }
+            if genesis_verified {
+                break;
+            }
+            if saw_busy && attempt + 1 < 5 {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            } else {
+                break;
+            }
+        }
+        if !genesis_verified {
+            return Err("failed to fetch verified genesis page from any peer".into());
+        }
+
+        // Step 2: Paginated `0x74/0x75` + `0x70/0x71` catch-up until no peer has further blocks
+        self.sync_blocks_tail(peers).await
+    }
+
+    /// Paginated tail block catch-up (`0x74/0x75` `want_genesis = false` + `0x70/0x71` missing
+    /// `TxExecutionRecord`s) from `latest_height() + 1` to peer tip. Used after trusted checkpoint
+    /// snapshot import (`--trusted-checkpoint`) and as Step 2 of full genesis sync.
+    pub async fn sync_blocks_tail(&self, peers: &[NodeId]) -> Result<u64, String> {
+        let mut busy_retries = 0u32;
+        loop {
+            let before = self.latest_height();
+            let outcome = pull_blocks_via_0x74(self.inner.clone(), peers, before + 1, 16).await;
+            let after = self.latest_height();
+            if after > before {
+                busy_retries = 0;
+                continue;
+            }
+            if outcome == PullBlocksOutcome::Busy && busy_retries < 5 {
+                busy_retries += 1;
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                continue;
+            }
+            break;
+        }
+        Ok(self.latest_height())
+    }
+
+    /// Late-joining Archive node full historical source backfill (`SPEC-03 §2.3 & §4.1`):
+    /// walks `ArchivableList[latest_height]`, pulls every missing `(tx_cid, blob_index)` via
+    /// `0x72/0x73` from `peers` (pivoting cleanly past `0x01 NOT_FOUND` and `blob_zstd = None`
+    /// evicted hot nodes!), verifies `raw_bytes` + `chunk_root`, and persists into local Epoch
+    /// Zstd segment storage.
+    pub async fn backfill_archive_sources_from_peers(&self, peers: &[NodeId]) -> Result<usize, String> {
+        let (items, blocks_per_epoch, latest_h) = {
+            let core = self.inner.core.lock().unwrap();
+            let h = core.store.latest_height();
+            let items = core
+                .store
+                .get_archivable_items_through(h)
+                .map_err(|e| e.to_string())?;
+            let bpe = core.store.params_at(h.max(1)).blocks_per_epoch;
+            (items, bpe, h)
+        };
+        let mut fetched = 0usize;
+        let epoch = latest_h / blocks_per_epoch.max(1);
+        for item in items {
+            let already_have = self
+                .inner
+                .core
+                .lock()
+                .unwrap()
+                .archive
+                .has_archived_blob(&item.tx_cid, item.blob_index);
+            if already_have {
+                continue;
+            }
+            let mut got_raw: Option<Vec<u8>> = None;
+            for &p in peers {
+                match self
+                    .request_source_from_peer(p, item.tx_cid, item.blob_index)
+                    .await
+                {
+                    Ok(Ok(SourceResponse {
+                        blob_zstd: Some(z), ..
+                    })) => {
+                        if let Ok(raw) = decode_wire_zstd(&z, item.raw_bytes as usize)
+                            && raw.len() == item.raw_bytes as usize
+                            && lemmarium_protocol::merkle::chunk_root(&raw).ok()
+                                == Some(item.chunk_root)
+                        {
+                            got_raw = Some(raw);
+                            break;
+                        }
+                    }
+                    // Evicted hot node (`blob_zstd == None`) or `NotFound` -> pivot to next peer!
+                    _ => continue,
+                }
+            }
+            let Some(raw) = got_raw else {
+                return Err(format!(
+                    "failed to backfill archivable item ({}, idx={}) from any peer",
+                    hex::encode(&item.tx_cid[..4]),
+                    item.blob_index
+                ));
+            };
+            self.inner
+                .core
+                .lock()
+                .unwrap()
+                .archive
+                .store_verified_archivable_blob(&item, &raw, epoch)
+                .map_err(|e| e.to_string())?;
+            fetched += 1;
+        }
+        Ok(fetched)
+    }
+
+    /// Export a `SPEC-03 §4.1` checkpoint snapshot at this node's current tip `H_cp`.
+    pub fn export_snapshot(
+        &self,
+        chunk_size_bytes: u32,
+    ) -> Result<(StateSnapshotManifest, Vec<Vec<u8>>), String> {
+        let core = self.inner.core.lock().unwrap();
+        export_checkpoint_snapshot(&core.store, Some(&core.archive), chunk_size_bytes)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Strictly verify and atomically import a `SPEC-03 §4.1` checkpoint snapshot, advancing
+    /// SQLite, JMT caches, WAL, and `BftEngine` to `H_cp + 1`.
+    pub fn import_snapshot(
+        &self,
+        manifest: &StateSnapshotManifest,
+        expected_manifest_sha256: &Hash32,
+        chunks: &[Vec<u8>],
+    ) -> Result<(), String> {
+        let mut core = self.inner.core.lock().unwrap();
+        import_checkpoint_snapshot(&mut core.store, manifest, expected_manifest_sha256, chunks)
+            .map_err(|e| e.to_string())?;
+        let h_cp = core.store.latest_height();
+        let _ = core.wal.truncate_committed_through(h_cp);
+        let next_cfg = make_bft_config_for_height(&core.store, h_cp + 1);
+        core.bft = BftEngine::new(self.inner.node_id, next_cfg, &core.wal);
+        core.last_block_committed_at = Instant::now();
+        core.round_started_at = Instant::now();
+        Ok(())
+    }
+
+    pub fn archivable_items(&self) -> Vec<ArchivableItem> {
+        let core = self.inner.core.lock().unwrap();
+        let h = core.store.latest_height();
+        core.store
+            .get_archivable_items_through(h)
+            .unwrap_or_default()
+    }
+
+    pub fn active_archives(&self) -> Vec<NodeId> {
+        let core = self.inner.core.lock().unwrap();
+        core.store
+            .get_leaf(StateTreeId::Gas, &key_gas_singleton())
+            .and_then(|raw| GasSingletonLeaf::decode_canonical(&raw).ok())
+            .map(|g| g.active_archives_sorted)
+            .unwrap_or_default()
+    }
+
+    /// Returns `Some(da_confirmed_height)` if `0x14 || tx_cid` has been written in Tree 1 (`Stubs`).
+    pub fn is_da_confirmed(&self, tx_cid: &Hash32) -> Option<u64> {
+        let core = self.inner.core.lock().unwrap();
+        core.store
+            .get_leaf(StateTreeId::Stubs, &key_hash32(PREFIX_DA_CONFIRMED, tx_cid))
+            .and_then(|raw| lemmarium_protocol::state_leaves::U64Leaf::decode_canonical(&raw).ok())
+            .map(|u| u.0)
+    }
+
+    pub fn has_stub_leaf(&self, tx_cid: &Hash32) -> bool {
+        let core = self.inner.core.lock().unwrap();
+        core.store
+            .get_leaf(StateTreeId::Stubs, &key_hash32(PREFIX_STUB, tx_cid))
+            .is_some()
+    }
+
+    pub fn archived_blob_count(&self) -> usize {
+        self.inner.core.lock().unwrap().archive.archived_blob_count()
+    }
+
+    pub fn has_archived_blob(&self, tx_cid: &Hash32, blob_index: u16) -> bool {
+        self.inner
+            .core
+            .lock()
+            .unwrap()
+            .archive
+            .has_archived_blob(tx_cid, blob_index)
+    }
+
+    pub fn staging_count(&self) -> usize {
+        self.inner.core.lock().unwrap().archive.staging_count()
+    }
+
+    pub fn corrupt_archive_blob_for_test(&self, tx_cid: Hash32, blob_index: u16) {
+        self.inner
+            .core
+            .lock()
+            .unwrap()
+            .archive
+            .corrupt_blob_for_test(tx_cid, blob_index);
+    }
+
+    pub fn set_hot_cache_max_bytes(&self, max_bytes: usize) {
+        self.inner
+            .core
+            .lock()
+            .unwrap()
+            .archive
+            .set_hot_cache_max_bytes(max_bytes);
+    }
+
+    pub fn compact_archive_epoch(&self, epoch: u64, level: i32) -> Result<(usize, u64, u64), String> {
+        self.inner
+            .core
+            .lock()
+            .unwrap()
+            .archive
+            .compact_epoch(epoch, level)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn insert_hot_source_for_test(&self, tx_cid: Hash32, blob_index: u16, raw: Vec<u8>) {
+        self.inner
+            .core
+            .lock()
+            .unwrap()
+            .archive
+            .insert_hot_cache(tx_cid, blob_index, raw);
+    }
+
+    /// Trigger an archive audit proof emission check immediately for `height`.
+    pub async fn emit_archive_audit_if_due(&self, height: u64) {
+        maybe_emit_archive_audit_for_height(self.inner.clone(), height).await;
     }
 
     /// Register a peer's `NodeId -> EndpointId` mapping without eagerly opening a QUIC connection
@@ -750,6 +1161,13 @@ impl LiveP2pNode {
             gossip_tx_received: m.gossip_tx_received.load(Ordering::Relaxed),
             gossip_tx_lagged: m.gossip_tx_lagged.load(Ordering::Relaxed),
             tx_lane0_throttles: m.tx_lane0_throttles.load(Ordering::Relaxed),
+            da_pushes_received: m.da_pushes_received.load(Ordering::Relaxed),
+            da_receipts_signed: m.da_receipts_signed.load(Ordering::Relaxed),
+            da_receipts_received: m.da_receipts_received.load(Ordering::Relaxed),
+            archive_audits_sent: m.archive_audits_sent.load(Ordering::Relaxed),
+            archive_audits_verified: m.archive_audits_verified.load(Ordering::Relaxed),
+            source_pulls_0x72: m.source_pulls_0x72.load(Ordering::Relaxed),
+            tx_record_pulls_0x70: m.tx_record_pulls_0x70.load(Ordering::Relaxed),
             connected_peers,
         }
     }
@@ -818,6 +1236,9 @@ impl ProtocolHandler for WireHandler {
             let mut core = node.core.lock().unwrap();
             core.geo.record_rtt(peer_nid, verified.initial_rtt);
             core.max_seen_peer_height = core.max_seen_peer_height.max(verified.latest_block);
+            if verified.is_archive {
+                core.archive_peers.insert(peer_nid);
+            }
         }
         node.known_endpoints
             .write()
@@ -882,21 +1303,51 @@ async fn handle_wire_stream(
             let _ = write_status(&mut send, StreamStatus::Ok).await;
             let _ = send.finish();
 
+            // Lane 0 bounded `0x70 WANT_TX_RECORD` cold pull if this proposal cites any `executed_tx_refs`
+            // not yet seen locally via `TopicId_tx` Gossip (`SPEC-03 §1.2`).
+            if !prop.body.executed_tx_refs.is_empty() {
+                ensure_missing_tx_records(
+                    node.clone(),
+                    &prop.body.executed_tx_refs,
+                    vec![peer_node_id],
+                )
+                .await;
+            }
+
             let acts = {
                 let mut core = node.core.lock().unwrap();
                 if prop.block_height != core.bft.cfg.height {
                     Vec::new()
                 } else {
+                    let is_fresh = prop.locked_qc.is_none();
+                    let evidence = prop.evidence.clone();
                     let NodeCore {
                         lips,
                         store,
                         wal,
                         bft,
                         pending_records,
+                        tx_manifest_hashes,
                         ..
                     } = &mut *core;
                     bft.on_propose(prop, &node.auth_keypair, wal, |hdr, body| {
-                        apply_block(store, store, lips, hdr, body, pending_records).is_ok()
+                        if apply_block(store, store, lips, hdr, body, pending_records).is_err() {
+                            return false;
+                        }
+                        if is_fresh
+                            && verify_propose_evidence(
+                                store,
+                                store,
+                                hdr,
+                                body,
+                                &evidence,
+                                tx_manifest_hashes,
+                            )
+                            .is_err()
+                        {
+                            return false;
+                        }
+                        true
                     })
                     .unwrap_or_default()
                 }
@@ -1005,6 +1456,185 @@ async fn handle_wire_stream(
             } else {
                 let _ = write_status(&mut send, StreamStatus::InvalidMsg).await;
             }
+            let _ = send.finish();
+        }
+        TAG_WANT_TX_RECORD => {
+            let Ok(req) = WantTxRecord::from_cbor(&val) else {
+                let _ = write_status(&mut send, StreamStatus::InvalidMsg).await;
+                let _ = send.finish();
+                return;
+            };
+            let resp = build_tx_record_response(&node, &req);
+            let _ = write_status_and_frame_timeout(
+                &mut send,
+                TAG_TX_RECORD_RESPONSE,
+                resp.encode_canonical(),
+                Duration::from_secs(25),
+            )
+            .await;
+            let _ = send.finish();
+        }
+        TAG_WANT_SOURCE => {
+            let Ok(req) = WantSource::from_cbor(&val) else {
+                let _ = write_status(&mut send, StreamStatus::InvalidMsg).await;
+                let _ = send.finish();
+                return;
+            };
+            let outcome = {
+                let core = node.core.lock().unwrap();
+                let known = core
+                    .store
+                    .has_archivable_item(&req.tx_cid, req.blob_index)
+                    .unwrap_or(false);
+                core.archive
+                    .serve_want_source(&req.tx_cid, req.blob_index, known)
+            };
+            match outcome {
+                Ok(SourceLookupOutcome::Hit(resp)) | Ok(SourceLookupOutcome::Evicted(resp)) => {
+                    let _ = write_status_and_frame(
+                        &mut send,
+                        TAG_SOURCE_RESPONSE,
+                        resp.encode_canonical(),
+                    )
+                    .await;
+                }
+                Ok(SourceLookupOutcome::NotFound) => {
+                    let _ = write_status(&mut send, StreamStatus::NotFound).await;
+                }
+                Err(_) => {
+                    let _ = write_status(&mut send, StreamStatus::InvalidMsg).await;
+                }
+            }
+            let _ = send.finish();
+        }
+        TAG_ARCHIVE_AUDIT_PROOF => {
+            let Ok(proof) = ArchiveAuditProof::from_cbor(&val) else {
+                let _ = write_status(&mut send, StreamStatus::InvalidMsg).await;
+                let _ = send.finish();
+                return;
+            };
+            let accepted = verify_and_store_archive_audit(&node, proof);
+            let _ = write_status(
+                &mut send,
+                if accepted {
+                    StreamStatus::Ok
+                } else {
+                    StreamStatus::InvalidMsg
+                },
+            )
+            .await;
+            let _ = send.finish();
+        }
+        TAG_DA_PUSH_SOURCE => {
+            let Ok(push) = DaPushSource::from_cbor(&val) else {
+                let _ = write_status(&mut send, StreamStatus::InvalidMsg).await;
+                let _ = send.finish();
+                return;
+            };
+            node.metrics
+                .da_pushes_received
+                .fetch_add(1, Ordering::Relaxed);
+            let tx_cid = push.tx_header.tx_cid();
+            let is_challenge = matches!(
+                push.tx_header.payload_head,
+                lemmarium_protocol::types::TxPayloadHead::ProofChallenge { .. }
+            );
+            let outcome = {
+                let mut core = node.core.lock().unwrap();
+                let h_next = core.store.latest_height() + 1;
+                let ctx = core.store.active_chain_hash(h_next);
+                let bpe = core.store.params_at(h_next).blocks_per_epoch.max(1);
+                let epoch = core.store.latest_height() / bpe;
+                core.archive.ingest_da_push(
+                    &push,
+                    epoch,
+                    node.network,
+                    &ctx,
+                    node.node_id,
+                    &node.auth_keypair,
+                    Instant::now(),
+                )
+            };
+            match outcome {
+                Ok(DaPushOutcome::SignedReceipt(rcpt)) => {
+                    node.metrics
+                        .da_receipts_signed
+                        .fetch_add(1, Ordering::Relaxed);
+                    let _ = write_status_and_frame(
+                        &mut send,
+                        TAG_DA_RECEIPT,
+                        rcpt.encode_canonical(),
+                    )
+                    .await;
+                    let _ = send.finish();
+                    if !is_challenge {
+                        let _ = verify_and_store_da_receipt(&node, rcpt.clone());
+                        broadcast_da_receipt_to_witnesses(node, rcpt).await;
+                    }
+                }
+                Ok(DaPushOutcome::ChallengeAckOnly) | Ok(DaPushOutcome::CachedHotOnly) => {
+                    // Non-archive witness replies single byte `0x00` and NEVER forges `0x78` (`SPEC-03 §2.1 #2`).
+                    let _ = write_status(&mut send, StreamStatus::Ok).await;
+                    let _ = send.finish();
+                }
+                Ok(DaPushOutcome::StagedWaitingConfirm) => {
+                    // Out-of-order `0x77` arrived before `0x80`: wait up to `2 s` for `0x80` (`SPEC-03 §2.1 #3`),
+                    // replying strictly ONCE on this stream!
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    let mut maybe_rcpt: Option<DaReceipt> = None;
+                    loop {
+                        let existing = {
+                            let mut core = node.core.lock().unwrap();
+                            core.local_promoted_receipts.remove(&tx_cid)
+                        };
+                        if let Some(r) = existing {
+                            maybe_rcpt = Some(r);
+                            break;
+                        }
+                        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                            break;
+                        };
+                        let notified = node.confirm_notify.notified();
+                        if tokio::time::timeout(rem, notified).await.is_err() {
+                            break;
+                        }
+                    }
+                    if let Some(rcpt) = maybe_rcpt {
+                        let _ = write_status_and_frame(
+                            &mut send,
+                            TAG_DA_RECEIPT,
+                            rcpt.encode_canonical(),
+                        )
+                        .await;
+                    } else {
+                        // Single `0x01 NOT_FOUND` reply on timeout; staged blobs remain in bounded 32 MiB LRU
+                        // and will auto-promote + push `0x78` when `0x80` arrives later!
+                        let _ = write_status(&mut send, StreamStatus::NotFound).await;
+                    }
+                    let _ = send.finish();
+                }
+                Err(_) => {
+                    let _ = write_status(&mut send, StreamStatus::InvalidMsg).await;
+                    let _ = send.finish();
+                }
+            }
+        }
+        TAG_DA_RECEIPT => {
+            let Ok(rcpt) = DaReceipt::from_cbor(&val) else {
+                let _ = write_status(&mut send, StreamStatus::InvalidMsg).await;
+                let _ = send.finish();
+                return;
+            };
+            let ok = verify_and_store_da_receipt(&node, rcpt);
+            let _ = write_status(
+                &mut send,
+                if ok {
+                    StreamStatus::Ok
+                } else {
+                    StreamStatus::InvalidMsg
+                },
+            )
+            .await;
             let _ = send.finish();
         }
         TAG_WANT_BLOCK => {
@@ -1309,6 +1939,9 @@ async fn get_or_connect_peer(
         let mut core = node.core.lock().unwrap();
         core.geo.record_rtt(peer_node_id, verified.initial_rtt);
         core.max_seen_peer_height = core.max_seen_peer_height.max(verified.latest_block);
+        if verified.is_archive {
+            core.archive_peers.insert(peer_node_id);
+        }
     }
     node.peers
         .write()
@@ -1361,34 +1994,131 @@ fn try_propose_current_round(node: &NodeInner) -> Vec<BftAction> {
         }
     };
 
-    // SPEC-01 §6.1 Phase 6a: on archive audit blocks (`h % archive_audit_interval_blocks == 0`),
-    // if `ArchivableList[h-1]` is empty, all archives in the current `audit_slice` pass by default!
     let params_h = core.store.params_at(h);
+
+    // 1. Pack ready confirmed `TxExecutionRecord`s into `body.executed_tx_refs` (strictly ascending, in-window)
+    if body.executed_tx_refs.is_empty() && !core.pending_records.is_empty() {
+        let mut refs: Vec<(Hash32, Hash32)> = Vec::new();
+        for (&tx_cid, rec) in &core.pending_records {
+            let already_stub = core
+                .store
+                .get_leaf(StateTreeId::Stubs, &key_hash32(PREFIX_STUB, &tx_cid))
+                .is_some();
+            let already_rej = core
+                .store
+                .get_leaf(StateTreeId::Stubs, &key_hash32(PREFIX_REJECT, &tx_cid))
+                .is_some();
+            if already_stub || already_rej {
+                continue;
+            }
+            if rec.tx_header.block_ref >= h
+                || h > rec
+                    .tx_header
+                    .block_ref
+                    .saturating_add(params_h.tx_inclusion_window_blocks)
+            {
+                continue;
+            }
+            refs.push((tx_cid, rec.outcome_cert.cert_hash()));
+        }
+        refs.sort_by_key(|a| a.0);
+        refs.truncate(params_h.max_executed_txs_per_block);
+        body.executed_tx_refs = refs;
+    }
+
+    // 2. Pack ready `da_confirmed_txs` + supporting `evidence.da_receipts` (`SPEC-01 §6.1 / SPEC-03 §2.2`)
+    let mut evidence = ProposeEvidence::default();
+    let mut slashed_phase2: BTreeSet<NodeId> = BTreeSet::new();
+    for ds in &body.double_sign_slashes {
+        slashed_phase2.insert(ds.witness_id);
+    }
+    if body.da_confirmed_txs.is_empty() && !core.pending_da_receipts.is_empty() {
+        let valid_archives: BTreeSet<NodeId> = core
+            .store
+            .get_leaf(StateTreeId::Gas, &key_gas_singleton())
+            .and_then(|raw| GasSingletonLeaf::decode_canonical(&raw).ok())
+            .map(|g| {
+                g.active_archives_sorted
+                    .into_iter()
+                    .filter(|nid| !slashed_phase2.contains(nid))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !valid_archives.is_empty() {
+            let req_copies = params_h.da_required_copies.min(valid_archives.len()).max(1);
+            let max_first = params_h.max_da_receipts_per_block / req_copies;
+            let same_block_pass: BTreeSet<Hash32> = body
+                .executed_tx_refs
+                .iter()
+                .filter_map(|(cid, _)| {
+                    core.pending_records.get(cid).and_then(|r| {
+                        (r.outcome_cert.outcome.verdict_kind == CommitteeOutcome::VERDICT_PASS)
+                            .then_some(*cid)
+                    })
+                })
+                .collect();
+            let mut confirmed = Vec::new();
+            let mut supporting = Vec::new();
+            for (&tx_cid, by_arch) in &core.pending_da_receipts {
+                if confirmed.len() >= max_first {
+                    break;
+                }
+                let in_stubs = same_block_pass.contains(&tx_cid)
+                    || core
+                        .store
+                        .get_leaf(StateTreeId::Stubs, &key_hash32(PREFIX_STUB, &tx_cid))
+                        .is_some();
+                let already_da = core
+                    .store
+                    .get_leaf(StateTreeId::Stubs, &key_hash32(PREFIX_DA_CONFIRMED, &tx_cid))
+                    .is_some();
+                if !in_stubs || already_da {
+                    continue;
+                }
+                let exp_mh = core.tx_manifest_hashes.get(&tx_cid);
+                let mut valid_rcpts = Vec::new();
+                for (arch_id, rcpt) in by_arch {
+                    if valid_archives.contains(arch_id)
+                        && verify_da_receipt(&core.store, rcpt, h, exp_mh, &valid_archives).is_ok()
+                    {
+                        valid_rcpts.push(rcpt.clone());
+                    }
+                }
+                if valid_rcpts.len() >= req_copies {
+                    confirmed.push(tx_cid);
+                    supporting.extend(valid_rcpts.into_iter().take(req_copies));
+                }
+            }
+            confirmed.sort();
+            body.da_confirmed_txs = confirmed;
+            evidence.da_receipts = supporting;
+        }
+    }
+
+    // 3. SPEC-01 §6.1 Phase 6a: archive audit slice (`h % archive_audit_interval_blocks == 0`)
     if h.is_multiple_of(params_h.archive_audit_interval_blocks)
         && body.passed_archive_nodes.is_empty()
-        && core.store.archivable_list_len(h - 1) == 0
-        && let Some(roster_prev) = core.store.roster_at(h - 1)
     {
-        let pre_archives: Vec<NodeId> = roster_prev
-            .iter()
-            .filter(|(_, v)| v.is_archive)
-            .map(|(&nid, _)| nid)
-            .collect();
-        if !pre_archives.is_empty() {
-            let gas_cursor = core
-                .store
-                .get_leaf(
-                    StateTreeId::Gas,
-                    &lemmarium_protocol::state_leaves::key_gas_singleton(),
-                )
-                .and_then(|raw| {
-                    lemmarium_protocol::state_leaves::GasSingletonLeaf::decode_canonical(&raw).ok()
-                })
-                .map(|g| g.audit_cursor as usize)
-                .unwrap_or(0);
-            let start = gas_cursor % pre_archives.len();
-            let end = pre_archives.len().min(start + params_h.max_archive_audits_per_block);
-            body.passed_archive_nodes = pre_archives[start..end].to_vec();
+        let slice = compute_archive_audit_slice(&core.store, &core.store, h, &slashed_phase2);
+        if !slice.is_empty() {
+            if core.store.archivable_list_len(h - 1) == 0 {
+                // Empty `ArchivableList[h-1]`: all archives in `audit_slice` pass by default!
+                body.passed_archive_nodes = slice;
+            } else if let Some(proofs_for_h) = core.pending_archive_audits.get(&h) {
+                let mut passed = Vec::new();
+                let mut audit_ev = Vec::new();
+                for &nid in &slice {
+                    if let Some(proof) = proofs_for_h.get(&nid)
+                        && verify_archive_audit_proof(&core.store, proof, h, &slice).is_ok()
+                    {
+                        passed.push(nid);
+                        audit_ev.push(proof.clone());
+                    }
+                }
+                passed.sort();
+                body.passed_archive_nodes = passed;
+                evidence.archive_audits = audit_ev;
+            }
         }
     }
 
@@ -1415,7 +2145,7 @@ fn try_propose_current_round(node: &NodeInner) -> Vec<BftAction> {
             false,
         )
         .ok()?;
-        Some((hdr, body_built, ProposeEvidence::default()))
+        Some((hdr, body_built, evidence))
     })
     .unwrap_or_default()
 }
@@ -1621,7 +2351,14 @@ fn dispatch_bft_actions(
                 }
             }
             BftAction::FinalizeBlock(block) => {
+                let next_h = block.header.block_height + 1;
                 if try_commit_block_and_advance(&node, &block) {
+                    if node.is_archive {
+                        let node_a = node.clone();
+                        tokio::spawn(async move {
+                            maybe_emit_archive_audit_for_height(node_a, next_h).await;
+                        });
+                    }
                     announce_and_seed_s2d(node.clone(), block).await;
                 }
             }
@@ -1664,7 +2401,7 @@ fn try_commit_block_and_advance(node: &NodeInner, block: &Block) -> bool {
         return false;
     }
     core.queued_bodies.remove(&h);
-    // Remove included ledger txs from pending pool
+    // Remove included ledger txs from pending pool & update Archive DA state
     let included_cids: BTreeSet<Hash32> = block
         .body
         .ledger_txs
@@ -1673,6 +2410,26 @@ fn try_commit_block_and_advance(node: &NodeInner, block: &Block) -> bool {
         .collect();
     core.pending_ledger_txs
         .retain(|tx| !included_cids.contains(&tx.tx_cid()));
+    for (tx_cid, _) in &block.body.executed_tx_refs {
+        core.archive.mark_confirmed(*tx_cid);
+    }
+    for da_cid in &block.body.da_confirmed_txs {
+        core.pending_da_receipts.remove(da_cid);
+    }
+    core.pending_archive_audits.retain(|&ah, _| ah > h);
+    let filed_dispute_cids: Vec<Hash32> = block
+        .body
+        .filed_disputes
+        .iter()
+        .map(TxHeader::tx_cid)
+        .collect();
+    let params_h = core.store.params_at(h);
+    let _ = core.archive.on_block_committed(
+        h,
+        params_h.blocks_per_epoch,
+        params_h.tx_inclusion_window_blocks,
+        &filed_dispute_cids,
+    );
 
     // Advance BftEngine to height `h + 1`
     let next_cfg = make_bft_config_for_height(&core.store, h + 1);
@@ -1841,7 +2598,17 @@ async fn handle_gossip_blk_bytes(node: Arc<NodeInner>, bytes: &[u8]) {
     let outcome = verify_and_register_announce(&node, ann);
     match outcome {
         Ok(AnnounceOutcome::ReconstructedInline { block, .. }) => {
-            try_commit_block_and_advance(&node, &block);
+            if !block.body.executed_tx_refs.is_empty() {
+                let peers: Vec<NodeId> = node.peers.read().await.keys().copied().collect();
+                ensure_missing_tx_records(node.clone(), &block.body.executed_tx_refs, peers).await;
+            }
+            let next_h = block.header.block_height + 1;
+            if try_commit_block_and_advance(&node, &block) && node.is_archive {
+                let node_a = node.clone();
+                tokio::spawn(async move {
+                    maybe_emit_archive_audit_for_height(node_a, next_h).await;
+                });
+            }
         }
         Ok(AnnounceOutcome::Registered { .. }) => {}
         Ok(AnnounceOutcome::AlreadyCompleted | AnnounceOutcome::ShardSetCapReached) => {}
@@ -2003,13 +2770,29 @@ async fn post_process_shard_ingest(
             have_bitmask,
             ..
         } => {
+            if !block.body.executed_tx_refs.is_empty() {
+                let mut pull_peers = vec![from_peer];
+                for &p in &peers {
+                    if !pull_peers.contains(&p) {
+                        pull_peers.push(p);
+                    }
+                }
+                ensure_missing_tx_records(node.clone(), &block.body.executed_tx_refs, pull_peers)
+                    .await;
+            }
             // Commit reconstructed block + inform BftEngine (`on_finalized_block`) + advertise full HAVE
             // to ALL connected peers (including `from_peer`, which may still be missing other shards!).
             {
                 let mut core = node.core.lock().unwrap();
                 let _ = core.bft.on_finalized_block((*block).clone(), |_, _| true);
             }
-            try_commit_block_and_advance(&node, &block);
+            let next_h = block.header.block_height + 1;
+            if try_commit_block_and_advance(&node, &block) && node.is_archive {
+                let node_a = node.clone();
+                tokio::spawn(async move {
+                    maybe_emit_archive_audit_for_height(node_a, next_h).await;
+                });
+            }
             let all_peers: Vec<NodeId> = node.peers.read().await.keys().copied().collect();
             broadcast_have_bitmask(
                 node,
@@ -2210,17 +2993,25 @@ async fn run_lagging_block_sync_tick(node: Arc<NodeInner>) {
     pull_blocks_via_0x74(node, &peers, local_h + 1, 16).await;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PullBlocksOutcome {
+    Committed,
+    Idle,
+    Busy,
+}
+
 async fn pull_blocks_via_0x74(
     node: Arc<NodeInner>,
     peers: &[NodeId],
     from_block: u64,
     max_count: u16,
-) {
+) -> PullBlocksOutcome {
     let req = WantBlock {
         from_block,
         max_count,
         want_genesis: false,
     };
+    let mut saw_busy = false;
     for &p in peers {
         let Ok(conn) = get_or_connect_peer(node.clone(), p, None).await else {
             continue;
@@ -2252,6 +3043,20 @@ async fn pull_blocks_via_0x74(
                 {
                     let mut committed_any = false;
                     for blk in resp.blocks {
+                        if !blk.body.executed_tx_refs.is_empty() {
+                            let mut pull_peers = vec![p];
+                            for &other in peers {
+                                if other != p {
+                                    pull_peers.push(other);
+                                }
+                            }
+                            ensure_missing_tx_records(
+                                node.clone(),
+                                &blk.body.executed_tx_refs,
+                                pull_peers,
+                            )
+                            .await;
+                        }
                         let fc_ok = {
                             let mut core = node.core.lock().unwrap();
                             let h = blk.header.block_height;
@@ -2264,6 +3069,13 @@ async fn pull_blocks_via_0x74(
                         };
                         if fc_ok && try_commit_block_and_advance(&node, &blk) {
                             committed_any = true;
+                            if node.is_archive {
+                                let node_a = node.clone();
+                                let next_h = blk.header.block_height + 1;
+                                tokio::spawn(async move {
+                                    maybe_emit_archive_audit_for_height(node_a, next_h).await;
+                                });
+                            }
                             let completed_have = node
                                 .core
                                 .lock()
@@ -2283,9 +3095,12 @@ async fn pull_blocks_via_0x74(
                         }
                     }
                     if committed_any {
-                        break;
+                        return PullBlocksOutcome::Committed;
                     }
                 }
+            }
+            Ok(Err(StreamStatus::BusyOrFull)) => {
+                saw_busy = true;
             }
             Ok(Err(_)) => {}
             Err(_) => {
@@ -2295,6 +3110,11 @@ async fn pull_blocks_via_0x74(
             }
         }
     }
+    if saw_busy {
+        PullBlocksOutcome::Busy
+    } else {
+        PullBlocksOutcome::Idle
+    }
 }
 
 fn build_block_response(node: &NodeInner, req: &WantBlock) -> Option<BlockResponse> {
@@ -2303,7 +3123,7 @@ fn build_block_response(node: &NodeInner, req: &WantBlock) -> Option<BlockRespon
         // SPEC-01 §3.4 N02: genesis-only page (`blocks = []`, `has_more = true`)
         return Some(BlockResponse {
             genesis_cbor: Some(core.genesis_cbor.clone()),
-            genesis_goals_zstd: Some(Vec::new()),
+            genesis_goals_zstd: Some(core.genesis_goals_zstd.clone()),
             blocks: Vec::new(),
             has_more: true,
         });
@@ -2401,6 +3221,467 @@ async fn send_want_shard(
     Ok(Ok(push))
 }
 
-/// Silence unused import lint when `PREFIX_ROSTER_NODE` / `StateTreeId` / `TAG_COMMITTEE_CONFIRM`
-/// are imported for protocol consistency.
-const _: (u8, StateTreeId, u8) = (PREFIX_ROSTER_NODE, StateTreeId::Roster, TAG_COMMITTEE_CONFIRM);
+// ---------------------------------------------------------------------------
+// Archive DA (`0x70..0x73`, `0x76..0x78`), `0x80` Gossip, & Audit Helpers
+// ---------------------------------------------------------------------------
+
+async fn handle_gossip_tx_bytes(node: Arc<NodeInner>, bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    let tag = bytes[0];
+    if tag != TAG_COMMITTEE_CONFIRM && tag != TAG_COMMITTEE_REJECT {
+        return;
+    }
+    let Ok(record) = TxExecutionRecord::decode_canonical(&bytes[1..]) else {
+        return;
+    };
+    ingest_committee_record(node, record).await;
+}
+
+async fn ingest_committee_record(node: Arc<NodeInner>, record: TxExecutionRecord) {
+    let tx_cid = record.tx_header.tx_cid();
+    let manifest_hash = record.tx_header.manifest_hash();
+    let is_pass = record.outcome_cert.outcome.verdict_kind == CommitteeOutcome::VERDICT_PASS;
+    let manifest = record.tx_header.payload_head.content_manifest().to_vec();
+
+    let promoted_rcpt = {
+        let mut core = node.core.lock().unwrap();
+        core.tx_manifest_hashes.insert(tx_cid, manifest_hash);
+        core.pending_records.entry(tx_cid).or_insert(record);
+        if is_pass {
+            let h_next = core.store.latest_height() + 1;
+            let ctx = core.store.active_chain_hash(h_next);
+            let bpe = core.store.params_at(h_next).blocks_per_epoch.max(1);
+            let epoch = core.store.latest_height() / bpe;
+            let res = core.archive.on_committee_confirm_arrived(
+                tx_cid,
+                epoch,
+                node.network,
+                &ctx,
+                node.node_id,
+                &node.auth_keypair,
+                Instant::now(),
+            );
+            match res {
+                Ok(Some(rcpt)) => {
+                    node.metrics
+                        .da_receipts_signed
+                        .fetch_add(1, Ordering::Relaxed);
+                    core.local_promoted_receipts.insert(tx_cid, rcpt.clone());
+                    Some(rcpt)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        }
+    };
+
+    // Wake any `0x77` stream currently waiting in its 2s out-of-order window!
+    node.confirm_notify.notify_waiters();
+
+    if let Some(rcpt) = promoted_rcpt {
+        let _ = verify_and_store_da_receipt(&node, rcpt.clone());
+        broadcast_da_receipt_to_witnesses(node.clone(), rcpt).await;
+        return;
+    }
+
+    // If this node is an Archive node, received a `PASS` `0x80` via Gossip, and does NOT yet hold
+    // the blobs locally (e.g. wasn't a direct `0x77` target), automatically pull via `0x72` from
+    // peers and emit `0x78` (`SPEC-01 §3.4` automatic replica convergence)!
+    if node.is_archive && is_pass && !manifest.is_empty() {
+        let missing: Vec<(u16, lemmarium_protocol::types::ContentBlobRef)> = {
+            let core = node.core.lock().unwrap();
+            manifest
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| !core.archive.has_archived_blob(&tx_cid, *idx as u16))
+                .map(|(idx, r)| (idx as u16, r.clone()))
+                .collect()
+        };
+        if !missing.is_empty() {
+            let node_c = node.clone();
+            tokio::spawn(async move {
+                let mut candidate_peers: Vec<NodeId> = {
+                    let core = node_c.core.lock().unwrap();
+                    core.archive_peers.iter().copied().collect()
+                };
+                for p in node_c.peers.read().await.keys().copied() {
+                    if !candidate_peers.contains(&p) {
+                        candidate_peers.push(p);
+                    }
+                }
+                let mut all_ok = true;
+                for (blob_idx, blob_ref) in missing {
+                    let mut fetched = false;
+                    for &p in &candidate_peers {
+                        let Ok(conn) = get_or_connect_peer(node_c.clone(), p, None).await else {
+                            continue;
+                        };
+                        if let Ok(Ok(SourceResponse {
+                            blob_zstd: Some(z), ..
+                        })) = send_want_source(&node_c, &conn, tx_cid, blob_idx).await
+                            && let Ok(raw) = decode_wire_zstd(&z, blob_ref.raw_bytes as usize)
+                            && raw.len() == blob_ref.raw_bytes as usize
+                            && sha256(&raw) == blob_ref.cid
+                            && lemmarium_protocol::merkle::chunk_root(&raw).ok()
+                                == Some(blob_ref.chunk_root)
+                        {
+                            let item = ArchivableItem {
+                                tx_cid,
+                                blob_index: blob_idx,
+                                content_role: blob_ref.role,
+                                raw_bytes: blob_ref.raw_bytes,
+                                chunk_root: blob_ref.chunk_root,
+                            };
+                            let mut core = node_c.core.lock().unwrap();
+                            let h_cur = core.store.latest_height();
+                            let bpe = core.store.params_at(h_cur.max(1)).blocks_per_epoch.max(1);
+                            if core
+                                .archive
+                                .store_verified_archivable_blob(&item, &raw, h_cur / bpe)
+                                .is_ok()
+                            {
+                                fetched = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !fetched {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if all_ok {
+                    let rcpt = {
+                        let core = node_c.core.lock().unwrap();
+                        let h_next = core.store.latest_height() + 1;
+                        let ctx = core.store.active_chain_hash(h_next);
+                        sign_da_receipt(
+                            tx_cid,
+                            manifest_hash,
+                            node_c.node_id,
+                            &node_c.auth_keypair,
+                            node_c.network,
+                            &ctx,
+                        )
+                    };
+                    node_c
+                        .metrics
+                        .da_receipts_signed
+                        .fetch_add(1, Ordering::Relaxed);
+                    let _ = verify_and_store_da_receipt(&node_c, rcpt.clone());
+                    broadcast_da_receipt_to_witnesses(node_c, rcpt).await;
+                }
+            });
+        }
+    }
+}
+
+async fn broadcast_da_receipt_to_witnesses(node: Arc<NodeInner>, rcpt: DaReceipt) {
+    let targets: Vec<NodeId> = {
+        let core = node.core.lock().unwrap();
+        core.bft.cfg.witnesses.clone()
+    };
+    for t in targets {
+        if t == node.node_id {
+            continue;
+        }
+        let node_c = node.clone();
+        let rc = rcpt.clone();
+        tokio::spawn(async move {
+            if let Ok(conn) = get_or_connect_peer(node_c, t, None).await {
+                let _ =
+                    send_one_way_typed_timeout(&conn, TAG_DA_RECEIPT, &rc, Duration::from_secs(3))
+                        .await;
+            }
+        });
+    }
+}
+
+async fn maybe_emit_archive_audit_for_height(node: Arc<NodeInner>, audit_height: u64) {
+    if !node.is_archive || audit_height == 0 {
+        return;
+    }
+    let maybe_proof_and_targets = {
+        let mut core = node.core.lock().unwrap();
+        if core.emitted_audit_heights.contains(&audit_height) {
+            return;
+        }
+        let latest_h = core.store.latest_height();
+        if latest_h + 1 != audit_height {
+            return;
+        }
+        let params_h = core.store.params_at(audit_height);
+        if !audit_height.is_multiple_of(params_h.archive_audit_interval_blocks) {
+            return;
+        }
+        let arch_len = core.store.archivable_list_len(audit_height - 1);
+        if arch_len == 0 {
+            return;
+        }
+        let empty_slashed = BTreeSet::new();
+        let slice =
+            compute_archive_audit_slice(&core.store, &core.store, audit_height, &empty_slashed);
+        if !slice.contains(&node.node_id) {
+            return;
+        }
+        core.emitted_audit_heights.insert(audit_height);
+        let Some(prev_meta) = core.store.block_meta(audit_height - 1) else {
+            return;
+        };
+        let ctx = core.store.active_chain_hash(audit_height);
+        let proof_res = core.archive.build_audit_proof(
+            audit_height,
+            &prev_meta.next_block_seed,
+            arch_len,
+            |idx| core.store.archivable_item_at(audit_height - 1, idx),
+            node.network,
+            &ctx,
+            node.node_id,
+            &node.auth_keypair,
+        );
+        match proof_res {
+            Ok(Some(proof)) => {
+                let targets = core.bft.cfg.witnesses.clone();
+                core.pending_archive_audits
+                    .entry(audit_height)
+                    .or_default()
+                    .insert(node.node_id, proof.clone());
+                Some((proof, targets))
+            }
+            _ => None,
+        }
+    };
+
+    if let Some((proof, targets)) = maybe_proof_and_targets {
+        node.metrics
+            .archive_audits_sent
+            .fetch_add(1, Ordering::Relaxed);
+        for t in targets {
+            if t == node.node_id {
+                continue;
+            }
+            let node_c = node.clone();
+            let pc = proof.clone();
+            tokio::spawn(async move {
+                if let Ok(conn) = get_or_connect_peer(node_c, t, None).await {
+                    let _ = send_one_way_typed_timeout(
+                        &conn,
+                        TAG_ARCHIVE_AUDIT_PROOF,
+                        &pc,
+                        Duration::from_secs(5),
+                    )
+                    .await;
+                }
+            });
+        }
+    }
+}
+
+fn verify_and_store_da_receipt(node: &NodeInner, rcpt: DaReceipt) -> bool {
+    let mut core = node.core.lock().unwrap();
+    let h_next = core.store.latest_height() + 1;
+    let Some(roster_prev) = core.store.roster_at(h_next - 1) else {
+        return false;
+    };
+    let all_archives: BTreeSet<NodeId> = roster_prev
+        .iter()
+        .filter(|(_, v)| v.is_archive)
+        .map(|(&nid, _)| nid)
+        .collect();
+    let exp_mh = core.tx_manifest_hashes.get(&rcpt.tx_cid).copied();
+    if verify_da_receipt(&core.store, &rcpt, h_next, exp_mh.as_ref(), &all_archives).is_err() {
+        return false;
+    }
+    node.metrics
+        .da_receipts_received
+        .fetch_add(1, Ordering::Relaxed);
+    core.pending_da_receipts
+        .entry(rcpt.tx_cid)
+        .or_default()
+        .insert(rcpt.archive_node_id, rcpt);
+    true
+}
+
+fn verify_and_store_archive_audit(node: &NodeInner, proof: ArchiveAuditProof) -> bool {
+    let mut core = node.core.lock().unwrap();
+    let h_next = core.store.latest_height() + 1;
+    if proof.block_height == h_next {
+        let empty_slashed = BTreeSet::new();
+        let slice =
+            compute_archive_audit_slice(&core.store, &core.store, h_next, &empty_slashed);
+        if verify_archive_audit_proof(&core.store, &proof, h_next, &slice).is_err() {
+            return false;
+        }
+        node.metrics
+            .archive_audits_verified
+            .fetch_add(1, Ordering::Relaxed);
+        core.pending_archive_audits
+            .entry(proof.block_height)
+            .or_default()
+            .insert(proof.archive_node_id, proof);
+        true
+    } else if proof.block_height == h_next + 1 {
+        // Slightly ahead archive proof: buffer until `h_next + 1` where proposer re-verifies strictly!
+        core.pending_archive_audits
+            .entry(proof.block_height)
+            .or_default()
+            .insert(proof.archive_node_id, proof);
+        true
+    } else {
+        false
+    }
+}
+
+fn build_tx_record_response(node: &NodeInner, req: &WantTxRecord) -> TxRecordResponse {
+    let core = node.core.lock().unwrap();
+    let mut records = Vec::new();
+    let mut missing = Vec::new();
+    let mut total_bytes = 0usize;
+    let soft_budget = 7_500_000usize;
+    let mut consumed = 0usize;
+
+    for &(tx_cid, cert_hash_opt) in &req.refs {
+        let found = core
+            .pending_records
+            .get(&tx_cid)
+            .cloned()
+            .or_else(|| core.store.get_tx_record(&tx_cid).ok().flatten());
+        match found {
+            Some(rec)
+                if cert_hash_opt
+                    .is_none_or(|expected| rec.outcome_cert.cert_hash() == expected) =>
+            {
+                let sz = rec.encode_canonical().len();
+                if consumed > 0 && total_bytes + sz > soft_budget {
+                    break;
+                }
+                total_bytes += sz;
+                records.push(rec);
+                consumed += 1;
+            }
+            _ => {
+                missing.push((tx_cid, cert_hash_opt));
+                consumed += 1;
+            }
+        }
+    }
+    let has_more = consumed < req.refs.len();
+    TxRecordResponse {
+        records,
+        missing,
+        consumed_count: consumed as u16,
+        has_more,
+    }
+}
+
+async fn send_want_tx_records(
+    node: &NodeInner,
+    conn: &Connection,
+    req: &WantTxRecord,
+) -> Result<Result<TxRecordResponse, StreamStatus>, String> {
+    node.metrics
+        .tx_record_pulls_0x70
+        .fetch_add(1, Ordering::Relaxed);
+    let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
+    write_typed_frame(&mut send, TAG_WANT_TX_RECORD, req)
+        .await
+        .map_err(|e| e.to_string())?;
+    send.finish().map_err(|e| e.to_string())?;
+    match read_status_and_frame(&mut recv, TAG_TX_RECORD_RESPONSE, Duration::from_secs(25))
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        Ok((_, val)) => {
+            let resp = TxRecordResponse::from_cbor(&val).map_err(|e| e.to_string())?;
+            Ok(Ok(resp))
+        }
+        Err(st) => Ok(Err(st)),
+    }
+}
+
+async fn send_want_source(
+    node: &NodeInner,
+    conn: &Connection,
+    tx_cid: Hash32,
+    blob_index: u16,
+) -> Result<Result<SourceResponse, StreamStatus>, String> {
+    node.metrics.source_pulls_0x72.fetch_add(1, Ordering::Relaxed);
+    let req = WantSource { tx_cid, blob_index };
+    let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
+    write_typed_frame(&mut send, TAG_WANT_SOURCE, &req)
+        .await
+        .map_err(|e| e.to_string())?;
+    send.finish().map_err(|e| e.to_string())?;
+    match read_status_and_frame(&mut recv, TAG_SOURCE_RESPONSE, Duration::from_secs(10))
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        Ok((_, val)) => {
+            let resp = SourceResponse::from_cbor(&val).map_err(|e| e.to_string())?;
+            Ok(Ok(resp))
+        }
+        Err(st) => Ok(Err(st)),
+    }
+}
+
+/// Pull any `TxExecutionRecord`s referenced by `refs` that are missing from `core.pending_records`
+/// via paginated `0x70 WANT_TX_RECORD` / `0x71 TX_RECORD_RESPONSE` (`SPEC-03 §2.4`).
+async fn ensure_missing_tx_records(
+    node: Arc<NodeInner>,
+    refs: &[(Hash32, Hash32)],
+    preferred_peers: Vec<NodeId>,
+) {
+    let mut remaining: Vec<(Hash32, Option<Hash32>)> = {
+        let core = node.core.lock().unwrap();
+        refs.iter()
+            .filter(|(cid, _)| !core.pending_records.contains_key(cid))
+            .map(|&(cid, ch)| (cid, Some(ch)))
+            .collect()
+    };
+    if remaining.is_empty() {
+        return;
+    }
+    let mut peers = preferred_peers;
+    for p in node.peers.read().await.keys().copied() {
+        if !peers.contains(&p) {
+            peers.push(p);
+        }
+    }
+    for &p in &peers {
+        if remaining.is_empty() {
+            break;
+        }
+        let Ok(conn) = get_or_connect_peer(node.clone(), p, None).await else {
+            continue;
+        };
+        let mut cursor = 0usize;
+        while cursor < remaining.len() {
+            let end = (cursor + 64).min(remaining.len());
+            let batch = remaining[cursor..end].to_vec();
+            let req = WantTxRecord { refs: batch };
+            let Ok(Ok(resp)) = send_want_tx_records(&node, &conn, &req).await else {
+                break;
+            };
+            if resp.consumed_count == 0 || (resp.consumed_count as usize) > req.refs.len() {
+                break; // anti-zero-progress guard (`SPEC-03 §2.4`)
+            }
+            {
+                let mut core = node.core.lock().unwrap();
+                for rec in resp.records {
+                    let cid = rec.tx_header.tx_cid();
+                    let mh = rec.tx_header.manifest_hash();
+                    core.tx_manifest_hashes.insert(cid, mh);
+                    core.pending_records.entry(cid).or_insert(rec);
+                }
+            }
+            cursor += resp.consumed_count as usize;
+        }
+        remaining.retain(|(cid, _)| !node.core.lock().unwrap().pending_records.contains_key(cid));
+    }
+}
+
+/// Silence unused import lint when `PREFIX_ROSTER_NODE` is kept for protocol consistency.
+const _: (u8, StateTreeId) = (PREFIX_ROSTER_NODE, StateTreeId::Roster);

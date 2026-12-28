@@ -1101,6 +1101,17 @@ impl TxHeader {
             self.unsigned_body(),
         )
     }
+
+    /// `manifest_hash = SHA256(CanonicalCBOR(tx_header.content_manifest))` (`SPEC-01 §0.4 / §3.4`).
+    pub fn manifest_hash(&self) -> Hash32 {
+        sha256(&encode_cbor(&CborValue::Array(
+            self.payload_head
+                .content_manifest()
+                .iter()
+                .map(CanonicalCbor::to_cbor)
+                .collect(),
+        )))
+    }
 }
 
 impl CanonicalCbor for TxHeader {
@@ -2467,7 +2478,11 @@ pub struct ArchiveAuditProof {
 }
 
 impl ArchiveAuditProof {
+    /// `LMR_AUDIT_PROOF_V1` signing digest over 7-tuple
+    /// `[block_height, archive_node_id, target_tx_cid, blob_index, content_role, chunk_index, chunk_hash]`
+    /// where `chunk_hash = SHA256(chunk_bytes)` (`SPEC-01 §0.4`).
     pub fn sign_digest(&self, network: Network, chain_context_hash: &Hash32) -> Hash32 {
+        let chunk_hash = sha256(&self.chunk_bytes);
         sign_digest(
             DOMAIN_AUDIT_PROOF_V1,
             network,
@@ -2479,8 +2494,7 @@ impl ArchiveAuditProof {
                 CborValue::uint(self.blob_index as u64),
                 CborValue::uint(self.content_role as u64),
                 CborValue::uint(self.chunk_index as u64),
-                CborValue::bytes(self.chunk_bytes.clone()),
-                CborValue::Array(self.merkle_proof.iter().map(CborValue::hash32).collect()),
+                CborValue::hash32(&chunk_hash),
             ]),
         )
     }
@@ -2790,6 +2804,23 @@ impl CanonicalCbor for ArchivableItem {
             chunk_root: a[4].as_hash32()?,
         })
     }
+}
+
+/// Deterministic `0x76 ARCHIVE_AUDIT_PROOF` target item index in `ArchivableList[h - 1]` (`SPEC-01 §3.4`).
+pub fn calc_archive_audit_item_index(
+    prev_block_seed: &Hash32,
+    archive_node_id: &NodeId,
+    archivable_len: u64,
+) -> Option<u64> {
+    if archivable_len == 0 {
+        return None;
+    }
+    let d = sha256(&encode_cbor(&CborValue::Array(vec![
+        CborValue::text("LMR_AUDIT_DRAW_V1"),
+        CborValue::hash32(prev_block_seed),
+        CborValue::hash32(archive_node_id),
+    ])));
+    Some(u64::from_be_bytes(d[0..8].try_into().unwrap()) % archivable_len)
 }
 
 /// Deterministic `0x76 ARCHIVE_AUDIT_PROOF` draw (`SPEC-01 §3.4`).

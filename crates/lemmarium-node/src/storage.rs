@@ -18,12 +18,15 @@ use lemmarium_protocol::executor::{
 };
 use lemmarium_protocol::merkle::{JmtTree, SmtProof};
 use lemmarium_protocol::params::{GenesisConfig, GenesisGoalEntry, MIN_BASE_RATE_LEMMA, ProtocolParams};
+use lemmarium_protocol::snapshot::{
+    SnapshotAnchorHeader, StateSnapshotManifest, StateSnapshotPayload,
+};
 use lemmarium_protocol::state_leaves::{
     LipStateLeaf, MemStateStore, PREFIX_LIP_STATE, PREFIX_ROSTER_NODE, RosterNodeLeaf,
 };
 use lemmarium_protocol::state_view::{StateTreeId, StateView};
 use lemmarium_protocol::types::{
-    ArchivableItem, Block, Network, RecoveryTuple, TxExecutionRecord,
+    ArchivableItem, Block, BlockHeader, FinalityCert, Network, RecoveryTuple, TxExecutionRecord,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
@@ -208,9 +211,8 @@ impl SqliteChainStore {
                     genesis_hash.as_slice(),
                 ],
             )?;
-            // Persist Roster[0]
-            let roster0_entries: Vec<(Vec<u8>, Vec<u8>)> =
-                mem0.scan_prefix(StateTreeId::Roster, &[PREFIX_ROSTER_NODE]);
+            // Persist full Tree 0 leaves at height 0 (for Roster[0] lookups & exact `roster_merkle_root` snapshots!)
+            let roster0_entries: Vec<(Vec<u8>, Vec<u8>)> = mem0.scan_prefix(StateTreeId::Roster, &[]);
             let roster0_cbor = encode_roster_snapshot(&roster0_entries);
             tx.execute(
                 "INSERT INTO historical_rosters (height, roster_cbor) VALUES (0, ?1)",
@@ -397,12 +399,12 @@ impl SqliteChainStore {
             ],
         )?;
 
-        // 3. Snapshot post-block Roster[h] & active LIPs[h] for historical lookups
+        // 3. Snapshot full post-block Tree 0 (`0x01..0x04, 0x06`) & active LIPs[h] for historical lookups & checkpoint snapshots
         let roster_entries: Vec<(Vec<u8>, Vec<u8>)> = {
             let mut stmt = tx.prepare(
-                "SELECT key_bytes, val_cbor FROM state_leaves WHERE tree_id = 0 AND substr(key_bytes, 1, 1) = ?1 ORDER BY key_bytes ASC",
+                "SELECT key_bytes, val_cbor FROM state_leaves WHERE tree_id = 0 ORDER BY key_bytes ASC",
             )?;
-            let rows = stmt.query_map(params![&[PREFIX_ROSTER_NODE][..]], |r| {
+            let rows = stmt.query_map([], |r| {
                 Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
             })?;
             rows.collect::<Result<Vec<_>, _>>()?
@@ -519,6 +521,266 @@ impl SqliteChainStore {
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn has_archivable_item(&self, tx_cid: &Hash32, blob_index: u16) -> Result<bool, StorageError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM archivable_items WHERE tx_cid = ?1 AND blob_index = ?2",
+            params![tx_cid.as_slice(), blob_index as i64],
+            |r| r.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    pub fn get_tx_record(&self, tx_cid: &Hash32) -> Result<Option<TxExecutionRecord>, StorageError> {
+        let raw: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT record_cbor FROM tx_records WHERE tx_cid = ?1",
+                params![tx_cid.as_slice()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(bytes) = raw else {
+            return Ok(None);
+        };
+        let rec = TxExecutionRecord::decode_canonical(&bytes)
+            .map_err(|e| StorageError::Protocol(e.to_string()))?;
+        Ok(Some(rec))
+    }
+
+    pub fn get_header_and_cert(
+        &self,
+        height: u64,
+    ) -> Result<Option<(BlockHeader, FinalityCert)>, StorageError> {
+        if height == 0 {
+            return Ok(None);
+        }
+        let row: Option<(Vec<u8>, Vec<u8>)> = self
+            .conn
+            .query_row(
+                "SELECT header_cbor, finality_cert_cbor FROM blocks WHERE height = ?1",
+                params![height as i64],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((h_raw, fc_raw)) = row else {
+            return Ok(None);
+        };
+        if h_raw.is_empty() || fc_raw.is_empty() {
+            return Ok(None);
+        }
+        let hdr = BlockHeader::decode_canonical(&h_raw)
+            .map_err(|e| StorageError::Protocol(e.to_string()))?;
+        let fc = FinalityCert::decode_canonical(&fc_raw)
+            .map_err(|e| StorageError::Protocol(e.to_string()))?;
+        Ok(Some((hdr, fc)))
+    }
+
+    pub fn get_raw_tree0_snapshot(
+        &self,
+        height: u64,
+    ) -> Result<Option<Vec<lemmarium_protocol::snapshot::RawKvLeaf>>, StorageError> {
+        let raw: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT roster_cbor FROM historical_rosters WHERE height = ?1",
+                params![height as i64],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(bytes) = raw else {
+            return Ok(None);
+        };
+        let val = decode_strict_cbor(&bytes).map_err(|e| StorageError::Protocol(e.to_string()))?;
+        let arr = val
+            .as_array()
+            .map_err(|e| StorageError::Protocol(e.to_string()))?;
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let pair = item
+                .as_array_exact(2)
+                .map_err(|e| StorageError::Protocol(e.to_string()))?;
+            let k = pair[0]
+                .as_bytes()
+                .map_err(|e| StorageError::Protocol(e.to_string()))?
+                .to_vec();
+            let v = pair[1]
+                .as_bytes()
+                .map_err(|e| StorageError::Protocol(e.to_string()))?
+                .to_vec();
+            out.push((k, v));
+        }
+        Ok(Some(out))
+    }
+
+    pub fn get_all_tree_leaves(
+        &self,
+        tree: StateTreeId,
+    ) -> Result<Vec<lemmarium_protocol::snapshot::RawKvLeaf>, StorageError> {
+        Ok(self.scan_prefix(tree, &[]))
+    }
+
+    pub fn get_recoveries_sorted(&self) -> Vec<RecoveryTuple> {
+        self.recoveries.values().cloned().collect()
+    }
+
+    pub fn base_params(&self) -> &ProtocolParams {
+        &self.base_params
+    }
+
+    pub fn lips(&self) -> &LipRegistry {
+        &self.lips
+    }
+
+    pub fn genesis_seed(&self) -> Hash32 {
+        self.block_meta(0)
+            .map(|m| m.next_block_seed)
+            .unwrap_or([0u8; 32])
+    }
+
+    /// Atomically import an ALREADY-VERIFIED `StateSnapshotPayload` into SQLite in a single
+    /// `BEGIN IMMEDIATE ... COMMIT` transaction and rebuild all 4 JMT caches (`SPEC-03 §4.1`).
+    pub fn import_verified_snapshot(
+        &mut self,
+        manifest: &StateSnapshotManifest,
+        payload: &StateSnapshotPayload,
+    ) -> Result<(), StorageError> {
+        if manifest.genesis_hash != self.genesis_hash || manifest.network != self.network {
+            return Err(StorageError::Protocol(
+                "snapshot genesis_hash or network mismatch".into(),
+            ));
+        }
+        let h_cp = manifest.height;
+        let recoveries = match &payload.anchor_header {
+            SnapshotAnchorHeader::Genesis { .. } => Vec::new(),
+            SnapshotAnchorHeader::Block {
+                recovery_bundle, ..
+            } => recovery_bundle.clone(),
+        };
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        // 1. Replace all 4 state trees
+        tx.execute("DELETE FROM state_leaves", [])?;
+        for (tree_idx, leaves) in payload.state_trees.trees.iter().enumerate() {
+            for (k, v) in leaves {
+                tx.execute(
+                    "INSERT INTO state_leaves (tree_id, key_bytes, val_cbor) VALUES (?1, ?2, ?3)",
+                    params![tree_idx as i64, k.as_slice(), v.as_slice()],
+                )?;
+            }
+        }
+
+        // 2. Replace `blocks` (> 0) with verified `certified_lookback_window.headers_sorted`
+        tx.execute("DELETE FROM blocks WHERE height > 0", [])?;
+        for (hdr, fc) in &payload.certified_lookback_window.headers_sorted {
+            let hh = hdr.header_hash();
+            let h_cbor = hdr.encode_canonical();
+            let fc_cbor = fc.encode_canonical();
+            let mut active_ctx = self.genesis_hash;
+            for rec in &recoveries {
+                if hdr.block_height > rec.halt_block {
+                    active_ctx = rec.recovery_hash();
+                }
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO blocks (
+                    height, header_hash, header_cbor, body_cbor, finality_cert_cbor,
+                    timestamp_utc, next_block_seed, next_base_rate, next_ema_base_rate,
+                    next_transfer_fee_lemma, active_chain_hash
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    hdr.block_height as i64,
+                    hh.as_slice(),
+                    h_cbor.as_slice(),
+                    &[][..],
+                    fc_cbor.as_slice(),
+                    hdr.timestamp_utc as i64,
+                    hdr.next_block_seed.as_slice(),
+                    hdr.next_base_rate as i64,
+                    hdr.next_ema_base_rate as i64,
+                    hdr.next_transfer_fee_lemma as i64,
+                    active_ctx.as_slice(),
+                ],
+            )?;
+        }
+
+        // 3. Replace `historical_rosters` with verified `rosters_sorted`
+        tx.execute("DELETE FROM historical_rosters", [])?;
+        for (rh, leaves) in &payload.certified_lookback_window.rosters_sorted {
+            let cbor = encode_roster_snapshot(leaves);
+            tx.execute(
+                "INSERT OR REPLACE INTO historical_rosters (height, roster_cbor) VALUES (?1, ?2)",
+                params![*rh as i64, cbor.as_slice()],
+            )?;
+        }
+
+        // 4. Rebuild `active_lips_history` from Tree 0 `0x04` leaves for every lookback roster height
+        tx.execute("DELETE FROM active_lips_history", [])?;
+        for (rh, leaves) in &payload.certified_lookback_window.rosters_sorted {
+            for (k, v) in leaves {
+                if k.len() == 5
+                    && k[0] == PREFIX_LIP_STATE
+                    && let Ok(cv) = decode_strict_cbor(v)
+                    && let Ok(lip) = LipStateLeaf::from_cbor(&cv)
+                    && lip.status == LipStateLeaf::STATUS_ACTIVE
+                {
+                    let lid = u32::from_be_bytes(k[1..5].try_into().unwrap());
+                    tx.execute(
+                        "INSERT OR IGNORE INTO active_lips_history (height, lip_id) VALUES (?1, ?2)",
+                        params![*rh as i64, lid as i64],
+                    )?;
+                }
+            }
+        }
+
+        // 5. Replace `archivable_items` in exact deterministic sequence order
+        tx.execute("DELETE FROM archivable_items", [])?;
+        for item in &payload.archivable_metadata_index {
+            tx.execute(
+                "INSERT INTO archivable_items (included_height, tx_cid, blob_index, content_role, raw_bytes, chunk_root)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    h_cp as i64,
+                    item.tx_cid.as_slice(),
+                    item.blob_index as i64,
+                    item.content_role as i64,
+                    item.raw_bytes as i64,
+                    item.chunk_root.as_slice(),
+                ],
+            )?;
+        }
+
+        // 6. Replace `recoveries` & advance `latest_height`
+        tx.execute("DELETE FROM recoveries", [])?;
+        for rec in &recoveries {
+            let raw = rec.encode_canonical();
+            tx.execute(
+                "INSERT INTO recoveries (halt_block, recovery_cbor) VALUES (?1, ?2)",
+                params![rec.halt_block as i64, raw.as_slice()],
+            )?;
+        }
+        tx.execute(
+            "UPDATE meta SET v = ?1 WHERE k = 'latest_height'",
+            params![h_cp.to_be_bytes().as_slice()],
+        )?;
+
+        tx.commit()?;
+
+        // Rebuild in-memory JMT caches & recoveries map ONLY after SQLite ACID commit succeeds
+        let mut new_jmts: [JmtTree; 4] = Default::default();
+        for (tree_idx, leaves) in payload.state_trees.trees.iter().enumerate() {
+            for (k, v) in leaves {
+                new_jmts[tree_idx].insert_raw(k, v);
+            }
+        }
+        self.jmt_trees = new_jmts;
+        self.recoveries = recoveries.into_iter().map(|r| (r.halt_block, r)).collect();
+        debug_assert_eq!(self.current_roots(), manifest.state_roots);
+        Ok(())
     }
 }
 
@@ -675,6 +937,30 @@ impl BlockHistoryView for SqliteChainStore {
                 |r| r.get::<_, i64>(0),
             )
             .unwrap_or(0) as u64
+    }
+
+    fn archivable_item_at(&self, height: u64, index: u64) -> Option<ArchivableItem> {
+        type Row = (Vec<u8>, i64, i64, i64, Vec<u8>);
+        let row: Option<Row> = self
+            .conn
+            .query_row(
+                "SELECT tx_cid, blob_index, content_role, raw_bytes, chunk_root
+                 FROM archivable_items WHERE included_height <= ?1
+                 ORDER BY seq_id ASC LIMIT 1 OFFSET ?2",
+                params![height as i64, index as i64],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let (cid, bi, role, rb, cr) = row?;
+        Some(ArchivableItem {
+            tx_cid: cid.try_into().ok()?,
+            blob_index: bi as u16,
+            content_role: role as u8,
+            raw_bytes: rb as u32,
+            chunk_root: cr.try_into().ok()?,
+        })
     }
 
     fn recovery_for_block(&self, height: u64) -> Option<&RecoveryTuple> {

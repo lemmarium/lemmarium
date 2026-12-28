@@ -5,8 +5,10 @@
 //! - `storage`: SQLite ACID atomic block storage (`BEGIN IMMEDIATE ... COMMIT` before WAL cleanup)
 //! - `bft`: Tendermint-Lite BFT engine (`witnesses[r % W]`, `0x65` lock sync, zero NIL resign, `0x66` double-sign detection)
 
+pub mod archive;
 pub mod bft;
 pub mod committee;
 pub mod p2p;
+pub mod snapshot;
 pub mod storage;
 pub mod wal;

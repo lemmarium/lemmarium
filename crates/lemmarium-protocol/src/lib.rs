@@ -20,6 +20,7 @@ pub mod merkle;
 pub mod params;
 pub mod patch_dag;
 pub mod settlement;
+pub mod snapshot;
 pub mod state_leaves;
 pub mod state_view;
 pub mod types;

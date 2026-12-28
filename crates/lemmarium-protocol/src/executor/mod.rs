@@ -28,6 +28,7 @@ use crate::economics::{
     calc_required_challenge_bond, calc_slash_split, calc_transfer_fee_lemma, distribute_divmod,
     route_node_reward,
 };
+use crate::merkle::verify_chunk_merkle_proof;
 use crate::params::{MIN_EARNED_BOND_FLOOR_LEMMA, ProtocolParams};
 use crate::state_leaves::{
     CaseLeaf, GasSingletonLeaf, GoalLeaf, LipStateLeaf, PREFIX_CASE, PREFIX_DOUBLE_SIGN_FACT,
@@ -39,12 +40,13 @@ use crate::state_leaves::{
 };
 use crate::state_view::{BlockError, StateDelta, StateTreeId, StateView};
 use crate::types::{
-    ArchivableItem, BlockBody, BlockHeader, DOMAIN_BLS_POP_V1, DOMAIN_BLS_SEED_V1,
-    DOMAIN_NODE_REG_V1, DoubleSignReport, Lemma, Network, NodeHeartbeatUpdate, RecoveryTuple,
-    ReviewCert, TAG_TX_DEVNET_AIRDROP, TAG_TX_GOAL_COMMIT, TAG_TX_GOAL_DECOMPOSE,
-    TAG_TX_PROOF_CHALLENGE, TAG_TX_PROOF_PATCH, TAG_TX_PROOF_SUBMIT, TxExecutionRecord, TxHeader,
-    TxPayloadHead, UnixSec, calc_case_id, calc_double_sign_fact_hash, calc_next_block_seed,
-    sign_digest,
+    ArchivableItem, ArchiveAuditProof, BlockBody, BlockHeader, DOMAIN_BLS_POP_V1,
+    DOMAIN_BLS_SEED_V1, DOMAIN_NODE_REG_V1, DaReceipt, DoubleSignReport, Lemma, Network,
+    NodeHeartbeatUpdate, ProposeEvidence, RecoveryTuple, ReviewCert, TAG_TX_DEVNET_AIRDROP,
+    TAG_TX_GOAL_COMMIT, TAG_TX_GOAL_DECOMPOSE, TAG_TX_PROOF_CHALLENGE, TAG_TX_PROOF_PATCH,
+    TAG_TX_PROOF_SUBMIT, TxExecutionRecord, TxHeader, TxPayloadHead, UnixSec,
+    calc_archive_audit_draw, calc_archive_audit_item_index, calc_case_id,
+    calc_double_sign_fact_hash, calc_next_block_seed, sign_digest,
 };
 
 use self::goals::{
@@ -76,6 +78,10 @@ pub trait BlockHistoryView {
     fn block_meta(&self, height: u64) -> Option<HistoricalBlockMeta>;
     fn roster_at(&self, height: u64) -> Option<BTreeMap<NodeId, RosterNodeLeaf>>;
     fn archivable_list_len(&self, height: u64) -> u64;
+    /// Retrieve the deterministic `index`-th item (0-indexed) in `ArchivableList[height]`.
+    fn archivable_item_at(&self, _height: u64, _index: u64) -> Option<ArchivableItem> {
+        None
+    }
     fn recovery_for_block(&self, height: u64) -> Option<&RecoveryTuple>;
     fn params_at(&self, height: u64) -> ProtocolParams;
     fn active_foundations_at(&self, height: u64) -> Vec<String>;
@@ -1840,6 +1846,242 @@ pub fn apply_block(
     }
 
     Ok(res)
+}
+
+/// Deterministic Phase 6a `audit_slice` for `height` (`SPEC-01 §6.1`).
+/// Returns empty on non-audit blocks (`height % archive_audit_interval_blocks != 0`).
+pub fn compute_archive_audit_slice(
+    base_view: &dyn StateView,
+    history: &dyn BlockHistoryView,
+    height: u64,
+    slashed_phase2: &BTreeSet<NodeId>,
+) -> Vec<NodeId> {
+    if height == 0 {
+        return Vec::new();
+    }
+    let params_h = history.params_at(height);
+    if !height.is_multiple_of(params_h.archive_audit_interval_blocks) {
+        return Vec::new();
+    }
+    let Some(roster_prev) = history.roster_at(height - 1) else {
+        return Vec::new();
+    };
+    let pre_archives: Vec<NodeId> = roster_prev
+        .iter()
+        .filter(|(nid, v)| v.is_archive && !slashed_phase2.contains(*nid))
+        .map(|(&nid, _)| nid)
+        .collect();
+    if pre_archives.is_empty() {
+        return Vec::new();
+    }
+    let gas_cursor = base_view
+        .get_leaf(StateTreeId::Gas, &key_gas_singleton())
+        .and_then(|raw| GasSingletonLeaf::decode_canonical(&raw).ok())
+        .map(|g| g.audit_cursor as usize)
+        .unwrap_or(0);
+    let start = gas_cursor % pre_archives.len();
+    let end = pre_archives
+        .len()
+        .min(start + params_h.max_archive_audits_per_block);
+    pre_archives[start..end].to_vec()
+}
+
+/// Verify a single `0x76 ARCHIVE_AUDIT_PROOF` against `ArchivableList[h - 1]` and `Roster[h - 1]`
+/// (`SPEC-01 §3.4`, hot witness `0.01 ms` independent verification without holding raw files!).
+pub fn verify_archive_audit_proof(
+    history: &dyn BlockHistoryView,
+    proof: &ArchiveAuditProof,
+    expected_height: u64,
+    audit_slice: &[NodeId],
+) -> Result<(), BlockError> {
+    if proof.block_height != expected_height || expected_height == 0 {
+        return Err(BlockError::ProtocolRule("0x76 block_height mismatch"));
+    }
+    if !audit_slice.contains(&proof.archive_node_id) {
+        return Err(BlockError::ProtocolRule("0x76 archive_node_id not in audit_slice"));
+    }
+    let prev_meta = history
+        .block_meta(expected_height - 1)
+        .ok_or(BlockError::ProtocolRule("0x76 missing prev block_meta"))?;
+    let roster_prev = history
+        .roster_at(expected_height - 1)
+        .ok_or(BlockError::ProtocolRule("0x76 missing prev roster"))?;
+    let arch_leaf = roster_prev
+        .get(&proof.archive_node_id)
+        .ok_or(BlockError::ProtocolRule("0x76 archive_node_id not in roster"))?;
+    let params_h = history.params_at(expected_height);
+    let arch_len = history.archivable_list_len(expected_height - 1);
+    let item_idx =
+        calc_archive_audit_item_index(&prev_meta.next_block_seed, &proof.archive_node_id, arch_len)
+            .ok_or(BlockError::ProtocolRule("0x76 empty ArchivableList[h-1]"))?;
+    let item = history
+        .archivable_item_at(expected_height - 1, item_idx)
+        .ok_or(BlockError::ProtocolRule("0x76 missing ArchivableList item"))?;
+    let (_, expected_chunk_idx) = calc_archive_audit_draw(
+        &prev_meta.next_block_seed,
+        &proof.archive_node_id,
+        arch_len,
+        item.raw_bytes,
+    )
+    .ok_or(BlockError::ProtocolRule("0x76 invalid draw"))?;
+    if proof.target_tx_cid != item.tx_cid
+        || proof.blob_index != item.blob_index
+        || proof.content_role != item.content_role
+        || proof.chunk_index != expected_chunk_idx
+    {
+        return Err(BlockError::ProtocolRule("0x76 draw target mismatch"));
+    }
+    if !verify_chunk_merkle_proof(
+        &item.chunk_root,
+        item.raw_bytes,
+        proof.chunk_index,
+        &proof.chunk_bytes,
+        &proof.merkle_proof,
+    ) {
+        return Err(BlockError::ProtocolRule("0x76 chunk Merkle proof invalid"));
+    }
+    let ctx = history.active_chain_hash(expected_height);
+    let digest = proof.sign_digest(history.network(), &ctx);
+    verify_auth_sig(
+        &arch_leaf.auth_pubkey,
+        &digest,
+        &proof.sig,
+        &params_h.enabled_sig_algs,
+    )
+    .map_err(|_| BlockError::ProtocolRule("0x76 signature invalid"))?;
+    Ok(())
+}
+
+/// Verify a single `0x78 DA_RECEIPT` signature against `Roster[h - 1]` and expected `manifest_hash`.
+pub fn verify_da_receipt(
+    history: &dyn BlockHistoryView,
+    receipt: &DaReceipt,
+    height: u64,
+    expected_manifest_hash: Option<&Hash32>,
+    valid_archives: &BTreeSet<NodeId>,
+) -> Result<(), BlockError> {
+    if height == 0 {
+        return Err(BlockError::ProtocolRule("0x78 height == 0"));
+    }
+    if !valid_archives.contains(&receipt.archive_node_id) {
+        return Err(BlockError::ProtocolRule(
+            "0x78 signer not in valid_archives",
+        ));
+    }
+    if let Some(exp_mh) = expected_manifest_hash
+        && &receipt.manifest_hash != exp_mh
+    {
+        return Err(BlockError::ProtocolRule("0x78 manifest_hash mismatch"));
+    }
+    let roster_prev = history
+        .roster_at(height - 1)
+        .ok_or(BlockError::ProtocolRule("0x78 missing prev roster"))?;
+    let arch_leaf = roster_prev
+        .get(&receipt.archive_node_id)
+        .ok_or(BlockError::ProtocolRule("0x78 signer missing from roster"))?;
+    let params_h = history.params_at(height);
+    let ctx = history.active_chain_hash(height);
+    let digest = receipt.sign_digest(history.network(), &ctx);
+    verify_auth_sig(
+        &arch_leaf.auth_pubkey,
+        &digest,
+        &receipt.sig,
+        &params_h.enabled_sig_algs,
+    )
+    .map_err(|_| BlockError::ProtocolRule("0x78 signature invalid"))?;
+    Ok(())
+}
+
+/// Verify fresh proposal `ProposeEvidence` (`SPEC-01 §3.3 & §6.1`) — MUST be called on every
+/// `0x61 BLOCK_PROPOSE` with `locked_qc == None`!
+///
+/// Enforces:
+/// 1. Every `tx_cid` in `body.da_confirmed_txs` is backed by `>= min(da_required_copies, M_arch)`
+///    distinct valid `0x78 DA_RECEIPT`s from `active_archives[h-1] \ slashed_phase2`.
+/// 2. On audit blocks with `ArchivableList[h-1].len() > 0`, every `nid` in
+///    `body.passed_archive_nodes` is backed by a valid `0x76 ARCHIVE_AUDIT_PROOF` in `evidence`.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_propose_evidence(
+    base_view: &dyn StateView,
+    history: &dyn BlockHistoryView,
+    header: &BlockHeader,
+    body: &BlockBody,
+    evidence: &ProposeEvidence,
+    manifest_hashes: &BTreeMap<Hash32, Hash32>,
+) -> Result<(), BlockError> {
+    let h = header.block_height;
+    let params_h = history.params_at(h);
+
+    // Derive Phase 2 slashed set (double signs in this proposal)
+    let mut slashed_phase2: BTreeSet<NodeId> = BTreeSet::new();
+    for ds in &body.double_sign_slashes {
+        slashed_phase2.insert(ds.witness_id);
+    }
+
+    // 1. Verify `body.da_confirmed_txs` backed by `>= min(r, M_arch)` distinct valid `0x78` receipts
+    if !body.da_confirmed_txs.is_empty() {
+        let gas_prev = base_view
+            .get_leaf(StateTreeId::Gas, &key_gas_singleton())
+            .and_then(|raw| GasSingletonLeaf::decode_canonical(&raw).ok())
+            .ok_or(BlockError::ProtocolRule("missing gas singleton"))?;
+        let valid_archives: BTreeSet<NodeId> = gas_prev
+            .active_archives_sorted
+            .iter()
+            .copied()
+            .filter(|nid| !slashed_phase2.contains(nid))
+            .collect();
+        if valid_archives.is_empty() {
+            return Err(BlockError::ProtocolRule(
+                "da_confirmed_txs non-empty while M_arch == 0",
+            ));
+        }
+        let required = params_h.da_required_copies.min(valid_archives.len());
+        let mut by_tx: BTreeMap<Hash32, BTreeSet<NodeId>> = BTreeMap::new();
+        for rcpt in &evidence.da_receipts {
+            if !body.da_confirmed_txs.contains(&rcpt.tx_cid) {
+                continue;
+            }
+            let exp_mh = manifest_hashes.get(&rcpt.tx_cid);
+            verify_da_receipt(history, rcpt, h, exp_mh, &valid_archives)?;
+            by_tx
+                .entry(rcpt.tx_cid)
+                .or_default()
+                .insert(rcpt.archive_node_id);
+        }
+        for cid in &body.da_confirmed_txs {
+            let count = by_tx.get(cid).map_or(0, BTreeSet::len);
+            if count < required {
+                return Err(BlockError::ProtocolRule(
+                    "da_confirmed_tx lacks required distinct valid 0x78 DaReceipts",
+                ));
+            }
+        }
+    }
+
+    // 2. Verify `body.passed_archive_nodes` backed by valid `0x76` proofs when `ArchivableList[h-1] > 0`
+    if h.is_multiple_of(params_h.archive_audit_interval_blocks)
+        && history.archivable_list_len(h - 1) > 0
+        && !body.passed_archive_nodes.is_empty()
+    {
+        let audit_slice = compute_archive_audit_slice(base_view, history, h, &slashed_phase2);
+        let mut proven: BTreeSet<NodeId> = BTreeSet::new();
+        for proof in &evidence.archive_audits {
+            if !body.passed_archive_nodes.contains(&proof.archive_node_id) {
+                continue;
+            }
+            verify_archive_audit_proof(history, proof, h, &audit_slice)?;
+            proven.insert(proof.archive_node_id);
+        }
+        for nid in &body.passed_archive_nodes {
+            if !proven.contains(nid) {
+                return Err(BlockError::ProtocolRule(
+                    "passed_archive_nodes member missing valid 0x76 ArchiveAuditProof in ProposeEvidence",
+                ));
+            }
+        }
+    }
+
+    Ok(())
 }
 
 /// Pure deterministic proposer candidate block builder: executes Phases 0–8 over `body`

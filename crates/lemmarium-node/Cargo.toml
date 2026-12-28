@@ -24,3 +24,4 @@ noq-proto.workspace = true
 noq-udp.workspace = true
 n0-watcher.workspace = true
 n0-future.workspace = true
+zstd.workspace = true
