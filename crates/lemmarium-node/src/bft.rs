@@ -73,6 +73,7 @@ pub struct BftEngine {
     pub seen_prevotes: BTreeMap<u32, BTreeMap<NodeId, Vote>>,
     pub seen_precommits: BTreeMap<u32, BTreeMap<NodeId, Vote>>,
     pub finalized_hash: Option<Hash32>,
+    early_requested_proposals: BTreeSet<(u32, Hash32)>,
     requested_proposals: BTreeSet<(u32, Hash32)>,
     reported_double_signs: BTreeSet<(NodeId, u32, u8)>,
 }
@@ -107,6 +108,7 @@ impl BftEngine {
             seen_prevotes: BTreeMap::new(),
             seen_precommits: BTreeMap::new(),
             finalized_hash: None,
+            early_requested_proposals: BTreeSet::new(),
             requested_proposals: BTreeSet::new(),
             reported_double_signs: BTreeSet::new(),
         }
@@ -692,6 +694,25 @@ impl BftEngine {
             .map(|v| (v.witness_id, v.sig.clone()))
             .collect();
         if votes.len() < self.cfg.quorum {
+            // Early multi-path witness relay (`0x65 WANT_PROPOSAL`): once `>= f + 1` distinct
+            // witnesses in our current round have prevoted `Some(hh)` (proving >= 1 honest witness
+            // validated the proposal!), pull it from those witnesses instead of deadlocking at
+            // `Q - 1` prevotes when a heavy `3-4 MiB` `0x61` timed out on one direct proposer link!
+            if r == self.round
+                && !self.proposals.contains_key(&hh)
+                && votes.len() >= self.round_skip_threshold()
+                && self.early_requested_proposals.insert((r, hh))
+            {
+                let targets: Vec<NodeId> = votes.into_iter().map(|(nid, _)| nid).collect();
+                actions.push(BftAction::RequestProposal {
+                    target_witnesses: targets,
+                    request: WantProposal {
+                        block_height: self.cfg.height,
+                        round: r,
+                        header_hash: hh,
+                    },
+                });
+            }
             return Ok(());
         }
         votes.sort_by_key(|(nid, _)| *nid);

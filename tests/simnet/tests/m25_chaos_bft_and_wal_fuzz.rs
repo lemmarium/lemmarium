@@ -345,6 +345,21 @@ fn test_chaos_bft_500_seeds_safety_liveness_and_wal_invariants() {
                 for a in acts {
                     dispatch_action(tid, a, witnesses, byz_id, &mut inbox, &mut finalized_by_honest, &mut finalized_blocks, &mut honest_final_rounds, &mut total_byz_reports);
                 }
+
+                // Mid-round honest witness crash-and-restart from WAL during chaos rounds
+                // (exercises crash recovery right between Prevote/Precommit even when Round 0 heals rapidly via f+1 0x65 relay!)
+                if chaos_active && budget.is_multiple_of(17) && rng.next_usize(3) == 0 {
+                    let restart_id = witnesses[rng.next_usize(w_count)];
+                    if Some(restart_id) != byz_id && !finalized_by_honest.contains_key(&restart_id) {
+                        let restarted = BftEngine::new(restart_id, cfg.clone(), &wals[&restart_id]);
+                        let replay_acts = restarted.replay_wal_votes_for_current_round(&wals[&restart_id]);
+                        engines.insert(restart_id, restarted);
+                        total_restarts += 1;
+                        for a in replay_acts {
+                            dispatch_action(restart_id, a, witnesses, byz_id, &mut inbox, &mut finalized_by_honest, &mut finalized_blocks, &mut honest_final_rounds, &mut total_byz_reports);
+                        }
+                    }
+                }
             }
 
             // Random honest witness crash-and-restart from WAL!

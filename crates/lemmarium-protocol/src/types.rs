@@ -73,6 +73,12 @@ pub const TAG_COMMITTEE_CONFIRM: u8 = 0x80;
 pub const TAG_COMMITTEE_REJECT: u8 = 0x81;
 pub const TAG_BLOCK_FINALIZED_ANNOUNCE: u8 = 0x82;
 
+pub const PROTOCOL_VERSION_V1: u16 = 1;
+pub const WIRE_ALPN: &[u8] = b"/lemmarium/wire/1";
+pub const GOSSIP_TX_MAX_MESSAGE_BYTES: usize = 256 * 1024 + 1024; // 263,168 B
+pub const GOSSIP_BLK_MAX_MESSAGE_BYTES: usize = 32 * 1024 + 1024; // 33,792 B
+pub const GOSSIP_MIN_SUBSCRIPTION_CAPACITY: usize = 2048;
+
 pub const ALL_TX_ACTION_TAGS: [u8; 10] = [
     TAG_TX_PROOF_SUBMIT,
     TAG_TX_PROOF_CHALLENGE,
@@ -1970,6 +1976,15 @@ impl BlockFinalizedAnnounce {
             ]),
         )
     }
+
+    /// `shard_set_id = SHA256(CanonicalCBOR([body_cbor_len, fec_scheme, shard_hashes]))` (`SPEC-01 §3.4`).
+    pub fn shard_set_id(&self) -> Hash32 {
+        sha256(&encode_cbor(&CborValue::Array(vec![
+            CborValue::uint(self.body_cbor_len as u64),
+            CborValue::uint(self.fec_scheme as u64),
+            CborValue::Array(self.shard_hashes.iter().map(CborValue::hash32).collect()),
+        ])))
+    }
 }
 
 impl CanonicalCbor for BlockFinalizedAnnounce {
@@ -2796,6 +2811,290 @@ pub fn calc_archive_audit_draw(
     let num_chunks = (item_raw_bytes as u64).div_ceil(4096);
     let chunk_idx = (u64::from_be_bytes(d[8..16].try_into().unwrap()) % num_chunks) as u32;
     Some((item_idx, chunk_idx))
+}
+
+// ---------------------------------------------------------------------------
+// Sync & Forwarding Wire Payloads (`0x64`, `0x70..0x75`, `0x77`)
+// ---------------------------------------------------------------------------
+
+/// `0x64 LEDGER_TX_FORWARD` (`SPEC-01 §3.3`, `<= 16,400 B`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LedgerTxForward {
+    pub tx_header: TxHeader,
+}
+
+impl CanonicalCbor for LedgerTxForward {
+    fn to_cbor(&self) -> CborValue {
+        CborValue::Array(vec![self.tx_header.to_cbor()])
+    }
+
+    fn from_cbor(v: &CborValue) -> Result<Self, CborError> {
+        let a = v.as_array_exact(1)?;
+        Ok(Self {
+            tx_header: TxHeader::from_cbor(&a[0])?,
+        })
+    }
+}
+
+/// `0x70 WANT_TX_RECORD` (`SPEC-01 §3.4`, `1..=64` refs).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WantTxRecord {
+    pub refs: Vec<(Hash32, Option<Hash32>)>,
+}
+
+impl CanonicalCbor for WantTxRecord {
+    fn to_cbor(&self) -> CborValue {
+        CborValue::Array(vec![CborValue::Array(
+            self.refs
+                .iter()
+                .map(|(cid, ch_opt)| {
+                    CborValue::Array(vec![
+                        CborValue::hash32(cid),
+                        CborValue::opt(*ch_opt, |h| CborValue::hash32(&h)),
+                    ])
+                })
+                .collect(),
+        )])
+    }
+
+    fn from_cbor(v: &CborValue) -> Result<Self, CborError> {
+        let a = v.as_array_exact(1)?;
+        let items = a[0].as_array()?;
+        if items.is_empty() || items.len() > 64 {
+            return Err(CborError::ConstraintViolation("0x70 refs len must be 1..=64"));
+        }
+        let mut refs = Vec::with_capacity(items.len());
+        for it in items {
+            let p = it.as_array_exact(2)?;
+            refs.push((p[0].as_hash32()?, p[1].as_opt(CborValue::as_hash32)?));
+        }
+        Ok(Self { refs })
+    }
+}
+
+/// `0x71 TX_RECORD_RESPONSE` (`SPEC-01 §3.4`, `<= 8 MiB`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TxRecordResponse {
+    pub records: Vec<TxExecutionRecord>,
+    pub missing: Vec<(Hash32, Option<Hash32>)>,
+    pub consumed_count: u16,
+    pub has_more: bool,
+}
+
+impl CanonicalCbor for TxRecordResponse {
+    fn to_cbor(&self) -> CborValue {
+        CborValue::Array(vec![
+            CborValue::Array(self.records.iter().map(CanonicalCbor::to_cbor).collect()),
+            CborValue::Array(
+                self.missing
+                    .iter()
+                    .map(|(cid, ch_opt)| {
+                        CborValue::Array(vec![
+                            CborValue::hash32(cid),
+                            CborValue::opt(*ch_opt, |h| CborValue::hash32(&h)),
+                        ])
+                    })
+                    .collect(),
+            ),
+            CborValue::uint(self.consumed_count as u64),
+            CborValue::Bool(self.has_more),
+        ])
+    }
+
+    fn from_cbor(v: &CborValue) -> Result<Self, CborError> {
+        let a = v.as_array_exact(4)?;
+        let mut records = Vec::new();
+        for r in a[0].as_array()? {
+            records.push(TxExecutionRecord::from_cbor(r)?);
+        }
+        let mut missing = Vec::new();
+        for m in a[1].as_array()? {
+            let p = m.as_array_exact(2)?;
+            missing.push((p[0].as_hash32()?, p[1].as_opt(CborValue::as_hash32)?));
+        }
+        Ok(Self {
+            records,
+            missing,
+            consumed_count: a[2].as_u16()?,
+            has_more: a[3].as_bool()?,
+        })
+    }
+}
+
+/// `0x72 WANT_SOURCE` (`SPEC-01 §3.4`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WantSource {
+    pub tx_cid: Hash32,
+    pub blob_index: u16,
+}
+
+impl CanonicalCbor for WantSource {
+    fn to_cbor(&self) -> CborValue {
+        CborValue::Array(vec![
+            CborValue::hash32(&self.tx_cid),
+            CborValue::uint(self.blob_index as u64),
+        ])
+    }
+
+    fn from_cbor(v: &CborValue) -> Result<Self, CborError> {
+        let a = v.as_array_exact(2)?;
+        Ok(Self {
+            tx_cid: a[0].as_hash32()?,
+            blob_index: a[1].as_u16()?,
+        })
+    }
+}
+
+/// `0x73 SOURCE_RESPONSE` (`SPEC-01 §3.4`, `blob_zstd <= 262,656 B`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceResponse {
+    pub tx_cid: Hash32,
+    pub blob_index: u16,
+    pub blob_zstd: Option<Vec<u8>>,
+}
+
+impl CanonicalCbor for SourceResponse {
+    fn to_cbor(&self) -> CborValue {
+        CborValue::Array(vec![
+            CborValue::hash32(&self.tx_cid),
+            CborValue::uint(self.blob_index as u64),
+            CborValue::opt(self.blob_zstd.as_deref(), CborValue::bytes),
+        ])
+    }
+
+    fn from_cbor(v: &CborValue) -> Result<Self, CborError> {
+        let a = v.as_array_exact(3)?;
+        let blob_zstd = a[2].as_opt(|x| {
+            let b = x.as_bytes()?;
+            if b.len() > 262_656 {
+                return Err(CborError::ConstraintViolation("0x73 blob_zstd > 262,656 B"));
+            }
+            Ok(b.to_vec())
+        })?;
+        Ok(Self {
+            tx_cid: a[0].as_hash32()?,
+            blob_index: a[1].as_u16()?,
+            blob_zstd,
+        })
+    }
+}
+
+/// `0x74 WANT_BLOCK` (`SPEC-01 §3.4`, `max_count ∈ 1..=100`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WantBlock {
+    pub from_block: u64,
+    pub max_count: u16,
+    pub want_genesis: bool,
+}
+
+impl CanonicalCbor for WantBlock {
+    fn to_cbor(&self) -> CborValue {
+        CborValue::Array(vec![
+            CborValue::uint(self.from_block),
+            CborValue::uint(self.max_count as u64),
+            CborValue::Bool(self.want_genesis),
+        ])
+    }
+
+    fn from_cbor(v: &CborValue) -> Result<Self, CborError> {
+        let a = v.as_array_exact(3)?;
+        let max_count = a[1].as_u16()?;
+        if max_count == 0 || max_count > 100 {
+            return Err(CborError::ConstraintViolation("0x74 max_count must be 1..=100"));
+        }
+        Ok(Self {
+            from_block: a[0].as_u64()?,
+            max_count,
+            want_genesis: a[2].as_bool()?,
+        })
+    }
+}
+
+/// `0x75 BLOCK_RESPONSE` (`SPEC-01 §3.4`, `<= 8 MiB`, `N02` genesis-only page rule).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockResponse {
+    pub genesis_cbor: Option<Vec<u8>>,
+    pub genesis_goals_zstd: Option<Vec<u8>>,
+    pub blocks: Vec<Block>,
+    pub has_more: bool,
+}
+
+impl CanonicalCbor for BlockResponse {
+    fn to_cbor(&self) -> CborValue {
+        CborValue::Array(vec![
+            CborValue::opt(self.genesis_cbor.as_deref(), CborValue::bytes),
+            CborValue::opt(self.genesis_goals_zstd.as_deref(), CborValue::bytes),
+            CborValue::Array(self.blocks.iter().map(CanonicalCbor::to_cbor).collect()),
+            CborValue::Bool(self.has_more),
+        ])
+    }
+
+    fn from_cbor(v: &CborValue) -> Result<Self, CborError> {
+        let a = v.as_array_exact(4)?;
+        let genesis_cbor = a[0].as_opt(|x| {
+            let b = x.as_bytes()?;
+            if b.len() > 128 * 1024 {
+                return Err(CborError::ConstraintViolation("0x75 genesis_cbor > 128 KiB"));
+            }
+            Ok(b.to_vec())
+        })?;
+        let genesis_goals_zstd = a[1].as_opt(|x| {
+            let b = x.as_bytes()?;
+            if b.len() > 1024 * 1024 {
+                return Err(CborError::ConstraintViolation("0x75 genesis_goals_zstd > 1 MiB"));
+            }
+            Ok(b.to_vec())
+        })?;
+        let mut blocks = Vec::new();
+        for blk in a[2].as_array()? {
+            blocks.push(Block::from_cbor(blk)?);
+        }
+        Ok(Self {
+            genesis_cbor,
+            genesis_goals_zstd,
+            blocks,
+            has_more: a[3].as_bool()?,
+        })
+    }
+}
+
+/// `0x77 DA_PUSH_SOURCE` (`SPEC-01 §3.4`, `<= 256 KiB`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DaPushSource {
+    pub tx_header: TxHeader,
+    pub blobs: Vec<(u16, Vec<u8>)>,
+}
+
+impl CanonicalCbor for DaPushSource {
+    fn to_cbor(&self) -> CborValue {
+        CborValue::Array(vec![
+            self.tx_header.to_cbor(),
+            CborValue::Array(
+                self.blobs
+                    .iter()
+                    .map(|(idx, bytes)| {
+                        CborValue::Array(vec![
+                            CborValue::uint(*idx as u64),
+                            CborValue::bytes(bytes.clone()),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ])
+    }
+
+    fn from_cbor(v: &CborValue) -> Result<Self, CborError> {
+        let a = v.as_array_exact(2)?;
+        let mut blobs = Vec::new();
+        for b in a[1].as_array()? {
+            let p = b.as_array_exact(2)?;
+            blobs.push((p[0].as_u16()?, p[1].as_bytes()?.to_vec()));
+        }
+        Ok(Self {
+            tx_header: TxHeader::from_cbor(&a[0])?,
+            blobs,
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
