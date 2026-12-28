@@ -1871,6 +1871,7 @@ dependencies = [
  "n0-future",
  "n0-watcher",
  "noq-udp",
+ "rand",
  "tokio",
 ]
 

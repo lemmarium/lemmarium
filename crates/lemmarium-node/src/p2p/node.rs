@@ -608,6 +608,17 @@ impl LiveP2pNode {
         self.inner.core.lock().unwrap().pending_ledger_txs.push(tx);
     }
 
+    /// Register a peer's `NodeId -> EndpointId` mapping without eagerly opening a QUIC connection
+    /// (allows sparse `K`-peer overlays while letting dynamically VRF-elected witnesses dial each
+    /// other on demand via `get_or_connect_peer`).
+    pub async fn register_known_endpoint(&self, peer_node_id: NodeId, peer_ep: EndpointId) {
+        self.inner
+            .known_endpoints
+            .write()
+            .await
+            .insert(peer_node_id, peer_ep);
+    }
+
     /// Register a peer's `NodeId -> EndpointId` mapping and eagerly establish an authenticated
     /// Stream 0 `0x40 PEER_HELLO` `/lemmarium/wire/1` connection.
     pub async fn connect_peer(&self, peer_node_id: NodeId, peer_ep: EndpointId) -> Result<(), String> {
