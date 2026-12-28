@@ -1119,7 +1119,10 @@ pub(crate) fn execute_phase4_compile_tx(
                 if goal_depth(parent_goal_id, &goals) + 1 >= MAX_GOAL_DEPTH {
                     return Err(BlockError::ProtocolRule("0x22 exceeds MAX_GOAL_DEPTH"));
                 }
-                if subgoals.is_empty() || content_manifest.len() != subgoals.len() + 1 {
+                if subgoals.is_empty()
+                    || subgoals.len() > 31
+                    || content_manifest.len() != subgoals.len() + 1
+                {
                     return Err(BlockError::ProtocolRule("0x22 subgoals/manifest mismatch"));
                 }
                 let total_w: u32 = (*bridge_weight_bps as u32)
@@ -1159,14 +1162,26 @@ pub(crate) fn execute_phase4_compile_tx(
         &params_ref,
     )?;
 
-    let f_base = ((cu_declared as u128) * (meta_ref.next_base_rate as u128)) as Lemma;
-    let f_tip = ((cu_declared as u128) * (priority_tip as u128)) as Lemma;
-    let total_raw_bytes: u64 = content_manifest.iter().map(|b| b.raw_bytes as u64).sum();
+    if deps_lock.len() > 128 {
+        return Err(BlockError::ProtocolRule("deps_lock exceeds 128 items"));
+    }
+
+    let f_base = u64::try_from((cu_declared as u128) * (meta_ref.next_base_rate as u128))
+        .map_err(|_| BlockError::ProtocolRule("compile f_base overflow"))?;
+    let f_tip = u64::try_from((cu_declared as u128) * (priority_tip as u128))
+        .map_err(|_| BlockError::ProtocolRule("compile f_tip overflow"))?;
+    let mut total_raw_bytes: u64 = 0;
+    for b in content_manifest {
+        total_raw_bytes = total_raw_bytes
+            .checked_add(b.raw_bytes as u64)
+            .ok_or(BlockError::ProtocolRule("content_manifest raw_bytes overflow"))?;
+    }
     let stor_rate = calc_storage_rate_per_kib(meta_ref.next_ema_base_rate, &params_ref);
     let f_storage = if total_raw_bytes == 0 {
         0
     } else {
-        (total_raw_bytes.div_ceil(1024) as u128 * stor_rate as u128) as Lemma
+        u64::try_from((total_raw_bytes.div_ceil(1024) as u128) * (stor_rate as u128))
+            .map_err(|_| BlockError::ProtocolRule("compile f_storage overflow"))?
     };
     let total_fee = f_base
         .checked_add(f_tip)
@@ -1180,7 +1195,9 @@ pub(crate) fn execute_phase4_compile_tx(
     }
     wallet.balance -= total_debit;
     state.put_wallet(&hdr.sender, &wallet);
-    *block_storage_fees_pool = block_storage_fees_pool.saturating_add(f_storage);
+    *block_storage_fees_pool = block_storage_fees_pool
+        .checked_add(f_storage)
+        .ok_or(BlockError::ProtocolRule("block_storage_fees_pool overflow"))?;
 
     // 4. Per-tx fee split & credit_node_reward (M03 Option A — never batch across txs!)
     if is_pass {

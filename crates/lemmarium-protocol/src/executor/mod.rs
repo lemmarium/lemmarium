@@ -545,6 +545,9 @@ pub(crate) fn verify_and_consume_wallet_tx(
     if hdr.version != 1 {
         return Err(BlockError::ProtocolRule("TxHeader version != 1"));
     }
+    if hdr.encode_canonical().len() > params.max_tx_header_bytes {
+        return Err(BlockError::ProtocolRule("TxHeader exceeds max_tx_header_bytes"));
+    }
     if hdr.network != expected_network || &hdr.chain_context_hash != expected_chain_ctx {
         return Err(BlockError::ProtocolRule("TxHeader network/chain_context_hash mismatch"));
     }
@@ -1186,7 +1189,10 @@ fn execute_phases_0_through_8(
                         return Err(BlockError::ProtocolRule("0x11 top-up target not active"));
                     }
                     let cur = state.get_earned_bond(node_id);
-                    if *amount_lemma == 0 || cur + *amount_lemma > params_h.earned_bond_floor_lemma {
+                    let next_bond = cur
+                        .checked_add(*amount_lemma)
+                        .ok_or(BlockError::ProtocolRule("0x11 top-up overflow"))?;
+                    if *amount_lemma == 0 || next_bond > params_h.earned_bond_floor_lemma {
                         return Err(BlockError::ProtocolRule("0x11 top-up out of range"));
                     }
                 }
@@ -1195,7 +1201,10 @@ fn execute_phases_0_through_8(
                 state.put_wallet(&tx.sender, &sender_w);
                 if *amount_lemma > 0 {
                     let cur = state.get_earned_bond(node_id);
-                    state.set_earned_bond(node_id, cur + *amount_lemma);
+                    let next_bond = cur
+                        .checked_add(*amount_lemma)
+                        .ok_or(BlockError::ProtocolRule("0x32 bond overflow"))?;
+                    state.set_earned_bond(node_id, next_bond);
                 }
             }
             TxPayloadHead::GoalSponsor {
@@ -1475,7 +1484,7 @@ fn execute_phases_0_through_8(
                     &UnbondLeaf {
                         reward_wallet: leaf.reward_wallet,
                         bond_lemma: bond,
-                        unlock_block: h + params_h.blocks_per_epoch,
+                        unlock_block: h.saturating_add(params_h.blocks_per_epoch),
                         auth_pubkey: leaf.auth_pubkey.clone(),
                     },
                 );
@@ -1677,7 +1686,11 @@ fn execute_phases_0_through_8(
             .map_err(|_| BlockError::ProtocolRule("ema zero block count"))?;
         (ema, 0u64, 0u32)
     } else {
-        (gas_prev.ema_base_rate, sum_new as u64, cnt_new as u32)
+        let sum_u64 = u64::try_from(sum_new)
+            .map_err(|_| BlockError::ProtocolRule("epoch_rate_sum overflow"))?;
+        let cnt_u32 = u32::try_from(cnt_new)
+            .map_err(|_| BlockError::ProtocolRule("epoch_rate_blocks overflow"))?;
+        (gas_prev.ema_base_rate, sum_u64, cnt_u32)
     };
 
     // Channel B Option A byte-aware transfer fee multiplier
@@ -1697,7 +1710,7 @@ fn execute_phases_0_through_8(
     let total_burned_new = gas_prev.total_burned.saturating_add(burned);
     let net_supply: i128 = (minted as i128) - (burned as i128);
     let new_total_supply_i128 = (gas_prev.total_supply as i128) + net_supply;
-    if new_total_supply_i128 < 0 {
+    if new_total_supply_i128 < 0 || new_total_supply_i128 > (u64::MAX as i128) {
         return Err(BlockError::ConservationViolation {
             delta_assets: 0,
             net_supply,

@@ -27,6 +27,16 @@ pub trait StateView {
 
     /// Iterate all `(key_bytes, val_cbor_bytes)` leaves under `prefix` in ascending key order.
     fn scan_prefix(&self, tree: StateTreeId, prefix: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)>;
+
+    /// Optional `O(k log N)` incremental JMT root preview over `mutations` without mutating `self`.
+    /// Returning `None` falls back to scanning `tree` and recomputing via `jmt_root`.
+    fn compute_updated_root(
+        &self,
+        _tree: StateTreeId,
+        _mutations: &[(&[u8], Option<&[u8]>)],
+    ) -> Option<Hash32> {
+        None
+    }
 }
 
 /// Deterministic atomic write-set produced by applying a block to a `StateView`.

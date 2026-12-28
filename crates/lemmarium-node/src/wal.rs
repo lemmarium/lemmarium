@@ -11,12 +11,14 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use lemmarium_crypto::Hash32;
+use lemmarium_crypto::{Hash32, sha256};
 use lemmarium_protocol::cbor::{CanonicalCbor, CborError, CborValue, decode_strict_cbor, encode_cbor};
 use lemmarium_protocol::types::{BlockPropose, PrevoteQc, Vote};
 
 pub const WAL_STEP_PREVOTE: u8 = 1;
 pub const WAL_STEP_PRECOMMIT: u8 = 2;
+/// Hard ceiling on a single WAL frame payload (`16 MiB`, plenty for 8 MiB `0x61` + QC).
+pub const MAX_WAL_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WalError {
@@ -167,6 +169,12 @@ impl ConsensusWal {
             votes: BTreeMap::new(),
             locks: BTreeMap::new(),
         };
+        // Crash recovery for Windows atomic rename window: if main file was removed before rename,
+        // promote `.wal.tmp` seamlessly!
+        let tmp = path.with_extension("wal.tmp");
+        if !path.exists() && tmp.exists() {
+            fs::rename(&tmp, &path).map_err(|e| WalError::Io(e.to_string()))?;
+        }
         if path.exists() {
             let mut raw = Vec::new();
             File::open(&path)
@@ -177,19 +185,28 @@ impl ConsensusWal {
             let mut off = 0usize;
             let mut had_stale_or_partial = false;
             while off < raw.len() {
-                if raw.len() - off < 4 {
-                    // Partial crash-tail frame: safely stop replay at last intact record
+                // Frame layout: u32_be(len) || sha256(payload)[32] || payload[len]
+                if raw.len() - off < 36 {
+                    // Partial crash-tail header: safely stop replay at last intact record
                     had_stale_or_partial = true;
                     break;
                 }
                 let len = u32::from_be_bytes(raw[off..off + 4].try_into().unwrap()) as usize;
-                off += 4;
+                let expected_hash: Hash32 = raw[off + 4..off + 36].try_into().unwrap();
+                off += 36;
+                if len == 0 || len > MAX_WAL_FRAME_BYTES {
+                    return Err(WalError::CorruptWal(format!("invalid WAL frame length {len}")));
+                }
                 if raw.len() - off < len {
+                    // Truncated crash-tail payload: safely stop replay at last intact record
                     had_stale_or_partial = true;
                     break;
                 }
                 let frame = &raw[off..off + len];
                 off += len;
+                if sha256(frame) != expected_hash {
+                    return Err(WalError::CorruptWal("WAL frame SHA-256 checksum mismatch".into()));
+                }
                 let cval = decode_strict_cbor(frame)
                     .map_err(|e| WalError::CorruptWal(e.to_string()))?;
                 let rec = WalRecord::from_cbor(&cval)
@@ -328,20 +345,31 @@ impl ConsensusWal {
         self.rewrite_full_atomic()
     }
 
+    fn write_framed_record(f: &mut File, rec: &WalRecord) -> Result<(), WalError> {
+        let payload = encode_cbor(&rec.to_cbor());
+        if payload.is_empty() || payload.len() > MAX_WAL_FRAME_BYTES {
+            return Err(WalError::CorruptWal("WAL record exceeds MAX_WAL_FRAME_BYTES".into()));
+        }
+        let digest = sha256(&payload);
+        f.write_all(&(payload.len() as u32).to_be_bytes())
+            .map_err(|e| WalError::Io(e.to_string()))?;
+        f.write_all(&digest)
+            .map_err(|e| WalError::Io(e.to_string()))?;
+        f.write_all(&payload)
+            .map_err(|e| WalError::Io(e.to_string()))?;
+        Ok(())
+    }
+
     fn append_record_durable(&self, rec: &WalRecord) -> Result<(), WalError> {
         let Some(path) = &self.path else {
             return Ok(());
         };
-        let payload = encode_cbor(&rec.to_cbor());
         let mut f = OpenOptions::new()
             .create(true)
             .append(true)
             .open(path)
             .map_err(|e| WalError::Io(e.to_string()))?;
-        f.write_all(&(payload.len() as u32).to_be_bytes())
-            .map_err(|e| WalError::Io(e.to_string()))?;
-        f.write_all(&payload)
-            .map_err(|e| WalError::Io(e.to_string()))?;
+        Self::write_framed_record(&mut f, rec)?;
         f.sync_all().map_err(|e| WalError::Io(e.to_string()))?;
         Ok(())
     }
@@ -359,16 +387,10 @@ impl ConsensusWal {
                 .open(&tmp)
                 .map_err(|e| WalError::Io(e.to_string()))?;
             for l in self.locks.values() {
-                let b = encode_cbor(&WalRecord::Lock(l.clone()).to_cbor());
-                f.write_all(&(b.len() as u32).to_be_bytes())
-                    .map_err(|e| WalError::Io(e.to_string()))?;
-                f.write_all(&b).map_err(|e| WalError::Io(e.to_string()))?;
+                Self::write_framed_record(&mut f, &WalRecord::Lock(l.clone()))?;
             }
             for v in self.votes.values() {
-                let b = encode_cbor(&WalRecord::Vote(v.clone()).to_cbor());
-                f.write_all(&(b.len() as u32).to_be_bytes())
-                    .map_err(|e| WalError::Io(e.to_string()))?;
-                f.write_all(&b).map_err(|e| WalError::Io(e.to_string()))?;
+                Self::write_framed_record(&mut f, &WalRecord::Vote(v.clone()))?;
             }
             f.sync_all().map_err(|e| WalError::Io(e.to_string()))?;
         }

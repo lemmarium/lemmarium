@@ -7,7 +7,8 @@
 //! - `0x65 WANT_PROPOSAL` pure proposal pull when a witness sees `>= Q(W)` prevotes for an unknown `H'`.
 //! - Late `0x65` arrival monotonically updates WAL lock without retroactively signing an already-passed round.
 //! - Automatic detection & canonical `F1`-ordered `0x66 DOUBLE_SIGN_REPORT` emission.
-//! - Round fast-forward on `>= Q(W)` distinct witnesses voting in `r_hi > current_round`.
+//! - Round fast-forward on `>= f + 1` (`W - Q(W) + 1`) distinct witnesses voting in `r_hi > current_round`
+//!   (Tendermint Algorithm 1 Line 55: prevents `f = 1` offline + 1 lagging witness permanent phase-lock livelock!).
 //! - Safety halt on conflicting `PrevoteQC` or conflicting `FinalityCert` at same height.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -68,6 +69,7 @@ pub struct BftEngine {
     pub round: u32,
     pub step: BftStep,
     pub proposals: BTreeMap<Hash32, BlockPropose>,
+    pub proposals_by_round: BTreeMap<u32, Hash32>,
     pub seen_prevotes: BTreeMap<u32, BTreeMap<NodeId, Vote>>,
     pub seen_precommits: BTreeMap<u32, BTreeMap<NodeId, Vote>>,
     pub finalized_hash: Option<Hash32>,
@@ -77,10 +79,14 @@ pub struct BftEngine {
 
 impl BftEngine {
     pub fn new(node_id: NodeId, cfg: BftHeightConfig, wal: &ConsensusWal) -> Self {
+        assert!(!cfg.witnesses.is_empty(), "BftEngine requires non-empty witness set");
+        assert!(cfg.quorum >= 1 && cfg.quorum <= cfg.witnesses.len(), "invalid BFT quorum");
         let mut proposals = BTreeMap::new();
+        let mut proposals_by_round = BTreeMap::new();
         let mut round = 0u32;
         if let Some(lock) = wal.get_lock(cfg.height) {
             if let Ok(prop) = lock.decode_propose() {
+                proposals_by_round.entry(prop.round).or_insert(lock.locked_hash);
                 proposals.insert(lock.locked_hash, prop);
             }
             round = lock.locked_round;
@@ -97,6 +103,7 @@ impl BftEngine {
             round,
             step: BftStep::Propose,
             proposals,
+            proposals_by_round,
             seen_prevotes: BTreeMap::new(),
             seen_precommits: BTreeMap::new(),
             finalized_hash: None,
@@ -239,34 +246,15 @@ impl BftEngine {
         }
 
         self.proposals.insert(hh, propose.clone());
+        self.proposals_by_round.entry(propose.round).or_insert(hh);
         let mut actions = Vec::new();
 
         // Check if any already-seen >= Q(W) prevotes (including late 0x65 pull!) can now update lock
         self.try_complete_prevote_qc_for_hash(hh, keypair, wal, &mut actions)?;
 
         // Vote PREVOTE if this proposal is for `self.round` and we are a witness who hasn't prevoted yet
-        if propose.round == self.round
-            && self.is_witness()
-            && wal
-                .get_vote(self.cfg.height, self.round, WAL_STEP_PREVOTE)
-                .is_none()
-        {
-            let can_vote_h = match wal.get_lock(self.cfg.height) {
-                None => true,
-                Some(lock) => {
-                    lock.locked_hash == hh
-                        || propose
-                            .locked_qc
-                            .as_ref()
-                            .is_some_and(|qc| qc.locked_round > lock.locked_round)
-                }
-            };
-            let vote_hash = if can_vote_h { Some(hh) } else { None };
-            let vote = self.sign_vote_wal(WAL_STEP_PREVOTE, self.round, vote_hash, keypair, wal)?;
-            self.step = BftStep::Prevote;
-            actions.push(BftAction::BroadcastPrevote(vote.clone()));
-            let mut sub = self.on_prevote(vote, keypair, wal)?;
-            actions.append(&mut sub);
+        if propose.round == self.round {
+            self.maybe_prevote_for_proposal(hh, &propose, keypair, wal, &mut actions)?;
         }
 
         Ok(actions)
@@ -313,10 +301,12 @@ impl BftEngine {
             .or_default()
             .insert(vote.witness_id, vote.clone());
 
-        // Check higher-round fast-forward (`>= Q(W)` distinct witnesses in `r > self.round`)
-        if r > self.round && self.distinct_witnesses_in_round(r) >= self.cfg.quorum {
+        // Check higher-round fast-forward (`>= f + 1 = W - Q(W) + 1` distinct witnesses in `r > self.round`)
+        // and immediately replay cached events for the new round.
+        if r > self.round && self.distinct_witnesses_in_round(r) >= self.round_skip_threshold() {
             self.round = r;
             self.step = BftStep::Propose;
+            self.replay_cached_round_events(keypair, wal, &mut actions)?;
         }
 
         // Check if `>= Q(W)` prevotes for `Some(H)` exist in round `r`
@@ -346,7 +336,7 @@ impl BftEngine {
         &mut self,
         vote: Vote,
         keypair: &AuthKeypair,
-        _wal: &mut ConsensusWal,
+        wal: &mut ConsensusWal,
     ) -> Result<Vec<BftAction>, WalError> {
         if self.step == BftStep::SafetyHalted {
             return Ok(Vec::new());
@@ -383,13 +373,14 @@ impl BftEngine {
             .or_default()
             .insert(vote.witness_id, vote.clone());
 
-        // Check higher-round fast-forward
+        // Check higher-round fast-forward (`>= f + 1 = W - Q(W) + 1`) and replay cached events.
         if self.step != BftStep::Finalized
             && r > self.round
-            && self.distinct_witnesses_in_round(r) >= self.cfg.quorum
+            && self.distinct_witnesses_in_round(r) >= self.round_skip_threshold()
         {
             self.round = r;
             self.step = BftStep::Propose;
+            self.replay_cached_round_events(keypair, wal, &mut actions)?;
         }
 
         // Check if `>= Q(W)` precommits for `Some(hh)` formed a FinalityCert
@@ -487,13 +478,161 @@ impl BftEngine {
         if self.step != BftStep::Finalized && self.round < u32::MAX {
             self.round += 1;
             self.step = BftStep::Propose;
+            self.replay_cached_round_events(keypair, wal, &mut actions)?;
         }
         Ok(actions)
+    }
+
+    /// Process an incoming finalized `Block` (e.g. reconstructed from `0x82` + `0x79/0x7A` or
+    /// pulled via `0x74 WANT_BLOCK`) carrying a `FinalityCert` (`SPEC-01 §3.3 #3`).
+    ///
+    /// Strictly verifies `header.orig_round <= fc.round`, `header.body_hash`, strictly ascending
+    /// unique witness signatures (`>= Q(W)`), and `verify_block`. Triggers `BftStep::SafetyHalted`
+    /// if a valid conflicting `FinalityCert` for a different `header_hash` arrives at this height.
+    pub fn on_finalized_block<V>(&mut self, block: Block, verify_block: V) -> Vec<BftAction>
+    where
+        V: FnOnce(&BlockHeader, &BlockBody) -> bool,
+    {
+        if self.step == BftStep::SafetyHalted {
+            return Vec::new();
+        }
+        if block.header.block_height != self.cfg.height {
+            return Vec::new();
+        }
+        if block.header.orig_round > block.finality_cert.round {
+            return Vec::new();
+        }
+        if block.header.body_hash != block.body.body_hash() {
+            return Vec::new();
+        }
+        if block.finality_cert.precommits.len() < self.cfg.quorum {
+            return Vec::new();
+        }
+        let hh = block.header.header_hash();
+        let mut prev_nid: Option<NodeId> = None;
+        for (nid, sig) in &block.finality_cert.precommits {
+            if let Some(p) = prev_nid
+                && p >= *nid
+            {
+                return Vec::new();
+            }
+            prev_nid = Some(*nid);
+            let Some(pk) = self.cfg.witness_pubkeys.get(nid) else {
+                return Vec::new();
+            };
+            let dummy = Vote {
+                block_height: self.cfg.height,
+                round: block.finality_cert.round,
+                header_hash_opt: Some(hh),
+                witness_id: *nid,
+                sig: sig.clone(),
+            };
+            let digest = dummy.precommit_digest(self.cfg.network, &self.cfg.chain_context_hash);
+            if verify_auth_sig(pk, &digest, sig, &self.cfg.enabled_sig_algs).is_err() {
+                return Vec::new();
+            }
+        }
+
+        if let Some(prev_fin) = self.finalized_hash {
+            if prev_fin != hh {
+                self.step = BftStep::SafetyHalted;
+                return vec![BftAction::SafetyHalt("conflicting FinalityCert at same height")];
+            }
+            return Vec::new();
+        }
+
+        if !verify_block(&block.header, &block.body) {
+            return Vec::new();
+        }
+        self.finalized_hash = Some(hh);
+        self.step = BftStep::Finalized;
+        vec![BftAction::FinalizeBlock(block)]
     }
 
     // -----------------------------------------------------------------------
     // Internal Helpers
     // -----------------------------------------------------------------------
+
+    fn maybe_prevote_for_proposal(
+        &mut self,
+        hh: Hash32,
+        propose: &BlockPropose,
+        keypair: &AuthKeypair,
+        wal: &mut ConsensusWal,
+        actions: &mut Vec<BftAction>,
+    ) -> Result<(), WalError> {
+        if self.step == BftStep::Finalized
+            || self.step == BftStep::SafetyHalted
+            || !self.is_witness()
+            || wal
+                .get_vote(self.cfg.height, self.round, WAL_STEP_PREVOTE)
+                .is_some()
+        {
+            return Ok(());
+        }
+        let can_vote_h = match wal.get_lock(self.cfg.height) {
+            None => true,
+            Some(lock) => {
+                lock.locked_hash == hh
+                    || propose
+                        .locked_qc
+                        .as_ref()
+                        .is_some_and(|qc| qc.locked_round > lock.locked_round)
+            }
+        };
+        let vote_hash = if can_vote_h { Some(hh) } else { None };
+        let vote = self.sign_vote_wal(WAL_STEP_PREVOTE, self.round, vote_hash, keypair, wal)?;
+        self.step = BftStep::Prevote;
+        actions.push(BftAction::BroadcastPrevote(vote.clone()));
+        let mut sub = self.on_prevote(vote, keypair, wal)?;
+        actions.append(&mut sub);
+        Ok(())
+    }
+
+    fn replay_cached_round_events(
+        &mut self,
+        keypair: &AuthKeypair,
+        wal: &mut ConsensusWal,
+        actions: &mut Vec<BftAction>,
+    ) -> Result<(), WalError> {
+        if self.step == BftStep::Finalized || self.step == BftStep::SafetyHalted {
+            return Ok(());
+        }
+        let cur_r = self.round;
+        if let Some(&hh) = self.proposals_by_round.get(&cur_r)
+            && let Some(prop) = self.proposals.get(&hh).cloned()
+        {
+            self.maybe_prevote_for_proposal(hh, &prop, keypair, wal, actions)?;
+        }
+        if self.step == BftStep::Finalized || self.step == BftStep::SafetyHalted {
+            return Ok(());
+        }
+        let hashes_in_round: Vec<Hash32> = self
+            .seen_prevotes
+            .get(&cur_r)
+            .into_iter()
+            .flat_map(|m| m.values())
+            .filter_map(|v| v.header_hash_opt)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        for hh in hashes_in_round {
+            self.check_prevote_quorum_at_round(cur_r, hh, keypair, wal, actions)?;
+            if self.step == BftStep::Finalized || self.step == BftStep::SafetyHalted {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Tendermint `f + 1 = W - Q(W) + 1` round-skip quorum:
+    /// strictly greater than `f` (Byzantine nodes alone can never force a jump),
+    /// yet `<= W - f - 1` so even with `f` silent/Byzantine nodes + 1 lagging honest node,
+    /// the remaining honest witnesses always pull the lagging witness into round sync!
+    #[inline]
+    fn round_skip_threshold(&self) -> usize {
+        self.cfg.witnesses.len().saturating_sub(self.cfg.quorum) + 1
+    }
 
     fn distinct_witnesses_in_round(&self, r: u32) -> usize {
         let mut set = BTreeSet::new();

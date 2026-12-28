@@ -16,6 +16,7 @@ use lemmarium_protocol::cbor::{CanonicalCbor, CborValue, decode_strict_cbor, enc
 use lemmarium_protocol::executor::{
     BlockApplyResult, BlockHistoryView, HistoricalBlockMeta, LipRegistry,
 };
+use lemmarium_protocol::merkle::{JmtTree, SmtProof};
 use lemmarium_protocol::params::{GenesisConfig, GenesisGoalEntry, MIN_BASE_RATE_LEMMA, ProtocolParams};
 use lemmarium_protocol::state_leaves::{
     LipStateLeaf, MemStateStore, PREFIX_LIP_STATE, PREFIX_ROSTER_NODE, RosterNodeLeaf,
@@ -64,6 +65,7 @@ pub struct SqliteChainStore {
     base_params: ProtocolParams,
     lips: LipRegistry,
     recoveries: BTreeMap<u64, RecoveryTuple>,
+    jmt_trees: [JmtTree; 4],
 }
 
 impl SqliteChainStore {
@@ -179,7 +181,7 @@ impl SqliteChainStore {
                 "INSERT INTO meta (k, v) VALUES ('latest_height', ?1)",
                 params![0u64.to_be_bytes().as_slice()],
             )?;
-            for (tree_idx, map) in mem0.trees.iter().enumerate() {
+            for (tree_idx, map) in mem0.trees().iter().enumerate() {
                 for (k, v) in map {
                     tx.execute(
                         "INSERT INTO state_leaves (tree_id, key_bytes, val_cbor) VALUES (?1, ?2, ?3)",
@@ -234,6 +236,24 @@ impl SqliteChainStore {
             }
         }
 
+        // Populate incremental JMT caches once on open/startup from committed `state_leaves`
+        let mut jmt_trees: [JmtTree; 4] = Default::default();
+        {
+            let mut stmt = conn.prepare("SELECT tree_id, key_bytes, val_cbor FROM state_leaves")?;
+            let rows = stmt.query_map([], |r| {
+                let tid: i64 = r.get(0)?;
+                let k: Vec<u8> = r.get(1)?;
+                let v: Vec<u8> = r.get(2)?;
+                Ok((tid, k, v))
+            })?;
+            for row in rows {
+                let (tid, k, v) = row?;
+                if (0..4).contains(&tid) {
+                    jmt_trees[tid as usize].insert_raw(&k, &v);
+                }
+            }
+        }
+
         Ok(Self {
             conn,
             network: genesis.network,
@@ -242,7 +262,21 @@ impl SqliteChainStore {
             base_params,
             lips,
             recoveries,
+            jmt_trees,
         })
+    }
+
+    pub fn current_roots(&self) -> [Hash32; 4] {
+        [
+            self.jmt_trees[0].root(),
+            self.jmt_trees[1].root(),
+            self.jmt_trees[2].root(),
+            self.jmt_trees[3].root(),
+        ]
+    }
+
+    pub fn prove_leaf(&self, tree: StateTreeId, key_bytes: &[u8]) -> SmtProof {
+        self.jmt_trees[tree as usize].prove(key_bytes)
     }
 
     pub fn register_recovery(&mut self, recovery: RecoveryTuple) -> Result<(), StorageError> {
@@ -303,6 +337,9 @@ impl SqliteChainStore {
         apply_res: &BlockApplyResult,
     ) -> Result<(), StorageError> {
         let h = block.header.block_height;
+        if h > i64::MAX as u64 {
+            return Err(StorageError::Protocol("block height exceeds i64::MAX".into()));
+        }
         let expected_h = self.latest_height() + 1;
         if h != expected_h {
             return Err(StorageError::Protocol(format!(
@@ -437,6 +474,15 @@ impl SqliteChainStore {
         )?;
 
         tx.commit()?;
+
+        // Update incremental JMT caches ONLY after SQLite ACID commit succeeds!
+        for ((tree, key), val_opt) in &apply_res.delta.mutations {
+            match val_opt {
+                Some(v) => self.jmt_trees[*tree as usize].insert_raw(key, v),
+                None => self.jmt_trees[*tree as usize].remove_raw(key),
+            }
+        }
+        debug_assert_eq!(self.current_roots(), apply_res.delta.new_roots);
         Ok(())
     }
 
@@ -544,6 +590,14 @@ impl StateView for SqliteChainStore {
             .filter_map(Result::ok)
             .collect()
         }
+    }
+
+    fn compute_updated_root(
+        &self,
+        tree: StateTreeId,
+        mutations: &[(&[u8], Option<&[u8]>)],
+    ) -> Option<Hash32> {
+        Some(self.jmt_trees[tree as usize].preview_root_with_mutations(mutations))
     }
 }
 

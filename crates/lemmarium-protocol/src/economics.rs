@@ -118,7 +118,7 @@ pub fn calc_next_transfer_mult_bps(
 /// Exact live transfer fee: `floor(base_fee * mult_bps / 10_000)`.
 #[inline]
 pub fn calc_transfer_fee_lemma(transfer_base_fee: Lemma, mult_bps: u32) -> Lemma {
-    (((transfer_base_fee as u128) * (mult_bps as u128)) / 10_000) as Lemma
+    (((transfer_base_fee as u128) * (mult_bps as u128)) / 10_000).min(u64::MAX as u128) as Lemma
 }
 
 /// 1-Epoch EMA upward ratchet (`alpha = 1/8`, clamped `>= MIN_BASE_RATE_LEMMA`).
@@ -160,7 +160,11 @@ pub fn calc_required_commit_deposit(
         .min(1_000_000u128);
     let escrow_dep = ((prev_escrow_lemma as u128) * ppm) / 1_000_000u128;
     let req = floor_dep.max(escrow_dep);
-    Ok((ppm as u64, floor_dep as Lemma, req as Lemma))
+    Ok((
+        ppm as u64,
+        floor_dep.min(u64::MAX as u128) as Lemma,
+        req.min(u64::MAX as u128) as Lemma,
+    ))
 }
 
 /// Compute-proportional `0x02 PROOF_CHALLENGE` bond: `max(10 QED, 14 * max(1, cu) * ema)`.
@@ -171,7 +175,9 @@ pub fn calc_required_challenge_bond(
 ) -> Lemma {
     let cu = (target_cu.max(1)) as u128;
     let scaled = (params.challenge_cu_multiplier as u128) * cu * (ema_base_rate as u128);
-    scaled.max(params.challenge_min_bond_lemma as u128) as Lemma
+    scaled
+        .max(params.challenge_min_bond_lemma as u128)
+        .min(u64::MAX as u128) as Lemma
 }
 
 /// `DISMISSED` challenge bond split: `(reviewers_pool = floor(bond / 2), burned = bond - reviewers_pool)`.
@@ -197,13 +203,17 @@ pub fn calc_storage_rate_per_kib(ema_base_rate: Lemma, params: &ProtocolParams) 
 /// Upward-ratcheted minimum goal escrow: `max(1 QED, 1_000 * ema)`.
 #[inline]
 pub fn calc_min_goal_escrow(ema_base_rate: Lemma) -> Lemma {
-    ((1_000u128 * (ema_base_rate as u128)).max(LEMMA_PER_QED as u128)) as Lemma
+    (1_000u128 * (ema_base_rate as u128))
+        .max(LEMMA_PER_QED as u128)
+        .min(u64::MAX as u128) as Lemma
 }
 
 /// Upward-ratcheted `0x22 GOAL_DECOMPOSE` sincerity deposit: `max(5 QED, 5_000 * ema)`.
 #[inline]
 pub fn calc_decompose_sincerity(ema_base_rate: Lemma) -> Lemma {
-    ((5_000u128 * (ema_base_rate as u128)).max((5 * LEMMA_PER_QED) as u128)) as Lemma
+    (5_000u128 * (ema_base_rate as u128))
+        .max((5 * LEMMA_PER_QED) as u128)
+        .min(u64::MAX as u128) as Lemma
 }
 
 /// LIP-governed dynamic wall-clock fuse (`SPEC-02 §2.2 & SPEC-01 §5.1`).

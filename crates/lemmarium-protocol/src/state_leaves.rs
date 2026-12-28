@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use lemmarium_crypto::{AuthPubKey, Hash32, NodeId, SeedPubKey, WalletId, sha256};
 
 use crate::cbor::{CanonicalCbor, CborError, CborValue, decode_strict_cbor};
-use crate::merkle::jmt_root;
+use crate::merkle::{JmtTree, SmtProof, jmt_root};
 use crate::params::{
     GenesisConfig, GenesisError, GenesisGoalEntry, MIN_BASE_RATE_LEMMA, ProtocolParams,
     compute_genesis_state_roots,
@@ -874,14 +874,32 @@ impl CanonicalCbor for Hash32Leaf {
 // ---------------------------------------------------------------------------
 
 /// Pure in-memory 4-tree state store implementing `StateView` (`SimNet`, tests, WASM).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Maintains synchronized incremental `JmtTree` caches for `O(k log N)` root updates & `O(log N)` proofs.
+#[derive(Clone, Debug, Default)]
 pub struct MemStateStore {
-    pub trees: [BTreeMap<Vec<u8>, Vec<u8>>; 4],
+    trees: [BTreeMap<Vec<u8>, Vec<u8>>; 4],
+    jmt_trees: [JmtTree; 4],
 }
+
+impl PartialEq for MemStateStore {
+    fn eq(&self, other: &Self) -> bool {
+        self.trees == other.trees
+    }
+}
+
+impl Eq for MemStateStore {}
 
 impl MemStateStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn trees(&self) -> &[BTreeMap<Vec<u8>, Vec<u8>>; 4] {
+        &self.trees
+    }
+
+    pub fn prove_leaf(&self, tree: StateTreeId, key_bytes: &[u8]) -> SmtProof {
+        self.jmt_trees[tree as usize].prove(key_bytes)
     }
 
     /// Initialize exact `State[0]` from `GenesisConfig`, `GenesisGoalEntry`s, and `ProtocolParams`.
@@ -956,36 +974,39 @@ impl MemStateStore {
     }
 
     pub fn put(&mut self, tree: StateTreeId, key: Vec<u8>, val_cbor: Vec<u8>) {
+        self.jmt_trees[tree as usize].insert_raw(&key, &val_cbor);
         self.trees[tree as usize].insert(key, val_cbor);
     }
 
     pub fn delete(&mut self, tree: StateTreeId, key: &[u8]) {
-        self.trees[tree as usize].remove(key);
+        if self.trees[tree as usize].remove(key).is_some() {
+            self.jmt_trees[tree as usize].remove_raw(key);
+        }
     }
 
     pub fn apply_delta(&mut self, delta: &StateDelta) {
         for ((tree, key), val_opt) in &delta.mutations {
             match val_opt {
                 Some(v) => {
+                    self.jmt_trees[*tree as usize].insert_raw(key, v);
                     self.trees[*tree as usize].insert(key.clone(), v.clone());
                 }
                 None => {
-                    self.trees[*tree as usize].remove(key);
+                    if self.trees[*tree as usize].remove(key).is_some() {
+                        self.jmt_trees[*tree as usize].remove_raw(key);
+                    }
                 }
             }
         }
     }
 
     pub fn compute_roots(&self) -> [Hash32; 4] {
-        let mut out = [[0u8; 32]; 4];
-        for (idx, map) in self.trees.iter().enumerate() {
-            let refs: Vec<(&[u8], &[u8])> = map
-                .iter()
-                .map(|(k, v)| (k.as_slice(), v.as_slice()))
-                .collect();
-            out[idx] = jmt_root(&refs).expect("unique BTreeMap keys");
-        }
-        out
+        [
+            self.jmt_trees[0].root(),
+            self.jmt_trees[1].root(),
+            self.jmt_trees[2].root(),
+            self.jmt_trees[3].root(),
+        ]
     }
 
     pub fn total_assets(&self) -> u128 {
@@ -1010,6 +1031,14 @@ impl StateView for MemStateStore {
             .filter(|(k, _)| k.starts_with(prefix))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect()
+    }
+
+    fn compute_updated_root(
+        &self,
+        tree: StateTreeId,
+        mutations: &[(&[u8], Option<&[u8]>)],
+    ) -> Option<Hash32> {
+        Some(self.jmt_trees[tree as usize].preview_root_with_mutations(mutations))
     }
 }
 
@@ -1089,10 +1118,12 @@ impl<'a> WorkingState<'a> {
             .get_typed::<U64Leaf>(StateTreeId::Gas, &key)
             .map(|x| x.0)
             .unwrap_or(0);
-        self.put_typed(StateTreeId::Gas, key, &U64Leaf(cur + delta));
+        self.put_typed(StateTreeId::Gas, key, &U64Leaf(cur.saturating_add(delta)));
     }
 
     /// Compute the 4 updated 256-bit JMT roots and materialize the final `StateDelta`.
+    /// Uses `O(k log N)` incremental root preview when supported by `self.base`, falling back to
+    /// stateless `jmt_root` for minimal `StateView` implementations.
     pub fn finalize_delta(self) -> StateDelta {
         let mut new_roots = [[0u8; 32]; 4];
         for (idx, tree) in [
@@ -1104,12 +1135,22 @@ impl<'a> WorkingState<'a> {
         .into_iter()
         .enumerate()
         {
-            let entries = self.scan_prefix(tree, &[]);
-            let refs: Vec<(&[u8], &[u8])> = entries
+            let tree_muts: Vec<(&[u8], Option<&[u8]>)> = self
+                .mutations
                 .iter()
-                .map(|(k, v)| (k.as_slice(), v.as_slice()))
+                .filter(|((t, _), _)| *t == tree)
+                .map(|((_, k), v)| (k.as_slice(), v.as_deref()))
                 .collect();
-            new_roots[idx] = jmt_root(&refs).expect("unique state keys");
+            if let Some(root) = self.base.compute_updated_root(tree, &tree_muts) {
+                new_roots[idx] = root;
+            } else {
+                let entries = self.scan_prefix(tree, &[]);
+                let refs: Vec<(&[u8], &[u8])> = entries
+                    .iter()
+                    .map(|(k, v)| (k.as_slice(), v.as_slice()))
+                    .collect();
+                new_roots[idx] = jmt_root(&refs).expect("unique state keys");
+            }
         }
         StateDelta {
             mutations: self.mutations,
