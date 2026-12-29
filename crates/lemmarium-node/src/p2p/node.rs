@@ -54,7 +54,7 @@ use lemmarium_protocol::types::{
     TxRecordResponse, Vote, WIRE_ALPN, WantBlock, WantProposal, WantSource, WantTxRecord,
     gossip_blk_topic_id, gossip_tx_topic_id,
 };
-use lemmarium_verifier::{MockVerifier, ProofVerifier, VerifyRequest};
+use lemmarium_verifier::{DepStubInput, MockVerifier, ProofVerifier, VerifyRequest};
 use tokio::sync::{Notify, RwLock, Semaphore, broadcast};
 
 use crate::archive::{
@@ -5196,7 +5196,7 @@ async fn handle_committee_propose(
     let attempt = prop.attempt;
     let block_ref = prop.tx_envelope.header.block_ref;
 
-    let (pool, required_votes, params_ref, ctx_ref) = {
+    let (pool, required_votes, params_ref, ctx_ref, dep_stubs, goal_close_stmt) = {
         let mut core = node.core.lock().unwrap();
         let h_next = core.store.latest_height() + 1;
         let params_ref = core.store.params_at(block_ref);
@@ -5258,7 +5258,62 @@ async fn handle_committee_propose(
                 }
             }
         }
-        (pool, req, params_ref, ctx_ref)
+        let mut dep_stubs = Vec::new();
+        let deps_lock_opt = match &prop.tx_envelope.header.payload_head {
+            TxPayloadHead::ProofSubmit { deps_lock, .. }
+            | TxPayloadHead::ProofPatch { deps_lock, .. }
+            | TxPayloadHead::GoalCreate { deps_lock, .. }
+            | TxPayloadHead::GoalDecompose { deps_lock, .. } => Some(deps_lock),
+            _ => None,
+        };
+        if let Some(deps_lock) = deps_lock_opt {
+            for (dep_mod, dep_cid) in deps_lock {
+                let leaf_opt = core
+                    .store
+                    .get_leaf(StateTreeId::Stubs, &key_hash32(PREFIX_STUB, dep_cid))
+                    .and_then(|raw| StubLeaf::decode_canonical(&raw).ok());
+                let active_cid = match leaf_opt {
+                    Some(leaf) => leaf.active_patch_cid_opt.unwrap_or(*dep_cid),
+                    None => *dep_cid,
+                };
+                let dep_axioms = core
+                    .store
+                    .get_tx_index(&active_cid)
+                    .ok()
+                    .flatten()
+                    .and_then(|(blk_h, _)| core.store.get_block_tx_records(blk_h).ok())
+                    .and_then(|recs| {
+                        recs.into_iter()
+                            .find(|r| r.tx_header.tx_cid() == active_cid)
+                            .map(|r| r.outcome_cert.outcome.transitive_axioms)
+                    })
+                    .unwrap_or_default();
+                if let Ok(Some(raw_stub)) = core.store.get_active_stub_utf8(&active_cid)
+                    && let Ok(stub_utf8) = String::from_utf8(raw_stub)
+                {
+                    dep_stubs.push(DepStubInput {
+                        module_name: dep_mod.clone(),
+                        tx_cid: *dep_cid,
+                        stub_lean_utf8: stub_utf8,
+                        transitive_axioms: dep_axioms,
+                    });
+                }
+            }
+        }
+        let goal_close_stmt = if let TxPayloadHead::ProofSubmit {
+            goal_close: Some(gc),
+            ..
+        } = &prop.tx_envelope.header.payload_head
+        {
+            core.store
+                .get_goal_statement_raw(&gc.goal_id)
+                .ok()
+                .flatten()
+                .and_then(|raw| String::from_utf8(raw).ok())
+        } else {
+            None
+        };
+        (pool, req, params_ref, ctx_ref, dep_stubs, goal_close_stmt)
     };
 
     node.metrics
@@ -5273,7 +5328,8 @@ async fn handle_committee_propose(
         source_utf8,
         node.node_id,
         &params_ref,
-    );
+    )
+    .with_context(dep_stubs, goal_close_stmt);
     let verifier = node.verifier.clone();
     let vres = tokio::task::spawn_blocking(move || verifier.verify(&verify_req))
         .await
@@ -5323,8 +5379,16 @@ async fn handle_committee_propose(
         .sign_deterministic(&r_dig)
         .map_err(|e| e.to_string())?;
 
+    let verifier_error = vres.error;
     let (reveal_dispatch, sealed_record) = {
         let mut core = node.core.lock().unwrap();
+        if !verifier_error.is_empty()
+            && let Some(tracked) = core.rpc_tracked.get_mut(&tx_cid)
+        {
+            tracked.stderr_preview = Some(crate::rpc::error::sanitize_stderr_preview(
+                &verifier_error,
+            ));
+        }
         let Some(sess) =
             core.committee
                 .get_or_create(tx_cid, attempt, block_ref, pool.clone(), required_votes)

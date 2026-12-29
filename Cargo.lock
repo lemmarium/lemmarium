@@ -2133,6 +2133,8 @@ dependencies = [
  "hex",
  "lemmarium-crypto",
  "lemmarium-protocol",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

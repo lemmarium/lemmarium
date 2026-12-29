@@ -9,6 +9,10 @@
 //!   virtual delay simulation, heartbeat budget enforcement (`J-3`), `REJECT(1..6)`, `VerdictHash`
 //!   tampering, and Priority-0 non-billed infrastructure errors (`VerifierInfraError`).
 
+pub mod harness_ipc;
+
+pub use harness_ipc::{HarnessBackend, HarnessIpcConfig, HarnessIpcVerifier};
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Mutex;
@@ -39,6 +43,15 @@ impl fmt::Display for VerifierInfraError {
 
 impl std::error::Error for VerifierInfraError {}
 
+/// Upstream dependency `Stub.lean` input passed to real Lean verifiers (`deps_lock`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DepStubInput {
+    pub module_name: String,
+    pub tx_cid: Hash32,
+    pub stub_lean_utf8: String,
+    pub transitive_axioms: Vec<String>,
+}
+
 /// Request dispatched from a Checker node or Review Panel member to a `ProofVerifier`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifyRequest {
@@ -48,7 +61,10 @@ pub struct VerifyRequest {
     pub source_utf8: String,
     pub export_profile: u8,
     pub heartbeats_raw_per_cu: u64,
+    pub wall_timeout_sec: u64,
     pub node_id: NodeId,
+    pub dep_stubs: Vec<DepStubInput>,
+    pub goal_close_statement_utf8: Option<String>,
 }
 
 impl VerifyRequest {
@@ -60,6 +76,18 @@ impl VerifyRequest {
         node_id: NodeId,
         params: &ProtocolParams,
     ) -> Self {
+        let cu = match &tx_header.payload_head {
+            TxPayloadHead::ProofSubmit { compute_units, .. }
+            | TxPayloadHead::ProofPatch { compute_units, .. }
+            | TxPayloadHead::GoalCreate { compute_units, .. }
+            | TxPayloadHead::GoalDecompose { compute_units, .. } => *compute_units as u64,
+            _ => 1,
+        };
+        let base_ms = cu.saturating_mul(params.wall_clock_base_ms_per_cu);
+        let slack_ms = base_ms
+            .saturating_mul(10_000u64.saturating_add(params.wall_clock_slack_bps as u64))
+            / 10_000;
+        let wall_timeout_sec = slack_ms.div_ceil(1_000).max(params.wall_clock_min_sec);
         Self {
             network,
             genesis_hash,
@@ -67,8 +95,21 @@ impl VerifyRequest {
             source_utf8,
             export_profile: params.export_profile,
             heartbeats_raw_per_cu: params.heartbeats_raw_per_cu,
+            wall_timeout_sec,
             node_id,
+            dep_stubs: Vec::new(),
+            goal_close_statement_utf8: None,
         }
+    }
+
+    pub fn with_context(
+        mut self,
+        dep_stubs: Vec<DepStubInput>,
+        goal_close_statement_utf8: Option<String>,
+    ) -> Self {
+        self.dep_stubs = dep_stubs;
+        self.goal_close_statement_utf8 = goal_close_statement_utf8;
+        self
     }
 }
 

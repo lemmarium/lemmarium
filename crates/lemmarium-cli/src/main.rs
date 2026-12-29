@@ -27,7 +27,7 @@ use lemmarium_protocol::bundles::{
 use lemmarium_protocol::cbor::CanonicalCbor;
 use lemmarium_protocol::lean_canon::canonicalize_lean_source;
 use lemmarium_protocol::merkle::chunk_root;
-use lemmarium_protocol::types::{ContentBlobRef, TxEnvelope, TxPayloadHead};
+use lemmarium_protocol::types::{ContentBlobRef, GoalCloseSpec, TxEnvelope, TxPayloadHead};
 use serde_json::{Value, json};
 
 use crate::catalog::run_catalog_sync;
@@ -112,6 +112,15 @@ enum Commands {
         cu: u16,
         #[arg(long, default_value_t = 0)]
         tip: u64,
+        /// Repeatable upstream module dependency lock: `--dep <MOD_NAME>=<TX_CID_HEX>`
+        #[arg(long = "dep")]
+        deps: Vec<String>,
+        /// Optional open `goal_id` to close via `Lemmarium.GoalCheck` (requires `--target-decl`)
+        #[arg(long)]
+        goal_id: Option<String>,
+        /// Target declaration name proving or refuting `--goal-id`
+        #[arg(long)]
+        target_decl: Option<String>,
         #[arg(long)]
         preflight_only: bool,
         #[arg(long)]
@@ -349,10 +358,32 @@ async fn run(cli: Cli) -> Result<Value, String> {
             foundation,
             cu,
             tip,
+            deps,
+            goal_id,
+            target_decl,
             preflight_only,
             wait,
         } => {
             let (_, kp) = WalletKeystore::load(&key)?;
+            let mut deps_lock = BTreeMap::new();
+            for entry in deps {
+                let (m, cid_hex) = entry
+                    .split_once('=')
+                    .ok_or_else(|| format!("--dep must be '<MOD_NAME>=<TX_CID_HEX>', got '{entry}'"))?;
+                let cid = parse_hash32_hex(&Value::String(cid_hex.to_string()), "--dep tx_cid")
+                    .map_err(|e| e.message)?;
+                deps_lock.insert(m.to_string(), cid);
+            }
+            let goal_close_pair = match (goal_id, target_decl) {
+                (Some(gid), Some(decl)) => Some((gid, decl)),
+                (None, None) => None,
+                _ => {
+                    return Err(
+                        "--goal-id and --target-decl must either both be provided or both omitted"
+                            .into(),
+                    );
+                }
+            };
             let raw_src = fs::read_to_string(&file)
                 .map_err(|e| format!("failed to read '{}': {e}", file.display()))?;
             let canon = canonicalize_lean_source(&raw_src)
@@ -368,6 +399,21 @@ async fn run(cli: Cli) -> Result<Value, String> {
             };
 
             let client = RpcClient::new(&rpc);
+            let goal_close = match goal_close_pair {
+                Some((gid, decl)) => {
+                    let ginfo = client.call("lmr_getGoal", json!({ "goal_id": gid })).await?;
+                    let reopen_epoch = ginfo["goal_leaf"]["reopen_epoch"]
+                        .as_u64()
+                        .unwrap_or(0) as u32;
+                    Some(GoalCloseSpec {
+                        goal_id: gid,
+                        reopen_epoch,
+                        target_decl: decl,
+                        commit_salt_opt: None,
+                    })
+                }
+                None => None,
+            };
             let (net, ctx, block_ref, seq, pubkey_cached, _transfer_fee, foundations) =
                 fetch_submit_context(&client, &kp.wallet_id()).await?;
             let chosen_foundation = foundation
@@ -386,9 +432,9 @@ async fn run(cli: Cli) -> Result<Value, String> {
                     foundation: chosen_foundation,
                     compute_units: cu,
                     priority_tip_lemma: tip,
-                    deps_lock: BTreeMap::new(),
+                    deps_lock,
                     tags: Vec::new(),
-                    goal_close: None,
+                    goal_close,
                     content_manifest: vec![bref],
                 },
             )?;

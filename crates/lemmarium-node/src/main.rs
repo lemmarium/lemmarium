@@ -41,6 +41,9 @@ use lemmarium_protocol::merkle::merkle_root;
 use lemmarium_protocol::params::{GenesisConfig, GenesisGoalEntry, GenesisSeed, ProtocolParams};
 use lemmarium_protocol::snapshot::MAX_SNAPSHOT_CHUNK_BYTES;
 use lemmarium_protocol::types::{BlockBody, Network, TxHeader, TxPayloadHead};
+use lemmarium_verifier::{
+    HarnessBackend, HarnessIpcConfig, HarnessIpcVerifier, MockVerifier, ProofVerifier,
+};
 use serde::{Deserialize, Serialize};
 
 const MAX_GENESIS_GOALS_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
@@ -78,6 +81,14 @@ enum SyncModeArg {
 enum KeyAlgArg {
     Mldsa44,
     Ed25519,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum VerifierBackendArg {
+    Mock,
+    Sandbox,
+    ShadowNanoda,
+    Shadow,
 }
 
 #[derive(Parser, Debug)]
@@ -183,6 +194,30 @@ struct Cli {
     /// Boot an immediate standalone 1-node Devnet (`allow_single_node_bootstrap = true`, persisted keys)
     #[arg(long)]
     devnet_single_node: bool,
+
+    /// Proof verification backend (`mock`, `sandbox` [real Lean 4.36.0], `shadow-nanoda`, `shadow`)
+    #[arg(long, value_enum, default_value_t = VerifierBackendArg::Mock)]
+    verifier: VerifierBackendArg,
+
+    /// Path to `lemmarium-harness` repository (contains `verifier/cli.py`, used when `--verifier != mock`)
+    #[arg(long)]
+    harness_dir: Option<PathBuf>,
+
+    /// Python interpreter used to launch `lemmarium-harness` IPC (`python3` by default)
+    #[arg(long, default_value = "python3")]
+    python_bin: String,
+
+    /// Enable Linux `bwrap --unshare-all --die-with-parent` sandbox isolation inside Lean verifier
+    #[arg(long)]
+    use_bwrap: bool,
+
+    /// Enable Linux `systemd-run` cgroup v2 (`MemoryMax=8G`, `TasksMax=48`) isolation inside Lean verifier
+    #[arg(long)]
+    use_cgroup: bool,
+
+    /// Override `export_profile` in `--devnet-single-node` (`0` = PROP_ONLY, `1` = SLIM_ROUTE_C)
+    #[arg(long)]
+    export_profile: Option<u8>,
 
     /// Target block production interval in milliseconds (default 2000 ms in single-node devnet, 60000 ms otherwise)
     #[arg(long)]
@@ -325,6 +360,35 @@ fn parse_trusted_checkpoint(raw: &str) -> Result<(u64, Hash32), String> {
 struct ValidatedCliArgs {
     reward_wallet: Option<WalletId>,
     trusted_checkpoint: Option<(u64, Hash32)>,
+    verifier: Arc<dyn ProofVerifier>,
+}
+
+fn resolve_harness_dir(cli_opt: Option<&Path>) -> PathBuf {
+    if let Some(p) = cli_opt {
+        return p.to_path_buf();
+    }
+    if let Ok(env_p) = std::env::var("LEMMARIUM_HARNESS_DIR")
+        && !env_p.trim().is_empty()
+    {
+        return PathBuf::from(env_p);
+    }
+    PathBuf::from("../lemmarium-harness")
+}
+
+fn build_verifier_from_cli(cli: &Cli) -> Result<Arc<dyn ProofVerifier>, String> {
+    let backend = match cli.verifier {
+        VerifierBackendArg::Mock => return Ok(Arc::new(MockVerifier::new())),
+        VerifierBackendArg::Sandbox => HarnessBackend::Sandbox,
+        VerifierBackendArg::ShadowNanoda => HarnessBackend::ShadowNanoda,
+        VerifierBackendArg::Shadow => HarnessBackend::Shadow,
+    };
+    let harness_dir = resolve_harness_dir(cli.harness_dir.as_deref());
+    let mut cfg = HarnessIpcConfig::new(backend, harness_dir);
+    cfg.python_bin = cli.python_bin.clone();
+    cfg.use_bwrap = cli.use_bwrap;
+    cfg.use_cgroup = cli.use_cgroup;
+    let ipc = HarnessIpcVerifier::new(cfg)?;
+    Ok(Arc::new(ipc))
 }
 
 fn validate_early_cli(cli: &Cli) -> Result<ValidatedCliArgs, String> {
@@ -344,6 +408,13 @@ fn validate_early_cli(cli: &Cli) -> Result<ValidatedCliArgs, String> {
     if cli.devnet_single_node && cli.network != NetworkArg::Devnet {
         return Err("--devnet-single-node is ONLY allowed with --network devnet".into());
     }
+    if let Some(ep) = cli.export_profile
+        && ep > 1
+    {
+        return Err(format!(
+            "--export-profile must be 0 (PROP_ONLY) or 1 (SLIM_ROUTE_C), got {ep}"
+        ));
+    }
     let reward_wallet = match &cli.reward_wallet {
         Some(hex_str) => Some(parse_hash32_arg(hex_str, "--reward-wallet")?),
         None => None,
@@ -358,9 +429,11 @@ fn validate_early_cli(cli: &Cli) -> Result<ValidatedCliArgs, String> {
                 .into(),
         );
     }
+    let verifier = build_verifier_from_cli(cli)?;
     Ok(ValidatedCliArgs {
         reward_wallet,
         trusted_checkpoint: trusted_cp,
+        verifier,
     })
 }
 
@@ -768,12 +841,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rt = rt_builder.build()?;
 
     if let Some(cluster_path) = cli.cluster.clone() {
-        rt.block_on(run_cluster_node(cli, cluster_path))
+        rt.block_on(run_cluster_node(cli, cluster_path, validated.verifier))
     } else {
         rt.block_on(run_standalone_node(
             cli,
             validated.reward_wallet,
             validated.trusted_checkpoint,
+            validated.verifier,
         ))
     }
 }
@@ -782,6 +856,7 @@ async fn run_standalone_node(
     cli: Cli,
     reward_wallet_opt: Option<WalletId>,
     trusted_cp_opt: Option<(u64, Hash32)>,
+    verifier: Arc<dyn ProofVerifier>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let network: Network = cli.network.into();
     let is_archive = cli.is_archive();
@@ -804,6 +879,9 @@ async fn run_standalone_node(
         params.seal_sector_chunks = 2;
         params.seal_sloth_rounds = 2;
         params.seal_grace_blocks = 2;
+        if let Some(ep) = cli.export_profile {
+            params.export_profile = ep;
+        }
 
         let goals = vec![GenesisGoalEntry {
             goal_id: "devnet/welcome".into(),
@@ -811,7 +889,8 @@ async fn run_standalone_node(
             foundation: "mathlib-v4.36.0".into(),
             deps_lock: BTreeMap::new(),
             escrow_lemma: 10 * LEMMA_PER_QED,
-            statement_raw_bytes: b"def DevnetWelcomeGoal : Prop := True\n".to_vec(),
+            statement_raw_bytes: b"module\n@[expose] public def GoalStatement : Prop := True\n"
+                .to_vec(),
         }];
         let goal_entries: Vec<(Vec<u8>, Vec<u8>)> = goals
             .iter()
@@ -889,7 +968,7 @@ async fn run_standalone_node(
     let bootstrap_eps: Vec<EndpointId> = bootstrap_peers.iter().map(|&(_, ep)| ep).collect();
 
     let node = Arc::new(
-        LiveP2pNode::start(
+        LiveP2pNode::start_with_verifier(
             LiveNodeConfig {
                 genesis: genesis.clone(),
                 genesis_goals,
@@ -911,6 +990,7 @@ async fn run_standalone_node(
                 },
             },
             bootstrap_eps,
+            verifier,
         )
         .await?,
     );
@@ -924,8 +1004,9 @@ async fn run_standalone_node(
     let services = attach_services(&node, &cli, &cli.data_dir).await?;
 
     eprintln!(
-        "[lemmarium-node] Started | network={:?} node_id={} endpoint_id={} archive={} serve_catalog={} serve_snapshots={} genesis_hash={}",
+        "[lemmarium-node] Started | network={:?} verifier={:?} node_id={} endpoint_id={} archive={} serve_catalog={} serve_snapshots={} genesis_hash={}",
         network,
+        cli.verifier,
         hex::encode(node.node_id()),
         node.endpoint_id(),
         is_archive,
@@ -970,6 +1051,7 @@ async fn run_standalone_node(
 async fn run_cluster_node(
     cli: Cli,
     cluster_path: PathBuf,
+    verifier: Arc<dyn ProofVerifier>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let cluster: ClusterConfig = serde_json::from_slice(&fs::read(&cluster_path)?)?;
     let my_idx = cli.index.ok_or("missing --index for --cluster mode")?;
@@ -1010,7 +1092,7 @@ async fn run_cluster_node(
     };
 
     let node = Arc::new(
-        LiveP2pNode::start(
+        LiveP2pNode::start_with_verifier(
             LiveNodeConfig {
                 genesis,
                 genesis_goals: Vec::new(),
@@ -1032,6 +1114,7 @@ async fn run_cluster_node(
                 },
             },
             bootstrap_eps,
+            verifier,
         )
         .await?,
     );

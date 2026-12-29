@@ -1779,6 +1779,9 @@ async fn test_m3_rpc_03_standalone_lemmarium_node_binary_startup_flags_and_cli_e
         "--bundle-interval",
         "--export-bundles-on-start",
         "--devnet-single-node",
+        "--verifier",
+        "--harness-dir",
+        "--use-bwrap",
         "--cluster",
     ] {
         assert!(
@@ -2004,7 +2007,10 @@ async fn test_m3_rpc_03_standalone_lemmarium_node_binary_startup_flags_and_cli_e
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(welcome_stmt, "def DevnetWelcomeGoal : Prop := True\n");
+    assert_eq!(
+        welcome_stmt,
+        "module\n@[expose] public def GoalStatement : Prop := True\n"
+    );
     let stub_cnt: i64 = cat_conn
         .query_row("SELECT COUNT(*) FROM active_stubs", [], |r| r.get(0))
         .unwrap();
