@@ -2,7 +2,6 @@
 //! to the Public JSON-RPC 2.0 / WS server (`rpc`) and Isolated Local Admin server (`admin`).
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use iroh::EndpointId;
@@ -33,7 +32,7 @@ use lemmarium_protocol::types::{
 use tokio::sync::broadcast;
 
 use crate::archive::{SourceLookupOutcome, decode_wire_zstd};
-use crate::bundles::{BundleConfig, BundleKind, BundleLookupError, BundleManifest, BundleStore};
+use crate::bundles::{BundleKind, BundleLookupError, BundleManifest};
 use crate::p2p::node::{
     NodeCore, NodeInner, RpcTrackedTx, maybe_seal_new_sectors_and_heartbeat,
     seal_pending_sectors_inner, submit_tx_envelope_inner,
@@ -292,21 +291,8 @@ impl LiveNodeHandle {
         Self { inner }
     }
 
-    pub fn node_id(&self) -> NodeId {
-        self.inner.node_id
-    }
-
-    pub fn data_dir(&self) -> Option<PathBuf> {
-        self.inner.data_dir.clone()
-    }
-
     pub fn subscribe_events(&self) -> broadcast::Receiver<NodeEvent> {
         self.inner.event_tx.subscribe()
-    }
-
-    pub fn configure_bundles(&self, cfg: BundleConfig) {
-        let mut core = self.inner.core.lock().unwrap();
-        core.bundles = BundleStore::new(self.inner.data_dir.clone(), cfg);
     }
 
     pub fn latest_height(&self) -> u64 {
@@ -1557,7 +1543,6 @@ fn validate_rpc_tx_common(
     // Role-tiered per-blob and aggregate limits (explicitly preserving 0x22 96 KiB / 384 KiB ceiling!)
     let mut subgoal_comp_total = 0usize;
     let mut subgoal_raw_total = 0usize;
-    let mut decoded_sources: Vec<(u8, String)> = Vec::new();
     for (idx, (bref, zstd_bytes)) in manifest.iter().zip(blobs_zstd.iter()).enumerate() {
         let (max_comp, max_raw): (usize, usize) = match bref.role {
             1 | 3 | 5 | 6 => (65_536, 262_144),
@@ -1642,7 +1627,6 @@ fn validate_rpc_tx_common(
                     stderr_preview: Some(msg),
                 });
             }
-            decoded_sources.push((bref.role, txt));
         }
     }
 
@@ -1894,6 +1878,5 @@ fn validate_rpc_tx_common(
         }
     }
 
-    let _ = decoded_sources;
     Ok(())
 }

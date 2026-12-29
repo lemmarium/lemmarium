@@ -34,7 +34,7 @@ use lemmarium_protocol::types::{
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
-use crate::archive::decode_wire_zstd;
+use crate::archive::{archivable_chunk_count, decode_wire_zstd};
 use crate::wal::{ConsensusWal, WalError};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -460,7 +460,7 @@ impl SqliteChainStore {
             ],
         )?;
 
-        // 3. Snapshot full post-block Tree 0 (`0x01..0x04, 0x06`) & active LIPs[h] for historical lookups & checkpoint snapshots
+        // 3. Snapshot full post-block Tree 0 (`0x01..0x04, 0x06, 0x07`) & active LIPs[h] for historical lookups & checkpoint snapshots
         let roster_entries: Vec<(Vec<u8>, Vec<u8>)> = {
             let mut stmt = tx.prepare(
                 "SELECT key_bytes, val_cbor FROM state_leaves WHERE tree_id = 0 ORDER BY key_bytes ASC",
@@ -591,7 +591,7 @@ impl SqliteChainStore {
                     |r| r.get::<_, i64>(0),
                 )? as u64;
             for item in &apply_res.new_archivable_items {
-                let n_chunks = (item.raw_bytes as u64).div_ceil(4096).max(1);
+                let n_chunks = archivable_chunk_count(item.raw_bytes);
                 let c_start = cur_chunk;
                 let c_end = cur_chunk + n_chunks;
                 cur_chunk = c_end;
@@ -684,22 +684,7 @@ impl SqliteChainStore {
              FROM archivable_items WHERE included_height <= ?1 ORDER BY seq_id ASC",
         )?;
         let rows = stmt.query_map(params![height as i64], |r| {
-            let inc_h: i64 = r.get(0)?;
-            let cid: Vec<u8> = r.get(1)?;
-            let blob_index: i64 = r.get(2)?;
-            let content_role: i64 = r.get(3)?;
-            let raw_bytes: i64 = r.get(4)?;
-            let chunk_root: Vec<u8> = r.get(5)?;
-            Ok((
-                inc_h as u64,
-                ArchivableItem {
-                    tx_cid: cid.try_into().unwrap_or([0u8; 32]),
-                    blob_index: blob_index as u16,
-                    content_role: content_role as u8,
-                    raw_bytes: raw_bytes as u32,
-                    chunk_root: chunk_root.try_into().unwrap_or([0u8; 32]),
-                },
-            ))
+            Ok((r.get::<_, i64>(0)? as u64, row_to_archivable_item(r, 1)?))
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
@@ -718,20 +703,7 @@ impl SqliteChainStore {
             "SELECT tx_cid, blob_index, content_role, raw_bytes, chunk_root
              FROM archivable_items WHERE tx_cid = ?1 ORDER BY blob_index ASC",
         )?;
-        let rows = stmt.query_map(params![tx_cid.as_slice()], |r| {
-            let cid: Vec<u8> = r.get(0)?;
-            let blob_index: i64 = r.get(1)?;
-            let content_role: i64 = r.get(2)?;
-            let raw_bytes: i64 = r.get(3)?;
-            let chunk_root: Vec<u8> = r.get(4)?;
-            Ok(ArchivableItem {
-                tx_cid: cid.try_into().unwrap_or([0u8; 32]),
-                blob_index: blob_index as u16,
-                content_role: content_role as u8,
-                raw_bytes: raw_bytes as u32,
-                chunk_root: chunk_root.try_into().unwrap_or([0u8; 32]),
-            })
-        })?;
+        let rows = stmt.query_map(params![tx_cid.as_slice()], |r| row_to_archivable_item(r, 0))?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
@@ -1009,25 +981,16 @@ impl SqliteChainStore {
         tx_cid: &Hash32,
         blob_index: u16,
     ) -> Result<Option<ArchivableItem>, StorageError> {
-        type Row = (Vec<u8>, i64, i64, i64, Vec<u8>);
-        let row: Option<Row> = self
+        let item = self
             .conn
             .query_row(
                 "SELECT tx_cid, blob_index, content_role, raw_bytes, chunk_root
                  FROM archivable_items WHERE tx_cid = ?1 AND blob_index = ?2 ORDER BY seq_id ASC LIMIT 1",
                 params![tx_cid.as_slice(), blob_index as i64],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| row_to_archivable_item(r, 0),
             )
             .optional()?;
-        Ok(row.and_then(|(cid, bi, role, rb, cr)| {
-            Some(ArchivableItem {
-                tx_cid: cid.try_into().ok()?,
-                blob_index: bi as u16,
-                content_role: role as u8,
-                raw_bytes: rb as u32,
-                chunk_root: cr.try_into().ok()?,
-            })
-        }))
+        Ok(item)
     }
 
     pub fn get_tx_record(&self, tx_cid: &Hash32) -> Result<Option<TxExecutionRecord>, StorageError> {
@@ -1276,7 +1239,7 @@ impl SqliteChainStore {
         tx.execute("DELETE FROM archivable_items", [])?;
         let mut cur_chunk = 0u64;
         for (inc_h, item) in &payload.archivable_metadata_index {
-            let n_chunks = (item.raw_bytes as u64).div_ceil(4096).max(1);
+            let n_chunks = archivable_chunk_count(item.raw_bytes);
             let c_start = cur_chunk;
             let c_end = cur_chunk + n_chunks;
             cur_chunk = c_end;
@@ -1333,6 +1296,24 @@ impl SqliteChainStore {
         debug_assert_eq!(self.current_roots(), manifest.state_roots);
         Ok(())
     }
+}
+
+fn row_to_archivable_item(
+    r: &rusqlite::Row<'_>,
+    offset: usize,
+) -> rusqlite::Result<ArchivableItem> {
+    let cid: Vec<u8> = r.get(offset)?;
+    let blob_index: i64 = r.get(offset + 1)?;
+    let content_role: i64 = r.get(offset + 2)?;
+    let raw_bytes: i64 = r.get(offset + 3)?;
+    let chunk_root: Vec<u8> = r.get(offset + 4)?;
+    Ok(ArchivableItem {
+        tx_cid: cid.try_into().unwrap_or([0u8; 32]),
+        blob_index: blob_index as u16,
+        content_role: content_role as u8,
+        raw_bytes: raw_bytes as u32,
+        chunk_root: chunk_root.try_into().unwrap_or([0u8; 32]),
+    })
 }
 
 fn encode_roster_snapshot(entries: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
@@ -1491,27 +1472,17 @@ impl BlockHistoryView for SqliteChainStore {
     }
 
     fn archivable_item_at(&self, height: u64, index: u64) -> Option<ArchivableItem> {
-        type Row = (Vec<u8>, i64, i64, i64, Vec<u8>);
-        let row: Option<Row> = self
-            .conn
+        self.conn
             .query_row(
                 "SELECT tx_cid, blob_index, content_role, raw_bytes, chunk_root
                  FROM archivable_items WHERE included_height <= ?1
                  ORDER BY seq_id ASC LIMIT 1 OFFSET ?2",
                 params![height as i64, index as i64],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| row_to_archivable_item(r, 0),
             )
             .optional()
             .ok()
-            .flatten();
-        let (cid, bi, role, rb, cr) = row?;
-        Some(ArchivableItem {
-            tx_cid: cid.try_into().ok()?,
-            blob_index: bi as u16,
-            content_role: role as u8,
-            raw_bytes: rb as u32,
-            chunk_root: cr.try_into().ok()?,
-        })
+            .flatten()
     }
 
     fn archivable_total_chunks(&self, height: u64) -> u64 {
@@ -1529,8 +1500,7 @@ impl BlockHistoryView for SqliteChainStore {
         height: u64,
         global_chunk_idx: u64,
     ) -> Option<(ArchivableItem, u32)> {
-        type Row = (Vec<u8>, i64, i64, i64, Vec<u8>, i64);
-        let row: Option<Row> = self
+        let (item, c_start) = self
             .conn
             .query_row(
                 "SELECT tx_cid, blob_index, content_role, raw_bytes, chunk_root, chunk_start
@@ -1538,32 +1508,13 @@ impl BlockHistoryView for SqliteChainStore {
                  WHERE included_height <= ?1 AND chunk_end > ?2
                  ORDER BY seq_id ASC LIMIT 1",
                 params![height as i64, global_chunk_idx as i64],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                    ))
-                },
+                |r| Ok((row_to_archivable_item(r, 0)?, r.get::<_, i64>(5)?)),
             )
             .optional()
             .ok()
-            .flatten();
-        let (cid, bi, role, rb, cr, c_start) = row?;
+            .flatten()?;
         let local_chunk = global_chunk_idx.checked_sub(c_start as u64)? as u32;
-        Some((
-            ArchivableItem {
-                tx_cid: cid.try_into().ok()?,
-                blob_index: bi as u16,
-                content_role: role as u8,
-                raw_bytes: rb as u32,
-                chunk_root: cr.try_into().ok()?,
-            },
-            local_chunk,
-        ))
+        Some((item, local_chunk))
     }
 
     fn recovery_for_block(&self, height: u64) -> Option<&RecoveryTuple> {

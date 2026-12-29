@@ -5,48 +5,38 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use iroh::SecretKey;
 use iroh::address_lookup::memory::MemoryLookup;
-use lemmarium_crypto::{AuthKeypair, BlsSecretKey, Hash32, SIG_ALG_ED25519, sha256};
+use lemmarium_crypto::{AuthKeypair, AuthSig, BlsSecretKey, Hash32, SIG_ALG_ED25519, sha256};
 use lemmarium_node::admin::start_admin_rpc_server;
 use lemmarium_node::archive::encode_wire_zstd;
 use lemmarium_node::bundles::{BundleConfig, decompress_bundle_zstd};
 use lemmarium_node::p2p::node::{ByzantineMode, LiveNodeConfig, LiveP2pNode, P2pTransportMode};
 use lemmarium_node::rpc::codec::{
-    parse_block_header, parse_smt_proof, parse_stub_leaf, tx_header_to_json,
+    parse_block_header, parse_goal_bundle_manifest, parse_smt_proof, parse_state_snapshot_manifest,
+    parse_stub_bundle_manifest, parse_stub_leaf, tx_header_to_json,
 };
 use lemmarium_node::rpc::start_public_rpc_server;
 use lemmarium_node::rpc::strict_json::{encode_base64_standard, parse_hash32_hex, parse_u64_dec_str};
 use lemmarium_protocol::LEMMA_PER_QED;
 use lemmarium_protocol::bundles::{
-    GoalBundleManifest, LightStubResponse, StubBundleManifest, StubStateStatus,
-    verify_goal_bundle, verify_light_stub_response, verify_stub_bundle,
+    LightStubResponse, StubStateStatus, verify_goal_bundle, verify_light_stub_response,
+    verify_stub_bundle,
 };
 use lemmarium_protocol::cbor::CanonicalCbor;
 use lemmarium_protocol::executor::LipRegistry;
 use lemmarium_protocol::lean_canon::canonicalize_lean_source;
-use lemmarium_protocol::merkle::{chunk_root, merkle_root};
+use lemmarium_protocol::merkle::merkle_root;
 use lemmarium_protocol::params::{GenesisConfig, GenesisGoalEntry, GenesisSeed, ProtocolParams};
-use lemmarium_protocol::snapshot::{StateSnapshotManifest, verify_snapshot_payload};
-use lemmarium_protocol::types::{ContentBlobRef, Network, TxEnvelope, TxHeader, TxPayloadHead};
+use lemmarium_protocol::snapshot::verify_snapshot_payload;
+use lemmarium_protocol::types::{Network, TxEnvelope, TxHeader, TxPayloadHead};
+use lemmarium_simnet::{make_blob_ref, temp_test_dir};
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
-
-fn temp_test_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "lemmarium_m3_rpc_{tag}_{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
 
 struct NodeSecrets {
     auth: AuthKeypair,
@@ -144,7 +134,7 @@ async fn boot_rpc_cluster(
     PathBuf,
 ) {
     let (genesis, goals, params, secrets) = make_rpc_genesis(salt);
-    let root_dir = temp_test_dir(tag);
+    let root_dir = temp_test_dir(&format!("m3_rpc_{tag}"));
     let lookup = MemoryLookup::new();
     let mut nodes = Vec::with_capacity(secrets.len());
     let mut boot_eps = Vec::new();
@@ -232,7 +222,10 @@ fn sign_header(
         seq_num: seq,
         block_ref,
         payload_head,
-        sig: kp.sign_deterministic(&[0u8; 32]).unwrap(),
+        sig: AuthSig {
+            alg_id: kp.alg_id(),
+            sig_bytes: Vec::new(),
+        },
     };
     let cid = hdr.tx_cid();
     hdr.sig = kp.sign_deterministic(&cid).unwrap();
@@ -262,6 +255,23 @@ async fn rpc_call(http: &reqwest::Client, url: &str, method: &str, params: Value
     let (status, body) = rpc_post_raw(http, url, &req.to_string()).await;
     assert_eq!(status, 200, "RPC {method} HTTP status != 200: {body}");
     body
+}
+
+async fn run_cli(cli_bin: &Path, args: &[&str]) -> Value {
+    let out = tokio::time::timeout(
+        Duration::from_secs(20),
+        tokio::process::Command::new(cli_bin).args(args).output(),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("lemmarium-cli {args:?} timed out after 20s"))
+    .expect("spawn lemmarium-cli");
+    assert!(
+        out.status.success(),
+        "lemmarium-cli {args:?} failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice::<Value>(&out.stdout).expect("CLI JSON stdout")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -553,12 +563,7 @@ async fn test_m3_rpc_01_public_4_routes_10_methods_strict_json_n07_ws_bundles_ad
     // 4b. Preflight negative checks: stolen U_<hex16> namespace (-32003) & `sorry` escape (-32001)
     let cur_h = nodes[0].latest_height();
     let bad_src = canonicalize_lean_source("theorem steal : True := trivial\n").unwrap();
-    let bad_bref = ContentBlobRef {
-        role: 1,
-        cid: sha256(bad_src.as_bytes()),
-        raw_bytes: bad_src.len() as u32,
-        chunk_root: chunk_root(bad_src.as_bytes()).unwrap(),
-    };
+    let bad_bref = make_blob_ref(1, bad_src.as_bytes());
     let stolen_hdr = sign_header(
         &wallet_kp,
         genesis_hash,
@@ -591,12 +596,7 @@ async fn test_m3_rpc_01_public_4_routes_10_methods_strict_json_n07_ws_bundles_ad
     );
 
     let sorry_src = canonicalize_lean_source("theorem cheat : False := sorry\n").unwrap();
-    let sorry_bref = ContentBlobRef {
-        role: 1,
-        cid: sha256(sorry_src.as_bytes()),
-        raw_bytes: sorry_src.len() as u32,
-        chunk_root: chunk_root(sorry_src.as_bytes()).unwrap(),
-    };
+    let sorry_bref = make_blob_ref(1, sorry_src.as_bytes());
     let sorry_hdr = sign_header(
         &wallet_kp,
         genesis_hash,
@@ -681,12 +681,7 @@ async fn test_m3_rpc_01_public_4_routes_10_methods_strict_json_n07_ws_bundles_ad
     let mod_name = format!("U_{my_prefix}.RpcProof");
     let proof_src = canonicalize_lean_source("theorem rpc_demo_thm : True := trivial\n").unwrap();
     let proof_zstd = encode_wire_zstd(proof_src.as_bytes()).unwrap();
-    let proof_bref = ContentBlobRef {
-        role: 1,
-        cid: sha256(proof_src.as_bytes()),
-        raw_bytes: proof_src.len() as u32,
-        chunk_root: chunk_root(proof_src.as_bytes()).unwrap(),
-    };
+    let proof_bref = make_blob_ref(1, proof_src.as_bytes());
     let proof_hdr = sign_header(
         &wallet_kp,
         genesis_hash,
@@ -1034,17 +1029,11 @@ async fn test_m3_rpc_01_public_4_routes_10_methods_strict_json_n07_ws_bundles_ad
     )
     .await["result"]
         .clone();
-    let st_h: u64 = st_man_json["height"].as_str().unwrap().parse().unwrap();
-    let st_hashes: Vec<Hash32> = st_man_json["chunk_hashes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| parse_hash32_hex(v, "ch").unwrap())
-        .collect();
+    let st_man = parse_state_snapshot_manifest(&st_man_json).unwrap();
     let mut st_chunks = Vec::new();
-    for i in 0..st_hashes.len() {
+    for i in 0..st_man.chunk_hashes.len() {
         let resp = http
-            .get(format!("{rpc_url}/bundles/state/{st_h}/chunk/{i}"))
+            .get(format!("{rpc_url}/bundles/state/{}/chunk/{i}", st_man.height))
             .send()
             .await
             .unwrap();
@@ -1055,27 +1044,6 @@ async fn test_m3_rpc_01_public_4_routes_10_methods_strict_json_n07_ws_bundles_ad
         );
         st_chunks.push(resp.bytes().await.unwrap().to_vec());
     }
-    let st_roots_arr = st_man_json["state_roots"].as_array().unwrap();
-    let st_man = StateSnapshotManifest {
-        version: 1,
-        network: Network::Devnet,
-        genesis_hash,
-        height: st_h,
-        block_header_hash: parse_hash32_hex(&st_man_json["block_header_hash"], "hh").unwrap(),
-        state_roots: [
-            parse_hash32_hex(&st_roots_arr[0], "r0").unwrap(),
-            parse_hash32_hex(&st_roots_arr[1], "r1").unwrap(),
-            parse_hash32_hex(&st_roots_arr[2], "r2").unwrap(),
-            parse_hash32_hex(&st_roots_arr[3], "r3").unwrap(),
-        ],
-        chunk_size_bytes: st_man_json["chunk_size_bytes"].as_u64().unwrap() as u32,
-        total_payload_bytes: st_man_json["total_payload_bytes"]
-            .as_str()
-            .unwrap()
-            .parse()
-            .unwrap(),
-        chunk_hashes: st_hashes,
-    };
     let expected_st_sha = parse_hash32_hex(&st_man_json["manifest_sha256"], "sha").unwrap();
     verify_snapshot_payload(
         &st_man,
@@ -1098,17 +1066,11 @@ async fn test_m3_rpc_01_public_4_routes_10_methods_strict_json_n07_ws_bundles_ad
     )
     .await["result"]
         .clone();
-    let g_h: u64 = g_man_json["height"].as_str().unwrap().parse().unwrap();
-    let g_hashes: Vec<Hash32> = g_man_json["chunk_hashes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| parse_hash32_hex(v, "ch").unwrap())
-        .collect();
+    let g_man = parse_goal_bundle_manifest(&g_man_json).unwrap();
     let mut g_chunks = Vec::new();
-    for i in 0..g_hashes.len() {
+    for i in 0..g_man.chunk_hashes.len() {
         g_chunks.push(
-            http.get(format!("{rpc_url}/bundles/goals/{g_h}/chunk/{i}"))
+            http.get(format!("{rpc_url}/bundles/goals/{}/chunk/{i}", g_man.height))
                 .send()
                 .await
                 .unwrap()
@@ -1118,28 +1080,7 @@ async fn test_m3_rpc_01_public_4_routes_10_methods_strict_json_n07_ws_bundles_ad
                 .to_vec(),
         );
     }
-    let g_hdr = nodes[0].get_block(g_h).unwrap().header;
-    let g_man = GoalBundleManifest {
-        version: 1,
-        network: Network::Devnet,
-        genesis_hash,
-        height: g_h,
-        block_header_hash: g_hdr.header_hash(),
-        goals_state_merkle_root: g_hdr.goals_state_merkle_root,
-        goal_count: g_man_json["goal_count"].as_str().unwrap().parse().unwrap(),
-        open_goal_count: g_man_json["open_goal_count"]
-            .as_str()
-            .unwrap()
-            .parse()
-            .unwrap(),
-        chunk_size_bytes: g_man_json["chunk_size_bytes"].as_u64().unwrap() as u32,
-        total_payload_bytes: g_man_json["total_payload_bytes"]
-            .as_str()
-            .unwrap()
-            .parse()
-            .unwrap(),
-        chunk_hashes: g_hashes,
-    };
+    let g_hdr = nodes[0].get_block(g_man.height).unwrap().header;
     let g_payload = verify_goal_bundle(
         &g_man,
         Network::Devnet,
@@ -1160,17 +1101,11 @@ async fn test_m3_rpc_01_public_4_routes_10_methods_strict_json_n07_ws_bundles_ad
     )
     .await["result"]
         .clone();
-    let s_h: u64 = s_man_json["height"].as_str().unwrap().parse().unwrap();
-    let s_hashes: Vec<Hash32> = s_man_json["chunk_hashes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| parse_hash32_hex(v, "ch").unwrap())
-        .collect();
+    let s_man = parse_stub_bundle_manifest(&s_man_json).unwrap();
     let mut s_chunks = Vec::new();
-    for i in 0..s_hashes.len() {
+    for i in 0..s_man.chunk_hashes.len() {
         s_chunks.push(
-            http.get(format!("{rpc_url}/bundles/stubs/{s_h}/chunk/{i}"))
+            http.get(format!("{rpc_url}/bundles/stubs/{}/chunk/{i}", s_man.height))
                 .send()
                 .await
                 .unwrap()
@@ -1180,27 +1115,7 @@ async fn test_m3_rpc_01_public_4_routes_10_methods_strict_json_n07_ws_bundles_ad
                 .to_vec(),
         );
     }
-    let s_hdr = nodes[0].get_block(s_h).unwrap().header;
-    let s_man = StubBundleManifest {
-        version: 1,
-        network: Network::Devnet,
-        genesis_hash,
-        height: s_h,
-        block_header_hash: s_hdr.header_hash(),
-        stubs_merkle_root: s_hdr.stubs_merkle_root,
-        active_stub_count: s_man_json["active_stub_count"]
-            .as_str()
-            .unwrap()
-            .parse()
-            .unwrap(),
-        chunk_size_bytes: s_man_json["chunk_size_bytes"].as_u64().unwrap() as u32,
-        total_payload_bytes: s_man_json["total_payload_bytes"]
-            .as_str()
-            .unwrap()
-            .parse()
-            .unwrap(),
-        chunk_hashes: s_hashes,
-    };
+    let s_hdr = nodes[0].get_block(s_man.height).unwrap().header;
     let s_payload = verify_stub_bundle(
         &s_man,
         Network::Devnet,
@@ -1261,62 +1176,27 @@ async fn test_m3_rpc_01_public_4_routes_10_methods_strict_json_n07_ws_bundles_ad
         );
     }
 
-    let run_cli = |args: Vec<String>| {
-        let bin = cli_bin.clone();
-        async move {
-            let out = tokio::time::timeout(
-                Duration::from_secs(20),
-                tokio::process::Command::new(&bin).args(&args).output(),
-            )
-            .await
-            .unwrap_or_else(|_| panic!("lemmarium-cli {:?} timed out after 20s", args))
-            .expect("spawn lemmarium-cli");
-            assert!(
-                out.status.success(),
-                "lemmarium-cli {:?} failed:\nstdout: {}\nstderr: {}",
-                args,
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            serde_json::from_slice::<Value>(&out.stdout).expect("CLI JSON stdout")
-        }
-    };
-
     // 7a. Post-Quantum ML-DSA-44 wallet keygen + show
     let pq_key_path = root_dir.join("pq_wallet.json");
     let pq_key_str = pq_key_path.to_string_lossy().to_string();
-    let kg = run_cli(vec![
-        "wallet".into(),
-        "keygen".into(),
-        "--alg".into(),
-        "mldsa44".into(),
-        "--out".into(),
-        pq_key_str.clone(),
-    ])
+    let kg = run_cli(
+        &cli_bin,
+        &["wallet", "keygen", "--alg", "mldsa44", "--out", &pq_key_str],
+    )
     .await;
     assert_eq!(kg["alg"], "mldsa44");
     let pq_wallet_hex = kg["wallet_id"].as_str().unwrap().to_string();
 
     // 7b. `health`, `status`, `airdrop --wait` (ML-DSA-44!), `account`
-    let cli_health = run_cli(vec!["health".into(), "--rpc".into(), rpc_url.clone()]).await;
+    let cli_health = run_cli(&cli_bin, &["health", "--rpc", &rpc_url]).await;
     assert_eq!(cli_health["http_status"], 200);
-    let cli_airdrop = run_cli(vec![
-        "airdrop".into(),
-        "--rpc".into(),
-        rpc_url.clone(),
-        "--key".into(),
-        pq_key_str.clone(),
-        "--wait".into(),
-    ])
+    let cli_airdrop = run_cli(
+        &cli_bin,
+        &["airdrop", "--rpc", &rpc_url, "--key", &pq_key_str, "--wait"],
+    )
     .await;
     assert_eq!(cli_airdrop["terminal"]["status"], "FINALIZED");
-    let cli_acc = run_cli(vec![
-        "account".into(),
-        "--rpc".into(),
-        rpc_url.clone(),
-        pq_wallet_hex.clone(),
-    ])
-    .await;
+    let cli_acc = run_cli(&cli_bin, &["account", "--rpc", &rpc_url, &pq_wallet_hex]).await;
     assert_eq!(cli_acc["pubkey_cached"], true);
 
     // 7c. `submit-proof --wait` with ML-DSA-44 wallet (omits 1,312 B pubkey automatically!)
@@ -1326,31 +1206,31 @@ async fn test_m3_rpc_01_public_4_routes_10_methods_strict_json_n07_ws_bundles_ad
         "-- comment stripped by canonicalizer\ntheorem cli_pq_thm : True := trivial\n",
     )
     .unwrap();
+    let lean_file_str = lean_file.to_string_lossy().to_string();
     let cli_mod = format!("U_{}.CliDemo", &pq_wallet_hex[..16]);
-    let cli_proof = run_cli(vec![
-        "submit-proof".into(),
-        "--rpc".into(),
-        rpc_url.clone(),
-        "--key".into(),
-        pq_key_str.clone(),
-        "--module".into(),
-        cli_mod.clone(),
-        "--file".into(),
-        lean_file.to_string_lossy().to_string(),
-        "--wait".into(),
-    ])
+    let cli_proof = run_cli(
+        &cli_bin,
+        &[
+            "submit-proof",
+            "--rpc",
+            &rpc_url,
+            "--key",
+            &pq_key_str,
+            "--module",
+            &cli_mod,
+            "--file",
+            &lean_file_str,
+            "--wait",
+        ],
+    )
     .await;
     assert_eq!(cli_proof["terminal"]["status"], "FINALIZED");
 
     // 7d. `stub --module ... --verify` (light-client 256-bit JMT + explicit freshness unconfirmed banner!)
-    let cli_stub = run_cli(vec![
-        "stub".into(),
-        "--rpc".into(),
-        rpc_url.clone(),
-        "--module".into(),
-        cli_mod.clone(),
-        "--verify".into(),
-    ])
+    let cli_stub = run_cli(
+        &cli_bin,
+        &["stub", "--rpc", &rpc_url, "--module", &cli_mod, "--verify"],
+    )
     .await;
     assert_eq!(cli_stub["light_client_verification"]["verified"], true);
     assert_eq!(cli_stub["light_client_verification"]["status"], "FINALIZED");
@@ -1364,13 +1244,11 @@ async fn test_m3_rpc_01_public_4_routes_10_methods_strict_json_n07_ws_bundles_ad
 
     // 7e. `sync-catalog`: cold GoalBundle + StubBundle JMT verification + intraday `results` catch-up!
     let cat_dir = root_dir.join("local_catalog");
-    let cli_sync = run_cli(vec![
-        "sync-catalog".into(),
-        "--rpc".into(),
-        rpc_url.clone(),
-        "--out".into(),
-        cat_dir.to_string_lossy().to_string(),
-    ])
+    let cat_dir_str = cat_dir.to_string_lossy().to_string();
+    let cli_sync = run_cli(
+        &cli_bin,
+        &["sync-catalog", "--rpc", &rpc_url, "--out", &cat_dir_str],
+    )
     .await;
     assert!(cli_sync["cold_boot_height"].is_string());
     assert_eq!(cli_sync["goals_verified"], 1);
@@ -1395,14 +1273,18 @@ async fn test_m3_rpc_01_public_4_routes_10_methods_strict_json_n07_ws_bundles_ad
     drop(cat_conn);
 
     // 7f. `admin info` via CLI using `webui.token`!
-    let cli_admin = run_cli(vec![
-        "admin".into(),
-        "--admin-rpc".into(),
-        admin_url.clone(),
-        "--token-file".into(),
-        token_path.to_string_lossy().to_string(),
-        "info".into(),
-    ])
+    let token_path_str = token_path.to_string_lossy().to_string();
+    let cli_admin = run_cli(
+        &cli_bin,
+        &[
+            "admin",
+            "--admin-rpc",
+            &admin_url,
+            "--token-file",
+            &token_path_str,
+            "info",
+        ],
+    )
     .await;
     assert_eq!(cli_admin["is_archive"], true);
 
@@ -1508,8 +1390,8 @@ async fn test_m3_rpc_02_n07_post_window_release_ws_caps_feature_disabled_and_evi
     let _ = ws.close(None).await;
 
     // 3. N07 Post-Window Automatic Release:
-    //    Submit a compile tx anchored at `block_ref = h0` using a non-existent foundation so committee never
-    //    seals it before `h0 + tx_inclusion_window_blocks (4)` -> while inside window, conflicting same-seq
+    //    Submit a compile tx anchored at `block_ref = h0` with a scripted `@mock infra_error` so committee
+    //    never seals it before `h0 + tx_inclusion_window_blocks (4)` -> while inside window, conflicting same-seq
     //    returns `-32009 SEQUENCE_CONFLICT`; once `latest_height + 1 > h0 + 4`, `lmr_getTx` transitions to
     //    `EXPIRED` AND a newly re-signed tx with the EXACT SAME `seq_num` is IMMEDIATELY accepted!
     let kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0xCD; 32]).unwrap();
@@ -1551,12 +1433,7 @@ async fn test_m3_rpc_02_n07_post_window_release_ws_caps_feature_disabled_and_evi
     )
     .unwrap();
     let stall_zstd = encode_wire_zstd(stall_src.as_bytes()).unwrap();
-    let stall_bref = ContentBlobRef {
-        role: 1,
-        cid: sha256(stall_src.as_bytes()),
-        raw_bytes: stall_src.len() as u32,
-        chunk_root: chunk_root(stall_src.as_bytes()).unwrap(),
-    };
+    let stall_bref = make_blob_ref(1, stall_src.as_bytes());
     let stall_hdr = sign_header(
         &kp,
         genesis_hash,
@@ -1652,18 +1529,13 @@ async fn test_m3_rpc_02_n07_post_window_release_ws_caps_feature_disabled_and_evi
         tokio::time::sleep(Duration::from_millis(120)).await;
     }
 
-    // 4. Hot non-archive Node 2 `lmr_getSource`: submit proof through Archive Node 0 so hot Node 2
-    //    commits its `ArchivableList` entry without ever holding its source blob -> Node 2 MUST return
-    //    `{ source_utf8: null, evicted: true }`!
+    // 4. Hot non-archive Node 2 `lmr_getSource`: submit proof through Archive Node 0, wait for hot Node 2
+    //    to commit its `ArchivableList` entry, then evict Node 2's bounded hot LRU cache so `lmr_getSource`
+    //    deterministically returns `{ source_utf8: null, evicted: true }`!
     let h_p = nodes[0].latest_height();
     let p_src = canonicalize_lean_source("theorem hot_evict_thm : True := trivial\n").unwrap();
     let p_zstd = encode_wire_zstd(p_src.as_bytes()).unwrap();
-    let p_bref = ContentBlobRef {
-        role: 1,
-        cid: sha256(p_src.as_bytes()),
-        raw_bytes: p_src.len() as u32,
-        chunk_root: chunk_root(p_src.as_bytes()).unwrap(),
-    };
+    let p_bref = make_blob_ref(1, p_src.as_bytes());
     let p_hdr = sign_header(
         &kp,
         genesis_hash,
@@ -1720,7 +1592,7 @@ async fn test_m3_rpc_02_n07_post_window_release_ws_caps_feature_disabled_and_evi
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_m3_rpc_03_standalone_lemmarium_node_binary_startup_flags_and_cli_e2e() {
-    let root_dir = temp_test_dir("standalone_bin");
+    let root_dir = temp_test_dir("m3_rpc_standalone_bin");
     let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -1907,28 +1779,7 @@ async fn test_m3_rpc_03_standalone_lemmarium_node_binary_startup_flags_and_cli_e
     );
 
     // 5. Run real `lemmarium-cli` end-to-end against standalone `lemmarium-node`!
-    let run_cli = |args: Vec<String>| {
-        let bin = cli_bin.clone();
-        async move {
-            let out = tokio::time::timeout(
-                Duration::from_secs(20),
-                tokio::process::Command::new(&bin).args(&args).output(),
-            )
-            .await
-            .unwrap_or_else(|_| panic!("lemmarium-cli {:?} timed out", args))
-            .expect("spawn lemmarium-cli");
-            assert!(
-                out.status.success(),
-                "lemmarium-cli {:?} failed:\nstdout: {}\nstderr: {}",
-                args,
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            serde_json::from_slice::<Value>(&out.stdout).expect("CLI JSON stdout")
-        }
-    };
-
-    let status_val = run_cli(vec!["status".into(), "--rpc".into(), rpc_url.clone()]).await;
+    let status_val = run_cli(&cli_bin, &["status", "--rpc", &rpc_url]).await;
     assert_eq!(status_val["node"]["ok"], true);
     assert_eq!(status_val["node"]["is_archive"], true);
     assert_eq!(status_val["node"]["serve_catalog"], true);
@@ -1936,67 +1787,57 @@ async fn test_m3_rpc_03_standalone_lemmarium_node_binary_startup_flags_and_cli_e
 
     let wallet_path = root_dir.join("dev_wallet.json");
     let wallet_str = wallet_path.to_string_lossy().to_string();
-    let kg = run_cli(vec![
-        "wallet".into(),
-        "keygen".into(),
-        "--alg".into(),
-        "mldsa44".into(),
-        "--out".into(),
-        wallet_str.clone(),
-    ])
+    let kg = run_cli(
+        &cli_bin,
+        &["wallet", "keygen", "--alg", "mldsa44", "--out", &wallet_str],
+    )
     .await;
     let wallet_hex = kg["wallet_id"].as_str().unwrap().to_string();
 
-    let airdrop = run_cli(vec![
-        "airdrop".into(),
-        "--rpc".into(),
-        rpc_url.clone(),
-        "--key".into(),
-        wallet_str.clone(),
-        "--wait".into(),
-    ])
+    let airdrop = run_cli(
+        &cli_bin,
+        &["airdrop", "--rpc", &rpc_url, "--key", &wallet_str, "--wait"],
+    )
     .await;
     assert_eq!(airdrop["terminal"]["status"], "FINALIZED");
 
     let lean_path = root_dir.join("StandaloneProof.lean");
     std::fs::write(&lean_path, "theorem standalone_devnet_thm : True := trivial\n").unwrap();
+    let lean_path_str = lean_path.to_string_lossy().to_string();
     let mod_name = format!("U_{}.StandaloneProof", &wallet_hex[..16]);
-    let proof = run_cli(vec![
-        "submit-proof".into(),
-        "--rpc".into(),
-        rpc_url.clone(),
-        "--key".into(),
-        wallet_str.clone(),
-        "--module".into(),
-        mod_name.clone(),
-        "--file".into(),
-        lean_path.to_string_lossy().to_string(),
-        "--wait".into(),
-    ])
+    let proof = run_cli(
+        &cli_bin,
+        &[
+            "submit-proof",
+            "--rpc",
+            &rpc_url,
+            "--key",
+            &wallet_str,
+            "--module",
+            &mod_name,
+            "--file",
+            &lean_path_str,
+            "--wait",
+        ],
+    )
     .await;
     assert_eq!(proof["terminal"]["status"], "FINALIZED");
 
-    let stub_verify = run_cli(vec![
-        "stub".into(),
-        "--rpc".into(),
-        rpc_url.clone(),
-        "--module".into(),
-        mod_name.clone(),
-        "--verify".into(),
-    ])
+    let stub_verify = run_cli(
+        &cli_bin,
+        &["stub", "--rpc", &rpc_url, "--module", &mod_name, "--verify"],
+    )
     .await;
     assert_eq!(stub_verify["light_client_verification"]["verified"], true);
     assert_eq!(stub_verify["light_client_verification"]["status"], "FINALIZED");
 
     // Zero-trust cold catalog sync (verifies `devnet/welcome` GoalBundle + intraday `StandaloneProof`!)
     let cat_dir = root_dir.join("cat_out");
-    let cat_sync = run_cli(vec![
-        "sync-catalog".into(),
-        "--rpc".into(),
-        rpc_url.clone(),
-        "--out".into(),
-        cat_dir.to_string_lossy().to_string(),
-    ])
+    let cat_dir_str = cat_dir.to_string_lossy().to_string();
+    let cat_sync = run_cli(
+        &cli_bin,
+        &["sync-catalog", "--rpc", &rpc_url, "--out", &cat_dir_str],
+    )
     .await;
     assert_eq!(cat_sync["goals_verified"], 1);
     let cat_conn = rusqlite::Connection::open(cat_dir.join("catalog.sqlite")).unwrap();
@@ -2018,14 +1859,18 @@ async fn test_m3_rpc_03_standalone_lemmarium_node_binary_startup_flags_and_cli_e
     drop(cat_conn);
 
     // Local isolated Admin RPC via `webui.token`!
-    let admin_info = run_cli(vec![
-        "admin".into(),
-        "--admin-rpc".into(),
-        admin_url,
-        "--token-file".into(),
-        token_path.to_string_lossy().to_string(),
-        "info".into(),
-    ])
+    let token_path_str = token_path.to_string_lossy().to_string();
+    let admin_info = run_cli(
+        &cli_bin,
+        &[
+            "admin",
+            "--admin-rpc",
+            &admin_url,
+            "--token-file",
+            &token_path_str,
+            "info",
+        ],
+    )
     .await;
     assert_eq!(admin_info["is_archive"], true);
     assert_eq!(admin_info["serve_catalog"], true);

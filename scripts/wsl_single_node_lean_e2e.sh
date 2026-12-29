@@ -6,18 +6,22 @@ set -euo pipefail
 # Launches a REAL `lemmarium-node --devnet-single-node --verifier sandbox --use-bwrap`
 # backed by real Lean 4.36.0 C++ kernel + Stripped Mathlib + Lemmarium.Harness + KernelGate + GoalCheck,
 # and drives the full user lifecycle via real `lemmarium-cli`:
-#   1. ML-DSA-44 (Alice) & Ed25519 (Bob) offline wallet keygen
-#   2. 0xF0 Devnet Airdrop -> 0x10 QED Transfer -> balance verification
-#   3. 0x01 Proof #1 (Mathlib.Tactic.Ring `by ring`) -> real Lean 4.36.0 PASS + Stub.lean + KernelGate + JMT verify
-#   4. 0x01 Proof #2 (imports Proof #1's on-chain certified Stub.lean via `--dep`) -> real Lean 4.36.0 PASS + AxiomAudit
-#   5. 0x01 Proof #3 (closes built-in `devnet/welcome` seed goal via `--goal-id` + `--target-decl`) -> real GoalCheck PROVED + 10 QED bounty!
-#   6. 0x01 Proof #4 (real Lean type error `1 = 2 := rfl`) -> real Lean 4.36.0 REJECT(2) + sanitized stderr_preview!
-#   7. 0x01 Proof #5 (`sorry`) -> 10ms RPC static gate `-32001 BAD_TX_OR_SOURCE`
-#   8. Zero-trust `sync-catalog` (GoalBundle + StubBundle + intraday catch-up) + isolated `127.0.0.1` Admin RPC
+#   1. Boot `lemmarium-node --devnet-single-node --verifier sandbox --use-bwrap` + `/health` & `webui.token` non-leakage
+#   2. ML-DSA-44 (Alice) & Ed25519 (Bob) offline wallet keygen
+#   3. 0xF0 Devnet Airdrop -> 0x10 QED Transfer -> balance verification
+#   4. 0x01 Proof #1 (Mathlib.Tactic.Ring `by ring`) -> real Lean 4.36.0 PASS + Stub.lean + KernelGate + JMT verify
+#   5. 0x01 Proof #2 (imports Proof #1's on-chain certified Stub.lean via `--dep`) -> real Lean 4.36.0 PASS + AxiomAudit
+#   6. 0x01 Proof #3 (closes built-in `devnet/welcome` seed goal via `--goal-id` + `--target-decl`) -> real GoalCheck PROVED + 10 QED bounty!
+#   7. 0x01 Proof #4 (real Lean type error `1 = 2 := rfl`) -> real Lean 4.36.0 REJECT(2) + sanitized stderr_preview!
+#   8. 0x01 Proof #5 (`sorry`) -> 10ms RPC static gate `-32001 BAD_TX_OR_SOURCE`
+#   9. Zero-trust `sync-catalog` (GoalBundle + StubBundle + intraday catch-up) + isolated `127.0.0.1` Admin RPC
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DEFAULT_HARNESS_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)/lemmarium-harness"
 
 NODE_BIN="${1:-${HOME}/lmr_wsl_target/debug/lemmarium-node}"
 CLI_BIN="${2:-${HOME}/lmr_wsl_target/debug/lemmarium-cli}"
-HARNESS_DIR="${3:-/mnt/d/Workspace/lemmanet/lemmarium-harness}"
+HARNESS_DIR="${3:-${LEMMARIUM_HARNESS_DIR:-${DEFAULT_HARNESS_DIR}}}"
 
 RPC_PORT=18545
 ADMIN_PORT=18546

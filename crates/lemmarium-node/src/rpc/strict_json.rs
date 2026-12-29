@@ -231,20 +231,25 @@ pub fn deny_unknown_keys(map: &Map<String, Value>, allowed: &[&str]) -> Result<(
 }
 
 /// Parse strict `SPEC-05 §2.2 #2` `u64` decimal string without leading zeros (`"0"` or `[1-9][0-9]*`).
-pub fn parse_u64_dec_str(val: &Value, field: &str) -> Result<u64, RpcError> {
-    let s = val.as_str().ok_or_else(|| {
-        RpcError::invalid_params(format!("field '{field}' must be a decimal u64 string"))
-    })?;
+pub fn parse_strict_u64_str(s: &str, field: &str) -> Result<u64, String> {
     if s.is_empty()
         || !s.bytes().all(|b| b.is_ascii_digit())
         || (s.len() > 1 && s.starts_with('0'))
     {
-        return Err(RpcError::invalid_params(format!(
+        return Err(format!(
             "field '{field}' must be a canonical decimal u64 string without leading zeros"
-        )));
+        ));
     }
     s.parse::<u64>()
-        .map_err(|_| RpcError::invalid_params(format!("field '{field}' overflows u64")))
+        .map_err(|_| format!("field '{field}' overflows u64"))
+}
+
+/// Parse strict `SPEC-05 §2.2 #2` `u64` decimal JSON string without leading zeros (`"0"` or `[1-9][0-9]*`).
+pub fn parse_u64_dec_str(val: &Value, field: &str) -> Result<u64, RpcError> {
+    let s = val.as_str().ok_or_else(|| {
+        RpcError::invalid_params(format!("field '{field}' must be a decimal u64 string"))
+    })?;
+    parse_strict_u64_str(s, field).map_err(RpcError::invalid_params)
 }
 
 pub fn parse_u8_int(val: &Value, field: &str) -> Result<u8, RpcError> {
@@ -291,17 +296,38 @@ pub fn parse_hex_lower_bytes(val: &Value, field: &str) -> Result<Vec<u8>, RpcErr
     hex::decode(s).map_err(|e| RpcError::invalid_params(format!("field '{field}' invalid hex: {e}")))
 }
 
-/// Parse strict 64-char lowercase hex string into `Hash32`.
-pub fn parse_hash32_hex(val: &Value, field: &str) -> Result<Hash32, RpcError> {
-    let bytes = parse_hex_lower_bytes(val, field)?;
-    if bytes.len() != 32 {
-        return Err(RpcError::invalid_params(format!(
-            "field '{field}' must be exactly 32 bytes (64 lowercase hex chars)"
-        )));
+/// Parse strict 64-char lowercase hex string (`[0-9a-f]{64}`, no `0x` prefix) into `Hash32`.
+pub fn parse_hash32_str(raw: &str, field: &str) -> Result<Hash32, String> {
+    if raw.starts_with("0x") || raw.starts_with("0X") {
+        return Err(format!(
+            "field '{field}' must be lowercase hex without 0x prefix"
+        ));
     }
+    if raw.len() != 64 {
+        return Err(format!(
+            "field '{field}' must be exactly 32 bytes (64 lowercase hex chars)"
+        ));
+    }
+    if !raw
+        .bytes()
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(format!(
+            "field '{field}' contains non-lowercase-hex characters"
+        ));
+    }
+    let bytes = hex::decode(raw).map_err(|e| format!("field '{field}' invalid hex: {e}"))?;
     let mut out = [0u8; 32];
     out.copy_from_slice(&bytes);
     Ok(out)
+}
+
+/// Parse strict 64-char lowercase hex JSON string into `Hash32`.
+pub fn parse_hash32_hex(val: &Value, field: &str) -> Result<Hash32, RpcError> {
+    let s = val.as_str().ok_or_else(|| {
+        RpcError::invalid_params(format!("field '{field}' must be a lowercase hex string"))
+    })?;
+    parse_hash32_str(s, field).map_err(RpcError::invalid_params)
 }
 
 /// Parse strict RFC 4648 §4 padded Base64 string (`SPEC-05 §2.2 #7`).

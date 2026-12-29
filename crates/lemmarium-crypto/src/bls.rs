@@ -15,6 +15,7 @@ use hash2curve::ExpandMsgXmd;
 use sha2::{Digest, Sha256};
 
 use crate::CryptoError;
+use crate::sha256::sha256;
 
 /// V1 unique randomness seed algorithm: BLS12-381 min-pk (G1 pk 48 B, G2 sig 96 B).
 pub const SEED_ALG_BLS12_381: u8 = 1;
@@ -91,10 +92,7 @@ impl SeedReveal {
 fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     let mut k_block = [0u8; 64];
     if key.len() > 64 {
-        let mut h = Sha256::new();
-        h.update(key);
-        let digest = h.finalize();
-        k_block[..32].copy_from_slice(&digest);
+        k_block[..32].copy_from_slice(&sha256(key));
     } else {
         k_block[..key.len()].copy_from_slice(key);
     }
@@ -148,9 +146,7 @@ impl BlsSecretKey {
 
         loop {
             // 1. salt = H(salt)
-            let mut h = Sha256::new();
-            h.update(&salt);
-            salt = h.finalize().to_vec();
+            salt = sha256(&salt).to_vec();
 
             // 2. PRK = HKDF-Extract(salt, IKM || I2OSP(0, 1))
             let prk = hmac_sha256(&salt, &ikm_zero);
@@ -373,7 +369,6 @@ pub fn verify_seed_reveal(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sha256::sha256;
 
     #[test]
     fn bls12_381_rfc9380_pop_roundtrip_and_security_checks() {

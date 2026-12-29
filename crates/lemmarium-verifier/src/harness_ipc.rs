@@ -11,10 +11,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use lemmarium_crypto::{Hash32, sha256};
-use lemmarium_protocol::types::{
-    CommitteeOutcome, ExportedDecl, TAG_TX_GOAL_CREATE, TAG_TX_GOAL_DECOMPOSE, TAG_TX_PROOF_PATCH,
-    TAG_TX_PROOF_SUBMIT, TxPayloadHead,
-};
+use lemmarium_protocol::types::{CommitteeOutcome, ExportedDecl, TxPayloadHead};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -146,78 +143,44 @@ impl ProofVerifier for HarnessIpcVerifier {
         let tx_cid = req.tx_header.tx_cid();
         let tx_cid_hex = hex::encode(tx_cid);
 
-        let (action_tag, mod_name, foundation, cu_declared, goal_close_json) =
-            match &req.tx_header.payload_head {
-                TxPayloadHead::ProofSubmit {
-                    module_name,
-                    foundation,
-                    compute_units,
-                    goal_close,
-                    ..
-                } => {
-                    let gc = match goal_close {
-                        Some(gc) => {
-                            let stmt = req.goal_close_statement_utf8.as_deref().ok_or_else(|| {
-                                VerifierInfraError::DepsUnavailable(format!(
-                                    "missing open goal statement for '{}'",
-                                    gc.goal_id
-                                ))
-                            })?;
-                            Some(json!({
-                                "goal_id": gc.goal_id,
-                                "target_decl": gc.target_decl,
-                                "statement_utf8": stmt,
-                            }))
-                        }
-                        None => None,
-                    };
-                    (
-                        TAG_TX_PROOF_SUBMIT,
-                        module_name.as_str(),
-                        foundation.as_str(),
-                        *compute_units,
-                        gc,
-                    )
-                }
-                TxPayloadHead::ProofPatch {
-                    foundation,
-                    compute_units,
-                    ..
-                } => (
-                    TAG_TX_PROOF_PATCH,
-                    "LmrPatchMod",
-                    foundation.as_str(),
-                    *compute_units,
-                    None,
-                ),
-                TxPayloadHead::GoalCreate {
-                    foundation,
-                    compute_units,
-                    ..
-                } => (
-                    TAG_TX_GOAL_CREATE,
-                    "LmrGoalCreate",
-                    foundation.as_str(),
-                    *compute_units,
-                    None,
-                ),
-                TxPayloadHead::GoalDecompose {
-                    foundation,
-                    compute_units,
-                    ..
-                } => (
-                    TAG_TX_GOAL_DECOMPOSE,
-                    "LmrGoalDecompose",
-                    foundation.as_str(),
-                    *compute_units,
-                    None,
-                ),
-                _ => {
-                    return Err(VerifierInfraError::InternalExporterError(
-                        "non-compile tx passed to HarnessIpcVerifier".into(),
-                    ));
-                }
-            };
+        let (Some(foundation), Some(cu_declared)) = (
+            req.tx_header.payload_head.foundation_opt(),
+            req.tx_header.payload_head.compute_units_opt(),
+        ) else {
+            return Err(VerifierInfraError::InternalExporterError(
+                "non-compile tx passed to HarnessIpcVerifier".into(),
+            ));
+        };
+        let action_tag = req.tx_header.payload_head.tag();
+        let (mod_name, goal_close_json) = match &req.tx_header.payload_head {
+            TxPayloadHead::ProofSubmit {
+                module_name,
+                goal_close,
+                ..
+            } => {
+                let gc = match goal_close {
+                    Some(gc) => {
+                        let stmt = req.goal_close_statement_utf8.as_deref().ok_or_else(|| {
+                            VerifierInfraError::DepsUnavailable(format!(
+                                "missing open goal statement for '{}'",
+                                gc.goal_id
+                            ))
+                        })?;
+                        Some(json!({
+                            "goal_id": gc.goal_id,
+                            "target_decl": gc.target_decl,
+                            "statement_utf8": stmt,
+                        }))
+                    }
+                    None => None,
+                };
+                (module_name.as_str(), gc)
+            }
+            TxPayloadHead::ProofPatch { .. } => ("LmrPatchMod", None),
+            TxPayloadHead::GoalCreate { .. } => ("LmrGoalCreate", None),
+            TxPayloadHead::GoalDecompose { .. } => ("LmrGoalDecompose", None),
+            _ => unreachable!(),
+        };
 
         let budget_raw = (cu_declared as u64).saturating_mul(req.heartbeats_raw_per_cu);
         let deps_json: Vec<serde_json::Value> = req

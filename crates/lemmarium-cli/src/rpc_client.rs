@@ -1,6 +1,7 @@
 //! Async HTTP JSON-RPC 2.0, Binary Bundle Chunk, Admin RPC, and WebSocket Subscription Client.
 
 use futures_util::{SinkExt, StreamExt};
+use lemmarium_node::rpc::is_terminal_tx_status;
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -43,31 +44,41 @@ impl RpcClient {
         Ok((status, val))
     }
 
-    pub async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
+    async fn post_rpc(
+        &self,
+        bearer: Option<&str>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, String> {
+        let label = if bearer.is_some() { "Admin RPC" } else { "RPC" };
         let req = json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": method,
             "params": params,
         });
-        let resp = self
+        let mut builder = self
             .http
             .post(format!("{}/", self.base_url))
-            .header("content-type", "application/json")
+            .header("content-type", "application/json");
+        if let Some(tok) = bearer {
+            builder = builder.header("authorization", format!("Bearer {}", tok.trim()));
+        }
+        let resp = builder
             .body(req.to_string())
             .send()
             .await
-            .map_err(|e| format!("RPC {method} transport failed: {e}"))?;
+            .map_err(|e| format!("{label} {method} transport failed: {e}"))?;
         let status = resp.status();
         let text = resp
             .text()
             .await
-            .map_err(|e| format!("RPC {method} read body failed: {e}"))?;
+            .map_err(|e| format!("{label} {method} read body failed: {e}"))?;
         if !status.is_success() {
-            return Err(format!("RPC {method} HTTP {status}: {text}"));
+            return Err(format!("{label} {method} HTTP {status}: {text}"));
         }
         let body: Value = serde_json::from_str(&text)
-            .map_err(|e| format!("RPC {method} invalid JSON response: {e}"))?;
+            .map_err(|e| format!("{label} {method} invalid JSON response: {e}"))?;
         if let Some(err) = body.get("error") {
             let code = err.get("code").and_then(Value::as_i64).unwrap_or(0);
             let msg = err
@@ -79,11 +90,15 @@ impl RpcClient {
                 .and_then(|d| d.get("error_code"))
                 .and_then(Value::as_str)
                 .unwrap_or("ERROR");
-            return Err(format!("RPC {method} failed [{code} {ecode}]: {msg}"));
+            return Err(format!("{label} {method} failed [{code} {ecode}]: {msg}"));
         }
         body.get("result")
             .cloned()
-            .ok_or_else(|| format!("RPC {method} missing 'result' field"))
+            .ok_or_else(|| format!("{label} {method} missing 'result' field"))
+    }
+
+    pub async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
+        self.post_rpc(None, method, params).await
     }
 
     pub async fn admin_call(
@@ -92,37 +107,7 @@ impl RpcClient {
         method: &str,
         params: Value,
     ) -> Result<Value, String> {
-        let req = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": method,
-            "params": params,
-        });
-        let resp = self
-            .http
-            .post(format!("{}/", self.base_url))
-            .header("content-type", "application/json")
-            .header("authorization", format!("Bearer {}", bearer_token.trim()))
-            .body(req.to_string())
-            .send()
-            .await
-            .map_err(|e| format!("Admin RPC {method} failed: {e}"))?;
-        let status = resp.status();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| format!("Admin RPC {method} read body failed: {e}"))?;
-        if !status.is_success() {
-            return Err(format!("Admin RPC {method} HTTP {status}: {text}"));
-        }
-        let body: Value = serde_json::from_str(&text)
-            .map_err(|e| format!("Admin RPC {method} invalid JSON: {e}"))?;
-        if let Some(err) = body.get("error") {
-            return Err(format!("Admin RPC {method} error: {err}"));
-        }
-        body.get("result")
-            .cloned()
-            .ok_or_else(|| format!("Admin RPC {method} missing 'result'"))
+        self.post_rpc(Some(bearer_token), method, params).await
     }
 
     pub async fn get_bundle_chunk(
@@ -190,10 +175,7 @@ impl RpcClient {
                     .get("status")
                     .and_then(Value::as_str)
                     .unwrap_or("UNKNOWN");
-                if matches!(
-                    status,
-                    "FINALIZED" | "REJECTED" | "REJECTED_REVOKED" | "EXPIRED" | "REVOKED"
-                ) {
+                if is_terminal_tx_status(status) {
                     let _ = ws.close(None).await;
                     return Ok(data.clone());
                 }

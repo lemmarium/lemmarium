@@ -7,13 +7,13 @@ use std::path::Path;
 use futures_util::{SinkExt, StreamExt};
 use lemmarium_crypto::Hash32;
 use lemmarium_node::bundles::decompress_bundle_zstd;
-use lemmarium_node::rpc::codec::{parse_block_header, parse_network};
-use lemmarium_node::rpc::strict_json::{parse_hash32_hex, parse_u8_int, parse_u32_int, parse_u64_dec_str};
-use lemmarium_protocol::bundles::{
-    GoalBundleManifest, StubBundleManifest, verify_goal_bundle, verify_stub_bundle,
+use lemmarium_node::rpc::codec::{
+    parse_block_header, parse_goal_bundle_manifest, parse_network, parse_stub_bundle_manifest,
 };
+use lemmarium_node::rpc::strict_json::{parse_hash32_hex, parse_u64_dec_str};
+use lemmarium_protocol::bundles::{verify_goal_bundle, verify_stub_bundle};
 use lemmarium_protocol::types::Network;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -80,103 +80,6 @@ fn get_synced_height(conn: &Connection) -> u64 {
     .unwrap_or(0)
 }
 
-fn parse_goal_manifest_json(val: &Value) -> Result<GoalBundleManifest, String> {
-    let o = val.as_object().ok_or("GoalBundleManifest must be object")?;
-    let hashes_arr = o
-        .get("chunk_hashes")
-        .and_then(Value::as_array)
-        .ok_or("missing chunk_hashes")?;
-    let mut chunk_hashes = Vec::with_capacity(hashes_arr.len());
-    for h in hashes_arr {
-        chunk_hashes.push(parse_hash32_hex(h, "chunk_hashes").map_err(|e| e.message)?);
-    }
-    Ok(GoalBundleManifest {
-        version: parse_u8_int(o.get("version").ok_or("version")?, "version").map_err(|e| e.message)?,
-        network: parse_network(o.get("network").ok_or("network")?, "network")
-            .map_err(|e| e.message)?,
-        genesis_hash: parse_hash32_hex(o.get("genesis_hash").ok_or("genesis_hash")?, "genesis_hash")
-            .map_err(|e| e.message)?,
-        height: parse_u64_dec_str(o.get("height").ok_or("height")?, "height")
-            .map_err(|e| e.message)?,
-        block_header_hash: parse_hash32_hex(
-            o.get("block_header_hash").ok_or("block_header_hash")?,
-            "block_header_hash",
-        )
-        .map_err(|e| e.message)?,
-        goals_state_merkle_root: parse_hash32_hex(
-            o.get("goals_state_merkle_root")
-                .ok_or("goals_state_merkle_root")?,
-            "goals_state_merkle_root",
-        )
-        .map_err(|e| e.message)?,
-        goal_count: parse_u64_dec_str(o.get("goal_count").ok_or("goal_count")?, "goal_count")
-            .map_err(|e| e.message)?,
-        open_goal_count: parse_u64_dec_str(
-            o.get("open_goal_count").ok_or("open_goal_count")?,
-            "open_goal_count",
-        )
-        .map_err(|e| e.message)?,
-        chunk_size_bytes: parse_u32_int(
-            o.get("chunk_size_bytes").ok_or("chunk_size_bytes")?,
-            "chunk_size_bytes",
-        )
-        .map_err(|e| e.message)?,
-        total_payload_bytes: parse_u64_dec_str(
-            o.get("total_payload_bytes").ok_or("total_payload_bytes")?,
-            "total_payload_bytes",
-        )
-        .map_err(|e| e.message)?,
-        chunk_hashes,
-    })
-}
-
-fn parse_stub_manifest_json(val: &Value) -> Result<StubBundleManifest, String> {
-    let o = val.as_object().ok_or("StubBundleManifest must be object")?;
-    let hashes_arr = o
-        .get("chunk_hashes")
-        .and_then(Value::as_array)
-        .ok_or("missing chunk_hashes")?;
-    let mut chunk_hashes = Vec::with_capacity(hashes_arr.len());
-    for h in hashes_arr {
-        chunk_hashes.push(parse_hash32_hex(h, "chunk_hashes").map_err(|e| e.message)?);
-    }
-    Ok(StubBundleManifest {
-        version: parse_u8_int(o.get("version").ok_or("version")?, "version").map_err(|e| e.message)?,
-        network: parse_network(o.get("network").ok_or("network")?, "network")
-            .map_err(|e| e.message)?,
-        genesis_hash: parse_hash32_hex(o.get("genesis_hash").ok_or("genesis_hash")?, "genesis_hash")
-            .map_err(|e| e.message)?,
-        height: parse_u64_dec_str(o.get("height").ok_or("height")?, "height")
-            .map_err(|e| e.message)?,
-        block_header_hash: parse_hash32_hex(
-            o.get("block_header_hash").ok_or("block_header_hash")?,
-            "block_header_hash",
-        )
-        .map_err(|e| e.message)?,
-        stubs_merkle_root: parse_hash32_hex(
-            o.get("stubs_merkle_root").ok_or("stubs_merkle_root")?,
-            "stubs_merkle_root",
-        )
-        .map_err(|e| e.message)?,
-        active_stub_count: parse_u64_dec_str(
-            o.get("active_stub_count").ok_or("active_stub_count")?,
-            "active_stub_count",
-        )
-        .map_err(|e| e.message)?,
-        chunk_size_bytes: parse_u32_int(
-            o.get("chunk_size_bytes").ok_or("chunk_size_bytes")?,
-            "chunk_size_bytes",
-        )
-        .map_err(|e| e.message)?,
-        total_payload_bytes: parse_u64_dec_str(
-            o.get("total_payload_bytes").ok_or("total_payload_bytes")?,
-            "total_payload_bytes",
-        )
-        .map_err(|e| e.message)?,
-        chunk_hashes,
-    })
-}
-
 async fn fetch_verified_header(
     client: &RpcClient,
     height: u64,
@@ -198,6 +101,31 @@ async fn fetch_verified_header(
     Ok((hh, hdr, hdr_json.clone()))
 }
 
+fn apply_tree_leaf_changes(
+    tx: &Transaction<'_>,
+    table: &str,
+    items: &[Value],
+) -> Result<(), String> {
+    let upsert_sql =
+        format!("INSERT OR REPLACE INTO {table} (key_hex, val_cbor_hex) VALUES (?1, ?2)");
+    let delete_sql = format!("DELETE FROM {table} WHERE key_hex = ?1");
+    for item in items {
+        if let Some(kh) = item.get("leaf_key_hex").and_then(Value::as_str) {
+            match item.get("leaf_value_cbor_hex").and_then(Value::as_str) {
+                Some(vh) => {
+                    tx.execute(&upsert_sql, params![kh, vh])
+                        .map_err(|e| e.to_string())?;
+                }
+                None => {
+                    tx.execute(&delete_sql, params![kh])
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn apply_result_block_to_db(conn: &mut Connection, blk: &Value) -> Result<u64, String> {
     let height = parse_u64_dec_str(blk.get("height").ok_or("missing height")?, "height")
         .map_err(|e| e.message)?;
@@ -215,45 +143,12 @@ fn apply_result_block_to_db(conn: &mut Connection, blk: &Value) -> Result<u64, S
     .map_err(|e| e.to_string())?;
 
     if let Some(deltas) = blk.get("state_deltas").and_then(Value::as_object) {
-        if let Some(t1) = deltas
-            .get("tree1_stub_and_name_changes")
-            .and_then(Value::as_array)
-        {
-            for item in t1 {
-                if let Some(kh) = item.get("leaf_key_hex").and_then(Value::as_str) {
-                    match item.get("leaf_value_cbor_hex").and_then(Value::as_str) {
-                        Some(vh) => {
-                            tx.execute(
-                                "INSERT OR REPLACE INTO tree1_leaves (key_hex, val_cbor_hex) VALUES (?1, ?2)",
-                                params![kh, vh],
-                            )
-                            .map_err(|e| e.to_string())?;
-                        }
-                        None => {
-                            tx.execute("DELETE FROM tree1_leaves WHERE key_hex = ?1", params![kh])
-                                .map_err(|e| e.to_string())?;
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(t2) = deltas.get("tree2_goal_changes").and_then(Value::as_array) {
-            for item in t2 {
-                if let Some(kh) = item.get("leaf_key_hex").and_then(Value::as_str) {
-                    match item.get("leaf_value_cbor_hex").and_then(Value::as_str) {
-                        Some(vh) => {
-                            tx.execute(
-                                "INSERT OR REPLACE INTO tree2_leaves (key_hex, val_cbor_hex) VALUES (?1, ?2)",
-                                params![kh, vh],
-                            )
-                            .map_err(|e| e.to_string())?;
-                        }
-                        None => {
-                            tx.execute("DELETE FROM tree2_leaves WHERE key_hex = ?1", params![kh])
-                                .map_err(|e| e.to_string())?;
-                        }
-                    }
-                }
+        for (field, table) in [
+            ("tree1_stub_and_name_changes", "tree1_leaves"),
+            ("tree2_goal_changes", "tree2_leaves"),
+        ] {
+            if let Some(changes) = deltas.get(field).and_then(Value::as_array) {
+                apply_tree_leaf_changes(&tx, table, changes)?;
             }
         }
     }
@@ -320,6 +215,42 @@ fn apply_result_block_to_db(conn: &mut Connection, blk: &Value) -> Result<u64, S
     Ok(height)
 }
 
+async fn catch_up_result_blocks(
+    client: &RpcClient,
+    conn: &mut Connection,
+    cur_height: &mut u64,
+    blocks_applied: &mut u64,
+) -> Result<(), String> {
+    loop {
+        let next_from = *cur_height + 1;
+        let page = client
+            .call(
+                "lmr_getBlocks",
+                json!({
+                    "from_height": next_from.to_string(),
+                    "count": 64,
+                    "detail": "results"
+                }),
+            )
+            .await?;
+        let blocks = page
+            .get("blocks")
+            .and_then(Value::as_array)
+            .ok_or("lmr_getBlocks missing blocks array")?;
+        if blocks.is_empty() {
+            break;
+        }
+        for blk in blocks {
+            *cur_height = apply_result_block_to_db(conn, blk)?;
+            *blocks_applied += 1;
+        }
+        if page.get("next_height_opt").is_none_or(|v| v.is_null()) {
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// Run the 3-step `SPEC-05 §4.3` Zero-Trust Catalog Sync pipeline (`cold bundles -> intraday results -> optional WS watch`).
 pub async fn run_catalog_sync(
     client: &RpcClient,
@@ -353,8 +284,8 @@ pub async fn run_catalog_sync(
             .await;
 
         if let (Ok(g_man_json), Ok(s_man_json)) = (g_man_res, s_man_res) {
-            let g_man = parse_goal_manifest_json(&g_man_json)?;
-            let s_man = parse_stub_manifest_json(&s_man_json)?;
+            let g_man = parse_goal_bundle_manifest(&g_man_json)?;
+            let s_man = parse_stub_bundle_manifest(&s_man_json)?;
 
             let mut g_chunks = Vec::with_capacity(g_man.chunk_hashes.len());
             for i in 0..g_man.chunk_hashes.len() {
@@ -451,36 +382,7 @@ pub async fn run_catalog_sync(
 
     // Step 2: Intraday delta catch-up via `lmr_getBlocks(detail = "results", count = 64)`
     let mut blocks_applied = 0u64;
-    loop {
-        let next_from = cur_height + 1;
-        let page = client
-            .call(
-                "lmr_getBlocks",
-                json!({
-                    "from_height": next_from.to_string(),
-                    "count": 64,
-                    "detail": "results"
-                }),
-            )
-            .await?;
-        let blocks = page
-            .get("blocks")
-            .and_then(Value::as_array)
-            .ok_or("lmr_getBlocks missing blocks array")?;
-        if blocks.is_empty() {
-            break;
-        }
-        for blk in blocks {
-            cur_height = apply_result_block_to_db(&mut conn, blk)?;
-            blocks_applied += 1;
-        }
-        if page
-            .get("next_height_opt")
-            .is_none_or(|v| v.is_null())
-        {
-            break;
-        }
-    }
+    catch_up_result_blocks(client, &mut conn, &mut cur_height, &mut blocks_applied).await?;
 
     // Step 3: Optional `--watch` live WebSocket incremental header merge
     if watch {
@@ -513,22 +415,8 @@ pub async fn run_catalog_sync(
                 && let Ok(h) = h_str.parse::<u64>()
                 && h > cur_height
             {
-                let page = client
-                    .call(
-                        "lmr_getBlocks",
-                        json!({
-                            "from_height": (cur_height + 1).to_string(),
-                            "count": 64,
-                            "detail": "results"
-                        }),
-                    )
+                catch_up_result_blocks(client, &mut conn, &mut cur_height, &mut blocks_applied)
                     .await?;
-                if let Some(blocks) = page.get("blocks").and_then(Value::as_array) {
-                    for blk in blocks {
-                        cur_height = apply_result_block_to_db(&mut conn, blk)?;
-                        blocks_applied += 1;
-                    }
-                }
             }
         }
     }

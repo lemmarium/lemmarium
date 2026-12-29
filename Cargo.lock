@@ -2031,7 +2031,6 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 name = "lemmarium-cli"
 version = "0.1.0-rc17"
 dependencies = [
- "base64 0.22.1",
  "clap",
  "futures-util",
  "getrandom 0.3.4",
@@ -2045,7 +2044,6 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-tungstenite 0.28.0",
- "zstd",
 ]
 
 [[package]]
@@ -2069,7 +2067,6 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "clap",
- "futures-lite",
  "futures-util",
  "getrandom 0.3.4",
  "hex",
@@ -2104,20 +2101,15 @@ dependencies = [
 name = "lemmarium-simnet"
 version = "0.1.0-rc17"
 dependencies = [
- "base64 0.22.1",
  "bytes",
  "futures-util",
  "hex",
  "iroh",
- "iroh-base",
  "iroh-gossip",
  "lemmarium-crypto",
  "lemmarium-node",
  "lemmarium-protocol",
  "lemmarium-verifier",
- "n0-future",
- "n0-watcher",
- "noq-udp",
  "rand 0.10.5",
  "reqwest",
  "rusqlite",

@@ -18,6 +18,7 @@ use std::fmt;
 use std::sync::Mutex;
 
 use lemmarium_crypto::{Hash32, NodeId, sha256};
+use lemmarium_protocol::economics::calc_wall_clock_timeout_sec;
 use lemmarium_protocol::lean_canon::verify_canonical_source;
 use lemmarium_protocol::params::{EXPORT_PROFILE_PROP_ONLY, ProtocolParams};
 use lemmarium_protocol::types::{
@@ -76,18 +77,14 @@ impl VerifyRequest {
         node_id: NodeId,
         params: &ProtocolParams,
     ) -> Self {
-        let cu = match &tx_header.payload_head {
-            TxPayloadHead::ProofSubmit { compute_units, .. }
-            | TxPayloadHead::ProofPatch { compute_units, .. }
-            | TxPayloadHead::GoalCreate { compute_units, .. }
-            | TxPayloadHead::GoalDecompose { compute_units, .. } => *compute_units as u64,
-            _ => 1,
-        };
-        let base_ms = cu.saturating_mul(params.wall_clock_base_ms_per_cu);
-        let slack_ms = base_ms
-            .saturating_mul(10_000u64.saturating_add(params.wall_clock_slack_bps as u64))
-            / 10_000;
-        let wall_timeout_sec = slack_ms.div_ceil(1_000).max(params.wall_clock_min_sec);
+        let cu = tx_header.payload_head.compute_units_opt().unwrap_or(1);
+        let wall_timeout_sec = calc_wall_clock_timeout_sec(
+            cu,
+            params.wall_clock_min_sec,
+            params.wall_clock_base_ms_per_cu,
+            params.wall_clock_slack_bps,
+        )
+        .unwrap_or(params.wall_clock_min_sec);
         Self {
             network,
             genesis_hash,
@@ -126,7 +123,7 @@ pub struct VerifyResult {
 }
 
 /// Layer-1 pluggable verifier interface (`MockVerifier` on Windows/SimNet,
-/// `LinuxSandboxVerifier` on Linux Devnet/Mainnet).
+/// `HarnessIpcVerifier` on Linux Devnet/Mainnet).
 pub trait ProofVerifier: Send + Sync {
     fn verify(&self, req: &VerifyRequest) -> Result<VerifyResult, VerifierInfraError>;
 }
@@ -372,63 +369,20 @@ impl ProofVerifier for MockVerifier {
             return Err(VerifierInfraError::SandboxStartupFailed(infra_msg));
         }
 
-        let (foundation, cu_declared, deps_lock, goal_close_opt, action_tag) =
-            match &req.tx_header.payload_head {
-                TxPayloadHead::ProofSubmit {
-                    foundation,
-                    compute_units,
-                    deps_lock,
-                    goal_close,
-                    ..
-                } => (
-                    foundation.as_str(),
-                    *compute_units,
-                    deps_lock,
-                    goal_close.as_ref(),
-                    TAG_TX_PROOF_SUBMIT,
-                ),
-                TxPayloadHead::ProofPatch {
-                    foundation,
-                    compute_units,
-                    deps_lock,
-                    ..
-                } => (
-                    foundation.as_str(),
-                    *compute_units,
-                    deps_lock,
-                    None,
-                    TAG_TX_PROOF_PATCH,
-                ),
-                TxPayloadHead::GoalCreate {
-                    foundation,
-                    compute_units,
-                    deps_lock,
-                    ..
-                } => (
-                    foundation.as_str(),
-                    *compute_units,
-                    deps_lock,
-                    None,
-                    TAG_TX_GOAL_CREATE,
-                ),
-                TxPayloadHead::GoalDecompose {
-                    foundation,
-                    compute_units,
-                    deps_lock,
-                    ..
-                } => (
-                    foundation.as_str(),
-                    *compute_units,
-                    deps_lock,
-                    None,
-                    TAG_TX_GOAL_DECOMPOSE,
-                ),
-                _ => {
-                    return Err(VerifierInfraError::InternalExporterError(
-                        "non-compile tx passed to ProofVerifier".into(),
-                    ));
-                }
-            };
+        let (Some(foundation), Some(cu_declared), Some(deps_lock)) = (
+            req.tx_header.payload_head.foundation_opt(),
+            req.tx_header.payload_head.compute_units_opt(),
+            req.tx_header.payload_head.deps_lock_opt(),
+        ) else {
+            return Err(VerifierInfraError::InternalExporterError(
+                "non-compile tx passed to ProofVerifier".into(),
+            ));
+        };
+        let action_tag = req.tx_header.payload_head.tag();
+        let goal_close_opt = match &req.tx_header.payload_head {
+            TxPayloadHead::ProofSubmit { goal_close, .. } => goal_close.as_ref(),
+            _ => None,
+        };
 
         let delay_ms = rule
             .delay_ms
@@ -635,9 +589,9 @@ impl ProofVerifier for MockVerifier {
 mod tests {
     use super::*;
     use lemmarium_crypto::{AuthKeypair, SIG_ALG_ED25519};
-    use lemmarium_protocol::types::{ContentBlobRef, GoalCloseSpec};
+    use lemmarium_protocol::types::ContentBlobRef;
 
-    fn dummy_proof_tx(source: &str, cu: u16, goal_close: Option<GoalCloseSpec>) -> TxHeader {
+    fn dummy_proof_tx(source: &str, cu: u16) -> TxHeader {
         let kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x11; 32]).unwrap();
         let pk = kp.public_key();
         let sender = pk.derive_wallet_id();
@@ -662,7 +616,7 @@ mod tests {
                 priority_tip_lemma: 0,
                 deps_lock: BTreeMap::new(),
                 tags: vec![],
-                goal_close,
+                goal_close: None,
                 content_manifest: vec![blob],
             },
             sig: kp.sign_deterministic(&[0u8; 32]).unwrap(),
@@ -677,7 +631,7 @@ mod tests {
         let mv = MockVerifier::new();
         let params = ProtocolParams::devnet_v1();
         let src = "public theorem demo_ok : True := trivial\n";
-        let tx = dummy_proof_tx(src, 1, None);
+        let tx = dummy_proof_tx(src, 1);
         let cid = tx.tx_cid();
         let n1 = [0x01; 32];
         let n2 = [0x02; 32];
@@ -742,7 +696,7 @@ mod tests {
 
         // Inline heartbeat budget exceeded (J-3): 1 CU budget = 20_000_000, hb=20_000_001 -> REJECT(1)
         let src_hb = "-- @mock hb=20000001\npublic theorem over_hb : True := trivial\n";
-        let tx_hb = dummy_proof_tx(src_hb, 1, None);
+        let tx_hb = dummy_proof_tx(src_hb, 1);
         let r_hb = mv
             .verify(&VerifyRequest::from_tx(
                 Network::Devnet,

@@ -1,4 +1,4 @@
-//! Complete Lemmarium v1.0.0-rc14 wire & consensus types, 39 protocol tags,
+//! Complete Lemmarium v1.0.0-rc17 wire & consensus types, 39 protocol tags,
 //! 17 signature domains, `BlockHeader` (16-field) / `BlockBody` (9-field) / `Block` (3-field),
 //! `0x82 / 0x79 / 0x7A` S2d frames, and strict length-prefixed `WireFrame` framing.
 
@@ -13,6 +13,7 @@ use lemmarium_crypto::{
 };
 
 use crate::cbor::{CanonicalCbor, CborError, CborValue, decode_strict_cbor, encode_cbor};
+use crate::merkle::CHUNK_SIZE_BYTES;
 use crate::params::GenesisSeed;
 
 /// Token unit (`u64`, `1 QED = 1_000_000_000 lemma`).
@@ -274,22 +275,22 @@ pub fn sign_digest(
     ])))
 }
 
-/// S2d isolated `TopicId_tx = SHA256(CanonicalCBOR(["LMR_GOSSIP_TX_V1", network, genesis_hash]))`.
-pub fn gossip_tx_topic_id(network: Network, genesis_hash: &Hash32) -> Hash32 {
+fn gossip_topic_id(domain: &str, network: Network, genesis_hash: &Hash32) -> Hash32 {
     sha256(&encode_cbor(&CborValue::Array(vec![
-        CborValue::text("LMR_GOSSIP_TX_V1"),
+        CborValue::text(domain),
         CborValue::uint(network as u8 as u64),
         CborValue::hash32(genesis_hash),
     ])))
 }
 
+/// S2d isolated `TopicId_tx = SHA256(CanonicalCBOR(["LMR_GOSSIP_TX_V1", network, genesis_hash]))`.
+pub fn gossip_tx_topic_id(network: Network, genesis_hash: &Hash32) -> Hash32 {
+    gossip_topic_id("LMR_GOSSIP_TX_V1", network, genesis_hash)
+}
+
 /// S2d isolated `TopicId_blk = SHA256(CanonicalCBOR(["LMR_GOSSIP_BLK_V1", network, genesis_hash]))`.
 pub fn gossip_blk_topic_id(network: Network, genesis_hash: &Hash32) -> Hash32 {
-    sha256(&encode_cbor(&CborValue::Array(vec![
-        CborValue::text("LMR_GOSSIP_BLK_V1"),
-        CborValue::uint(network as u8 as u64),
-        CborValue::hash32(genesis_hash),
-    ])))
+    gossip_topic_id("LMR_GOSSIP_BLK_V1", network, genesis_hash)
 }
 
 /// `next_block_seed = SHA256(CanonicalCBOR(["LMR_NEXT_SEED_V1", prev_block_seed, proposer_bls_reveal]))`.
@@ -311,7 +312,6 @@ pub fn calc_case_id(target_tx_cid: &Hash32, case_nonce: u32) -> Hash32 {
 }
 
 /// `LMR_GOAL_COMMIT_V1` blind commitment hash (`SPEC-01 §1.8`).
-#[allow(clippy::too_many_arguments)]
 pub fn calc_goal_commit_hash(
     network: Network,
     chain_context_hash: &Hash32,
@@ -780,6 +780,51 @@ impl TxPayloadHead {
                 | Self::GoalCreate { .. }
                 | Self::GoalDecompose { .. }
         )
+    }
+
+    pub fn foundation_opt(&self) -> Option<&str> {
+        match self {
+            Self::ProofSubmit { foundation, .. }
+            | Self::ProofChallenge { foundation, .. }
+            | Self::ProofPatch { foundation, .. }
+            | Self::GoalCreate { foundation, .. }
+            | Self::GoalDecompose { foundation, .. } => Some(foundation.as_str()),
+            Self::QedTransfer { .. }
+            | Self::NodeBond { .. }
+            | Self::GoalSponsor { .. }
+            | Self::GoalCommit { .. }
+            | Self::DevnetAirdrop { .. } => None,
+        }
+    }
+
+    pub const fn compute_units_opt(&self) -> Option<u16> {
+        match self {
+            Self::ProofSubmit { compute_units, .. }
+            | Self::ProofPatch { compute_units, .. }
+            | Self::GoalCreate { compute_units, .. }
+            | Self::GoalDecompose { compute_units, .. } => Some(*compute_units),
+            Self::ProofChallenge { .. }
+            | Self::QedTransfer { .. }
+            | Self::NodeBond { .. }
+            | Self::GoalSponsor { .. }
+            | Self::GoalCommit { .. }
+            | Self::DevnetAirdrop { .. } => None,
+        }
+    }
+
+    pub fn deps_lock_opt(&self) -> Option<&BTreeMap<String, Hash32>> {
+        match self {
+            Self::ProofSubmit { deps_lock, .. }
+            | Self::ProofPatch { deps_lock, .. }
+            | Self::GoalCreate { deps_lock, .. }
+            | Self::GoalDecompose { deps_lock, .. } => Some(deps_lock),
+            Self::ProofChallenge { .. }
+            | Self::QedTransfer { .. }
+            | Self::NodeBond { .. }
+            | Self::GoalSponsor { .. }
+            | Self::GoalCommit { .. }
+            | Self::DevnetAirdrop { .. } => None,
+        }
     }
 }
 
@@ -1391,12 +1436,7 @@ impl CommitteeCommit {
         nonce: &Hash32,
         checker_node_id: &NodeId,
     ) -> Hash32 {
-        sha256(&encode_cbor(&CborValue::Array(vec![
-            CborValue::text("LMR_COMMITTEE_COMMIT_V1"),
-            CborValue::hash32(outcome_hash),
-            CborValue::hash32(nonce),
-            CborValue::hash32(checker_node_id),
-        ])))
+        calc_committee_commit_hash(outcome_hash, nonce, checker_node_id)
     }
 
     /// `LMR_COMMIT_V1` signing digest over `[tx_cid, attempt, checker_node_id, commit_hash]`.
@@ -1454,22 +1494,40 @@ pub struct CommitteeReveal {
     pub sig: AuthSig,
 }
 
+fn committee_reveal_digest(
+    network: Network,
+    chain_context_hash: &Hash32,
+    tx_cid: &Hash32,
+    attempt: u8,
+    outcome_hash: &Hash32,
+    checker: (&NodeId, &Hash32, u64),
+) -> Hash32 {
+    sign_digest(
+        DOMAIN_REVEAL_V1,
+        network,
+        chain_context_hash,
+        CborValue::Array(vec![
+            CborValue::hash32(tx_cid),
+            CborValue::uint(attempt as u64),
+            CborValue::hash32(outcome_hash),
+            CborValue::hash32(checker.0),
+            CborValue::hash32(checker.1),
+            CborValue::uint(checker.2),
+        ]),
+    )
+}
+
 impl CommitteeReveal {
     /// `LMR_REVEAL_V1` signing digest over `[tx_cid, attempt, outcome_hash, checker_node_id, nonce, heartbeats_raw]`.
     pub fn sign_digest(&self, network: Network, chain_context_hash: &Hash32) -> Hash32 {
         let outcome_hash = self.outcome.outcome_hash();
-        sign_digest(
-            DOMAIN_REVEAL_V1,
+        committee_reveal_digest(
             network,
             chain_context_hash,
-            CborValue::Array(vec![
-                CborValue::hash32(&self.tx_cid),
-                CborValue::uint(self.attempt as u64),
-                CborValue::hash32(&outcome_hash),
-                CborValue::hash32(&self.checker_node_id),
-                CborValue::hash32(&self.nonce),
-                CborValue::uint(self.heartbeats_raw),
-            ]),
+            &self.tx_cid,
+            self.attempt,
+            &outcome_hash,
+            (&self.checker_node_id, &self.nonce, self.heartbeats_raw),
         )
     }
 
@@ -1774,9 +1832,14 @@ pub struct Vote {
 }
 
 impl Vote {
-    pub fn prevote_digest(&self, network: Network, chain_context_hash: &Hash32) -> Hash32 {
+    fn vote_digest(
+        &self,
+        domain: &str,
+        network: Network,
+        chain_context_hash: &Hash32,
+    ) -> Hash32 {
         sign_digest(
-            DOMAIN_PREVOTE_V1,
+            domain,
             network,
             chain_context_hash,
             CborValue::Array(vec![
@@ -1788,18 +1851,12 @@ impl Vote {
         )
     }
 
+    pub fn prevote_digest(&self, network: Network, chain_context_hash: &Hash32) -> Hash32 {
+        self.vote_digest(DOMAIN_PREVOTE_V1, network, chain_context_hash)
+    }
+
     pub fn precommit_digest(&self, network: Network, chain_context_hash: &Hash32) -> Hash32 {
-        sign_digest(
-            DOMAIN_PRECOMMIT_V1,
-            network,
-            chain_context_hash,
-            CborValue::Array(vec![
-                CborValue::uint(self.block_height),
-                CborValue::uint(self.round as u64),
-                CborValue::opt(self.header_hash_opt, |h| CborValue::hash32(&h)),
-                CborValue::hash32(&self.witness_id),
-            ]),
-        )
+        self.vote_digest(DOMAIN_PRECOMMIT_V1, network, chain_context_hash)
     }
 }
 
@@ -2041,7 +2098,7 @@ impl CanonicalCbor for NodeHeartbeatUpdate {
     }
 }
 
-/// Immutable fixed-size 16-field `BlockHeader` (`SPEC-01 §4.2`, `v1.0.0-rc14`, `<= 512 B`, worst `457 B`).
+/// Immutable fixed-size 16-field `BlockHeader` (`SPEC-01 §4.2`, `v1.0.0-rc17`, `<= 512 B`, worst `457 B`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlockHeader {
     pub genesis_hash: Hash32,
@@ -2138,7 +2195,7 @@ impl CanonicalCbor for BlockHeader {
     }
 }
 
-/// Immutable 9-field `BlockBody` (`SPEC-01 §4.2`, `v1.0.0-rc14`, `<= 4,177,408 B`).
+/// Immutable 9-field `BlockBody` (`SPEC-01 §4.2`, `v1.0.0-rc17`, `<= 4,177,408 B`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BlockBody {
     pub filed_disputes: Vec<TxHeader>,
@@ -2604,18 +2661,13 @@ impl CommitteeAttestation {
         attempt: u8,
         outcome_hash: &Hash32,
     ) -> Hash32 {
-        sign_digest(
-            DOMAIN_REVEAL_V1,
+        committee_reveal_digest(
             network,
             chain_context_hash,
-            CborValue::Array(vec![
-                CborValue::hash32(tx_cid),
-                CborValue::uint(attempt as u64),
-                CborValue::hash32(outcome_hash),
-                CborValue::hash32(&self.checker_node_id),
-                CborValue::hash32(&self.nonce),
-                CborValue::uint(self.heartbeats_raw),
-            ]),
+            tx_cid,
+            attempt,
+            outcome_hash,
+            (&self.checker_node_id, &self.nonce, self.heartbeats_raw),
         )
     }
 }
@@ -2859,7 +2911,7 @@ impl CanonicalCbor for ArchiveAuditProof {
     fn from_cbor(v: &CborValue) -> Result<Self, CborError> {
         let a = v.as_array_exact(10)?;
         let chunk_bytes = a[6].as_bytes()?.to_vec();
-        if chunk_bytes.is_empty() || chunk_bytes.len() > 4096 {
+        if chunk_bytes.is_empty() || chunk_bytes.len() > CHUNK_SIZE_BYTES {
             return Err(CborError::ConstraintViolation("audit chunk_bytes length"));
         }
         let merkle_proof = decode_vec_hash32(&a[7])?;
@@ -3148,6 +3200,18 @@ impl CanonicalCbor for ArchivableItem {
     }
 }
 
+/// Shared `LMR_AUDIT_DRAW_V1` digest used by both plaintext (`0x76`) and sealed PoRep audits.
+pub(crate) fn archive_audit_draw_hash(
+    prev_block_seed: &Hash32,
+    archive_node_id: &NodeId,
+) -> Hash32 {
+    sha256(&encode_cbor(&CborValue::Array(vec![
+        CborValue::text("LMR_AUDIT_DRAW_V1"),
+        CborValue::hash32(prev_block_seed),
+        CborValue::hash32(archive_node_id),
+    ])))
+}
+
 /// Deterministic `0x76 ARCHIVE_AUDIT_PROOF` target item index in `ArchivableList[h - 1]` (`SPEC-01 §3.4`).
 pub fn calc_archive_audit_item_index(
     prev_block_seed: &Hash32,
@@ -3157,11 +3221,7 @@ pub fn calc_archive_audit_item_index(
     if archivable_len == 0 {
         return None;
     }
-    let d = sha256(&encode_cbor(&CborValue::Array(vec![
-        CborValue::text("LMR_AUDIT_DRAW_V1"),
-        CborValue::hash32(prev_block_seed),
-        CborValue::hash32(archive_node_id),
-    ])));
+    let d = archive_audit_draw_hash(prev_block_seed, archive_node_id);
     Some(u64::from_be_bytes(d[0..8].try_into().unwrap()) % archivable_len)
 }
 
@@ -3175,13 +3235,9 @@ pub fn calc_archive_audit_draw(
     if archivable_len == 0 || item_raw_bytes == 0 {
         return None;
     }
-    let d = sha256(&encode_cbor(&CborValue::Array(vec![
-        CborValue::text("LMR_AUDIT_DRAW_V1"),
-        CborValue::hash32(prev_block_seed),
-        CborValue::hash32(archive_node_id),
-    ])));
+    let d = archive_audit_draw_hash(prev_block_seed, archive_node_id);
     let item_idx = u64::from_be_bytes(d[0..8].try_into().unwrap()) % archivable_len;
-    let num_chunks = (item_raw_bytes as u64).div_ceil(4096);
+    let num_chunks = (item_raw_bytes as u64).div_ceil(CHUNK_SIZE_BYTES as u64);
     let chunk_idx = (u64::from_be_bytes(d[8..16].try_into().unwrap()) % num_chunks) as u32;
     Some((item_idx, chunk_idx))
 }

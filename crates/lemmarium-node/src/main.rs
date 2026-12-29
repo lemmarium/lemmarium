@@ -23,17 +23,19 @@ use clap::{Parser, ValueEnum};
 use iroh::address_lookup::memory::MemoryLookup;
 use iroh::{EndpointAddr, EndpointId, SecretKey, TransportAddr};
 use lemmarium_crypto::{
-    AuthKeypair, BlsSecretKey, Hash32, NodeId, SIG_ALG_ED25519, SIG_ALG_ML_DSA_44, WalletId,
-    sha256,
+    AuthKeypair, AuthSig, BlsSecretKey, Hash32, NodeId, SIG_ALG_ED25519, SIG_ALG_ML_DSA_44,
+    WalletId, sha256,
 };
-use lemmarium_node::admin::{AdminServerHandle, start_admin_rpc_server};
+use lemmarium_node::admin::{AdminServerHandle, start_admin_rpc_server, write_restricted_file};
 use lemmarium_node::archive::decode_wire_zstd;
 use lemmarium_node::bundles::{
     BundleConfig, BundleKind, DEFAULT_BUNDLE_INTERVAL_BLOCKS, DEFAULT_RETAINED_CHECKPOINTS,
 };
 use lemmarium_node::p2p::node::{ByzantineMode, LiveNodeConfig, LiveP2pNode, P2pTransportMode};
 use lemmarium_node::p2p::rpc_bridge::NodeEvent;
+use lemmarium_node::rpc::strict_json::parse_hash32_str;
 use lemmarium_node::rpc::{RpcServerHandle, start_public_rpc_server};
+use lemmarium_node::wal::atomic_write_file;
 use lemmarium_protocol::LEMMA_PER_QED;
 use lemmarium_protocol::cbor::{CanonicalCbor, CborValue, decode_strict_cbor};
 use lemmarium_protocol::executor::LipRegistry;
@@ -148,7 +150,9 @@ struct Cli {
     // -----------------------------------------------------------------------
     // Sync & Rolling Checkpoint Bundles (`SPEC-03 §3` & `SPEC-05 §2.1, §4.2`)
     // -----------------------------------------------------------------------
-    /// Initial synchronization strategy (`full` genesis replay vs `checkpoint` snapshot anchor)
+    /// Initial synchronization strategy (`full` genesis replay vs `checkpoint` snapshot anchor;
+    /// note: `checkpoint` currently validates & records `--trusted-checkpoint` while automated
+    /// remote snapshot download is pending — use `LiveP2pNode::import_snapshot` for direct import)
     #[arg(long, value_enum, default_value_t = SyncModeArg::Full)]
     sync_mode: SyncModeArg,
 
@@ -329,20 +333,6 @@ struct ClusterConfig {
     nodes: Vec<ClusterNodeSpec>,
 }
 
-fn parse_hash32_arg(raw: &str, flag: &str) -> Result<Hash32, String> {
-    let trimmed = raw.trim();
-    if trimmed.len() != 64 {
-        return Err(format!(
-            "{flag} must be a 64-character lowercase hex string, got {} chars",
-            trimmed.len()
-        ));
-    }
-    let bytes = hex::decode(trimmed).map_err(|e| format!("invalid hex for {flag}: {e}"))?;
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&bytes);
-    Ok(out)
-}
-
 fn parse_trusted_checkpoint(raw: &str) -> Result<(u64, Hash32), String> {
     let (h_str, hash_str) = raw.split_once(':').ok_or_else(|| {
         "--trusted-checkpoint must use '<height>:<64-hex-manifest-sha256>' format".to_string()
@@ -353,7 +343,7 @@ fn parse_trusted_checkpoint(raw: &str) -> Result<(u64, Hash32), String> {
     if height == 0 {
         return Err("--trusted-checkpoint height must be >= 1".into());
     }
-    let digest = parse_hash32_arg(hash_str, "--trusted-checkpoint digest")?;
+    let digest = parse_hash32_str(hash_str.trim(), "--trusted-checkpoint digest")?;
     Ok((height, digest))
 }
 
@@ -416,7 +406,7 @@ fn validate_early_cli(cli: &Cli) -> Result<ValidatedCliArgs, String> {
         ));
     }
     let reward_wallet = match &cli.reward_wallet {
-        Some(hex_str) => Some(parse_hash32_arg(hex_str, "--reward-wallet")?),
+        Some(hex_str) => Some(parse_hash32_str(hex_str.trim(), "--reward-wallet")?),
         None => None,
     };
     let trusted_cp = match &cli.trusted_checkpoint {
@@ -437,36 +427,6 @@ fn validate_early_cli(cli: &Cli) -> Result<ValidatedCliArgs, String> {
     })
 }
 
-fn save_restricted_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-        }
-    }
-    fs::write(path, bytes).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
-    }
-    #[cfg(windows)]
-    {
-        if let Ok(user) = std::env::var("USERNAME") {
-            let grant = format!("{user}:(R,W)");
-            let _ = std::process::Command::new("icacls")
-                .arg(path)
-                .args(["/inheritance:r", "/grant:r", &grant])
-                .output();
-        }
-    }
-    Ok(())
-}
-
 fn load_or_create_node_keys(
     data_dir: &Path,
     alg: KeyAlgArg,
@@ -477,9 +437,9 @@ fn load_or_create_node_keys(
             .map_err(|e| format!("failed to read {}: {e}", key_path.display()))?;
         let kf: NodeKeyFile = serde_json::from_str(&raw)
             .map_err(|e| format!("invalid {}: {e}", key_path.display()))?;
-        let auth_seed = parse_hash32_arg(&kf.auth_seed_hex, "auth_seed_hex")?;
-        let bls_seed = parse_hash32_arg(&kf.bls_seed_hex, "bls_seed_hex")?;
-        let iroh_seed = parse_hash32_arg(&kf.iroh_seed_hex, "iroh_seed_hex")?;
+        let auth_seed = parse_hash32_str(kf.auth_seed_hex.trim(), "auth_seed_hex")?;
+        let bls_seed = parse_hash32_str(kf.bls_seed_hex.trim(), "bls_seed_hex")?;
+        let iroh_seed = parse_hash32_str(kf.iroh_seed_hex.trim(), "iroh_seed_hex")?;
         let auth = AuthKeypair::from_seed(kf.alg_id, &auth_seed).map_err(|e| e.to_string())?;
         let bls = BlsSecretKey::keygen_ietf(&bls_seed, b"lemmarium-node-bls")
             .map_err(|e| e.to_string())?;
@@ -521,7 +481,7 @@ fn load_or_create_node_keys(
         endpoint_id: iroh_sk.public().to_string(),
     };
     let json = serde_json::to_vec_pretty(&kf).map_err(|e| e.to_string())?;
-    save_restricted_file(&key_path, &json)?;
+    write_restricted_file(&key_path, &json)?;
     Ok((auth, bls, iroh_sk))
 }
 
@@ -571,7 +531,10 @@ fn build_heavy_mldsa_airdrop_body(
             seq_num: 1,
             block_ref,
             payload_head: TxPayloadHead::DevnetAirdrop { recipient: recip },
-            sig: kp.sign_deterministic(&[0u8; 32]).unwrap(),
+            sig: AuthSig {
+                alg_id: kp.alg_id(),
+                sig_bytes: Vec::new(),
+            },
         };
         let cid = hdr.tx_cid();
         hdr.sig = kp.sign_deterministic(&cid).unwrap();
@@ -643,7 +606,7 @@ fn load_bootstrap_peers(path: &Path) -> Result<(Vec<(NodeId, EndpointId)>, Memor
     let lookup = MemoryLookup::new();
     let mut peers = Vec::with_capacity(entries.len());
     for entry in entries {
-        let nid = parse_hash32_arg(&entry.node_id, "bootstrap.node_id")?;
+        let nid = parse_hash32_str(entry.node_id.trim(), "bootstrap.node_id")?;
         let ep_id: EndpointId = entry
             .endpoint_id
             .parse()
@@ -777,11 +740,8 @@ async fn run_event_loop(
     loop {
         if let Some(out_path) = status_out {
             let snap = node.metrics_snapshot().await;
-            let tmp_path = out_path.with_extension("json.tmp");
-            if let Ok(json) = serde_json::to_vec_pretty(&snap)
-                && fs::write(&tmp_path, &json).is_ok()
-            {
-                let _ = fs::rename(&tmp_path, out_path);
+            if let Ok(json) = serde_json::to_vec_pretty(&snap) {
+                let _ = atomic_write_file(out_path, &json);
             }
         }
 
@@ -951,7 +911,8 @@ async fn run_standalone_node(
 
     if let Some((cp_h, cp_sha)) = trusted_cp_opt {
         eprintln!(
-            "[lemmarium-node] Trusted checkpoint configured: height={} manifest_sha256={}",
+            "[lemmarium-node] Trusted checkpoint anchor recorded (height={} manifest_sha256={}); \
+             note: automatic remote snapshot download for --sync-mode checkpoint is not yet wired, continuing with normal sync",
             cp_h,
             hex::encode(cp_sha)
         );

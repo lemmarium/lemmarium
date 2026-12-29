@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-use lemmarium_crypto::{AuthKeypair, AuthPubKey, Hash32, NodeId, sha256, verify_auth_sig};
+use lemmarium_crypto::{AuthKeypair, AuthPubKey, AuthSig, Hash32, NodeId, sha256, verify_auth_sig};
 use lemmarium_protocol::cbor::CanonicalCbor;
 use lemmarium_protocol::fec::{
     FecParams, MAX_INLINE_BLOCK_BODY_BYTES, s2d_fec_params, s2d_rs_decode, s2d_rs_encode,
@@ -28,6 +28,16 @@ pub const MAX_INFLIGHT_PULLS_PER_NODE: usize = 6;
 pub const SHARD_PULL_INTERVAL: Duration = Duration::from_millis(100);
 pub const BLOCK_FALLBACK_TIMEOUT: Duration = Duration::from_millis(6_000);
 pub const BLOCK_HARD_FALLBACK_TIMEOUT: Duration = Duration::from_millis(15_000);
+
+/// Compute the bitmask with the lowest `total` shard bits set (clamped at 32 bits).
+#[inline]
+pub(crate) fn full_shard_bitmask(total: usize) -> u32 {
+    if total >= 32 {
+        u32::MAX
+    } else {
+        (1u32 << total) - 1
+    }
+}
 
 /// Build a signed `0x82 BLOCK_FINALIZED_ANNOUNCE` + all `k + r` systematic RS-FEC shards.
 pub fn build_announce_and_shards(
@@ -52,7 +62,10 @@ pub fn build_announce_and_shards(
         shard_hashes,
         finality_cert: block.finality_cert.clone(),
         announce_signer_id: signer_id,
-        announce_sig: signer_kp.sign_deterministic(&[0u8; 32]).expect("sign"),
+        announce_sig: AuthSig {
+            alg_id: signer_kp.alg_id(),
+            sig_bytes: Vec::new(),
+        },
         inline_body_opt,
     };
     let dig = ann.announce_digest(network, chain_context_hash);
@@ -61,7 +74,6 @@ pub fn build_announce_and_shards(
 }
 
 /// Strictly verify `0x82 BLOCK_FINALIZED_ANNOUNCE` before storing or pulling any shard (`SPEC-01 §0.4 & §3.4`).
-#[allow(clippy::too_many_arguments)]
 pub fn verify_announce(
     ann: &BlockFinalizedAnnounce,
     network: Network,
@@ -193,7 +205,6 @@ pub enum ShardIngestOutcome {
         shard_index: u8,
         have_bitmask: u32,
         received_count: usize,
-        should_send_have: bool,
     },
     Reconstructed {
         block: Box<Block>,
@@ -232,12 +243,6 @@ impl S2dAssembler {
         }
     }
 
-    pub fn is_completed(&self, height: u64, hh: &Hash32) -> bool {
-        self.blocks
-            .get(&(height, *hh))
-            .is_some_and(|b| b.completed.is_some())
-    }
-
     /// Register an already-finalized local block (e.g. formed by our own `BftEngine`) so we can
     /// immediately serve `0x7A(WANT_SHARD)` and answer `0x7A(HAVE)` queries.
     pub fn register_completed_local(
@@ -247,12 +252,7 @@ impl S2dAssembler {
         all_shards: Vec<Vec<u8>>,
     ) {
         let key = (block.header.block_height, block.header.header_hash());
-        let total = all_shards.len();
-        let bitmask = if total >= 32 {
-            u32::MAX
-        } else {
-            (1u32 << total) - 1
-        };
+        let bitmask = full_shard_bitmask(all_shards.len());
         let fec = s2d_fec_params(announce.body_cbor_len as usize).expect("valid local block");
         let ssid = announce.shard_set_id();
         let mut shards_map = BTreeMap::new();
@@ -404,7 +404,6 @@ impl S2dAssembler {
         let bitmask = ss.have_bitmask;
         let fec_k = ss.fec.k;
         entry.last_progress = Instant::now();
-        let ss = entry.shard_sets.get_mut(&ssid).unwrap();
 
         if received_count >= fec_k {
             let subset: Vec<(u8, &[u8])> = ss
@@ -422,11 +421,7 @@ impl S2dAssembler {
                 BlockBody::decode_canonical(&body_raw).map_err(|_| StreamStatus::InvalidMsg)?;
             let (_, all_shards) =
                 s2d_rs_encode(&body_raw).map_err(|_| StreamStatus::InvalidMsg)?;
-            let full_mask = if all_shards.len() >= 32 {
-                u32::MAX
-            } else {
-                (1u32 << all_shards.len()) - 1
-            };
+            let full_mask = full_shard_bitmask(all_shards.len());
             let ann = ss.announce.clone();
             let blk = Block {
                 header: ann.header.clone(),
@@ -443,16 +438,14 @@ impl S2dAssembler {
             });
         }
 
-        // Emit `0x7A(HAVE)` on every new shard while assembling so peers gain immediate swarm visibility
-        // (tiny ~60 B control frame vs 256 KiB data shard — enables 1.08x zero-duplicate swarm pulls!).
-        let should_send_have = true;
+        // Caller emits `0x7A(HAVE)` on every `StoredNew` while assembling so peers gain immediate
+        // swarm visibility (tiny ~60 B control frame vs 256 KiB data shard — enables zero-duplicate pulls).
         self.inflight_pulls
             .remove(&(push.block_height, push.header_hash, push.shard_index));
         Ok(ShardIngestOutcome::StoredNew {
             shard_index: push.shard_index,
             have_bitmask: bitmask,
             received_count,
-            should_send_have,
         })
     }
 
@@ -494,12 +487,7 @@ impl S2dAssembler {
         let ann = entry.preferred_shard_set()?.announce.clone();
         let body_raw = block.body.encode_canonical();
         let (_, all_shards) = s2d_rs_encode(&body_raw).ok()?;
-        let total = all_shards.len();
-        let full_mask = if total >= 32 {
-            u32::MAX
-        } else {
-            (1u32 << total) - 1
-        };
+        let full_mask = full_shard_bitmask(all_shards.len());
         entry.completed = Some((block.clone(), ann, all_shards));
         self.track_completed(key);
         Some((hh, full_mask))
@@ -517,14 +505,6 @@ impl S2dAssembler {
             }
         }
         None
-    }
-
-    pub fn get_announce(&self, height: u64, hh: &Hash32) -> Option<BlockFinalizedAnnounce> {
-        let entry = self.blocks.get(&(height, *hh))?;
-        if let Some((_, ann, _)) = &entry.completed {
-            return Some(ann.clone());
-        }
-        entry.preferred_shard_set().map(|ss| ss.announce.clone())
     }
 
     pub fn peer_already_has(&self, height: u64, hh: &Hash32, peer: &NodeId, shard_index: u8) -> bool {
@@ -684,8 +664,9 @@ impl S2dAssembler {
     }
 
     /// Return heights (plus known full-block holders) of incomplete blocks that stalled
-    /// (`>= 2.5s` without new shard progress) or exceeded the hard global assembly cap (`6.0s`)
-    /// and need `0x74 WANT_BLOCK` fallback! Retries every `4.0s` if still incomplete.
+    /// (`>= BLOCK_FALLBACK_TIMEOUT` / `6.0s` without new shard progress) or exceeded the hard global
+    /// assembly cap (`BLOCK_HARD_FALLBACK_TIMEOUT` / `15.0s`) and need `0x74 WANT_BLOCK` fallback!
+    /// Retries every `4.0s` if still incomplete.
     pub fn take_fallback_heights(&mut self, now: Instant) -> Vec<(u64, Vec<NodeId>)> {
         let mut out = Vec::new();
         for (&(height, _), entry) in &mut self.blocks {

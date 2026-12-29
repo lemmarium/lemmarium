@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 /// `GF(2^8)` primitive polynomial `x^8 + x^4 + x^3 + x^2 + 1 = 0x11D`.
-pub const GF256_POLY: u16 = 0x11D;
+const GF256_POLY: u16 = 0x11D;
 
 /// `max_block_body_bytes = 4 MiB - 16 KiB - 512 B = 4,177,408 B` (`16 * 261,088 B`, 0 padding).
 pub const MAX_BLOCK_BODY_BYTES: usize = 4 * 1024 * 1024 - 16 * 1024 - 512;
@@ -111,7 +111,7 @@ const GF: Gf256Tables = {
 };
 
 #[inline]
-pub const fn gf256_mul(a: u8, b: u8) -> u8 {
+const fn gf256_mul(a: u8, b: u8) -> u8 {
     if a == 0 || b == 0 {
         0
     } else {
@@ -120,7 +120,7 @@ pub const fn gf256_mul(a: u8, b: u8) -> u8 {
 }
 
 #[inline]
-pub const fn gf256_inv(a: u8) -> u8 {
+const fn gf256_inv(a: u8) -> u8 {
     assert!(a != 0, "GF(2^8) inverse of 0");
     GF.exp[255 - (GF.log[a as usize] as usize)]
 }

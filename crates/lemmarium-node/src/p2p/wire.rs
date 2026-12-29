@@ -43,21 +43,27 @@ impl From<CborError> for WireIoError {
     }
 }
 
-/// Write a raw framed `/lemmarium/wire/1` packet: `u32_be(body_len) || u8(msg_tag) || cbor`.
-/// Applies RFC 9218 stream priority AND non-incremental FIFO scheduling (`set_incremental(false)`)
-/// automatically so Lane 0 BFT/control frames (`<= 16 KiB`, prio `+10`) strictly preempt bulk S2d
-/// shards (`0x79`, prio `0`) and monolithic `0x74/0x75` fallback transfers (prio `-5`), and each
-/// `256 KiB` shard completes at full wire rate instead of round-robin interleaving to timeout!
-pub async fn write_frame(
-    send: &mut SendStream,
-    msg_tag: u8,
-    payload_cbor: Vec<u8>,
-) -> Result<(), WireIoError> {
-    write_frame_timeout(send, msg_tag, payload_cbor, DEFAULT_STREAM_IO_TIMEOUT).await
+/// Apply RFC 9218 stream priority and incremental scheduling:
+/// - Lane 0 BFT/control frames (`<= 16 KiB`): priority `+10`, non-incremental FIFO (`set_incremental(false)`)
+/// - Monolithic `0x74/0x75` fallback transfers (`TAG_BLOCK_RESPONSE`): priority `-5`, non-incremental FIFO
+/// - Bulk `256 KiB` S2d shards (`prio == 0`): incremental (`set_incremental(true)`) so a Wave-1 push
+///   never starves an incoming `WantShard` status header on the same connection (`max_per_peer = 1`
+///   prevents intra-connection shard multiplexing anyway).
+fn apply_stream_priority(send: &mut SendStream, msg_tag: u8, encoded_len: usize) {
+    let prio = if encoded_len <= 16 * 1024 {
+        10
+    } else if msg_tag == lemmarium_protocol::types::TAG_BLOCK_RESPONSE {
+        -5
+    } else {
+        0
+    };
+    let _ = send.set_priority(prio);
+    let _ = send.set_incremental(prio == 0);
 }
 
-/// Write a raw framed `/lemmarium/wire/1` packet with an explicit write timeout (e.g. `25s` for
-/// `3-4 MiB` `0x61 BLOCK_PROPOSE` across `1000ms` intercontinental WAN links).
+/// Write a raw framed `/lemmarium/wire/1` packet (`u32_be(body_len) || u8(msg_tag) || cbor`)
+/// with RFC 9218 stream priority and an explicit write timeout (e.g. `25s` for `3-4 MiB`
+/// `0x61 BLOCK_PROPOSE` across `1000ms` intercontinental WAN links).
 pub async fn write_frame_timeout(
     send: &mut SendStream,
     msg_tag: u8,
@@ -69,19 +75,7 @@ pub async fn write_frame_timeout(
         payload_cbor,
     }
     .encode()?;
-    let prio = if encoded.len() <= 16 * 1024 {
-        10
-    } else if msg_tag == lemmarium_protocol::types::TAG_BLOCK_RESPONSE {
-        -5
-    } else {
-        0
-    };
-    let _ = send.set_priority(prio);
-    // Non-incremental FIFO for Lane 0 control frames (`prio > 0`) & `0x74` fallback (`prio < 0`);
-    // bulk `256 KiB` S2d shards (`prio == 0`) remain incremental so a Wave-1 push never starves
-    // an incoming `WantShard` status header on the same connection (`max_per_peer = 1` prevents
-    // intra-connection shard multiplexing anyway).
-    let _ = send.set_incremental(prio == 0);
+    apply_stream_priority(send, msg_tag, encoded.len());
     tokio::time::timeout(timeout, send.write_all(&encoded))
         .await
         .map_err(|_| WireIoError::Timeout)?
@@ -144,15 +138,7 @@ pub async fn write_status_and_frame_timeout(
         payload_cbor,
     }
     .encode()?;
-    let prio = if encoded.len() <= 16 * 1024 {
-        10
-    } else if msg_tag == lemmarium_protocol::types::TAG_BLOCK_RESPONSE {
-        -5
-    } else {
-        0
-    };
-    let _ = send.set_priority(prio);
-    let _ = send.set_incremental(prio == 0);
+    apply_stream_priority(send, msg_tag, encoded.len());
     let mut buf = Vec::with_capacity(1 + encoded.len());
     buf.push(StreamStatus::Ok as u8);
     buf.extend_from_slice(&encoded);

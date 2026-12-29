@@ -28,7 +28,7 @@ use crate::economics::{
     calc_required_challenge_bond, calc_slash_split, calc_transfer_fee_lemma, distribute_divmod,
     route_node_reward,
 };
-use crate::merkle::verify_chunk_merkle_proof;
+use crate::merkle::{CHUNK_SIZE_BYTES, verify_chunk_merkle_proof};
 use crate::params::{MIN_EARNED_BOND_FLOOR_LEMMA, ProtocolParams};
 use crate::seal::{
     SEAL_NODES_PER_CHUNK, calc_sealed_audit_draw, drg_parents, seal_mask, sector_node_leaf_hash,
@@ -560,6 +560,32 @@ pub fn credit_node_reward(
     state.put_wallet(origin_reward_wallet, &w);
 }
 
+/// Shared direct-ledger fee split: 50% of `min(fee, transfer_base_fee)` to proposer,
+/// remainder (50% base + 100% surge) burned (`SPEC-01 §6.1`).
+pub(super) fn route_direct_ledger_fee(
+    state: &mut WorkingState<'_>,
+    current_transfer_fee: Lemma,
+    orig_proposer_id: &NodeId,
+    proposer_wallet: &WalletId,
+    h: u64,
+    params_h: &ProtocolParams,
+    burned: &mut Lemma,
+) {
+    let base_portion = current_transfer_fee.min(params_h.transfer_base_fee_lemma);
+    let proposer_cut = base_portion / 2;
+    let burn_cut = current_transfer_fee - proposer_cut;
+    *burned = burned.saturating_add(burn_cut);
+    credit_node_reward(
+        state,
+        orig_proposer_id,
+        proposer_wallet,
+        proposer_cut,
+        h,
+        params_h,
+        burned,
+    );
+}
+
 pub(crate) fn verify_and_consume_wallet_tx(
     state: &mut WorkingState<'_>,
     hdr: &TxHeader,
@@ -647,34 +673,31 @@ pub(crate) fn slash_node_balances(state: &mut WorkingState<'_>, node_id: &NodeId
     slashed
 }
 
-pub(crate) fn load_roster_map(view: &dyn StateView) -> BTreeMap<NodeId, RosterNodeLeaf> {
+pub(super) fn load_hash32_leaves<T: CanonicalCbor>(
+    view: &dyn StateView,
+    tree: StateTreeId,
+    prefix: u8,
+) -> BTreeMap<Hash32, T> {
     let mut map = BTreeMap::new();
-    for (k, raw) in view.scan_prefix(StateTreeId::Roster, &[PREFIX_ROSTER_NODE]) {
+    for (k, raw) in view.scan_prefix(tree, &[prefix]) {
         if k.len() == 33
             && let Ok(v) = decode_strict_cbor(&raw)
-            && let Ok(leaf) = RosterNodeLeaf::from_cbor(&v)
+            && let Ok(leaf) = T::from_cbor(&v)
         {
-            let mut nid = [0u8; 32];
-            nid.copy_from_slice(&k[1..33]);
-            map.insert(nid, leaf);
+            let mut id = [0u8; 32];
+            id.copy_from_slice(&k[1..33]);
+            map.insert(id, leaf);
         }
     }
     map
 }
 
+pub(crate) fn load_roster_map(view: &dyn StateView) -> BTreeMap<NodeId, RosterNodeLeaf> {
+    load_hash32_leaves(view, StateTreeId::Roster, PREFIX_ROSTER_NODE)
+}
+
 pub(crate) fn load_unbond_map(view: &dyn StateView) -> BTreeMap<NodeId, UnbondLeaf> {
-    let mut map = BTreeMap::new();
-    for (k, raw) in view.scan_prefix(StateTreeId::Roster, &[PREFIX_UNBOND]) {
-        if k.len() == 33
-            && let Ok(v) = decode_strict_cbor(&raw)
-            && let Ok(leaf) = UnbondLeaf::from_cbor(&v)
-        {
-            let mut nid = [0u8; 32];
-            nid.copy_from_slice(&k[1..33]);
-            map.insert(nid, leaf);
-        }
-    }
-    map
+    load_hash32_leaves(view, StateTreeId::Roster, PREFIX_UNBOND)
 }
 
 // ---------------------------------------------------------------------------
@@ -749,7 +772,6 @@ fn execute_phases_0_through_8(
     let mut params_h = history.params_at(h - 1);
     let old_cap = params_h.earned_bond_floor_lemma;
     let mut phase0_capped_nodes = BTreeSet::new();
-    let mut is_recovery_block = false;
 
     // Pre-compute Epoch-boundary LIPs to know `eff_cap` before Phase 0 returning-seed capping
     let epoch_h = h / params_h.blocks_per_epoch;
@@ -805,7 +827,6 @@ fn execute_phases_0_through_8(
                 "Block #(H+1) recovery transition must contain empty user transactions",
             ));
         }
-        is_recovery_block = true;
         let active_foundations = history.active_foundations_at(recovery.halt_block);
         let rec_view = build_recovery_view(
             base_view,
@@ -878,7 +899,7 @@ fn execute_phases_0_through_8(
 
     // Validate proposer seat, BLS reveal, and compute `next_block_seed`
     let witnesses = select_witnesses(&effective_pre_roster, &prev_meta.next_block_seed, h, &params_h);
-    let _quorum = bft_quorum_for_roster(network, &params_h, witnesses.len())
+    bft_quorum_for_roster(network, &params_h, witnesses.len())
         .ok_or(BlockError::ProtocolRule("insufficient witness seats for BFT quorum"))?;
     let expected_proposer = witnesses[(orig_round as usize) % witnesses.len()];
     if &expected_proposer != orig_proposer_id {
@@ -1272,15 +1293,11 @@ fn execute_phases_0_through_8(
         }
 
         // Direct ledger fee split (per-tx credit_node_reward!)
-        let base_portion = current_transfer_fee.min(params_h.transfer_base_fee_lemma);
-        let proposer_cut = base_portion / 2;
-        let burn_cut = current_transfer_fee - proposer_cut;
-        burned = burned.saturating_add(burn_cut);
-        credit_node_reward(
+        route_direct_ledger_fee(
             &mut state,
+            current_transfer_fee,
             orig_proposer_id,
             &proposer_wallet,
-            proposer_cut,
             h,
             &params_h,
             &mut burned,
@@ -1369,24 +1386,20 @@ fn execute_phases_0_through_8(
     // 6a: Pre-block archive audit slice (`Roster[h-1] \ slashed_phase2`)
     let is_audit_block = h.is_multiple_of(params_h.archive_audit_interval_blocks);
     let (audit_slice, next_audit_cursor) = if is_audit_block {
-        let pre_archives: Vec<NodeId> = effective_pre_roster
-            .iter()
-            .filter(|(nid, v)| v.is_archive && !slashed_phase2.contains(*nid))
-            .map(|(&nid, _)| nid)
-            .collect();
-        if pre_archives.is_empty() {
+        let (slice, next_cursor) = slice_archive_audit_roster(
+            &effective_pre_roster,
+            &slashed_phase2,
+            gas_pre_p6.audit_cursor,
+            params_h.max_archive_audits_per_block,
+        );
+        if slice.is_empty() {
             if !body.passed_archive_nodes.is_empty() {
                 return Err(BlockError::ProtocolRule(
                     "passed_archive_nodes must be empty when pre_archives is empty",
                 ));
             }
-            (Vec::new(), 0u32)
+            (slice, next_cursor)
         } else {
-            let cap = params_h.max_archive_audits_per_block;
-            let start = (gas_pre_p6.audit_cursor as usize) % pre_archives.len();
-            let end = pre_archives.len().min(start + cap);
-            let slice = pre_archives[start..end].to_vec();
-            let next_cursor = ((start + slice.len()) % pre_archives.len()) as u32;
             // Validate `passed_archive_nodes` strictly ascending subset of `audit_slice`
             for w in body.passed_archive_nodes.windows(2) {
                 if w[0] >= w[1] {
@@ -1792,7 +1805,6 @@ fn execute_phases_0_through_8(
     let delta = state.finalize_delta();
     let mut new_archivable_items = new_archivable_pass;
     new_archivable_items.extend(new_archivable_disputes);
-    let _ = is_recovery_block;
 
     Ok(BlockApplyResult {
         delta,
@@ -1889,6 +1901,29 @@ pub fn apply_block(
     Ok(res)
 }
 
+fn slice_archive_audit_roster(
+    roster: &BTreeMap<NodeId, RosterNodeLeaf>,
+    slashed_phase2: &BTreeSet<NodeId>,
+    audit_cursor: u32,
+    max_archive_audits_per_block: usize,
+) -> (Vec<NodeId>, u32) {
+    let pre_archives: Vec<NodeId> = roster
+        .iter()
+        .filter(|(nid, v)| v.is_archive && !slashed_phase2.contains(*nid))
+        .map(|(&nid, _)| nid)
+        .collect();
+    if pre_archives.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let start = (audit_cursor as usize) % pre_archives.len();
+    let end = pre_archives
+        .len()
+        .min(start + max_archive_audits_per_block);
+    let slice = pre_archives[start..end].to_vec();
+    let next_cursor = ((start + slice.len()) % pre_archives.len()) as u32;
+    (slice, next_cursor)
+}
+
 /// Deterministic Phase 6a `audit_slice` for `height` (`SPEC-01 §6.1`).
 /// Returns empty on non-audit blocks (`height % archive_audit_interval_blocks != 0`).
 pub fn compute_archive_audit_slice(
@@ -1907,24 +1942,18 @@ pub fn compute_archive_audit_slice(
     let Some(roster_prev) = history.roster_at(height - 1) else {
         return Vec::new();
     };
-    let pre_archives: Vec<NodeId> = roster_prev
-        .iter()
-        .filter(|(nid, v)| v.is_archive && !slashed_phase2.contains(*nid))
-        .map(|(&nid, _)| nid)
-        .collect();
-    if pre_archives.is_empty() {
-        return Vec::new();
-    }
     let gas_cursor = base_view
         .get_leaf(StateTreeId::Gas, &key_gas_singleton())
         .and_then(|raw| GasSingletonLeaf::decode_canonical(&raw).ok())
-        .map(|g| g.audit_cursor as usize)
+        .map(|g| g.audit_cursor)
         .unwrap_or(0);
-    let start = gas_cursor % pre_archives.len();
-    let end = pre_archives
-        .len()
-        .min(start + params_h.max_archive_audits_per_block);
-    pre_archives[start..end].to_vec()
+    slice_archive_audit_roster(
+        &roster_prev,
+        slashed_phase2,
+        gas_cursor,
+        params_h.max_archive_audits_per_block,
+    )
+    .0
 }
 
 /// Mandatory sealed Sector frontier `S_required(h)` at audit height `h` (`SPEC-01 §3.4 rc17`):
@@ -2087,7 +2116,7 @@ pub fn verify_archive_audit_proof(
         }
 
         // 3. Fast `~3 µs` Sloth-256 decode check against right-zero-padded `chunk_bytes` slice!
-        let mut padded_chunk = [0u8; 4096];
+        let mut padded_chunk = [0u8; CHUNK_SIZE_BYTES];
         padded_chunk[..proof.chunk_bytes.len()].copy_from_slice(&proof.chunk_bytes);
         let sub_off = ((sp.node_index % SEAL_NODES_PER_CHUNK) as usize) * 32;
         let raw_k: Hash32 = padded_chunk[sub_off..sub_off + 32].try_into().unwrap();
@@ -2179,7 +2208,6 @@ pub fn verify_da_receipt(
 ///    distinct valid `0x78 DA_RECEIPT`s from `active_archives[h-1] \ slashed_phase2`.
 /// 2. On audit blocks with `ArchivableList[h-1].len() > 0`, every `nid` in
 ///    `body.passed_archive_nodes` is backed by a valid `0x76 ARCHIVE_AUDIT_PROOF` in `evidence`.
-#[allow(clippy::too_many_arguments)]
 pub fn verify_propose_evidence<F>(
     base_view: &dyn StateView,
     history: &dyn BlockHistoryView,
@@ -2466,16 +2494,16 @@ pub fn verify_ledger_tx_header_for_pool(
     let tag = tx.payload_head.tag();
     if !matches!(
         tag,
-        crate::types::TAG_TX_PROOF_CHALLENGE
+        TAG_TX_PROOF_CHALLENGE
             | crate::types::TAG_TX_QED_TRANSFER
             | crate::types::TAG_TX_NODE_BOND
             | crate::types::TAG_TX_GOAL_SPONSOR
-            | crate::types::TAG_TX_GOAL_COMMIT
-            | crate::types::TAG_TX_DEVNET_AIRDROP
+            | TAG_TX_GOAL_COMMIT
+            | TAG_TX_DEVNET_AIRDROP
     ) {
         return Err(BlockError::ProtocolRule("non-ledger tx in 0x64"));
     }
-    if tag == crate::types::TAG_TX_PROOF_CHALLENGE {
+    if tag == TAG_TX_PROOF_CHALLENGE {
         return verify_proof_challenge_for_pool(base_view, history, tx, h_next);
     }
     if tag == TAG_TX_DEVNET_AIRDROP && history.network().is_production() {
@@ -2995,7 +3023,6 @@ fn validate_and_apply_double_sign(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn validate_and_apply_review_cert(
     state: &mut WorkingState<'_>,
     history: &dyn BlockHistoryView,
@@ -3290,14 +3317,11 @@ fn validate_and_apply_filed_dispute(
     state.put_wallet(&hdr.sender, &wallet);
 
     // Fee routing (does NOT count toward U_tr!)
-    let base_portion = current_transfer_fee.min(params_h.transfer_base_fee_lemma);
-    let proposer_cut = base_portion / 2;
-    *burned = burned.saturating_add(current_transfer_fee - proposer_cut);
-    credit_node_reward(
+    route_direct_ledger_fee(
         state,
+        current_transfer_fee,
         orig_proposer_id,
         proposer_wallet,
-        proposer_cut,
         h,
         params_h,
         burned,
@@ -3350,6 +3374,5 @@ fn validate_and_apply_filed_dispute(
             });
         }
     }
-    let _ = TAG_TX_PROOF_CHALLENGE;
     Ok(())
 }

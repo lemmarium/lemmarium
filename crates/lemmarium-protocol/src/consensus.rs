@@ -19,7 +19,6 @@ pub enum ConsensusError {
     DuplicateSequence(u64),
     InvalidSampleK(usize),
     WalNilResignForbidden,
-    WalConflictingPrevoteWithoutHigherQc,
     FirstSpendMissingPubKey,
     PubKeyDoesNotMatchWalletId,
     CachedPubKeyMismatch,

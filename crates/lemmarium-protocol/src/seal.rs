@@ -11,13 +11,12 @@
 //! - Flat binary Merkle trees (`0x01 || left || right`, odd-leaf promotion) for per-sector roots
 //!   and per-node `replica_super_root` (`0x07 || node_id` in Tree 1 `Roster`).
 
-use alloc::vec;
 use alloc::vec::Vec;
 
 use lemmarium_crypto::{Hash32, NodeId, sha256};
 
-use crate::cbor::{CborValue, encode_cbor};
 use crate::merkle::empty_tree_root;
+use crate::types::archive_audit_draw_hash;
 
 /// Number of `32 B` DRG nodes inside each `4 KiB` (`4,096 B`) `chunk_root` slot.
 pub const SEAL_NODES_PER_CHUNK: u32 = 128;
@@ -455,11 +454,7 @@ pub fn calc_sealed_audit_draw(
     if required_sectors == 0 || seal_sector_chunks == 0 {
         return None;
     }
-    let d = sha256(&encode_cbor(&CborValue::Array(vec![
-        CborValue::text("LMR_AUDIT_DRAW_V1"),
-        CborValue::hash32(prev_block_seed),
-        CborValue::hash32(archive_node_id),
-    ])));
+    let d = archive_audit_draw_hash(prev_block_seed, archive_node_id);
     let sector_id = u64::from_be_bytes(d[0..8].try_into().unwrap()) % required_sectors;
     let sector_nodes = (seal_sector_chunks as u64) * (SEAL_NODES_PER_CHUNK as u64);
     let node_index = (u64::from_be_bytes(d[8..16].try_into().unwrap()) % sector_nodes) as u32;
@@ -469,6 +464,7 @@ pub fn calc_sealed_audit_draw(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     #[test]
     fn sloth256_bijection_and_sector_seal_roundtrip() {

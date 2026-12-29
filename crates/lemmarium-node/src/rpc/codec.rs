@@ -30,8 +30,8 @@ use crate::archive::decode_wire_zstd;
 use crate::bundles::BundleManifest;
 use crate::rpc::error::RpcError;
 use crate::rpc::strict_json::{
-    deny_unknown_keys, parse_hash32_hex, parse_hex_lower_bytes, parse_u8_int, parse_u16_int,
-    parse_u32_int, parse_u64_dec_str, req_bool, req_field, req_str,
+    deny_unknown_keys, parse_hash32_hex, parse_hash32_str, parse_hex_lower_bytes, parse_u8_int,
+    parse_u16_int, parse_u32_int, parse_u64_dec_str, req_bool, req_field, req_str,
 };
 
 #[inline]
@@ -76,62 +76,56 @@ pub fn parse_network(val: &Value, field: &str) -> Result<Network, RpcError> {
 // Crypto-agile tagged objects (`{"alg_id": u8, "bytes_hex": "..."}`)
 // ---------------------------------------------------------------------------
 
-pub fn auth_pubkey_to_json(pk: &AuthPubKey) -> Value {
-    json!({ "alg_id": pk.alg_id, "bytes_hex": hex::encode(&pk.pk_bytes) })
+fn tagged_bytes_to_json(alg_id: u8, bytes: &[u8]) -> Value {
+    json!({ "alg_id": alg_id, "bytes_hex": hex::encode(bytes) })
 }
 
-pub fn parse_auth_pubkey(val: &Value, field: &str) -> Result<AuthPubKey, RpcError> {
+fn parse_tagged_bytes(val: &Value, field: &str) -> Result<(u8, Vec<u8>), RpcError> {
     let obj = val
         .as_object()
         .ok_or_else(|| RpcError::invalid_params(format!("'{field}' must be an object")))?;
     deny_unknown_keys(obj, &["alg_id", "bytes_hex"])?;
     let alg_id = parse_u8_int(req_field(obj, "alg_id")?, "alg_id")?;
-    let pk_bytes = parse_hex_lower_bytes(req_field(obj, "bytes_hex")?, "bytes_hex")?;
+    let bytes = parse_hex_lower_bytes(req_field(obj, "bytes_hex")?, "bytes_hex")?;
+    Ok((alg_id, bytes))
+}
+
+pub fn auth_pubkey_to_json(pk: &AuthPubKey) -> Value {
+    tagged_bytes_to_json(pk.alg_id, &pk.pk_bytes)
+}
+
+pub fn parse_auth_pubkey(val: &Value, field: &str) -> Result<AuthPubKey, RpcError> {
+    let (alg_id, pk_bytes) = parse_tagged_bytes(val, field)?;
     AuthPubKey::new(alg_id, pk_bytes)
         .map_err(|e| RpcError::invalid_params(format!("invalid '{field}': {e}")))
 }
 
 pub fn auth_sig_to_json(sig: &AuthSig) -> Value {
-    json!({ "alg_id": sig.alg_id, "bytes_hex": hex::encode(&sig.sig_bytes) })
+    tagged_bytes_to_json(sig.alg_id, &sig.sig_bytes)
 }
 
 pub fn parse_auth_sig(val: &Value, field: &str) -> Result<AuthSig, RpcError> {
-    let obj = val
-        .as_object()
-        .ok_or_else(|| RpcError::invalid_params(format!("'{field}' must be an object")))?;
-    deny_unknown_keys(obj, &["alg_id", "bytes_hex"])?;
-    let alg_id = parse_u8_int(req_field(obj, "alg_id")?, "alg_id")?;
-    let sig_bytes = parse_hex_lower_bytes(req_field(obj, "bytes_hex")?, "bytes_hex")?;
+    let (alg_id, sig_bytes) = parse_tagged_bytes(val, field)?;
     AuthSig::new(alg_id, sig_bytes)
         .map_err(|e| RpcError::invalid_params(format!("invalid '{field}': {e}")))
 }
 
 pub fn seed_pubkey_to_json(pk: &SeedPubKey) -> Value {
-    json!({ "alg_id": pk.seed_alg_id, "bytes_hex": hex::encode(&pk.pk_bytes) })
+    tagged_bytes_to_json(pk.seed_alg_id, &pk.pk_bytes)
 }
 
 pub fn parse_seed_pubkey(val: &Value, field: &str) -> Result<SeedPubKey, RpcError> {
-    let obj = val
-        .as_object()
-        .ok_or_else(|| RpcError::invalid_params(format!("'{field}' must be an object")))?;
-    deny_unknown_keys(obj, &["alg_id", "bytes_hex"])?;
-    let seed_alg_id = parse_u8_int(req_field(obj, "alg_id")?, "alg_id")?;
-    let pk_bytes = parse_hex_lower_bytes(req_field(obj, "bytes_hex")?, "bytes_hex")?;
+    let (seed_alg_id, pk_bytes) = parse_tagged_bytes(val, field)?;
     SeedPubKey::new(seed_alg_id, pk_bytes)
         .map_err(|e| RpcError::invalid_params(format!("invalid '{field}': {e}")))
 }
 
 pub fn seed_reveal_to_json(r: &SeedReveal) -> Value {
-    json!({ "alg_id": r.seed_alg_id, "bytes_hex": hex::encode(&r.sig_bytes) })
+    tagged_bytes_to_json(r.seed_alg_id, &r.sig_bytes)
 }
 
 pub fn parse_seed_reveal(val: &Value, field: &str) -> Result<SeedReveal, RpcError> {
-    let obj = val
-        .as_object()
-        .ok_or_else(|| RpcError::invalid_params(format!("'{field}' must be an object")))?;
-    deny_unknown_keys(obj, &["alg_id", "bytes_hex"])?;
-    let seed_alg_id = parse_u8_int(req_field(obj, "alg_id")?, "alg_id")?;
-    let sig_bytes = parse_hex_lower_bytes(req_field(obj, "bytes_hex")?, "bytes_hex")?;
+    let (seed_alg_id, sig_bytes) = parse_tagged_bytes(val, field)?;
     SeedReveal::new(seed_alg_id, sig_bytes)
         .map_err(|e| RpcError::invalid_params(format!("invalid '{field}': {e}")))
 }
@@ -1343,5 +1337,155 @@ pub fn stub_bundle_manifest_to_json(s: &StubBundleManifest, manifest_sha256: &st
         "chunk_size_bytes": s.chunk_size_bytes,
         "total_payload_bytes": u64_str(s.total_payload_bytes),
         "chunk_hashes": s.chunk_hashes.iter().map(hex32).collect::<Vec<_>>(),
+    })
+}
+
+struct ManifestCommon {
+    version: u8,
+    network: Network,
+    genesis_hash: Hash32,
+    height: u64,
+    block_header_hash: Hash32,
+    chunk_size_bytes: u32,
+    total_payload_bytes: u64,
+    chunk_hashes: Vec<Hash32>,
+}
+
+fn parse_manifest_common(obj: &Map<String, Value>) -> Result<ManifestCommon, String> {
+    let map_err = |e: RpcError| e.message;
+    let hashes_arr = req_field(obj, "chunk_hashes")
+        .map_err(map_err)?
+        .as_array()
+        .ok_or_else(|| "field 'chunk_hashes' must be an array".to_string())?;
+    let mut chunk_hashes = Vec::with_capacity(hashes_arr.len());
+    for h in hashes_arr {
+        let s = h
+            .as_str()
+            .ok_or_else(|| "field 'chunk_hashes' entries must be lowercase hex strings".to_string())?;
+        chunk_hashes.push(parse_hash32_str(s, "chunk_hashes")?);
+    }
+    Ok(ManifestCommon {
+        version: parse_u8_int(req_field(obj, "version").map_err(map_err)?, "version")
+            .map_err(map_err)?,
+        network: parse_network(req_field(obj, "network").map_err(map_err)?, "network")
+            .map_err(map_err)?,
+        genesis_hash: parse_hash32_str(
+            req_str(obj, "genesis_hash").map_err(map_err)?,
+            "genesis_hash",
+        )?,
+        height: parse_u64_dec_str(req_field(obj, "height").map_err(map_err)?, "height")
+            .map_err(map_err)?,
+        block_header_hash: parse_hash32_str(
+            req_str(obj, "block_header_hash").map_err(map_err)?,
+            "block_header_hash",
+        )?,
+        chunk_size_bytes: parse_u32_int(
+            req_field(obj, "chunk_size_bytes").map_err(map_err)?,
+            "chunk_size_bytes",
+        )
+        .map_err(map_err)?,
+        total_payload_bytes: parse_u64_dec_str(
+            req_field(obj, "total_payload_bytes").map_err(map_err)?,
+            "total_payload_bytes",
+        )
+        .map_err(map_err)?,
+        chunk_hashes,
+    })
+}
+
+/// Parse a `StateSnapshotManifest` from the JSON format produced by `state_snapshot_manifest_to_json`.
+pub fn parse_state_snapshot_manifest(v: &Value) -> Result<StateSnapshotManifest, String> {
+    let obj = v
+        .as_object()
+        .ok_or_else(|| "StateSnapshotManifest must be a JSON object".to_string())?;
+    let c = parse_manifest_common(obj)?;
+    let roots_arr = req_field(obj, "state_roots")
+        .map_err(|e| e.message)?
+        .as_array()
+        .ok_or_else(|| "field 'state_roots' must be an array".to_string())?;
+    if roots_arr.len() != 4 {
+        return Err(format!(
+            "field 'state_roots' must have exactly 4 entries, got {}",
+            roots_arr.len()
+        ));
+    }
+    let mut state_roots = [[0u8; 32]; 4];
+    for (i, rv) in roots_arr.iter().enumerate() {
+        let s = rv
+            .as_str()
+            .ok_or_else(|| format!("field 'state_roots[{i}]' must be a lowercase hex string"))?;
+        state_roots[i] = parse_hash32_str(s, "state_roots")?;
+    }
+    Ok(StateSnapshotManifest {
+        version: c.version,
+        network: c.network,
+        genesis_hash: c.genesis_hash,
+        height: c.height,
+        block_header_hash: c.block_header_hash,
+        state_roots,
+        chunk_size_bytes: c.chunk_size_bytes,
+        total_payload_bytes: c.total_payload_bytes,
+        chunk_hashes: c.chunk_hashes,
+    })
+}
+
+/// Parse a `GoalBundleManifest` from the JSON format produced by `goal_bundle_manifest_to_json`.
+pub fn parse_goal_bundle_manifest(v: &Value) -> Result<GoalBundleManifest, String> {
+    let obj = v
+        .as_object()
+        .ok_or_else(|| "GoalBundleManifest must be a JSON object".to_string())?;
+    let c = parse_manifest_common(obj)?;
+    let map_err = |e: RpcError| e.message;
+    Ok(GoalBundleManifest {
+        version: c.version,
+        network: c.network,
+        genesis_hash: c.genesis_hash,
+        height: c.height,
+        block_header_hash: c.block_header_hash,
+        goals_state_merkle_root: parse_hash32_str(
+            req_str(obj, "goals_state_merkle_root").map_err(map_err)?,
+            "goals_state_merkle_root",
+        )?,
+        goal_count: parse_u64_dec_str(
+            req_field(obj, "goal_count").map_err(map_err)?,
+            "goal_count",
+        )
+        .map_err(map_err)?,
+        open_goal_count: parse_u64_dec_str(
+            req_field(obj, "open_goal_count").map_err(map_err)?,
+            "open_goal_count",
+        )
+        .map_err(map_err)?,
+        chunk_size_bytes: c.chunk_size_bytes,
+        total_payload_bytes: c.total_payload_bytes,
+        chunk_hashes: c.chunk_hashes,
+    })
+}
+
+/// Parse a `StubBundleManifest` from the JSON format produced by `stub_bundle_manifest_to_json`.
+pub fn parse_stub_bundle_manifest(v: &Value) -> Result<StubBundleManifest, String> {
+    let obj = v
+        .as_object()
+        .ok_or_else(|| "StubBundleManifest must be a JSON object".to_string())?;
+    let c = parse_manifest_common(obj)?;
+    let map_err = |e: RpcError| e.message;
+    Ok(StubBundleManifest {
+        version: c.version,
+        network: c.network,
+        genesis_hash: c.genesis_hash,
+        height: c.height,
+        block_header_hash: c.block_header_hash,
+        stubs_merkle_root: parse_hash32_str(
+            req_str(obj, "stubs_merkle_root").map_err(map_err)?,
+            "stubs_merkle_root",
+        )?,
+        active_stub_count: parse_u64_dec_str(
+            req_field(obj, "active_stub_count").map_err(map_err)?,
+            "active_stub_count",
+        )
+        .map_err(map_err)?,
+        chunk_size_bytes: c.chunk_size_bytes,
+        total_payload_bytes: c.total_payload_bytes,
+        chunk_hashes: c.chunk_hashes,
     })
 }

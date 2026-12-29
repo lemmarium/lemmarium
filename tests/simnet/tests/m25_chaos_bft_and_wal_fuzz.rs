@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 
 use lemmarium_crypto::{AuthKeypair, BlsSecretKey, Hash32, NodeId, SIG_ALG_ED25519, sha256};
 use lemmarium_node::bft::{BftAction, BftEngine, BftHeightConfig, BftStep};
@@ -15,27 +15,15 @@ use lemmarium_protocol::executor::{
 };
 use lemmarium_protocol::merkle::merkle_root;
 use lemmarium_protocol::params::{GenesisConfig, GenesisSeed, ProtocolParams};
-use lemmarium_protocol::state_leaves::{MemStateStore, RosterNodeLeaf};
+use lemmarium_protocol::state_leaves::{
+    MemStateStore, PREFIX_ROSTER_NODE, RosterNodeLeaf, key_hash32,
+};
 use lemmarium_protocol::state_view::{StateTreeId, StateView};
 use lemmarium_protocol::types::{
     Block, BlockBody, BlockHeader, BlockPropose, FinalityCert, Network, PrevoteQc,
     ProposeEvidence, RecoveryTuple, Vote,
 };
-
-struct XorShift64(u64);
-impl XorShift64 {
-    fn next_u64(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.0 = x;
-        x
-    }
-    fn next_usize(&mut self, bound: usize) -> usize {
-        (self.next_u64() as usize) % bound
-    }
-}
+use lemmarium_simnet::{XorShift64, sign_vote, temp_test_dir};
 
 struct SimpleHist {
     net: Network,
@@ -105,10 +93,7 @@ fn build_chaos_fixture(w_count: usize) -> ChaosFixture {
     let mut r0 = BTreeMap::new();
     for (nid, _, _) in &kps {
         let raw = store
-            .get_leaf(
-                StateTreeId::Roster,
-                &lemmarium_protocol::state_leaves::key_hash32(0x01, nid),
-            )
+            .get_leaf(StateTreeId::Roster, &key_hash32(PREFIX_ROSTER_NODE, nid))
             .unwrap();
         r0.insert(*nid, RosterNodeLeaf::decode_canonical(&raw).unwrap());
     }
@@ -287,18 +272,11 @@ fn test_chaos_bft_500_seeds_safety_liveness_and_wal_invariants() {
                 let h1 = fresh_blocks[&step_round].0.header_hash();
                 let h2 = sha256(&[b"byz-fork-".as_slice(), &step_round.to_be_bytes()].concat());
                 for &(step_code, h_opt) in &[(WAL_STEP_PREVOTE, Some(h1)), (WAL_STEP_PREVOTE, Some(h2)), (WAL_STEP_PRECOMMIT, None), (WAL_STEP_PRECOMMIT, Some(h1))] {
-                    let mut v = Vote {
-                        block_height: 1,
-                        round: step_round,
-                        header_hash_opt: h_opt,
-                        witness_id: bid,
-                        sig: bkp.sign_deterministic(&[0u8; 32]).unwrap(),
-                    };
-                    let d = if step_code == WAL_STEP_PREVOTE { v.prevote_digest(Network::Devnet, &gh) } else { v.precommit_digest(Network::Devnet, &gh) };
-                    v.sig = bkp.sign_deterministic(&d).unwrap();
+                    let is_pc = step_code == WAL_STEP_PRECOMMIT;
+                    let v = sign_vote(bkp, Network::Devnet, &gh, 1, step_round, h_opt, is_pc);
                     for &tid in witnesses {
                         if Some(tid) != byz_id {
-                            inbox.push((tid, if step_code == WAL_STEP_PREVOTE { Msg::Prevote(v.clone()) } else { Msg::Precommit(v.clone()) }));
+                            inbox.push((tid, if is_pc { Msg::Precommit(v.clone()) } else { Msg::Prevote(v.clone()) }));
                         }
                     }
                 }
@@ -525,39 +503,14 @@ fn test_bft_u32_max_no_wrap_and_conflicting_qc_safety_halt() {
 
     // Conflicting PrevoteQCs at round 0 (two supermajorities via 2+ Byzantine witnesses -> SafetyHalt!)
     let mut wal2 = ConsensusWal::in_memory();
-    let mut eng2 = BftEngine::new(witnesses[0], cfg.clone(), &wal2);
     let h_a = sha256(b"block-A");
     let h_b = sha256(b"block-B");
-    let sign_pv = |idx: usize, h: Hash32| {
-        let mut v = Vote {
-            block_height: 1,
-            round: 0,
-            header_hash_opt: Some(h),
-            witness_id: witnesses[idx],
-            sig: kps[idx].1.sign_deterministic(&[0u8; 32]).unwrap(),
-        };
-        let d = v.prevote_digest(Network::Devnet, &gh);
-        v.sig = kps[idx].1.sign_deterministic(&d).unwrap();
-        v
-    };
-    let mut halted = false;
     // Construct conflicting WAL lock test directly: lock round 0 at h_a, then attempt round 0 at h_b!
     let qc_a = PrevoteQc { locked_round: 0, header_hash: h_a, votes: vec![] };
     let qc_b = PrevoteQc { locked_round: 0, header_hash: h_b, votes: vec![] };
     wal2.update_lock_monotonic(1, 0, h_a, qc_a, vec![0x80]).unwrap();
     let err = wal2.update_lock_monotonic(1, 0, h_b, qc_b, vec![0x80]);
     assert!(matches!(err, Err(WalError::EquivocatingQcSafetyHalt { .. })));
-
-    // Also test BftEngine detecting 3 prevotes for h_a then conflicting double-signs
-    for i in 0..3 {
-        let _ = eng2.on_prevote(sign_pv(i, h_a), &kps[0].1, &mut wal2).unwrap();
-    }
-    // Check SafetyHalt via `wal.update_lock_monotonic` when lock downgrade is attempted
-    let downgrade = wal2.update_lock_monotonic(1, 0, h_b, PrevoteQc { locked_round: 0, header_hash: h_b, votes: vec![] }, vec![]);
-    if matches!(downgrade, Err(WalError::EquivocatingQcSafetyHalt { .. })) {
-        halted = true;
-    }
-    assert!(halted);
 
     // Also test `BftEngine::on_finalized_block` catching conflicting `FinalityCert` at same height -> SafetyHalted!
     let mut eng3 = BftEngine::new(witnesses[0], cfg, &ConsensusWal::in_memory());
@@ -587,15 +540,7 @@ fn test_bft_u32_max_no_wrap_and_conflicting_qc_safety_halt() {
         let hh = hdr.header_hash();
         let mut precommits = Vec::new();
         for (nid, kp) in kps.iter().take(3) {
-            let mut v = Vote {
-                block_height: 1,
-                round: 0,
-                header_hash_opt: Some(hh),
-                witness_id: *nid,
-                sig: kp.sign_deterministic(&[0u8; 32]).unwrap(),
-            };
-            let dig = v.precommit_digest(Network::Devnet, &gh);
-            v.sig = kp.sign_deterministic(&dig).unwrap();
+            let v = sign_vote(kp, Network::Devnet, &gh, 1, 0, Some(hh), true);
             precommits.push((*nid, v.sig));
         }
         Block {
@@ -645,15 +590,7 @@ fn test_bft_f_plus_1_round_skip_prevents_phase_lock_livelock() {
     assert_eq!((engines[&w[0]].round, engines[&w[1]].round, engines[&w[3]].round), (3, 1, 3));
 
     // A single Byzantine vote from `offline` at round 99 MUST NOT jump `w[1]` (`1 < f+1 = 2`)!
-    let mut byz_v = Vote {
-        block_height: 1,
-        round: 99,
-        header_hash_opt: None,
-        witness_id: offline,
-        sig: fix.kp_map[&offline].sign_deterministic(&[0u8; 32]).unwrap(),
-    };
-    let d = byz_v.prevote_digest(Network::Devnet, &fix.gh);
-    byz_v.sig = fix.kp_map[&offline].sign_deterministic(&d).unwrap();
+    let byz_v = sign_vote(&fix.kp_map[&offline], Network::Devnet, &fix.gh, 1, 99, None, false);
     let _ = engines.get_mut(&w[1]).unwrap().on_prevote(byz_v, &fix.kp_map[&w[1]], wals.get_mut(&w[1]).unwrap()).unwrap();
     assert_eq!(engines[&w[1]].round, 1, "1 Byzantine vote must NEVER trigger round skip!");
 
@@ -709,9 +646,7 @@ fn test_bft_f_plus_1_round_skip_prevents_phase_lock_livelock() {
 /// and Windows `.wal.tmp` atomic-replace crash recovery!
 #[test]
 fn test_wal_every_byte_truncation_bitflip_and_tmp_recovery() {
-    let tmp_dir = std::env::temp_dir().join(format!("lemmarium_wal_fuzz_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let tmp_dir = temp_test_dir("wal_fuzz");
     let wal_path = tmp_dir.join("consensus.wal");
 
     let kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x5A; 32]).unwrap();
@@ -797,7 +732,6 @@ fn test_wal_every_byte_truncation_bitflip_and_tmp_recovery() {
     let _ = std::fs::remove_file(&win_path);
     {
         let mut f = OpenOptions::new().create(true).write(true).truncate(true).open(&win_tmp).unwrap();
-        f.seek(SeekFrom::Start(0)).unwrap();
         f.write_all(&full_bytes).unwrap();
         f.sync_all().unwrap();
     }

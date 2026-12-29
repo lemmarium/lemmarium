@@ -19,8 +19,8 @@ use lemmarium_protocol::executor::{LipParamOverride, LipRegistry, apply_block};
 use lemmarium_protocol::params::{GenesisGoalEntry, GenesisSeed, ProtocolParams};
 use lemmarium_protocol::settlement::calc_route_id;
 use lemmarium_protocol::state_leaves::{
-    CaseLeaf, GoalLeaf, LipStateLeaf, PREFIX_REJECT, PREFIX_ROUTE, PREFIX_STUB,
-    PayoutPlanLeaf, RejectLeaf, RouteLeaf, StubLeaf, key_hash32, key_lip,
+    GoalLeaf, LipStateLeaf, PREFIX_REJECT, PREFIX_ROUTE, RejectLeaf, RouteLeaf, StubLeaf,
+    key_hash32, key_lip,
 };
 use lemmarium_protocol::state_view::{BlockError, StateTreeId, StateView};
 use lemmarium_protocol::types::{
@@ -849,8 +849,7 @@ fn test_h1_h2_h3_f2_patch_dag_blocking_symmetry_view_at_payout_and_flagship_gate
     params.medium_goal_delay_blocks = 3;
     params.flagship_delay_blocks = 2;
 
-    // Start with 8 nodes (so for a flagship tx certified by 3 checkers + 1 author, if 1 extra node is excluded or
-    // we start with 7 nodes -> 7 - 3 checkers = 4 external seats < 5! Then joining 1 node via 0x11 brings external seats to 5!)
+    // Start with 7 nodes (7 - 3 checkers = 4 external review seats < 5); joining an 8th node via 0x11 raises external seats to 5.
     let g_flag = GenesisGoalEntry {
         goal_id: "g-flagship".into(),
         title: "Flagship 12,000 QED".into(),
@@ -1088,9 +1087,8 @@ fn test_h1_h2_h3_f2_patch_dag_blocking_symmetry_view_at_payout_and_flagship_gate
     assert!(u_healed.taint_reasons_sorted.is_empty());
 
     // H-1 / C03 stale patch revocation preservation:
-    // Submit `P1` depending on a bad-to-be dep `V`, wait — let's revoke `cid_patch_u` (so `U` goes back to
-    // `REVOKED_UNSOUND` and `active_patch = None`), then heal `U` with a newer patch `P2`, proving `U` can
-    // heal again AND re-verify stale patch isolation via `PatchDag`!
+    // Revoke `cid_patch_u` (returning `U` to `REVOKED_UNSOUND` with `active_patch = None`), then heal `U`
+    // with a newer patch `P2`, proving `U` can re-heal and verifying stale-patch isolation.
     let tx_chal_p1 = build_challenge_tx(
         &mut w_y, Network::Devnet, ctx, 15, 1, cid_patch_u, "mathlib-v4.36.0", 15 * LEMMA_PER_QED, 10_000_000, b"bad-patch-1",
     );
@@ -1154,8 +1152,6 @@ fn test_h1_h2_h3_f2_patch_dag_blocking_symmetry_view_at_payout_and_flagship_gate
     assert!(d_win.contains(&cid_y), "view_at_payout must include P2's dependency Y");
     assert!(!d_win.contains(&cid_x), "H-3: view_at_payout must DROP superseded P1's old edge to X!");
     assert!(!d_win.contains(&cid_p1), "H-3: stale patch P1 must NOT be seeded into D_win!");
-
-    let _ = (PREFIX_STUB, PayoutPlanLeaf::TIER_FLAGSHIP, CaseLeaf::STATUS_IN_REVIEW);
 }
 
 /// Regression `recovery.toml`:

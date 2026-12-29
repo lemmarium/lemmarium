@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Lemmarium M3 64-Node Real Linux Kernel Multi-Process Global WAN Stress Test (`v1.0.0-rc15`)
+# Lemmarium M3 64-Node Real Linux Kernel Multi-Process Global WAN Stress Test (`v1.0.0-rc17`)
 #
 # Launches **64 independent OS `lemmarium-node` processes** inside **64 isolated Linux
 # network namespaces** (`lmr64_n0..lmr64_n63`) across 4 continents (`16 CN / 16 US / 16 EU / 16 SA`),
@@ -15,7 +15,8 @@ set -euo pipefail
 #     (`400` first-spend `ML-DSA-44` txs, `6 + 2` Cauchy RS-FEC) block at `h = 3`, live double fault
 #     (`kill -9` on 2 nodes + hard EU continental partition) + ext4 SQLite/WAL recovery + heal!
 
-BIN="${1:-/tmp/lmr_wsl_target/release/lemmarium-node}"
+# Override with $1 if built in a custom target dir (e.g. /tmp/lmr_wsl_target/release/lemmarium-node).
+BIN="${1:-${HOME}/lmr_wsl_target/release/lemmarium-node}"
 N_NODES=64
 WORK_DIR="/tmp/lmr64_netns_stress_$$"
 PIDS=()
@@ -201,18 +202,25 @@ PY
 echo "[NETNS-64] Pre-generating shared ~1.54 MiB (400 ML-DSA-44 txs) BlockBody CBOR once..."
 "$BIN" --cluster "$WORK_DIR/cluster.json" --gen-heavy-body "$WORK_DIR/heavy_body.cbor"
 
+launch_node() {
+    local idx="$1"
+    local max_run_secs="${2:-210}"
+    local log_suffix="${3:-}"
+    ip netns exec "lmr64_n${idx}" "$BIN" \
+        --index "$idx" \
+        --cluster "$WORK_DIR/cluster.json" \
+        --data-dir "$WORK_DIR/data/n${idx}" \
+        --status-out "$WORK_DIR/status/n${idx}.json" \
+        --heavy-body-file "$WORK_DIR/heavy_body.cbor" \
+        --worker-threads 2 \
+        --max-run-secs "$max_run_secs" > "$WORK_DIR/logs/n${idx}${log_suffix}.log" 2>&1 &
+    PIDS[$idx]="$!"
+}
+
 echo "[NETNS-64] Launching 64 independent OS lemmarium-node processes (--worker-threads 2, sparse K=10, n63=Byzantine)..."
 START_TS=$(date +%s)
 for ((i = 0; i < N_NODES; i++)); do
-    ip netns exec "lmr64_n${i}" "$BIN" \
-        --index "$i" \
-        --cluster "$WORK_DIR/cluster.json" \
-        --data-dir "$WORK_DIR/data/n${i}" \
-        --status-out "$WORK_DIR/status/n${i}.json" \
-        --heavy-body-file "$WORK_DIR/heavy_body.cbor" \
-        --worker-threads 2 \
-        --max-run-secs 210 > "$WORK_DIR/logs/n${i}.log" 2>&1 &
-    PIDS+=("$!")
+    launch_node "$i" 210
 done
 
 get_height() {
@@ -284,15 +292,7 @@ sleep 6
 echo "[HEAL-64] Restarting n1 & n5 from ext4 SQLite+WAL & restoring EU continental trunk (v64_rt_eu UP)..."
 ip netns exec lmr64_router ip link set v64_rt_eu up
 for r_idx in 1 5; do
-    ip netns exec "lmr64_n${r_idx}" "$BIN" \
-        --index "$r_idx" \
-        --cluster "$WORK_DIR/cluster.json" \
-        --data-dir "$WORK_DIR/data/n${r_idx}" \
-        --status-out "$WORK_DIR/status/n${r_idx}.json" \
-        --heavy-body-file "$WORK_DIR/heavy_body.cbor" \
-        --worker-threads 2 \
-        --max-run-secs 160 > "$WORK_DIR/logs/n${r_idx}_restarted.log" 2>&1 &
-    PIDS[$r_idx]="$!"
+    launch_node "$r_idx" 160 "_restarted"
 done
 
 echo "[NETNS-64] Waiting for all 64 OS processes across CN/US/EU/SA to converge to h=5 (including ~1.54 MiB ML-DSA-44 h=3 RS-FEC)..."
@@ -345,7 +345,8 @@ for i in range(n):
     if not os.path.exists(path):
         bad.append(f"n{i}: missing status")
         continue
-    d = json.load(open(path))
+    with open(path) as f:
+        d = json.load(f)
     h = d["latest_height"]
     heights.append(h)
     roots = d["state_roots_hex"]

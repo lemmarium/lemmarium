@@ -13,8 +13,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use lemmarium_crypto::{
-    AuthKeypair, AuthPubKey, BlsSecretKey, Hash32, NodeId, SIG_ALG_ED25519, SIG_ALG_ML_DSA_44,
-    SeedPubKey, SeedReveal, WalletId, sha256,
+    AuthKeypair, AuthPubKey, AuthSig, BlsSecretKey, Hash32, NodeId, SIG_ALG_ED25519,
+    SIG_ALG_ML_DSA_44, SeedPubKey, SeedReveal, WalletId, sha256,
 };
 use lemmarium_node::bft::{BftAction, BftEngine, BftHeightConfig, BftStep};
 use lemmarium_node::committee::{CommitteeRunOutcome, run_committee_verification};
@@ -30,14 +30,14 @@ use lemmarium_protocol::merkle::{chunk_root, merkle_root};
 use lemmarium_protocol::params::{GenesisConfig, GenesisGoalEntry, ProtocolParams};
 use lemmarium_protocol::state_leaves::{
     CaseLeaf, GasSingletonLeaf, GoalLeaf, PREFIX_CASE, PREFIX_GOAL, PREFIX_ROSTER_NODE,
-    PREFIX_STUB, PREFIX_UNBOND, RosterNodeLeaf, StubLeaf, UnbondLeaf, WalletLeaf,
+    PREFIX_STUB, PREFIX_UNBOND, PREFIX_WALLET, RosterNodeLeaf, StubLeaf, UnbondLeaf, WalletLeaf,
     compute_total_assets, key_gas_singleton, key_hash32, key_str,
 };
 use lemmarium_protocol::state_view::{BlockError, StateTreeId, StateView};
 use lemmarium_protocol::types::{
     Block, BlockBody, ContentBlobRef, DoubleSignReport, GoalCloseSpec, Lemma,
     Network, NodeHeartbeatUpdate, NodeRegisterSpec, ProposeEvidence, RecoveryTuple, ReviewCert,
-    ReviewRuling, SubgoalHeadSpec, TxExecutionRecord, TxHeader, TxPayloadHead, UnixSec,
+    ReviewRuling, SubgoalHeadSpec, TxExecutionRecord, TxHeader, TxPayloadHead, UnixSec, Vote,
     calc_goal_commit_hash, DOMAIN_BLS_POP_V1, DOMAIN_NODE_REG_V1, sign_digest,
 };
 use lemmarium_verifier::MockVerifier;
@@ -95,7 +95,10 @@ impl SimWallet {
             seq_num,
             block_ref,
             payload_head,
-            sig: self.keypair.sign_deterministic(&[0u8; 32]).unwrap(),
+            sig: AuthSig {
+                alg_id: self.keypair.alg_id(),
+                sig_bytes: Vec::new(),
+            },
         };
         let cid = hdr.tx_cid();
         hdr.sig = self.keypair.sign_deterministic(&cid).unwrap();
@@ -112,8 +115,6 @@ pub struct SimNode {
     pub reward_wallet: WalletId,
     pub store: SqliteChainStore,
     pub wal: ConsensusWal,
-    pub db_path: Option<PathBuf>,
-    pub wal_path: Option<PathBuf>,
     pub online: bool,
 }
 
@@ -131,7 +132,7 @@ impl SimNode {
 
     pub fn get_wallet_leaf(&self, wid: &WalletId) -> WalletLeaf {
         self.store
-            .get_leaf(StateTreeId::Gas, &key_hash32(0x31, wid))
+            .get_leaf(StateTreeId::Gas, &key_hash32(PREFIX_WALLET, wid))
             .and_then(|raw| WalletLeaf::decode_canonical(&raw).ok())
             .unwrap_or_default()
     }
@@ -295,8 +296,6 @@ impl SimNet {
                     reward_wallet,
                     store,
                     wal,
-                    db_path: None,
-                    wal_path: None,
                     online: true,
                 },
             );
@@ -1032,4 +1031,79 @@ pub fn hb_update(
         supported_features: features,
         seal_commitment_opt: None,
     }
+}
+
+/// Create a unique temporary directory under `std::env::temp_dir()` for a test run.
+pub fn temp_test_dir(tag: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "lemmarium_{tag}_{}_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+        seq,
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Compute the `p`-th percentile (`0.0..=100.0`) from an already-sorted slice of values.
+pub fn percentile(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = ((p / 100.0) * (sorted.len() as f64 - 1.0)).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+/// Deterministic 64-bit XorShift PRNG for reproducible fuzz tests.
+#[derive(Clone, Copy, Debug)]
+pub struct XorShift64(pub u64);
+
+impl XorShift64 {
+    pub fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    pub fn next_usize(&mut self, bound: usize) -> usize {
+        (self.next_u64() as usize) % bound
+    }
+}
+
+/// Build and deterministically sign a BFT `Vote` (`is_precommit == false` -> prevote, `true` -> precommit).
+pub fn sign_vote(
+    kp: &AuthKeypair,
+    network: Network,
+    chain_ctx: &Hash32,
+    block_height: u64,
+    round: u32,
+    header_hash_opt: Option<Hash32>,
+    is_precommit: bool,
+) -> Vote {
+    let mut vote = Vote {
+        block_height,
+        round,
+        header_hash_opt,
+        witness_id: kp.node_id(),
+        sig: AuthSig {
+            alg_id: kp.alg_id(),
+            sig_bytes: Vec::new(),
+        },
+    };
+    let dig = if is_precommit {
+        vote.precommit_digest(network, chain_ctx)
+    } else {
+        vote.prevote_digest(network, chain_ctx)
+    };
+    vote.sig = kp.sign_deterministic(&dig).unwrap();
+    vote
 }

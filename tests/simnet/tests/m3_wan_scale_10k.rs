@@ -21,6 +21,7 @@ use iroh_gossip::proto::{
     Command, Config as GossipConfig, Event as GossipProtoEvent, IO, InEvent, Message as GossipMsg,
     PeerData, Scope, State as GossipState, Timer as GossipTimer, TopicId,
 };
+use lemmarium_simnet::percentile;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::{RngExt, SeedableRng};
@@ -1043,14 +1044,6 @@ impl Wan10kWorld {
     }
 }
 
-fn percentile(sorted: &[f64], p: f64) -> f64 {
-    if sorted.is_empty() {
-        return 0.0;
-    }
-    let idx = ((p / 100.0) * (sorted.len() as f64 - 1.0)).round() as usize;
-    sorted[idx.min(sorted.len() - 1)]
-}
-
 fn make_tag_bytes(tag: u8, seq: u64) -> Bytes {
     let mut b = vec![0u8; 32];
     b[0] = tag;
@@ -1058,7 +1051,6 @@ fn make_tag_bytes(tag: u8, seq: u64) -> Bytes {
     Bytes::from(b)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_s2d_scale_scenario(
     label: &str,
     n: usize,

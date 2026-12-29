@@ -195,7 +195,7 @@ impl fmt::Display for CborError {
 impl core::error::Error for CborError {}
 
 /// Write the shortest RFC 8949 §4.2.1 major-type + unsigned argument header.
-pub fn write_head(out: &mut Vec<u8>, major: u8, val: u64) {
+fn write_head(out: &mut Vec<u8>, major: u8, val: u64) {
     let prefix = major << 5;
     if val < 24 {
         out.push(prefix | (val as u8));
@@ -216,17 +216,12 @@ pub fn write_head(out: &mut Vec<u8>, major: u8, val: u64) {
 
 /// Encode a `CborValue` into deterministic RFC 8949 §4.2.1 Canonical CBOR bytes.
 ///
-/// Maps are sorted by their encoded CBOR key bytes; duplicate encoded keys return an error.
-pub fn encode_cbor_checked(v: &CborValue) -> Result<Vec<u8>, CborError> {
-    let mut out = Vec::new();
-    encode_into(v, &mut out)?;
-    Ok(out)
-}
-
-/// Infallible convenience wrapper for well-formed values (panics only if a `CborValue::Map`
-/// contains duplicate keys).
+/// Maps are sorted by their encoded CBOR key bytes; panics only if a `CborValue::Map`
+/// contains duplicate keys.
 pub fn encode_cbor(v: &CborValue) -> Vec<u8> {
-    encode_cbor_checked(v).expect("canonical CBOR map contained duplicate keys")
+    let mut out = Vec::new();
+    encode_into(v, &mut out).expect("canonical CBOR map contained duplicate keys");
+    out
 }
 
 fn encode_into(v: &CborValue, out: &mut Vec<u8>) -> Result<(), CborError> {
@@ -252,8 +247,10 @@ fn encode_into(v: &CborValue, out: &mut Vec<u8>) -> Result<(), CborError> {
         CborValue::Map(pairs) => {
             let mut encoded_pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(pairs.len());
             for (k, val) in pairs {
-                let kb = encode_cbor_checked(k)?;
-                let vb = encode_cbor_checked(val)?;
+                let mut kb = Vec::new();
+                encode_into(k, &mut kb)?;
+                let mut vb = Vec::new();
+                encode_into(val, &mut vb)?;
                 encoded_pairs.push((kb, vb));
             }
             encoded_pairs.sort_by(|a, b| a.0.cmp(&b.0));
@@ -278,7 +275,7 @@ pub fn decode_strict_cbor(buf: &[u8]) -> Result<CborValue, CborError> {
 }
 
 /// Strictly decode Canonical CBOR with an explicit nesting depth ceiling.
-pub fn decode_strict_cbor_with_max_depth(
+fn decode_strict_cbor_with_max_depth(
     buf: &[u8],
     max_depth: usize,
 ) -> Result<CborValue, CborError> {
@@ -331,24 +328,16 @@ impl<'a> Decoder<'a> {
         };
 
         // Verify shortest canonical width per RFC 8949 §4.2.1
-        let min_addl: u8 = if val < 24 {
-            val as u8
+        let expected_len = if val < 24 {
+            1
         } else if val <= u8::MAX as u64 {
-            24
+            2
         } else if val <= u16::MAX as u64 {
-            25
+            3
         } else if val <= u32::MAX as u64 {
-            26
+            5
         } else {
-            27
-        };
-        let expected_len = match min_addl {
-            0..=23 => 1,
-            24 => 2,
-            25 => 3,
-            26 => 5,
-            27 => 9,
-            _ => unreachable!(),
+            9
         };
         if self.pos - start != expected_len {
             return Err(CborError::NonCanonicalIntegerWidth);

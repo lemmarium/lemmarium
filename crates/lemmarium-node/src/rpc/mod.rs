@@ -47,7 +47,7 @@ use crate::rpc::codec::{
 use crate::rpc::error::{RpcError, sanitize_stderr_preview};
 use crate::rpc::strict_json::{
     deny_unknown_keys, opt_bool, parse_base64_standard, parse_hash32_hex, parse_strict_json,
-    parse_u16_int, parse_u64_dec_str, req_field, req_str,
+    parse_strict_u64_str, parse_u16_int, parse_u64_dec_str, req_field, req_str,
 };
 
 pub const MAX_SINGLE_RPC_BODY_BYTES: usize = 256 * 1024;
@@ -167,13 +167,7 @@ async fn handle_bundle_chunk(
     let Some(kind) = BundleKind::parse(&kind_str) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    if height_str.is_empty()
-        || !height_str.bytes().all(|b| b.is_ascii_digit())
-        || (height_str.len() > 1 && height_str.starts_with('0'))
-    {
-        return StatusCode::BAD_REQUEST.into_response();
-    }
-    let Ok(height) = height_str.parse::<u64>() else {
+    let Ok(height) = parse_strict_u64_str(&height_str, "height") else {
         return StatusCode::BAD_REQUEST.into_response();
     };
     let Ok(index) = index_str.parse::<usize>() else {
@@ -277,7 +271,7 @@ async fn handle_json_rpc_post(State(state): State<RpcAppState>, body: Bytes) -> 
     }
 }
 
-fn json_ok_response(val: Value) -> Response {
+pub(crate) fn json_ok_response(val: Value) -> Response {
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))],
@@ -790,7 +784,7 @@ enum WsSub {
     Tx(Hash32),
 }
 
-fn is_terminal_tx_status(status: &str) -> bool {
+pub fn is_terminal_tx_status(status: &str) -> bool {
     matches!(
         status,
         "FINALIZED" | "REJECTED" | "REJECTED_REVOKED" | "EXPIRED" | "REVOKED"
@@ -834,11 +828,10 @@ async fn run_ws_session(socket: WebSocket, state: RpcAppState) {
                 }
             }
             ev = events.recv() => {
-                let Ok(ev) = ev else {
-                    match ev {
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                        _ => break,
-                    }
+                let ev = match ev {
+                    Ok(ev) => ev,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 };
                 match ev {
                     NodeEvent::FinalizedHeader { height, header_hash, header, finality_cert } => {

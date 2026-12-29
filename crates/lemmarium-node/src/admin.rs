@@ -21,7 +21,7 @@ use std::sync::Arc;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use serde_json::{Map, Value, json};
@@ -32,7 +32,7 @@ use crate::bundles::BundleKind;
 use crate::p2p::rpc_bridge::LiveNodeHandle;
 use crate::rpc::codec::{bundle_manifest_to_json, hex32, network_to_str, seal_commitment_to_json, u64_str};
 use crate::rpc::error::RpcError;
-use crate::rpc::parse_rpc_envelope;
+use crate::rpc::{json_ok_response, parse_rpc_envelope};
 use crate::rpc::strict_json::{deny_unknown_keys, parse_strict_json, req_str};
 
 const MAX_ADMIN_BODY_BYTES: usize = 64 * 1024;
@@ -80,7 +80,7 @@ pub async fn start_admin_rpc_server(
     }
 
     let token = generate_256bit_token_hex()?;
-    write_restricted_token_file(&token_path, &token)?;
+    write_restricted_file(&token_path, token.as_bytes())?;
 
     let listener = TcpListener::bind(bind_addr)
         .await
@@ -122,8 +122,13 @@ fn generate_256bit_token_hex() -> Result<String, String> {
     Ok(hex::encode(raw))
 }
 
-fn write_restricted_token_file(path: &Path, token: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
+/// Write sensitive material (bearer token, node/wallet key file) with owner-only permissions:
+/// creates any non-empty parent directory (`0o700` on Unix), writes `bytes`, applies `0o600` on
+/// Unix, and applies an owner-only DACL via `icacls` on Windows (zero `unsafe` code).
+pub fn write_restricted_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         #[cfg(unix)]
         {
@@ -131,7 +136,7 @@ fn write_restricted_token_file(path: &Path, token: &str) -> Result<(), String> {
             let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
         }
     }
-    fs::write(path, token.as_bytes()).map_err(|e| e.to_string())?;
+    fs::write(path, bytes).map_err(|e| e.to_string())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -226,17 +231,17 @@ async fn handle_admin_rpc(
     let parsed = match parse_strict_json(&body) {
         Ok(Value::Object(obj)) => obj,
         Ok(_) => {
-            return admin_json_response(
+            return json_ok_response(
                 RpcError::invalid_request("admin RPC expects a single JSON-RPC 2.0 object")
                     .to_rpc_envelope(Value::Null),
             );
         }
-        Err(e) => return admin_json_response(e.to_rpc_envelope(Value::Null)),
+        Err(e) => return json_ok_response(e.to_rpc_envelope(Value::Null)),
     };
 
     let (id, method, params) = match parse_rpc_envelope(parsed) {
         Ok(t) => t,
-        Err((id, err)) => return admin_json_response(err.to_rpc_envelope(id)),
+        Err((id, err)) => return json_ok_response(err.to_rpc_envelope(id)),
     };
 
     let res = match method.as_str() {
@@ -250,18 +255,9 @@ async fn handle_admin_rpc(
     };
 
     match res {
-        Ok(result) => admin_json_response(json!({ "jsonrpc": "2.0", "id": id, "result": result })),
-        Err(err) => admin_json_response(err.to_rpc_envelope(id)),
+        Ok(result) => json_ok_response(json!({ "jsonrpc": "2.0", "id": id, "result": result })),
+        Err(err) => json_ok_response(err.to_rpc_envelope(id)),
     }
-}
-
-fn admin_json_response(val: Value) -> Response {
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))],
-        val.to_string(),
-    )
-        .into_response()
 }
 
 async fn admin_get_node_info(
@@ -336,7 +332,7 @@ async fn admin_seal_sectors(
     node: &LiveNodeHandle,
     params: &Map<String, Value>,
 ) -> Result<Value, RpcError> {
-    deny_unknown_keys(params, &["epoch", "level"])?;
+    deny_unknown_keys(params, &[])?;
     let (newly_sealed, comm_opt) = node
         .seal_pending_sectors_now()
         .await

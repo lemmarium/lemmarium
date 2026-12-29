@@ -32,13 +32,14 @@ use crate::state_leaves::{
 };
 use crate::state_view::{BlockError, StateTreeId, StateView};
 use crate::types::{
-    ArchivableItem, CommitteeOutcome, Lemma, Network, TAG_TX_GOAL_COMMIT, TAG_TX_GOAL_CREATE,
-    TAG_TX_GOAL_DECOMPOSE, TAG_TX_PROOF_PATCH, TAG_TX_PROOF_SUBMIT, TxExecutionRecord, TxHeader,
-    TxPayloadHead, calc_exported_decls_hash, calc_goal_commit_hash,
+    ArchivableItem, CommitteeOutcome, Lemma, Network, TAG_TX_GOAL_CREATE, TAG_TX_GOAL_DECOMPOSE,
+    TAG_TX_PROOF_PATCH, TAG_TX_PROOF_SUBMIT, TxExecutionRecord, TxHeader, TxPayloadHead,
+    calc_exported_decls_hash, calc_goal_commit_hash,
 };
 
 use super::{
-    BlockHistoryView, credit_node_reward, select_committee, verify_and_consume_wallet_tx,
+    BlockHistoryView, credit_node_reward, load_hash32_leaves, route_direct_ledger_fee,
+    select_committee, verify_and_consume_wallet_tx,
 };
 
 // ---------------------------------------------------------------------------
@@ -46,18 +47,7 @@ use super::{
 // ---------------------------------------------------------------------------
 
 pub(crate) fn load_all_stubs(state: &WorkingState<'_>) -> BTreeMap<Hash32, StubLeaf> {
-    let mut out = BTreeMap::new();
-    for (k, raw) in state.scan_prefix(StateTreeId::Stubs, &[PREFIX_STUB]) {
-        if k.len() == 33
-            && let Ok(v) = decode_strict_cbor(&raw)
-            && let Ok(leaf) = StubLeaf::from_cbor(&v)
-        {
-            let mut cid = [0u8; 32];
-            cid.copy_from_slice(&k[1..33]);
-            out.insert(cid, leaf);
-        }
-    }
-    out
+    load_hash32_leaves(state, StateTreeId::Stubs, PREFIX_STUB)
 }
 
 pub(crate) fn load_all_goals(state: &WorkingState<'_>) -> BTreeMap<String, GoalLeaf> {
@@ -75,63 +65,19 @@ pub(crate) fn load_all_goals(state: &WorkingState<'_>) -> BTreeMap<String, GoalL
 }
 
 pub(crate) fn load_all_routes(state: &WorkingState<'_>) -> BTreeMap<Hash32, RouteLeaf> {
-    let mut out = BTreeMap::new();
-    for (k, raw) in state.scan_prefix(StateTreeId::Goals, &[PREFIX_ROUTE]) {
-        if k.len() == 33
-            && let Ok(v) = decode_strict_cbor(&raw)
-            && let Ok(leaf) = RouteLeaf::from_cbor(&v)
-        {
-            let mut rid = [0u8; 32];
-            rid.copy_from_slice(&k[1..33]);
-            out.insert(rid, leaf);
-        }
-    }
-    out
+    load_hash32_leaves(state, StateTreeId::Goals, PREFIX_ROUTE)
 }
 
 pub(crate) fn load_all_commits(state: &WorkingState<'_>) -> BTreeMap<Hash32, CommitLeaf> {
-    let mut out = BTreeMap::new();
-    for (k, raw) in state.scan_prefix(StateTreeId::Goals, &[PREFIX_COMMIT]) {
-        if k.len() == 33
-            && let Ok(v) = decode_strict_cbor(&raw)
-            && let Ok(leaf) = CommitLeaf::from_cbor(&v)
-        {
-            let mut cid = [0u8; 32];
-            cid.copy_from_slice(&k[1..33]);
-            out.insert(cid, leaf);
-        }
-    }
-    out
+    load_hash32_leaves(state, StateTreeId::Goals, PREFIX_COMMIT)
 }
 
 pub(crate) fn load_all_cases(state: &WorkingState<'_>) -> BTreeMap<Hash32, CaseLeaf> {
-    let mut out = BTreeMap::new();
-    for (k, raw) in state.scan_prefix(StateTreeId::Goals, &[PREFIX_CASE]) {
-        if k.len() == 33
-            && let Ok(v) = decode_strict_cbor(&raw)
-            && let Ok(leaf) = CaseLeaf::from_cbor(&v)
-        {
-            let mut cid = [0u8; 32];
-            cid.copy_from_slice(&k[1..33]);
-            out.insert(cid, leaf);
-        }
-    }
-    out
+    load_hash32_leaves(state, StateTreeId::Goals, PREFIX_CASE)
 }
 
 pub(crate) fn load_all_plans(state: &WorkingState<'_>) -> BTreeMap<Hash32, PayoutPlanLeaf> {
-    let mut out = BTreeMap::new();
-    for (k, raw) in state.scan_prefix(StateTreeId::Goals, &[PREFIX_PAYOUT_PLAN]) {
-        if k.len() == 33
-            && let Ok(v) = decode_strict_cbor(&raw)
-            && let Ok(leaf) = PayoutPlanLeaf::from_cbor(&v)
-        {
-            let mut pid = [0u8; 32];
-            pid.copy_from_slice(&k[1..33]);
-            out.insert(pid, leaf);
-        }
-    }
-    out
+    load_hash32_leaves(state, StateTreeId::Goals, PREFIX_PAYOUT_PLAN)
 }
 
 fn build_patch_dag(stubs: &BTreeMap<Hash32, StubLeaf>) -> PatchDag<Hash32> {
@@ -358,7 +304,6 @@ fn collect_roll_up_subgoals(
 
 /// Collect all core tx CIDs (bridges + leaves + active patches) for a winning subtree (`A04`).
 fn collect_winning_core_txs(
-    goal_id: &str,
     direct_root_opt: Option<Hash32>,
     winning_route_opt: Option<Hash32>,
     goals: &BTreeMap<String, GoalLeaf>,
@@ -387,7 +332,6 @@ fn collect_winning_core_txs(
         for (sg_id, _) in &r.subgoals {
             if let Some(sg) = goals.get(sg_id) {
                 let sub_core = collect_winning_core_txs(
-                    sg_id,
                     sg.closed_by_tx_opt,
                     sg.winning_route_opt,
                     goals,
@@ -398,7 +342,6 @@ fn collect_winning_core_txs(
             }
         }
     }
-    let _ = goal_id;
     set.into_iter().collect()
 }
 
@@ -446,7 +389,6 @@ fn refund_commits_for_goals(state: &mut WorkingState<'_>, target_goal_ids: &BTre
 
 /// Unified goal closure procedure (shared by Phase 4 direct close & Phase 5a-2 bottom-up closure).
 /// Implements `A02` Option A+, `A04` `init_unlock_block`, `J6` frozen `payout_tier`, and `H-3` blocking cases.
-#[allow(clippy::too_many_arguments)]
 fn close_goal_and_create_plan(
     state: &mut WorkingState<'_>,
     goal_id: &str,
@@ -476,13 +418,13 @@ fn close_goal_and_create_plan(
                 GoalLeaf::STATUS_PROVED
             };
             let ev = calc_close_direct_event_id(&root_cid);
-            let core = collect_winning_core_txs(goal_id, Some(root_cid), None, &goals, &routes, &stubs);
+            let core = collect_winning_core_txs(Some(root_cid), None, &goals, &routes, &stubs);
             g.winning_route_opt = None;
             g.closed_by_tx_opt = Some(root_cid);
             (st, ev, core, None)
         } else if let Some(rid) = winning_route_opt {
             let ev = calc_close_route_event_id(&rid);
-            let core = collect_winning_core_txs(goal_id, None, Some(rid), &goals, &routes, &stubs);
+            let core = collect_winning_core_txs(None, Some(rid), &goals, &routes, &stubs);
             g.winning_route_opt = Some(rid);
             g.closed_by_tx_opt = None;
             (GoalLeaf::STATUS_PROVED, ev, core, Some(rid))
@@ -598,6 +540,46 @@ fn close_goal_and_create_plan(
     Ok(())
 }
 
+/// Restore a previously winning route (`WON -> ACTIVE / REFUTED_SUBGOAL / DEAD`) when its
+/// goal's closure is cancelled or reopened under Phase 2 revocation (`SPEC-01 §6.1 / A02`).
+fn restore_reopened_winning_route(
+    state: &mut WorkingState<'_>,
+    orig_winning_route: Option<Hash32>,
+    stubs: &BTreeMap<Hash32, StubLeaf>,
+) {
+    let Some(rid) = orig_winning_route else {
+        return;
+    };
+    let Some(mut r) =
+        state.get_typed::<RouteLeaf>(StateTreeId::Goals, &key_hash32(PREFIX_ROUTE, &rid))
+    else {
+        return;
+    };
+    let cur_goals = load_all_goals(state);
+    let bridge_revoked = stubs
+        .get(&r.bridge_tx_cid)
+        .is_some_and(|s| s.orig_revoked && s.active_patch_cid_opt.is_none());
+    let any_refuted = r.subgoals.iter().any(|(sg_id, _)| {
+        cur_goals
+            .get(sg_id)
+            .is_some_and(|sg| sg.status == GoalLeaf::STATUS_REFUTED)
+    });
+    let any_superseded = r.subgoals.iter().any(|(sg_id, _)| {
+        cur_goals
+            .get(sg_id)
+            .is_some_and(|sg| sg.status == GoalLeaf::STATUS_SUPERSEDED)
+    });
+    r.first_ready_block_opt = None;
+    r.status = if bridge_revoked || any_superseded {
+        RouteLeaf::STATUS_DEAD
+    } else if any_refuted {
+        RouteLeaf::STATUS_REFUTED_SUBGOAL
+    } else {
+        RouteLeaf::STATUS_ACTIVE
+    };
+    state.put_typed(StateTreeId::Goals, key_hash32(PREFIX_ROUTE, &rid), &r);
+}
+
 /// Phase 2 upheld revocation transition for goals & routes (`SPEC-01 §6.1 / A02 / J-2 / H-3`).
 pub(crate) fn apply_upheld_revocation_to_goals(
     state: &mut WorkingState<'_>,
@@ -676,36 +658,7 @@ pub(crate) fn apply_upheld_revocation_to_goals(
             }
 
             // Restore original winning route WON -> ACTIVE (unless bridge revoked -> DEAD or refuted subgoal)
-            if let Some(rid) = orig_winning_route
-                && let Some(mut r) = state.get_typed::<RouteLeaf>(
-                    StateTreeId::Goals,
-                    &key_hash32(PREFIX_ROUTE, &rid),
-                )
-            {
-                let cur_goals = load_all_goals(state);
-                let bridge_revoked = stubs
-                    .get(&r.bridge_tx_cid)
-                    .is_some_and(|s| s.orig_revoked && s.active_patch_cid_opt.is_none());
-                let any_refuted = r.subgoals.iter().any(|(sg_id, _)| {
-                    cur_goals
-                        .get(sg_id)
-                        .is_some_and(|sg| sg.status == GoalLeaf::STATUS_REFUTED)
-                });
-                let any_superseded = r.subgoals.iter().any(|(sg_id, _)| {
-                    cur_goals
-                        .get(sg_id)
-                        .is_some_and(|sg| sg.status == GoalLeaf::STATUS_SUPERSEDED)
-                });
-                r.first_ready_block_opt = None;
-                r.status = if bridge_revoked || any_superseded {
-                    RouteLeaf::STATUS_DEAD
-                } else if any_refuted {
-                    RouteLeaf::STATUS_REFUTED_SUBGOAL
-                } else {
-                    RouteLeaf::STATUS_ACTIVE
-                };
-                state.put_typed(StateTreeId::Goals, key_hash32(PREFIX_ROUTE, &rid), &r);
-            }
+            restore_reopened_winning_route(state, orig_winning_route, &stubs);
             handled_goals.insert(plan.goal_id.clone());
         }
     }
@@ -740,36 +693,7 @@ pub(crate) fn apply_upheld_revocation_to_goals(
             single.insert(gid.clone());
             refund_commits_for_goals(state, &single);
 
-            if let Some(rid) = orig_win_route
-                && let Some(mut r) = state.get_typed::<RouteLeaf>(
-                    StateTreeId::Goals,
-                    &key_hash32(PREFIX_ROUTE, &rid),
-                )
-            {
-                let refreshed_goals = load_all_goals(state);
-                let bridge_revoked = stubs
-                    .get(&r.bridge_tx_cid)
-                    .is_some_and(|s| s.orig_revoked && s.active_patch_cid_opt.is_none());
-                let any_refuted = r.subgoals.iter().any(|(sg_id, _)| {
-                    refreshed_goals
-                        .get(sg_id)
-                        .is_some_and(|sg| sg.status == GoalLeaf::STATUS_REFUTED)
-                });
-                let any_superseded = r.subgoals.iter().any(|(sg_id, _)| {
-                    refreshed_goals
-                        .get(sg_id)
-                        .is_some_and(|sg| sg.status == GoalLeaf::STATUS_SUPERSEDED)
-                });
-                r.first_ready_block_opt = None;
-                r.status = if bridge_revoked || any_superseded {
-                    RouteLeaf::STATUS_DEAD
-                } else if any_refuted {
-                    RouteLeaf::STATUS_REFUTED_SUBGOAL
-                } else {
-                    RouteLeaf::STATUS_ACTIVE
-                };
-                state.put_typed(StateTreeId::Goals, key_hash32(PREFIX_ROUTE, &rid), &r);
-            }
+            restore_reopened_winning_route(state, orig_win_route, &stubs);
         }
     }
 
@@ -821,6 +745,25 @@ pub(crate) fn apply_upheld_revocation_to_goals(
 // ---------------------------------------------------------------------------
 // Phase 4: Compile Transaction Execution & DA Confirmations
 // ---------------------------------------------------------------------------
+
+/// Shared Phase 4 PASS / REJECT(1..=5) compute-fee split: 5% to proposer, 95% equal divmod to checkers.
+fn distribute_compile_fee_to_proposer_and_checkers(
+    state: &mut WorkingState<'_>,
+    proposer: (&NodeId, &WalletId),
+    signer_wallets: &[(NodeId, WalletId)],
+    r_comp: Lemma,
+    h: u64,
+    params_h: &ProtocolParams,
+    burned: &mut Lemma,
+) {
+    let proposer_share = (((r_comp as u128) * 5) / 100) as Lemma;
+    credit_node_reward(state, proposer.0, proposer.1, proposer_share, h, params_h, burned);
+    let checkers_pool = r_comp - proposer_share;
+    let shares = distribute_divmod(checkers_pool, signer_wallets.len());
+    for ((checker_id, checker_w), share) in signer_wallets.iter().zip(shares) {
+        credit_node_reward(state, checker_id, checker_w, share, h, params_h, burned);
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_phase4_compile_tx(
@@ -1203,22 +1146,15 @@ pub(crate) fn execute_phase4_compile_tx(
     if is_pass {
         let burn_base = f_base / 10;
         *burned = burned.saturating_add(burn_base);
-        let r_comp = (f_base - burn_base) + f_tip;
-        let proposer_share = (((r_comp as u128) * 5) / 100) as Lemma;
-        credit_node_reward(
+        distribute_compile_fee_to_proposer_and_checkers(
             state,
-            orig_proposer_id,
-            proposer_wallet,
-            proposer_share,
+            (orig_proposer_id, proposer_wallet),
+            &signer_wallets,
+            (f_base - burn_base) + f_tip,
             h,
             params_h,
             burned,
         );
-        let checkers_pool = r_comp - proposer_share;
-        let shares = distribute_divmod(checkers_pool, signer_wallets.len());
-        for ((checker_id, checker_w), share) in signer_wallets.iter().zip(shares) {
-            credit_node_reward(state, checker_id, checker_w, share, h, params_h, burned);
-        }
     } else if outcome.reject_kind == CommitteeOutcome::REJECT_RESOURCE_LIMIT_EXCEEDED {
         let (proposer_share, burn_comp, _) = calc_reject6_split(f_base + f_tip);
         *burned = burned.saturating_add(burn_comp);
@@ -1244,22 +1180,15 @@ pub(crate) fn execute_phase4_compile_tx(
         // REJECT (reject_kind 1..=5): 50% base burn, 5% of remainder to proposer, 95% to checkers
         let burn_base = f_base / 2;
         *burned = burned.saturating_add(burn_base);
-        let r_comp = (f_base - burn_base) + f_tip;
-        let proposer_share = (((r_comp as u128) * 5) / 100) as Lemma;
-        credit_node_reward(
+        distribute_compile_fee_to_proposer_and_checkers(
             state,
-            orig_proposer_id,
-            proposer_wallet,
-            proposer_share,
+            (orig_proposer_id, proposer_wallet),
+            &signer_wallets,
+            (f_base - burn_base) + f_tip,
             h,
             params_h,
             burned,
         );
-        let checkers_pool = r_comp - proposer_share;
-        let shares = distribute_divmod(checkers_pool, signer_wallets.len());
-        for ((checker_id, checker_w), share) in signer_wallets.iter().zip(shares) {
-            credit_node_reward(state, checker_id, checker_w, share, h, params_h, burned);
-        }
         let rej = RejectLeaf {
             included_block: h,
             reject_kind: outcome.reject_kind,
@@ -2233,15 +2162,11 @@ pub(crate) fn execute_phase5b_goal_commit(
     state.put_wallet(&hdr.sender, &wallet);
 
     // Fee routing: 50% of transfer_base_fee to proposer, rest (50% base + 100% surge) burned
-    let base_portion = current_transfer_fee.min(params_h.transfer_base_fee_lemma);
-    let proposer_cut = base_portion / 2;
-    let burn_cut = current_transfer_fee - proposer_cut;
-    *burned = burned.saturating_add(burn_cut);
-    credit_node_reward(
+    route_direct_ledger_fee(
         state,
+        current_transfer_fee,
         orig_proposer_id,
         proposer_wallet,
-        proposer_cut,
         h,
         params_h,
         burned,
@@ -2260,6 +2185,5 @@ pub(crate) fn execute_phase5b_goal_commit(
         revealed_by_opt: None,
     };
     state.put_typed(StateTreeId::Goals, key_hash32(PREFIX_COMMIT, &commit_cid), &leaf);
-    let _ = TAG_TX_GOAL_COMMIT;
     Ok(())
 }

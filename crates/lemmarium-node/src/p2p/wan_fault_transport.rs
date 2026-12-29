@@ -250,14 +250,13 @@ impl Region {
     pub fn one_way_ms(a: Region, b: Region) -> u64 {
         use Region::*;
         match (a, b) {
-            (x, y) if x == y => 15,        // 30 ms intra-region RTT
-            (Cn, Us) | (Us, Cn) => 100,    // 200 ms CN <-> US RTT
-            (Cn, Eu) | (Eu, Cn) => 250,    // 500 ms CN <-> EU RTT
-            (Us, Eu) | (Eu, Us) => 60,     // 120 ms US <-> EU RTT
-            (Us, Sa) | (Sa, Us) => 90,     // 180 ms US <-> SA RTT
-            (Eu, Sa) | (Sa, Eu) => 500,    // 1000 ms East-EU <-> SA worst-case RTT
-            (Cn, Sa) | (Sa, Cn) => 350,    // 700 ms CN <-> SA RTT
-            _ => 100,
+            (Cn, Cn) | (Us, Us) | (Eu, Eu) | (Sa, Sa) => 15, // 30 ms intra-region RTT
+            (Cn, Us) | (Us, Cn) => 100,                      // 200 ms CN <-> US RTT
+            (Cn, Eu) | (Eu, Cn) => 250,                      // 500 ms CN <-> EU RTT
+            (Us, Eu) | (Eu, Us) => 60,                       // 120 ms US <-> EU RTT
+            (Us, Sa) | (Sa, Us) => 90,                       // 180 ms US <-> SA RTT
+            (Eu, Sa) | (Sa, Eu) => 500,                      // 1000 ms East-EU <-> SA worst-case RTT
+            (Cn, Sa) | (Sa, Cn) => 350,                      // 700 ms CN <-> SA RTT
         }
     }
 }
@@ -276,26 +275,13 @@ pub struct WanFaultProfile {
     pub burst_enter_bps: u32,
     /// Gilbert-Elliott burst-loss stay probability in bps (`7_000` = 70% burst continuation).
     pub burst_stay_bps: u32,
-    /// Packet reorder probability in bps (`200` = 2% packets delayed by extra `15 ms`).
+    /// Packet reorder probability in bps (`50` = 0.5% packets delayed by extra `4 ms` without advancing FIFO watermark).
     pub reorder_bps: u32,
     /// Per-node NIC queue cap in bytes (tail-drop on overflow).
     pub nic_queue_bytes: usize,
 }
 
 impl WanFaultProfile {
-    pub fn lan_fast() -> Self {
-        Self {
-            bandwidth_bps: 0,
-            latency_scale_bps: 500, // ~1–25 ms
-            jitter_ms: 2,
-            loss_bps: 0,
-            burst_enter_bps: 0,
-            burst_stay_bps: 0,
-            reorder_bps: 0,
-            nic_queue_bytes: 16 * 1024 * 1024,
-        }
-    }
-
     /// Global 4-continent WAN with 40 Mbps home broadband, real 200ms/500ms/1000ms RTT,
     /// ~1.5% one-way (~3.0% round-trip) random + Gilbert-Elliott burst loss, and 0.5% ECMP reorder!
     pub fn global_40mbps_lossy(latency_scale_bps: u64) -> Self {
@@ -368,7 +354,6 @@ struct WirePacket {
     from: EndpointId,
     to: EndpointId,
     data: Bytes,
-    ready_at: Instant,
 }
 
 #[derive(Debug)]
@@ -591,24 +576,6 @@ impl WanFaultNetwork {
             seq: u64,
             pkt: WirePacket,
         }
-        impl PartialEq for ScheduledPacket {
-            fn eq(&self, other: &Self) -> bool {
-                self.ready_at == other.ready_at && self.seq == other.seq
-            }
-        }
-        impl Eq for ScheduledPacket {}
-        impl PartialOrd for ScheduledPacket {
-            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-                Some(self.cmp(other))
-            }
-        }
-        impl Ord for ScheduledPacket {
-            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-                self.ready_at
-                    .cmp(&other.ready_at)
-                    .then_with(|| self.seq.cmp(&other.seq))
-            }
-        }
 
         let (pipe_tx, mut pipe_rx) = mpsc::unbounded_channel::<(Arc<VirtualNic>, ScheduledPacket)>();
         let stop_pipe = self.inner.stopped.clone();
@@ -691,7 +658,7 @@ impl WanFaultNetwork {
             let mut in_burst = false;
             let mut last_ready_per_dst: HashMap<EndpointId, Instant> = HashMap::new();
             let mut seq: u64 = 0;
-            while let Some(mut pkt) = nic_eg.egress.pop(&stop_eg).await {
+            while let Some(pkt) = nic_eg.egress.pop(&stop_eg).await {
                 bucket.consume(pkt.data.len() + 28).await;
                 nic_eg.stats.tx_bytes.fetch_add(pkt.data.len() as u64, Ordering::Relaxed);
                 nic_eg.stats.tx_packets.fetch_add(1, Ordering::Relaxed);
@@ -735,7 +702,7 @@ impl WanFaultNetwork {
                 let is_reordered = profile.reorder_bps > 0 && rng.next_bps() < profile.reorder_bps;
                 let raw_ready = Instant::now() + Duration::from_millis((scaled_ms + jitter).max(1));
                 let prev_ready = last_ready_per_dst.get(&pkt.to).copied().unwrap_or(raw_ready);
-                pkt.ready_at = if is_reordered {
+                let ready_at = if is_reordered {
                     // Explicit out-of-order ECMP fault: delay this packet by +4 ms without advancing FIFO watermark.
                     raw_ready.max(prev_ready) + Duration::from_millis(4)
                 } else {
@@ -748,7 +715,7 @@ impl WanFaultNetwork {
                 let _ = pipe_tx.send((
                     dst,
                     ScheduledPacket {
-                        ready_at: pkt.ready_at,
+                        ready_at,
                         seq,
                         pkt,
                     },
@@ -761,7 +728,6 @@ impl WanFaultNetwork {
             id,
             addr_watch: n0_watcher::Watchable::new(vec![custom_addr]),
             nic,
-            network: self.clone(),
         }))
     }
 }
@@ -822,7 +788,6 @@ struct WanCustomTransport {
     id: EndpointId,
     addr_watch: n0_watcher::Watchable<Vec<CustomAddr>>,
     nic: Arc<VirtualNic>,
-    network: WanFaultNetwork,
 }
 
 impl CustomTransport for WanCustomTransport {
@@ -839,7 +804,6 @@ impl CustomTransport for WanCustomTransport {
             addr_watch: self.addr_watch.clone(),
             nic: self.nic.clone(),
             deliver_rx: rx,
-            _network: self.network.clone(),
         }))
     }
 }
@@ -850,7 +814,6 @@ struct WanCustomEndpoint {
     addr_watch: n0_watcher::Watchable<Vec<CustomAddr>>,
     nic: Arc<VirtualNic>,
     deliver_rx: mpsc::Receiver<WirePacket>,
-    _network: WanFaultNetwork,
 }
 
 #[derive(Debug)]
@@ -873,13 +836,11 @@ impl CustomSender for WanCustomSender {
     ) -> Poll<io::Result<()>> {
         let to_id = parse_custom_addr(dst)?;
         let seg_size = transmit.segment_size.unwrap_or(transmit.contents.len()).max(1);
-        let now = Instant::now();
         for slice in transmit.contents.chunks(seg_size) {
             let pkt = WirePacket {
                 from: self.id,
                 to: to_id,
                 data: Bytes::copy_from_slice(slice),
-                ready_at: now,
             };
             if !self.nic.egress.try_push(pkt) {
                 self.nic.stats.queue_dropped.fetch_add(1, Ordering::Relaxed);

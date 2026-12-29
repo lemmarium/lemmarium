@@ -1,4 +1,4 @@
-//! `ProtocolParams::MAINNET_V1`, `DevnetOverrides` (11-slot), `Genesis` (7/8-slot),
+//! `ProtocolParams::MAINNET_V1`, `Genesis` (7-slot),
 //! and deterministic `State[0]` initialization (`SPEC-01 §5.1`).
 
 use alloc::collections::BTreeMap;
@@ -97,7 +97,7 @@ pub struct ProtocolParams {
 }
 
 impl ProtocolParams {
-    /// Official Mainnet & Testnet V1 protocol parameters (`SPEC-01 §5.1 v1.0.0-rc14`).
+    /// Official Mainnet & Testnet V1 protocol parameters (`SPEC-01 §5.1 v1.0.0-rc17`).
     pub fn mainnet_v1() -> Self {
         Self {
             allow_single_node_bootstrap: false,
@@ -269,7 +269,7 @@ impl CanonicalCbor for GenesisGoalEntry {
     }
 }
 
-/// 7-slot production Genesis config (8-slot only on Devnet with non-empty overrides).
+/// 7-slot Genesis config (`SPEC-01 §5.1`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GenesisConfig {
     pub version: u8,

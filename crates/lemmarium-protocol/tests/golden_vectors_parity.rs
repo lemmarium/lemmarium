@@ -1,5 +1,5 @@
 //! 100% byte-for-byte conformance test against `lemmarium-specs/spec-vectors/golden_vectors.json`
-//! locked to `spec-v1.0.0-rc14` (`LOCKED_GOLDEN_VECTORS_SHA256`).
+//! locked to `spec-v1.0.0-rc17` (`LOCKED_GOLDEN_VECTORS_SHA256`).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -43,7 +43,7 @@ use lemmarium_protocol::types::{
     empty_stub_iface_v3_cbor, gossip_blk_topic_id, gossip_tx_topic_id,
 };
 use lemmarium_protocol::{
-    LEMMA_PER_QED, LOCKED_GOLDEN_VECTORS_SHA256, LOCKED_SPEC_VERSION,
+    LEMMA_PER_QED, LOCKED_GOLDEN_VECTORS_SHA256, LOCKED_SPEC_TAG, LOCKED_SPEC_VERSION,
 };
 use serde_json::Value;
 
@@ -91,6 +91,7 @@ fn hex32(v: &Value) -> Hash32 {
 fn golden_01_lock_sha256_and_cbor_vectors() {
     let (raw, g) = load_golden();
     assert_eq!(g["spec_version"], LOCKED_SPEC_VERSION);
+    assert_eq!(LOCKED_SPEC_TAG, format!("spec-{LOCKED_SPEC_VERSION}"));
     assert_eq!(hex::encode(sha256(&raw)), LOCKED_GOLDEN_VECTORS_SHA256);
     assert_eq!(TOTAL_PROTOCOL_TAGS, g["rc9_consensus_slimming_vectors"]["protocol_tags_total"].as_u64().unwrap() as usize);
     assert_eq!(TOTAL_SIGNATURE_DOMAINS, g["rc9_consensus_slimming_vectors"]["signature_domains_total"].as_u64().unwrap() as usize);

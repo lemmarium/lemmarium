@@ -19,7 +19,8 @@ use lemmarium_protocol::fec::{MAX_BLOCK_BODY_BYTES, s2d_rs_decode, s2d_rs_encode
 use lemmarium_protocol::merkle::{jmt_prove, jmt_root, jmt_verify_inclusion, merkle_root};
 use lemmarium_protocol::params::{GenesisConfig, GenesisSeed, ProtocolParams};
 use lemmarium_protocol::state_leaves::{
-    GasSingletonLeaf, MemStateStore, WalletLeaf, WorkingState, key_gas_singleton, key_hash32,
+    GasSingletonLeaf, MemStateStore, PREFIX_ROSTER_NODE, PREFIX_WALLET, WalletLeaf, WorkingState,
+    key_gas_singleton, key_hash32,
 };
 use lemmarium_protocol::state_view::{StateTreeId, StateView};
 use lemmarium_protocol::types::{Block, BlockBody, FinalityCert, Network, RecoveryTuple, TxPayloadHead};
@@ -39,7 +40,7 @@ fn bench_jmt_scaling_1k_10k_30k_leaves() {
                 bitmap: 0,
                 auth_pubkey_opt: None,
             };
-            store.put(StateTreeId::Gas, key_hash32(0x31, &wid), w.encode_canonical());
+            store.put(StateTreeId::Gas, key_hash32(PREFIX_WALLET, &wid), w.encode_canonical());
         }
 
         // Simulate a block updating 200 wallets out of `n_leaves`
@@ -61,7 +62,7 @@ fn bench_jmt_scaling_1k_10k_30k_leaves() {
 
         let entries = store.scan_prefix(StateTreeId::Gas, &[]);
         let refs: Vec<(&[u8], &[u8])> = entries.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
-        let probe_k = key_hash32(0x31, &sha256(&0u64.to_be_bytes()));
+        let probe_k = key_hash32(PREFIX_WALLET, &sha256(&0u64.to_be_bytes()));
         let probe_v = store.get_leaf(StateTreeId::Gas, &probe_k).unwrap();
 
         let t_pi = Instant::now();
@@ -102,7 +103,7 @@ fn bench_jmt_scaling_1k_10k_30k_leaves() {
 fn bench_full_4mib_block_2048_txs_and_mldsa44_channel_b_option_a_surge() {
     // --- Case A: 2,048 max-count transfers across 32 Ed25519 wallets (64 seqs each = 2,048!) ---
     let params = ProtocolParams::devnet_v1();
-    let mut net = SimNet::new(Network::Devnet, 4, 4, false, params.clone(), LipRegistry::new(), vec![]);
+    let mut net = SimNet::new(Network::Devnet, 4, 4, false, params, LipRegistry::new(), vec![]);
     let mut faucets: Vec<SimWallet> = (0..4u8).map(|i| SimWallet::from_seed(SIG_ALG_ED25519, 10 + i)).collect();
     let mut senders: Vec<SimWallet> = (0..32u8).map(|i| SimWallet::from_seed(SIG_ALG_ED25519, 40 + i)).collect();
     let receiver = SimWallet::from_seed(SIG_ALG_ED25519, 99);
@@ -213,7 +214,7 @@ fn bench_full_4mib_block_2048_txs_and_mldsa44_channel_b_option_a_surge() {
         let wid = pk.derive_wallet_id();
         store_b.put(
             StateTreeId::Gas,
-            key_hash32(0x31, &wid),
+            key_hash32(PREFIX_WALLET, &wid),
             WalletLeaf {
                 balance: LEMMA_PER_QED,
                 base_seq: 0,
@@ -262,7 +263,9 @@ fn bench_full_4mib_block_2048_txs_and_mldsa44_channel_b_option_a_surge() {
     r0_b.insert(
         nid0,
         lemmarium_protocol::state_leaves::RosterNodeLeaf::decode_canonical(
-            &store_b.get_leaf(StateTreeId::Roster, &key_hash32(0x01, &nid0)).unwrap(),
+            &store_b
+                .get_leaf(StateTreeId::Roster, &key_hash32(PREFIX_ROSTER_NODE, &nid0))
+                .unwrap(),
         )
         .unwrap(),
     );

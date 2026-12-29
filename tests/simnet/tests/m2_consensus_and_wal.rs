@@ -27,7 +27,8 @@ use lemmarium_protocol::types::{
     calc_case_id, calc_double_sign_fact_hash,
 };
 use lemmarium_simnet::{
-    SimNet, SimWallet, build_challenge_tx, build_goal_commit_tx, build_proof_submit_tx,
+    SimNet, SimWallet, build_challenge_tx, build_goal_commit_tx, build_proof_submit_tx, sign_vote,
+    temp_test_dir,
 };
 use lemmarium_verifier::MockRule;
 
@@ -683,12 +684,7 @@ fn test_f1_double_sign_slash_and_real_disk_sqlite_wal_crash_recovery() {
     let (blk1, _, res1) = net.produce_block_bft(BlockBody::default(), false).unwrap();
 
     // --- Part A: Real Disk SQLite + fsync WAL Crash Recovery (`SPEC-03 §3.2`) ---
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "lemmarium_m2_crash_test_{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let tmp_dir = temp_test_dir("m2_crash_test");
     let db_path = tmp_dir.join("node.sqlite");
     let wal_path = tmp_dir.join("consensus.wal");
 
@@ -711,16 +707,7 @@ fn test_f1_double_sign_slash_and_real_disk_sqlite_wal_crash_recovery() {
         // Sign PREVOTE(1, 0, Some(h1_hash)) to disk WAL
         let _v = disk_wal
             .record_vote_before_send(1, 0, WAL_STEP_PREVOTE, Some(h1_hash), || {
-                let mut v = Vote {
-                    block_height: 1,
-                    round: 0,
-                    header_hash_opt: Some(h1_hash),
-                    witness_id: w0,
-                    sig: kp0.sign_deterministic(&[0u8; 32]).unwrap(),
-                };
-                let d = v.prevote_digest(Network::Devnet, &ctx);
-                v.sig = kp0.sign_deterministic(&d).unwrap();
-                v
+                sign_vote(kp0, Network::Devnet, &ctx, 1, 0, Some(h1_hash), false)
             })
             .unwrap();
 
@@ -806,25 +793,8 @@ fn test_f1_double_sign_slash_and_real_disk_sqlite_wal_crash_recovery() {
     // Evil witness signs BOTH `NIL` AND `Some(hash)` at `(height=2, round=0, PREVOTE)`!
     let evil_kp = &net.nodes[&evil_w].auth_kp;
     let fake_h = sha256(b"evil-fork-block-2");
-    let mut v_nil = Vote {
-        block_height: 2,
-        round: 0,
-        header_hash_opt: None,
-        witness_id: evil_w,
-        sig: evil_kp.sign_deterministic(&[0u8; 32]).unwrap(),
-    };
-    let d_nil = v_nil.prevote_digest(Network::Devnet, &ctx2);
-    v_nil.sig = evil_kp.sign_deterministic(&d_nil).unwrap();
-
-    let mut v_some = Vote {
-        block_height: 2,
-        round: 0,
-        header_hash_opt: Some(fake_h),
-        witness_id: evil_w,
-        sig: evil_kp.sign_deterministic(&[0u8; 32]).unwrap(),
-    };
-    let d_some = v_some.prevote_digest(Network::Devnet, &ctx2);
-    v_some.sig = evil_kp.sign_deterministic(&d_some).unwrap();
+    let v_nil = sign_vote(evil_kp, Network::Devnet, &ctx2, 2, 0, None, false);
+    let v_some = sign_vote(evil_kp, Network::Devnet, &ctx2, 2, 0, Some(fake_h), false);
 
     // Deliver `v_nil` first, then `v_some`: `BftEngine` MUST auto-order `vote_a = Some(H) < vote_b = NIL` (F1)!
     let wb_kp = &net.nodes[&wb_w].auth_kp;

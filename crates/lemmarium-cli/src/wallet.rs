@@ -4,8 +4,10 @@ use std::fs;
 use std::path::Path;
 
 use lemmarium_crypto::{
-    AuthKeypair, Hash32, SIG_ALG_ED25519, SIG_ALG_ML_DSA_44, WalletId,
+    AuthKeypair, AuthSig, Hash32, SIG_ALG_ED25519, SIG_ALG_ML_DSA_44, WalletId,
 };
+use lemmarium_node::admin::write_restricted_file;
+use lemmarium_node::rpc::strict_json::parse_hash32_str;
 use lemmarium_protocol::types::{Network, TxHeader, TxPayloadHead};
 use serde::{Deserialize, Serialize};
 
@@ -50,25 +52,8 @@ impl WalletKeystore {
     }
 
     pub fn save_restricted(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-            }
-        }
         let txt = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        fs::write(path, txt.as_bytes()).map_err(|e| e.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-                .map_err(|e| e.to_string())?;
-        }
-        Ok(())
+        write_restricted_file(path, txt.as_bytes())
     }
 
     pub fn load(path: &Path) -> Result<(Self, AuthKeypair), String> {
@@ -76,12 +61,7 @@ impl WalletKeystore {
             .map_err(|e| format!("failed to read wallet '{}': {e}", path.display()))?;
         let ks: Self = serde_json::from_str(&raw)
             .map_err(|e| format!("invalid wallet JSON '{}': {e}", path.display()))?;
-        let seed_bytes = hex::decode(&ks.seed_hex).map_err(|e| format!("bad seed_hex: {e}"))?;
-        if seed_bytes.len() != 32 {
-            return Err("wallet seed_hex must be 32 bytes".into());
-        }
-        let mut seed = [0u8; 32];
-        seed.copy_from_slice(&seed_bytes);
+        let seed = parse_hash32_str(&ks.seed_hex, "seed_hex")?;
         let kp = AuthKeypair::from_seed(ks.alg_id, &seed).map_err(|e| e.to_string())?;
         let derived = hex::encode(kp.wallet_id());
         if derived != ks.wallet_id {
@@ -103,9 +83,10 @@ pub fn build_signed_tx_header(
     payload_head: TxPayloadHead,
 ) -> Result<TxHeader, String> {
     let sender: WalletId = kp.wallet_id();
-    let placeholder_sig = kp
-        .sign_deterministic(&[0u8; 32])
-        .map_err(|e| e.to_string())?;
+    let placeholder_sig = AuthSig {
+        alg_id: kp.alg_id(),
+        sig_bytes: Vec::new(),
+    };
     let mut hdr = TxHeader {
         version: 1,
         network,

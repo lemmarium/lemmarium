@@ -10,7 +10,6 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
 use std::path::PathBuf;
 
 use lemmarium_crypto::Hash32;
@@ -25,7 +24,7 @@ use lemmarium_protocol::snapshot::{
 use lemmarium_protocol::state_leaves::{GoalLeaf, PREFIX_GOAL};
 use lemmarium_protocol::state_view::StateTreeId;
 
-use crate::archive::{ArchiveDaStore, WIRE_ZSTD_LEVEL, WIRE_ZSTD_WINDOW_LOG};
+use crate::archive::{ArchiveDaStore, zstd_compress_bounded, zstd_decompress_bounded};
 use crate::snapshot::export_checkpoint_snapshot;
 use crate::storage::{SqliteChainStore, StorageError};
 
@@ -66,14 +65,6 @@ pub enum BundleManifest {
 }
 
 impl BundleManifest {
-    pub fn kind(&self) -> BundleKind {
-        match self {
-            Self::State(_) => BundleKind::State,
-            Self::Goals(_) => BundleKind::Goals,
-            Self::Stubs(_) => BundleKind::Stubs,
-        }
-    }
-
     pub fn height(&self) -> u64 {
         match self {
             Self::State(m) => m.height,
@@ -315,30 +306,16 @@ impl BundleStore {
 
 /// Compress a bundle CBOR payload with streaming Zstd (`level = 3`, `window_log = 19`).
 pub fn compress_bundle_zstd(raw_cbor: &[u8]) -> Result<Vec<u8>, StorageError> {
-    let mut enc = zstd::stream::write::Encoder::new(Vec::new(), WIRE_ZSTD_LEVEL)
-        .map_err(|e| StorageError::Protocol(format!("bundle zstd init: {e}")))?;
-    enc.window_log(WIRE_ZSTD_WINDOW_LOG)
-        .map_err(|e| StorageError::Protocol(format!("bundle zstd window_log: {e}")))?;
-    enc.write_all(raw_cbor)
-        .map_err(|e| StorageError::Protocol(format!("bundle zstd write: {e}")))?;
-    enc.finish()
-        .map_err(|e| StorageError::Protocol(format!("bundle zstd finish: {e}")))
+    zstd_compress_bounded(raw_cbor)
+        .map_err(|e| StorageError::Protocol(format!("bundle zstd compress: {e}")))
 }
 
 /// Decompress a bundle payload with bounded `window_log` and explicit max byte cap.
 pub fn decompress_bundle_zstd(compressed: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
-    use std::io::Read;
-    let mut dec = zstd::stream::read::Decoder::new(compressed).map_err(|e| e.to_string())?;
-    dec.window_log_max(WIRE_ZSTD_WINDOW_LOG)
-        .map_err(|e| e.to_string())?;
-    let mut out = Vec::new();
-    dec.take((max_bytes as u64).saturating_add(1))
-        .read_to_end(&mut out)
-        .map_err(|e| e.to_string())?;
-    if out.len() > max_bytes {
-        return Err(format!("decompressed bundle exceeds {max_bytes} B cap"));
+    match zstd_decompress_bounded(compressed, max_bytes).map_err(|e| e.to_string())? {
+        Some(out) => Ok(out),
+        None => Err(format!("decompressed bundle exceeds {max_bytes} B cap")),
     }
-    Ok(out)
 }
 
 fn build_goal_bundle(

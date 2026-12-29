@@ -5,13 +5,13 @@
 
 use std::collections::BTreeMap;
 
-use lemmarium_crypto::{AuthKeypair, Hash32, NodeId, sha256};
+use lemmarium_crypto::{AuthKeypair, AuthSig, Hash32, NodeId, sha256};
 use lemmarium_protocol::executor::select_committee;
 use lemmarium_protocol::params::ProtocolParams;
 use lemmarium_protocol::state_leaves::RosterNodeLeaf;
 use lemmarium_protocol::types::{
     CommitteeAttestation, CommitteeOutcome, CommitteeOutcomeCert, Network, TxExecutionRecord,
-    TxHeader, TxPayloadHead, calc_committee_commit_hash,
+    TxHeader, TxPayloadHead,
 };
 use lemmarium_verifier::{ProofVerifier, VerifyRequest};
 
@@ -21,8 +21,6 @@ pub struct CommitteeRunOutcome {
     pub attempt_used: u8,
     pub pool_at_attempt: Vec<NodeId>,
     pub record: TxExecutionRecord,
-    pub total_virtual_ms: u64,
-    pub commit_hashes: BTreeMap<NodeId, Hash32>,
 }
 
 /// Execute fast-path committee verification over `attempt = 0..=2` using any `ProofVerifier`.
@@ -53,12 +51,11 @@ pub fn run_committee_verification(
     };
     let tx_cid = tx_header.tx_cid();
 
-type CachedEval = (CommitteeOutcome, u64, Option<Vec<u8>>, u64);
-type OutcomeBucket = (CommitteeOutcome, Option<Vec<u8>>, Vec<(NodeId, u64, u64)>);
+    type CachedEval = (CommitteeOutcome, u64, Option<Vec<u8>>, u64);
+    type OutcomeBucket = (CommitteeOutcome, Option<Vec<u8>>, Vec<(NodeId, u64)>);
 
     // Cache per-checker verification results across attempts 0 -> 1 -> 2 (zero redundant compile!)
     let mut cached_eval: BTreeMap<NodeId, CachedEval> = BTreeMap::new();
-    let mut total_virtual_ms = 0u64;
 
     for attempt in 0u8..=2 {
         let (pool, req_k) = select_committee(
@@ -75,7 +72,6 @@ type OutcomeBucket = (CommitteeOutcome, Option<Vec<u8>>, Vec<(NodeId, u64, u64)>
 
         // Group matching outcomes within THIS attempt only (never mix votes across attempts!)
         let mut by_outcome: BTreeMap<Hash32, OutcomeBucket> = BTreeMap::new();
-        let mut commit_hashes = BTreeMap::new();
 
         for &nid in &pool {
             if offline_nodes.contains(&nid) {
@@ -112,32 +108,29 @@ type OutcomeBucket = (CommitteeOutcome, Option<Vec<u8>>, Vec<(NodeId, u64, u64)>
                 continue;
             }
             let oh = outcome.outcome_hash();
-            let nonce = sha256(&[tx_cid.as_slice(), nid.as_slice(), &[attempt]].concat());
-            let ch = calc_committee_commit_hash(&oh, &nonce, &nid);
-            commit_hashes.insert(nid, ch);
-
             let slot = by_outcome
                 .entry(oh)
                 .or_insert_with(|| (outcome, stub_opt, Vec::new()));
-            slot.2.push((nid, hb_raw, delay_ms));
+            slot.2.push((nid, hb_raw));
         }
 
         // First outcome reaching `>= req_k` seals immediately!
         for (oh, (outcome, stub_opt, mut voters)) in by_outcome {
             if voters.len() >= req_k {
-                voters.sort_by_key(|(nid, _, _)| *nid);
-                let max_delay = voters.iter().map(|(_, _, d)| *d).max().unwrap_or(0);
-                total_virtual_ms += max_delay;
+                voters.sort_by_key(|(nid, _)| *nid);
 
                 let mut attestations = Vec::with_capacity(voters.len());
-                for (nid, hb_raw, _) in voters {
+                for (nid, hb_raw) in voters {
                     let kp = node_keys.get(&nid)?;
                     let nonce = sha256(&[tx_cid.as_slice(), nid.as_slice(), &[attempt]].concat());
                     let mut att = CommitteeAttestation {
                         checker_node_id: nid,
                         nonce,
                         heartbeats_raw: hb_raw,
-                        sig: kp.sign_deterministic(&[0u8; 32]).ok()?,
+                        sig: AuthSig {
+                            alg_id: kp.alg_id(),
+                            sig_bytes: Vec::new(),
+                        },
                     };
                     let dig = att.reveal_digest(network, &chain_ctx_ref, &tx_cid, attempt, &oh);
                     att.sig = kp.sign_deterministic(&dig).ok()?;
@@ -175,12 +168,9 @@ type OutcomeBucket = (CommitteeOutcome, Option<Vec<u8>>, Vec<(NodeId, u64, u64)>
                     attempt_used: attempt,
                     pool_at_attempt: pool,
                     record,
-                    total_virtual_ms,
-                    commit_hashes,
                 });
             }
         }
-        total_virtual_ms += attempt_timeout_ms;
     }
 
     None

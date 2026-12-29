@@ -34,8 +34,9 @@ use lemmarium_protocol::executor::{
 use lemmarium_protocol::merkle::merkle_root;
 use lemmarium_protocol::params::{GenesisConfig, GenesisSeed, ProtocolParams};
 use lemmarium_protocol::types::{
-    Block, BlockBody, FinalityCert, Network, TxHeader, TxPayloadHead, Vote,
+    Block, BlockBody, FinalityCert, Network, TxHeader, TxPayloadHead,
 };
+use lemmarium_simnet::{percentile, sign_vote};
 
 struct NodeKeys {
     node_id: NodeId,
@@ -144,15 +145,7 @@ fn build_signed_block(
     let mut precommits = Vec::new();
     for &wid in &wits {
         let idx = keys.iter().position(|k| k.node_id == wid).unwrap();
-        let mut v = Vote {
-            block_height: height,
-            round: 0,
-            header_hash_opt: Some(hh),
-            witness_id: wid,
-            sig: keys[idx].auth.sign_deterministic(&[0u8; 32]).unwrap(),
-        };
-        let d = v.precommit_digest(Network::Devnet, &gh);
-        v.sig = keys[idx].auth.sign_deterministic(&d).unwrap();
+        let v = sign_vote(&keys[idx].auth, Network::Devnet, &gh, height, 0, Some(hh), true);
         precommits.push((wid, v.sig));
     }
     precommits.sort_by_key(|(id, _)| *id);
@@ -205,14 +198,6 @@ fn build_airdrop_body(
     }
 }
 
-fn percentile(sorted: &[f64], p: f64) -> f64 {
-    if sorted.is_empty() {
-        return 0.0;
-    }
-    let idx = ((p / 100.0) * (sorted.len() as f64 - 1.0)).round() as usize;
-    sorted[idx.min(sorted.len() - 1)]
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 12)]
 async fn test_m3_scale_100_live_quic_nodes_global_wan_medium_and_light_blocks() {
     let t_total = Instant::now();
@@ -225,7 +210,7 @@ async fn test_m3_scale_100_live_quic_nodes_global_wan_medium_and_light_blocks() 
     // 100% real continental RTTs (`30/200/500/1000ms`), 40 Mbps NIC, ~3% RTT loss + bursts + reorder!
     let wan = WanFaultNetwork::new(WanFaultProfile::global_40mbps_lossy(10_000));
 
-    // Start all 100 real `LiveP2pNode` instances concurrently in 4 batches of 25
+    // Start all 100 real `LiveP2pNode` instances across the 4 continents
     // with decentralized 3-peer gossip bootstrap (2 intra-continent + 1 cross-continent).
     let mut nodes_arc: Vec<Arc<LiveP2pNode>> = Vec::with_capacity(n_nodes);
     for i in 0..n_nodes {

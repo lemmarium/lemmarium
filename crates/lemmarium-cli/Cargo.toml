@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-rust-version = "1.87"
+rust-version.workspace = true
 
 [[bin]]
 name = "lemmarium-cli"
@@ -15,7 +15,6 @@ lemmarium-crypto.workspace = true
 lemmarium-protocol.workspace = true
 lemmarium-node.workspace = true
 clap.workspace = true
-base64.workspace = true
 hex.workspace = true
 getrandom.workspace = true
 serde.workspace = true
@@ -25,4 +24,3 @@ reqwest.workspace = true
 tokio-tungstenite.workspace = true
 futures-util.workspace = true
 rusqlite.workspace = true
-zstd.workspace = true

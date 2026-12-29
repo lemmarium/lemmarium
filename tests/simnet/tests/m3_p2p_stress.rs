@@ -32,9 +32,10 @@ use lemmarium_protocol::merkle::merkle_root;
 use lemmarium_protocol::params::{GenesisConfig, GenesisSeed, ProtocolParams};
 use lemmarium_protocol::types::{
     Block, BlockBody, BlockShardPush, FinalityCert, Network, StreamStatus, TAG_BLOCK_SHARD_PUSH,
-    TAG_BLOCK_SHARD_SYNC, TAG_PEER_HELLO, TAG_WANT_BLOCK, TxHeader, TxPayloadHead, Vote, WIRE_ALPN,
+    TAG_BLOCK_SHARD_SYNC, TAG_PEER_HELLO, TAG_WANT_BLOCK, TxHeader, TxPayloadHead, WIRE_ALPN,
     WantBlock,
 };
+use lemmarium_simnet::{percentile, sign_vote, temp_test_dir};
 
 struct ClusterKeys {
     auth: AuthKeypair,
@@ -102,14 +103,6 @@ fn clone_iroh(idx: usize, salt: u8) -> SecretKey {
     s[0] = (idx as u8).wrapping_add(1);
     s[1] = salt;
     SecretKey::from_bytes(&sha256(&[b"m3-iroh-".as_slice(), &s].concat()))
-}
-
-fn percentile(sorted: &[f64], p: f64) -> f64 {
-    if sorted.is_empty() {
-        return 0.0;
-    }
-    let idx = ((p / 100.0) * (sorted.len() as f64 - 1.0)).round() as usize;
-    sorted[idx.min(sorted.len() - 1)]
 }
 
 /// Test 1: Adversarial wire security over REAL UDP/QUIC BBRv3:
@@ -358,15 +351,7 @@ async fn test_m3_01_wire_security_handshake_spoofing_length_bombs_and_busy_slots
         let mut precommits = Vec::new();
         for &wid in &wits {
             let idx = keys.iter().position(|k| k.node_id == wid).unwrap();
-            let mut v = Vote {
-                block_height: 1,
-                round: 0,
-                header_hash_opt: Some(hh),
-                witness_id: wid,
-                sig: keys[idx].auth.sign_deterministic(&[0u8; 32]).unwrap(),
-            };
-            let d = v.precommit_digest(Network::Devnet, &gh);
-            v.sig = keys[idx].auth.sign_deterministic(&d).unwrap();
+            let v = sign_vote(&keys[idx].auth, Network::Devnet, &gh, 1, 0, Some(hh), true);
             precommits.push((wid, v.sig));
         }
         precommits.sort_by_key(|(id, _)| *id);
@@ -483,9 +468,7 @@ async fn test_m3_02_real_udp_5node_bft_equivocation_kill_wal_restart_and_0x74_sy
     let (genesis, mut params, keys) = make_cluster_keys(5, salt);
     params.steady_witness_count = 5;
 
-    let base_dir = std::env::temp_dir().join(format!("lemmarium_m3_udp_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base_dir);
-    std::fs::create_dir_all(&base_dir).unwrap();
+    let base_dir = temp_test_dir("m3_udp");
 
     let lookups: Vec<MemoryLookup> = (0..6).map(|_| MemoryLookup::new()).collect();
     let mut nodes: Vec<Option<LiveP2pNode>> = Vec::new();
@@ -700,7 +683,7 @@ async fn test_m3_02_real_udp_5node_bft_equivocation_kill_wal_restart_and_0x74_sy
 }
 
 /// Test 3: Global 4-Continent WAN (`CN/US/EU/SA`, real `200ms/500ms/1000ms` RTT, `40 Mbps` home
-/// broadband cap, `2.5%` random + Gilbert-Elliott burst packet loss, `2%` reorder) with:
+/// broadband cap, `~3.0%` RTT random + Gilbert-Elliott burst packet loss, `0.5%` ECMP reorder) with:
 /// - **16 real `iroh 1.7.0` QUIC BBRv3 nodes**
 /// - **Full `~3.86 MiB` (`1,000` first-spend `ML-DSA-44` txs, `15+4` Cauchy RS-FEC)** block
 /// - **Concurrent `0x80` tx storm** on isolated `TopicId_tx` (testing Lane 0 preemption & zero `Event::Lagged`)
@@ -865,15 +848,7 @@ async fn test_m3_03_global_4continent_wan_40mbps_lossy_16node_4mib_rs_fec_and_tx
     let mut precommits = Vec::new();
     for &wid in &wits {
         let idx = keys.iter().position(|k| k.node_id == wid).unwrap();
-        let mut v = Vote {
-            block_height: 1,
-            round: 0,
-            header_hash_opt: Some(hh),
-            witness_id: wid,
-            sig: keys[idx].auth.sign_deterministic(&[0u8; 32]).unwrap(),
-        };
-        let d = v.precommit_digest(Network::Devnet, &gh);
-        v.sig = keys[idx].auth.sign_deterministic(&d).unwrap();
+        let v = sign_vote(&keys[idx].auth, Network::Devnet, &gh, 1, 0, Some(hh), true);
         precommits.push((wid, v.sig));
     }
     precommits.sort_by_key(|(id, _)| *id);
@@ -1017,7 +992,7 @@ async fn test_m3_03_global_4continent_wan_40mbps_lossy_16node_4mib_rs_fec_and_tx
 
 /// Test 4: Hard Split-Brain Network Partition & Heal over Real QUIC BBRv3 (`W = 4, Q = 3`):
 /// - Produce Block #1 cleanly across CN/US/EU/SA
-/// - Hard-partition `[0, 1]` vs `[2, 3]` (100% cross-partition packet drop!) for `4.5s` while BFT
+/// - Hard-partition `[0, 1]` vs `[2, 3]` (100% cross-partition packet drop!) for `4.0s` while BFT
 ///   rounds advance & diverge
 /// - Heal partition -> prove ZERO safety violations, `f + 1` round-skip convergence, and all 4
 ///   witnesses reach height 4 with identical 4 JMT roots!

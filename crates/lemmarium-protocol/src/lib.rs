@@ -1,12 +1,12 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! Lemmarium pure synchronous protocol core (`SPEC-01..04 v1.0.0-rc14`).
+//! Lemmarium pure synchronous protocol core (`SPEC-01..04 v1.0.0-rc17`).
 //!
 //! Architecture invariants (`dev-roadmap.md §2.1`):
 //! - `#![no_std] + alloc`, zero `async`, zero `tokio`, zero IO, zero wall clock, zero RNG.
 //! - Direct `wasm32-unknown-unknown` compilation for browser wallets & SDKs.
-//! - Byte-for-byte parity with `lemmarium-specs` tag `spec-v1.0.0-rc14`.
+//! - Byte-for-byte parity with `lemmarium-specs` tag `spec-v1.0.0-rc17`.
 
 extern crate alloc;
 

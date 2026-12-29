@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use iroh::EndpointId;
 use iroh::endpoint::Connection;
-use lemmarium_crypto::{AuthKeypair, AuthPubKey, Hash32, NodeId, sha256, verify_auth_sig};
+use lemmarium_crypto::{AuthKeypair, AuthPubKey, AuthSig, Hash32, NodeId, sha256, verify_auth_sig};
 use lemmarium_protocol::cbor::CanonicalCbor;
 use lemmarium_protocol::types::{Network, PROTOCOL_VERSION_V1, PeerHello, TAG_PEER_HELLO};
 
@@ -86,7 +86,10 @@ pub fn build_peer_hello(
         iroh_endpoint_id: *endpoint_id.as_bytes(),
         auth_pubkey_opt: Some(pk),
         handshake_nonce,
-        handshake_sig: keypair.sign_deterministic(&[0u8; 32]).expect("sign"),
+        handshake_sig: AuthSig {
+            alg_id: keypair.alg_id(),
+            sig_bytes: Vec::new(),
+        },
     };
     let dig = hello.sign_digest();
     hello.handshake_sig = keypair.sign_deterministic(&dig).expect("sign");

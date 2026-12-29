@@ -30,12 +30,10 @@ pub struct CommitteeSession {
     pub pool: Vec<NodeId>,
     pub required_votes: usize,
     pub tx_envelope: Option<TxEnvelope>,
-    pub submitter_peer: Option<NodeId>,
     pub commits: BTreeMap<NodeId, CommitteeCommit>,
     pub reveals: BTreeMap<NodeId, CommitteeReveal>,
     /// Bounded buffer for `0x53 COMMITTEE_REVEAL` racing ahead of the same checker's `0x51` over concurrent QUIC streams.
     pub early_reveals: BTreeMap<NodeId, CommitteeReveal>,
-    pub local_commit: Option<CommitteeCommit>,
     pub local_reveal: Option<CommitteeReveal>,
     pub local_stub_raw: Option<Vec<u8>>,
     pub revealed_to: BTreeSet<NodeId>,
@@ -57,11 +55,9 @@ impl CommitteeSession {
             pool,
             required_votes,
             tx_envelope: None,
-            submitter_peer: None,
             commits: BTreeMap::new(),
             reveals: BTreeMap::new(),
             early_reveals: BTreeMap::new(),
-            local_commit: None,
             local_reveal: None,
             local_stub_raw: None,
             revealed_to: BTreeSet::new(),
@@ -106,11 +102,11 @@ impl CommitteeSession {
             .find(|(_, list)| list.len() >= self.required_votes)?;
 
         let outcome = quorum_reveals[0].outcome.clone();
-        let mut attestations: Vec<CommitteeAttestation> = quorum_reveals
+        // `self.reveals` is a `BTreeMap<NodeId, _>`, so `quorum_reveals` is already sorted ascending by `checker_node_id`.
+        let attestations: Vec<CommitteeAttestation> = quorum_reveals
             .into_iter()
             .map(CommitteeReveal::to_attestation)
             .collect();
-        attestations.sort_by_key(|a| a.checker_node_id);
 
         // Build `stub_lean_zstd` and `goal_statements_zstd` according to tx action & verdict
         let stub_lean_zstd = if outcome.verdict_kind == CommitteeOutcome::VERDICT_PASS {

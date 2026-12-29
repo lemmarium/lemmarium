@@ -4,6 +4,7 @@
 //!
 //! 1. `test_m3_harden_01_live_committee_0x50_0x51_0x53_forged_mempool_rejection_and_da_retry`
 //! 2. `test_m3_harden_02_sparse_peer_directory_0x32_heartbeat_0x66_auto_slash_and_restart_manifest`
+//! 3. `test_m3_harden_03_live_0x02_dispute_0x55_0x56_review_panel_0x60_genesis_ready_and_attempt_expansion`
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -28,20 +29,8 @@ use lemmarium_protocol::types::{
     TAG_COMMITTEE_CONFIRM, TAG_DA_RECEIPT, TAG_DOUBLE_SIGN_REPORT, TAG_LEDGER_TX_FORWARD,
     TxEnvelope, TxPayloadHead, Vote, calc_case_id,
 };
-use lemmarium_simnet::{SimWallet, build_challenge_tx, build_proof_submit_tx};
+use lemmarium_simnet::{SimWallet, build_challenge_tx, build_proof_submit_tx, temp_test_dir};
 use lemmarium_verifier::{MockRule, MockVerifier};
-
-fn temp_test_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "lemmarium_m3_harden_{tag}_{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
 
 struct NodeSecrets {
     auth: AuthKeypair,
@@ -232,7 +221,7 @@ async fn test_m3_harden_01_live_committee_0x50_0x51_0x53_forged_mempool_rejectio
     let salt = 0x71;
     let (genesis, goals, params, secrets) = make_genesis(salt, &[true, true, false, false]);
     let gh = genesis.genesis_hash();
-    let root_dir = temp_test_dir("t1");
+    let root_dir = temp_test_dir("m3_harden_t1");
     let shared_verifier = Arc::new(MockVerifier::new());
 
     let lookups: Vec<MemoryLookup> = (0..4).map(|_| MemoryLookup::new()).collect();
@@ -648,7 +637,7 @@ async fn test_m3_harden_02_sparse_peer_directory_0x32_heartbeat_0x66_auto_slash_
     let (genesis, goals, params, secrets) =
         make_genesis(salt, &[true, true, false, false, false]);
     let gh = genesis.genesis_hash();
-    let root_dir = temp_test_dir("t2");
+    let root_dir = temp_test_dir("m3_harden_t2");
     let shared_verifier = Arc::new(MockVerifier::new());
 
     // Sparse LINE topology: `N0 -- N1 -- N2 -- N3 -- N4`!
@@ -938,7 +927,7 @@ async fn test_m3_harden_03_live_0x02_dispute_0x55_0x56_review_panel_0x60_genesis
     let flags = [true, true, false, false, false, false, false, false];
     let (genesis, goals, params, secrets) = make_genesis(salt, &flags);
     let gh = genesis.genesis_hash();
-    let root_dir = temp_test_dir("t3");
+    let root_dir = temp_test_dir("m3_harden_t3");
     let shared_verifier = Arc::new(MockVerifier::new());
 
     let lookups: Vec<MemoryLookup> = (0..8).map(|_| MemoryLookup::new()).collect();

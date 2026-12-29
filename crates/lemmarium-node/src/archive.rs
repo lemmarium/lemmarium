@@ -24,8 +24,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use lemmarium_crypto::{AuthKeypair, Hash32, NodeId, sha256};
-use lemmarium_protocol::merkle::{chunk_merkle_proof, chunk_root};
+use lemmarium_crypto::{AuthKeypair, AuthSig, Hash32, NodeId, sha256};
+use lemmarium_protocol::merkle::{CHUNK_SIZE_BYTES, chunk_merkle_proof, chunk_root};
 use lemmarium_protocol::seal::{
     SEAL_NODES_PER_CHUNK, calc_sealed_audit_draw, compute_replica_super_root,
     compute_replica_super_root_and_proof, drg_parents, flat_merkle_root,
@@ -85,6 +85,37 @@ impl From<rusqlite::Error> for ArchiveError {
     }
 }
 
+/// Deterministic `4 KiB` chunk count for an archivable blob (`ceil(raw_bytes / CHUNK_SIZE_BYTES)`, min 1).
+#[inline]
+pub(crate) fn archivable_chunk_count(raw_bytes: u32) -> u64 {
+    (raw_bytes as u64).div_ceil(CHUNK_SIZE_BYTES as u64).max(1)
+}
+
+/// Internal bounded streaming Zstd compressor (`level = 3`, `window_log = 19`).
+pub(crate) fn zstd_compress_bounded(raw: &[u8]) -> Result<Vec<u8>, std::io::Error> {
+    let mut enc = zstd::stream::write::Encoder::new(Vec::new(), WIRE_ZSTD_LEVEL)?;
+    enc.window_log(WIRE_ZSTD_WINDOW_LOG)?;
+    enc.write_all(raw)?;
+    enc.finish()
+}
+
+/// Internal bounded streaming Zstd decompressor (`window_log <= 19`, capped at `max_raw_bytes`).
+/// Returns `Ok(None)` if the decompressed payload exceeds `max_raw_bytes`.
+pub(crate) fn zstd_decompress_bounded(
+    zstd_bytes: &[u8],
+    max_raw_bytes: usize,
+) -> Result<Option<Vec<u8>>, std::io::Error> {
+    let mut dec = zstd::stream::read::Decoder::new(zstd_bytes)?;
+    dec.window_log_max(WIRE_ZSTD_WINDOW_LOG)?;
+    let mut out = Vec::new();
+    let limit = (max_raw_bytes as u64).saturating_add(1);
+    dec.take(limit).read_to_end(&mut out)?;
+    if out.len() > max_raw_bytes {
+        return Ok(None);
+    }
+    Ok(Some(out))
+}
+
 /// Encode raw source/statement/evidence bytes into standard wire Zstd (`SPEC-03 §3.1`):
 /// single frame, no dictionary, `level = 3`, `window_log <= 19` (`512 KiB`), `<= 262,656 B`.
 pub fn encode_wire_zstd(raw: &[u8]) -> Result<Vec<u8>, ArchiveError> {
@@ -97,13 +128,7 @@ pub fn encode_wire_zstd(raw: &[u8]) -> Result<Vec<u8>, ArchiveError> {
             max: MAX_RAW_BLOB_BYTES,
         });
     }
-    let mut enc = zstd::stream::write::Encoder::new(Vec::new(), WIRE_ZSTD_LEVEL)
-        .map_err(|e| ArchiveError::Zstd(e.to_string()))?;
-    enc.window_log(WIRE_ZSTD_WINDOW_LOG)
-        .map_err(|e| ArchiveError::Zstd(e.to_string()))?;
-    enc.write_all(raw)
-        .map_err(|e| ArchiveError::Zstd(e.to_string()))?;
-    let out = enc.finish().map_err(|e| ArchiveError::Zstd(e.to_string()))?;
+    let out = zstd_compress_bounded(raw).map_err(|e| ArchiveError::Zstd(e.to_string()))?;
     if out.len() > MAX_WIRE_ZSTD_BYTES {
         return Err(ArchiveError::PayloadTooLarge {
             actual: out.len(),
@@ -119,21 +144,14 @@ pub fn decode_wire_zstd(zstd_bytes: &[u8], max_raw_bytes: usize) -> Result<Vec<u
     if zstd_bytes.is_empty() {
         return Err(ArchiveError::Zstd("empty zstd frame".into()));
     }
-    let mut dec = zstd::stream::read::Decoder::new(zstd_bytes)
-        .map_err(|e| ArchiveError::Zstd(e.to_string()))?;
-    dec.window_log_max(WIRE_ZSTD_WINDOW_LOG)
-        .map_err(|e| ArchiveError::Zstd(e.to_string()))?;
-    let mut out = Vec::new();
-    let limit = max_raw_bytes.saturating_add(1) as u64;
-    dec.take(limit)
-        .read_to_end(&mut out)
-        .map_err(|e| ArchiveError::Zstd(e.to_string()))?;
-    if out.len() > max_raw_bytes {
+    let Some(out) = zstd_decompress_bounded(zstd_bytes, max_raw_bytes)
+        .map_err(|e| ArchiveError::Zstd(e.to_string()))?
+    else {
         return Err(ArchiveError::PayloadTooLarge {
-            actual: out.len(),
+            actual: max_raw_bytes.saturating_add(1),
             max: max_raw_bytes,
         });
-    }
+    };
     if out.is_empty() {
         return Err(ArchiveError::IntegrityMismatch(
             "decompressed blob is empty",
@@ -229,8 +247,6 @@ pub struct ArchiveDaStore {
     hot_cache_max_bytes: usize,
     /// Set of `tx_cid`s already validated via `0x80 COMMITTEE_CONFIRM` (or committed in `0x11`).
     confirmed_cids: BTreeSet<Hash32>,
-    /// Test-only fault injection: intentionally fail `0x76` / `0x72` reads for corrupted keys.
-    corrupted_for_test: BTreeSet<(Hash32, u16)>,
 }
 
 impl ArchiveDaStore {
@@ -308,12 +324,7 @@ impl ArchiveDaStore {
             hot_cache_bytes: 0,
             hot_cache_max_bytes,
             confirmed_cids: BTreeSet::new(),
-            corrupted_for_test: BTreeSet::new(),
         })
-    }
-
-    pub fn is_archive(&self) -> bool {
-        self.is_archive
     }
 
     pub fn set_hot_cache_max_bytes(&mut self, max_bytes: usize) {
@@ -328,9 +339,6 @@ impl ArchiveDaStore {
 
     /// Check whether `(tx_cid, blob_index)` is permanently persisted (either in `tail.zst` or `pack_*.sealed`).
     pub fn has_archived_blob(&self, tx_cid: &Hash32, blob_index: u16) -> bool {
-        if self.corrupted_for_test.contains(&(*tx_cid, blob_index)) {
-            return false;
-        }
         self.lookup_index(tx_cid, blob_index).ok().flatten().is_some()
     }
 
@@ -402,15 +410,6 @@ impl ArchiveDaStore {
         if let Some(staged) = self.staging.remove(tx_cid) {
             self.staging_bytes = self.staging_bytes.saturating_sub(staged.raw_bytes_total);
         }
-    }
-
-    pub fn hot_cache_count(&self) -> usize {
-        self.hot_cache.len()
-    }
-
-    /// Test-only fault injection: simulate missing/corrupted blob key.
-    pub fn corrupt_blob_for_test(&mut self, tx_cid: Hash32, blob_index: u16) {
-        self.corrupted_for_test.insert((tx_cid, blob_index));
     }
 
     /// Test-only real disk bit-rot injection: flips 1 bit directly inside `archive/pack_<P>.sealed`
@@ -510,7 +509,6 @@ impl ArchiveDaStore {
     }
 
     /// Execute the full `SPEC-03 §2.1` `0x77 DA_PUSH_SOURCE` ingress state machine.
-    #[allow(clippy::too_many_arguments)]
     pub fn ingest_da_push(
         &mut self,
         push: &DaPushSource,
@@ -591,7 +589,6 @@ impl ArchiveDaStore {
     /// Called when a valid `0x80 COMMITTEE_CONFIRM` arrives (or a block commits `tx_cid` in `0x11`).
     /// If `tx_cid` was previously staged by an out-of-order `0x77`, atomically promotes it to
     /// `tail.zst` and returns a signed `0x78 DA_RECEIPT`!
-    #[allow(clippy::too_many_arguments)]
     pub fn on_committee_confirm_arrived(
         &mut self,
         tx_cid: Hash32,
@@ -687,7 +684,6 @@ impl ArchiveDaStore {
     /// in `.sealed` (`1×` storage, ZERO duplicate copy!).
     ///
     /// Returns `Ok((newly_sealed_count, self.seal_commitment()))`.
-    #[allow(clippy::too_many_arguments)]
     pub fn seal_available_sectors<FChunk, FSpan>(
         &mut self,
         my_node_id: NodeId,
@@ -871,9 +867,6 @@ impl ArchiveDaStore {
         tx_cid: &Hash32,
         blob_index: u16,
     ) -> Result<Option<Vec<u8>>, ArchiveError> {
-        if self.corrupted_for_test.contains(&(*tx_cid, blob_index)) {
-            return Ok(None);
-        }
         if let Some(raw) = self.read_archived_blob(tx_cid, blob_index)? {
             return Ok(Some(raw));
         }
@@ -901,9 +894,6 @@ impl ArchiveDaStore {
         tx_cid: &Hash32,
         blob_index: u16,
     ) -> Result<Option<Vec<u8>>, ArchiveError> {
-        if self.corrupted_for_test.contains(&(*tx_cid, blob_index)) {
-            return Ok(None);
-        }
         let Some(entry) = self.lookup_index(tx_cid, blob_index)? else {
             return Ok(None);
         };
@@ -1058,9 +1048,10 @@ impl ArchiveDaStore {
             chunk_bytes,
             merkle_proof,
             seal_proof_opt,
-            sig: my_keypair
-                .sign_deterministic(&[0u8; 32])
-                .expect("sign placeholder"),
+            sig: AuthSig {
+                alg_id: my_keypair.alg_id(),
+                sig_bytes: Vec::new(),
+            },
         };
         let digest = proof.sign_digest(network, chain_context_hash);
         proof.sig = my_keypair
@@ -1138,7 +1129,7 @@ impl ArchiveDaStore {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         for (idx, r, offset, comp_len) in written_meta {
-            let num_chunks = (r.raw_bytes as u64).div_ceil(4096).max(1) as u32;
+            let num_chunks = archivable_chunk_count(r.raw_bytes) as u32;
             tx.execute(
                 "INSERT OR IGNORE INTO archive_blobs (
                     tx_cid, blob_index, storage_kind, tail_offset, comp_len, raw_len,
@@ -1221,18 +1212,12 @@ impl ArchiveDaStore {
             updated_tail_offsets.push((tx_cid, bi, new_off, comp_len));
         }
 
-        // Atomically commit SQLite transitions FIRST (the sealed packs are already fsynced, so even
-        // on crash before tail.zst rename every sealed blob is already readable from pack_*.sealed;
-        // for remaining tail blobs we write `tail.zst.tmp` + fsync + rename right before commit!).
+        // Atomically replace `tail.zst` (`tail.zst.tmp` + fsync + rename) BEFORE committing the
+        // SQLite transition: sealed packs are already fsynced, and the compacted `tail.zst` is
+        // durable before SQLite updates offsets/storage_kind.
         if let Some(dir) = &self.archive_dir {
-            let tmp_path = dir.join("tail.zst.tmp");
             let final_path = Self::tail_path(dir);
-            {
-                let mut f = File::create(&tmp_path)?;
-                f.write_all(&new_tail_buf)?;
-                f.sync_all()?;
-            }
-            fs::rename(&tmp_path, &final_path)?;
+            crate::wal::atomic_write_file(&final_path, &new_tail_buf)?;
         } else {
             self.mem_tail = new_tail_buf;
         }
@@ -1592,9 +1577,10 @@ pub fn sign_da_receipt(
         tx_cid,
         manifest_hash,
         archive_node_id,
-        sig: keypair
-            .sign_deterministic(&[0u8; 32])
-            .expect("sign placeholder"),
+        sig: AuthSig {
+            alg_id: keypair.alg_id(),
+            sig_bytes: Vec::new(),
+        },
     };
     let digest = receipt.sign_digest(network, chain_context_hash);
     receipt.sig = keypair

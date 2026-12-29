@@ -104,7 +104,7 @@ pub fn parse_unmatured_reward_key(key: &[u8]) -> Option<(u64, NodeId, WalletId)>
 }
 
 // ---------------------------------------------------------------------------
-// Tree 1: Roster Leaves (`0x01`, `0x02`, `0x03`, `0x04`, `0x06`)
+// Tree 0: Roster Leaves (`0x01`, `0x02`, `0x03`, `0x04`, `0x06`, `0x07`)
 // ---------------------------------------------------------------------------
 
 /// 10-slot `0x01 || node_id` active roster leaf.
@@ -266,7 +266,7 @@ impl CanonicalCbor for LipStateLeaf {
 }
 
 // ---------------------------------------------------------------------------
-// Tree 2: Stubs Leaves (`0x11`, `0x12`, `0x13`, `0x14`, `0x15`)
+// Tree 1: Stubs Leaves (`0x11`, `0x12`, `0x13`, `0x14`, `0x15`)
 // ---------------------------------------------------------------------------
 
 /// 12-slot self-contained `0x11 || tx_cid` confirmed compile-tx leaf (`SPEC-01 §6.4`).
@@ -382,7 +382,7 @@ impl CanonicalCbor for RejectLeaf {
 }
 
 // ---------------------------------------------------------------------------
-// Tree 3: Goals Leaves (`0x21`, `0x22`, `0x23`, `0x24`, `0x25`)
+// Tree 2: Goals Leaves (`0x21`, `0x22`, `0x23`, `0x24`, `0x25`)
 // ---------------------------------------------------------------------------
 
 /// 4-slot deferred direct close entry `[included_block, exec_idx, tx_cid, goal_match (1|2)]`.
@@ -773,7 +773,7 @@ impl CanonicalCbor for PayoutPlanLeaf {
 }
 
 // ---------------------------------------------------------------------------
-// Tree 4: Gas Leaves (`0x30`, `0x31`, `0x32`, `0x33`)
+// Tree 3: Gas Leaves (`0x30`, `0x31`, `0x32`, `0x33`)
 // ---------------------------------------------------------------------------
 
 /// 10-slot `0x30` economic & archive singleton (`SPEC-01 §6.4`).
@@ -1007,12 +1007,6 @@ impl MemStateStore {
         self.trees[tree as usize].insert(key, val_cbor);
     }
 
-    pub fn delete(&mut self, tree: StateTreeId, key: &[u8]) {
-        if self.trees[tree as usize].remove(key).is_some() {
-            self.jmt_trees[tree as usize].remove_raw(key);
-        }
-    }
-
     pub fn apply_delta(&mut self, delta: &StateDelta) {
         for ((tree, key), val_opt) in &delta.mutations {
             match val_opt {
@@ -1036,16 +1030,6 @@ impl MemStateStore {
             self.jmt_trees[2].root(),
             self.jmt_trees[3].root(),
         ]
-    }
-
-    pub fn total_assets(&self) -> u128 {
-        compute_total_assets(self)
-    }
-
-    pub fn get_typed<T: CanonicalCbor>(&self, tree: StateTreeId, key: &[u8]) -> Option<T> {
-        let raw = self.get_leaf(tree, key)?;
-        let val = decode_strict_cbor(&raw).ok()?;
-        T::from_cbor(&val).ok()
     }
 }
 

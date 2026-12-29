@@ -13,32 +13,18 @@ use lemmarium_protocol::executor::{
 use lemmarium_protocol::merkle::merkle_root;
 use lemmarium_protocol::params::{GenesisConfig, GenesisGoalEntry, GenesisSeed, ProtocolParams};
 use lemmarium_protocol::state_leaves::{
-    GasSingletonLeaf, GoalLeaf, MemStateStore, PREFIX_PAYOUT_PLAN, PREFIX_ROSTER_NODE,
-    PayoutPlanLeaf, RosterNodeLeaf, compute_total_assets, key_gas_singleton, key_hash32,
+    GasSingletonLeaf, GoalLeaf, MemStateStore, PREFIX_CASE, PREFIX_EARNED_BOND, PREFIX_GOAL,
+    PREFIX_PAYOUT_PLAN, PREFIX_ROSTER_NODE, PREFIX_UNMATURED_REWARD, PayoutPlanLeaf,
+    RosterNodeLeaf, compute_total_assets, key_gas_singleton,
 };
 use lemmarium_protocol::state_view::{BlockError, StateTreeId, StateView};
 use lemmarium_protocol::types::{
     BlockBody, GoalCloseSpec, Network, RecoveryTuple, TxPayloadHead, calc_case_id,
 };
 use lemmarium_simnet::{
-    SimNet, SimWallet, build_challenge_tx, build_goal_commit_tx, build_goal_create_tx,
+    SimNet, SimWallet, XorShift64, build_challenge_tx, build_goal_commit_tx, build_goal_create_tx,
     build_goal_decompose_tx, build_proof_patch_tx, build_proof_submit_tx, hb_update,
 };
-
-struct XorShift64(u64);
-impl XorShift64 {
-    fn next_u64(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.0 = x;
-        x
-    }
-    fn next_usize(&mut self, bound: usize) -> usize {
-        (self.next_u64() as usize) % bound
-    }
-}
 
 /// 120-Block Continuous Stateful Fuzz Test (`N = 7` real SQLite nodes, full BFT, all 10 TX types!):
 /// Every single block asserts exact 1-lemma conservation, 7-node 4-root parity, and zero orphaned `0x25` plans!
@@ -246,7 +232,7 @@ fn test_stateful_random_chain_120_blocks_exact_conservation_and_parity() {
                 let open_goals: Vec<String> = net
                     .any_online_node()
                     .store
-                    .scan_prefix(StateTreeId::Goals, &[0x21])
+                    .scan_prefix(StateTreeId::Goals, &[PREFIX_GOAL])
                     .into_iter()
                     .filter_map(|(k, raw)| {
                         let gid = std::str::from_utf8(&k[1..]).ok()?.to_string();
@@ -325,7 +311,7 @@ fn test_stateful_random_chain_120_blocks_exact_conservation_and_parity() {
                     let open_goals: Vec<(String, u32)> = net
                         .any_online_node()
                         .store
-                        .scan_prefix(StateTreeId::Goals, &[0x21])
+                        .scan_prefix(StateTreeId::Goals, &[PREFIX_GOAL])
                         .into_iter()
                         .filter_map(|(k, raw)| {
                             let gid = std::str::from_utf8(&k[1..]).ok()?.to_string();
@@ -386,7 +372,7 @@ fn test_stateful_random_chain_120_blocks_exact_conservation_and_parity() {
                         body.filed_disputes.push(tx);
                         // Find next case_nonce
                         let mut next_nonce = 0u32;
-                        for (_, raw) in net.any_online_node().store.scan_prefix(StateTreeId::Goals, &[0x24]) {
+                        for (_, raw) in net.any_online_node().store.scan_prefix(StateTreeId::Goals, &[PREFIX_CASE]) {
                             if let Ok(c) = lemmarium_protocol::state_leaves::CaseLeaf::decode_canonical(&raw)
                                 && c.target_tx_cid == target_cid
                             {
@@ -401,7 +387,7 @@ fn test_stateful_random_chain_120_blocks_exact_conservation_and_parity() {
                     let open_goals: Vec<(String, u32)> = net
                         .any_online_node()
                         .store
-                        .scan_prefix(StateTreeId::Goals, &[0x21])
+                        .scan_prefix(StateTreeId::Goals, &[PREFIX_GOAL])
                         .into_iter()
                         .filter_map(|(k, raw)| {
                             let gid = std::str::from_utf8(&k[1..]).ok()?.to_string();
@@ -600,7 +586,10 @@ fn test_1537_archives_audit_cursor_wraparound_da_cap_and_4seat_guard() {
             .delta
             .mutations
             .keys()
-            .filter(|(t, k)| *t == StateTreeId::Gas && (k[0] == 0x32 || k[0] == 0x33))
+            .filter(|(t, k)| {
+                *t == StateTreeId::Gas
+                    && (k[0] == PREFIX_EARNED_BOND || k[0] == PREFIX_UNMATURED_REWARD)
+            })
             .count();
         assert!(reward_writes <= 32, "block {h}: Option C K=16 bound violated ({reward_writes} writes)");
 
@@ -686,7 +675,6 @@ fn test_1537_archives_audit_cursor_wraparound_da_cap_and_4seat_guard() {
     assert_eq!(deferred_cnt, 2, "2 of 3 excess leaves must be marked leave_deferred=true");
     // And verify `final_active_archives` excluded BOTH the left node AND the 2 leave_deferred nodes (`5 - 3 = 2`)!
     assert_eq!(guard_net.any_online_node().get_gas().active_archives_sorted.len(), 2);
-    let _ = key_hash32;
 
     println!(
         "[1537-ARCHIVE-STRESS] 1,537 archives x 35 blocks PASSED | slices={observed_slice_lens:?} | cursor_wrapped=0 | K=16_bound=OK | DA_256_cap=OK | 4seat_guard=OK"

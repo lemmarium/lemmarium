@@ -5,15 +5,16 @@ set -euo pipefail
 # Uses real Linux `ip netns`, `veth`, `bridge`, `tc tbf (40 Mbps/node)`, and `tc netem`
 # to emulate 4 continents (CN / US / EU / SA) with real kernel RTTs:
 #   - Intra-continent: ~30 ms
-#   - CN <-> US:       ~200 ms (~2.0% RTT loss)
-#   - CN <-> EU:       ~500 ms (~2.5% RTT loss)
-#   - EU <-> SA:       ~1000 ms (~3.0% RTT loss)
+#   - CN <-> US:       ~200 ms (~1.4% RTT loss)
+#   - CN <-> EU:       ~500 ms (~1.5% RTT loss)
+#   - EU <-> SA:       ~1000 ms (~1.7% RTT loss)
 # Launches 8 independent OS `lemmarium-node` processes (1 Byzantine equivocator),
-# injects a heavy ML-DSA-44 block (~3.1 MiB, RS-FEC) at height 3, executes a live `kill -9`
+# injects a heavy ML-DSA-44 block (~3.1 MiB, RS-FEC) at height 4, executes a live `kill -9`
 # + hard European continental partition + SQLite/WAL crash-restart + heal, and asserts
 # 8/8 identical 4-JMT state roots at height 6 with ZERO `Event::Lagged`.
 
-BIN="${1:-/tmp/lmr_wsl_target/release/lemmarium-node}"
+# Override with $1 if built in a custom target dir (e.g. /tmp/lmr_wsl_target/release/lemmarium-node).
+BIN="${1:-${HOME}/lmr_wsl_target/release/lemmarium-node}"
 WORK_DIR="/tmp/lmr_netns_stress_$$"
 PIDS=()
 
@@ -60,7 +61,7 @@ ip netns exec lmr_router sysctl -q -w net.ipv4.ip_forward=1
 setup_continent() {
     local reg="$1"
     local subnet="$2"
-    local netem_args="$3"
+    shift 2
     local br="lmr_br_${reg}"
     local v_br="v_br_${reg}"
     local v_rt="v_rt_${reg}"
@@ -78,7 +79,7 @@ setup_continent() {
     ip netns exec lmr_router ip link set "$v_rt" up
     ip netns exec lmr_router ethtool -K "$v_rt" gso off tso off gro off tx-udp-segmentation off 2>/dev/null || true
     # Apply real Linux kernel intercontinental delay + packet loss on router trunk
-    ip netns exec lmr_router tc qdisc add dev "$v_rt" root netem $netem_args
+    ip netns exec lmr_router tc qdisc add dev "$v_rt" root netem "$@"
 }
 
 # Exact pairwise RTT = 15ms (src NIC) + trunk(dst) + 15ms (dst NIC) + trunk(src):
@@ -87,10 +88,10 @@ setup_continent() {
 #   EU <-> SA: 15 + 365 + 15 + 605 = 1000 ms (~1.7% RTT loss, inside BBRv3 2.0% LOSS_THRESH!)
 # Note: Use constant fiber propagation delay + `limit 4000` (avoiding `tc netem` per-packet random
 # jitter reordering which scrambles +/-60 packets at 40 Mbps!); real queuing jitter comes from TBF!
-setup_continent cn 1 "delay 105ms loss 0.7% limit 4000"
-setup_continent us 2 "delay 65ms loss 0.7% limit 4000"
-setup_continent eu 3 "delay 365ms loss 0.8% limit 4000"
-setup_continent sa 4 "delay 605ms loss 0.9% limit 4000"
+setup_continent cn 1 delay 105ms loss 0.7% limit 4000
+setup_continent us 2 delay 65ms loss 0.7% limit 4000
+setup_continent eu 3 delay 365ms loss 0.8% limit 4000
+setup_continent sa 4 delay 605ms loss 0.9% limit 4000
 
 setup_node_ns() {
     local idx="$1"
@@ -119,7 +120,7 @@ setup_node_ns() {
     ip netns exec "$ns" ethtool -K "$v_ns" gso off tso off gro off tx-udp-segmentation off 2>/dev/null || true
     ip netns exec "$ns" ip route add default via "10.10.${subnet}.1"
 
-# Per-node 40 Mbps home broadband uplink cap (TBF with 1mbit=128KiB burst > 64KiB BBRv3 IW!) + 15 ms intra-continent access delay!
+    # Per-node 40 Mbps home broadband uplink cap (TBF with 1mbit=128KiB burst > 64KiB BBRv3 IW!) + 15 ms intra-continent access delay!
     ip netns exec "$ns" tc qdisc add dev "$v_ns" root handle 1: tbf rate 40mbit burst 1mbit latency 200ms
     ip netns exec "$ns" tc qdisc add dev "$v_ns" parent 1:1 handle 10: netem delay 15ms limit 4000
 }
@@ -188,7 +189,9 @@ done
 get_height() {
     local f="$WORK_DIR/status/n${1}.json"
     if [[ -f "$f" ]]; then
-        python3 -c "import json; d=json.load(open('$f')); print(d['latest_height'])" 2>/dev/null || echo 0
+        python3 -c 'import json, sys
+with open(sys.argv[1]) as fh:
+    print(json.load(fh)["latest_height"])' "$f" 2>/dev/null || echo 0
     else
         echo 0
     fi
@@ -258,7 +261,8 @@ for i in range(8):
     if not os.path.exists(p):
         print(f"MISSING status file for n{i}")
         sys.exit(1)
-    snaps[i] = json.load(open(p))
+    with open(p) as f:
+        snaps[i] = json.load(f)
     s = snaps[i]
     print(
         f"  n{i}: h={s['latest_height']} committed={s['blocks_committed']} "
@@ -276,7 +280,8 @@ if converged != 1:
         lp = os.path.join(work_dir, "logs", f"n{i}.log")
         if os.path.exists(lp):
             print(f"--- n{i}.log ---")
-            print(open(lp).read()[-800:])
+            with open(lp) as f:
+                print(f.read()[-800:])
     sys.exit(1)
 
 ref_roots = snaps[0]["state_roots_hex"]

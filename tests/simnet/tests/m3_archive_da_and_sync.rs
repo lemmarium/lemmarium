@@ -27,20 +27,8 @@ use lemmarium_protocol::types::{
     ArchiveSealCommitment, DOMAIN_BLS_POP_V1, DOMAIN_NODE_REG_V1, DaPushSource, Network,
     NodeRegisterSpec, SourceResponse, StreamStatus, TxHeader, TxPayloadHead, sign_digest,
 };
-use lemmarium_simnet::{SimWallet, build_challenge_tx, build_proof_submit_tx};
+use lemmarium_simnet::{SimWallet, build_challenge_tx, build_proof_submit_tx, temp_test_dir};
 use lemmarium_verifier::MockVerifier;
-
-fn temp_test_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "lemmarium_m3_da_rc17_{tag}_{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
 
 struct NodeSecrets {
     auth: AuthKeypair,
@@ -65,10 +53,6 @@ fn make_node_secrets(idx: u8, salt: u8, is_archive: bool) -> NodeSecrets {
         node_id,
         is_archive,
     }
-}
-
-fn clone_node_secrets(idx: u8, salt: u8, is_archive: bool) -> NodeSecrets {
-    make_node_secrets(idx, salt, is_archive)
 }
 
 fn make_da_genesis(
@@ -369,7 +353,7 @@ async fn test_m3_da_01_sector_drg_sloth_seal_single_copy_0x72_decode_anti_theft_
     let salt = 0x41;
     let (genesis, goals, params, secrets) = make_da_genesis(salt, &[true, true, false, false]);
     let gh = genesis.genesis_hash();
-    let root_dir = temp_test_dir("t1");
+    let root_dir = temp_test_dir("m3_da_rc17_t1");
 
     let lookups: Vec<MemoryLookup> = (0..4).map(|_| MemoryLookup::new()).collect();
     let mut nodes: Vec<LiveP2pNode> = Vec::new();
@@ -427,7 +411,7 @@ async fn test_m3_da_01_sector_drg_sloth_seal_single_copy_0x72_decode_anti_theft_
     let ref_seed = blk1.header.next_block_seed;
     let roster_ref = genesis_roster_map(&genesis, &params);
     let auth_copies: Vec<AuthKeypair> = (0..4)
-        .map(|i| clone_node_secrets(i as u8, salt, i < 2).auth)
+        .map(|i| make_node_secrets(i as u8, salt, i < 2).auth)
         .collect();
     let key_map: BTreeMap<NodeId, &AuthKeypair> = auth_copies
         .iter()
@@ -765,7 +749,7 @@ async fn test_m3_da_02_new_archive_cold_sync_backfill_multi_sector_seal_and_fake
     let salt = 0x52;
     let (genesis, goals, params, secrets) = make_da_genesis(salt, &[true, true, false, false]);
     let gh = genesis.genesis_hash();
-    let root_dir = temp_test_dir("t2");
+    let root_dir = temp_test_dir("m3_da_rc17_t2");
 
     let lookups: Vec<MemoryLookup> = (0..4).map(|_| MemoryLookup::new()).collect();
     let mut nodes: Vec<LiveP2pNode> = Vec::new();
@@ -838,7 +822,7 @@ async fn test_m3_da_02_new_archive_cold_sync_backfill_multi_sector_seal_and_fake
     let ref_seed = blk1.header.next_block_seed;
     let roster_ref = genesis_roster_map(&genesis, &params);
     let auth_copies: Vec<AuthKeypair> = (0..4)
-        .map(|i| clone_node_secrets(i as u8, salt, i < 2).auth)
+        .map(|i| make_node_secrets(i as u8, salt, i < 2).auth)
         .collect();
     let key_map: BTreeMap<NodeId, &AuthKeypair> = auth_copies
         .iter()
@@ -889,7 +873,7 @@ async fn test_m3_da_02_new_archive_cold_sync_backfill_multi_sector_seal_and_fake
     assert_eq!(nodes[0].sealed_sector_count(), 3, "13 chunks -> 3 sealed sectors");
     assert!(
         nodes[0].tail_zst_bytes() > 0,
-        "13th chunk (4th blob? 5th blob spanning chunk 10..13) stays in active unsealed tail.zst!"
+        "13th chunk (from the 5th blob spanning chunks 10..13) stays in active unsealed tail.zst!"
     );
 
     // -------------------------------------------------------------------------
@@ -1108,7 +1092,7 @@ async fn test_m3_da_03_trusted_checkpoint_snapshot_with_0x07_seal_leaves_and_pos
     let salt = 0x63;
     let (genesis, goals, params, secrets) = make_da_genesis(salt, &[true, true, false, false]);
     let gh = genesis.genesis_hash();
-    let root_dir = temp_test_dir("t3");
+    let root_dir = temp_test_dir("m3_da_rc17_t3");
 
     let lookups: Vec<MemoryLookup> = (0..4).map(|_| MemoryLookup::new()).collect();
     let mut nodes: Vec<LiveP2pNode> = Vec::new();
@@ -1161,7 +1145,7 @@ async fn test_m3_da_03_trusted_checkpoint_snapshot_with_0x07_seal_leaves_and_pos
     let blk1 = nodes[0].get_block(1).expect("block 1");
     let roster_ref = genesis_roster_map(&genesis, &params);
     let auth_copies: Vec<AuthKeypair> = (0..4)
-        .map(|i| clone_node_secrets(i as u8, salt, i < 2).auth)
+        .map(|i| make_node_secrets(i as u8, salt, i < 2).auth)
         .collect();
     let key_map: BTreeMap<NodeId, &AuthKeypair> = auth_copies
         .iter()
@@ -1327,7 +1311,7 @@ async fn test_m3_da_03_trusted_checkpoint_snapshot_with_0x07_seal_leaves_and_pos
             &genesis,
             &goals,
             &params,
-            clone_node_secrets(i as u8, salt, i < 2),
+            make_node_secrets(i as u8, salt, i < 2),
             dir,
             true,
             15,

@@ -20,6 +20,29 @@ pub const WAL_STEP_PRECOMMIT: u8 = 2;
 /// Hard ceiling on a single WAL frame payload (`16 MiB`, plenty for 8 MiB `0x61` + QC).
 pub const MAX_WAL_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
+/// Windows-safe atomic file replacement: writes `<path>.tmp`, flushes via `File::sync_all`,
+/// removes any existing destination on Windows (where `fs::rename` fails over an existing file),
+/// and renames `<path>.tmp` into `path`.
+pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp = PathBuf::from(tmp_os);
+    {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    #[cfg(windows)]
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+    fs::rename(&tmp, path)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WalError {
     DoubleSignPrevented {
@@ -345,17 +368,17 @@ impl ConsensusWal {
         self.rewrite_full_atomic()
     }
 
-    fn write_framed_record(f: &mut File, rec: &WalRecord) -> Result<(), WalError> {
+    fn write_framed_record(w: &mut impl Write, rec: &WalRecord) -> Result<(), WalError> {
         let payload = encode_cbor(&rec.to_cbor());
         if payload.is_empty() || payload.len() > MAX_WAL_FRAME_BYTES {
             return Err(WalError::CorruptWal("WAL record exceeds MAX_WAL_FRAME_BYTES".into()));
         }
         let digest = sha256(&payload);
-        f.write_all(&(payload.len() as u32).to_be_bytes())
+        w.write_all(&(payload.len() as u32).to_be_bytes())
             .map_err(|e| WalError::Io(e.to_string()))?;
-        f.write_all(&digest)
+        w.write_all(&digest)
             .map_err(|e| WalError::Io(e.to_string()))?;
-        f.write_all(&payload)
+        w.write_all(&payload)
             .map_err(|e| WalError::Io(e.to_string()))?;
         Ok(())
     }
@@ -378,27 +401,13 @@ impl ConsensusWal {
         let Some(path) = &self.path else {
             return Ok(());
         };
-        let tmp = path.with_extension("wal.tmp");
-        {
-            let mut f = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&tmp)
-                .map_err(|e| WalError::Io(e.to_string()))?;
-            for l in self.locks.values() {
-                Self::write_framed_record(&mut f, &WalRecord::Lock(l.clone()))?;
-            }
-            for v in self.votes.values() {
-                Self::write_framed_record(&mut f, &WalRecord::Vote(v.clone()))?;
-            }
-            f.sync_all().map_err(|e| WalError::Io(e.to_string()))?;
+        let mut buf = Vec::new();
+        for l in self.locks.values() {
+            Self::write_framed_record(&mut buf, &WalRecord::Lock(l.clone()))?;
         }
-        // Windows-safe replace: remove old file before rename if needed
-        if path.exists() {
-            let _ = fs::remove_file(path);
+        for v in self.votes.values() {
+            Self::write_framed_record(&mut buf, &WalRecord::Vote(v.clone()))?;
         }
-        fs::rename(&tmp, path).map_err(|e| WalError::Io(e.to_string()))?;
-        Ok(())
+        atomic_write_file(path, &buf).map_err(|e| WalError::Io(e.to_string()))
     }
 }

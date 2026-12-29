@@ -11,7 +11,7 @@ use lemmarium_protocol::economics::{
     calc_transfer_fee_lemma, distribute_divmod, route_node_reward,
 };
 use lemmarium_protocol::executor::{
-    BlockHistoryView, HistoricalBlockMeta, LipRegistry, apply_block, bls_seed_reveal_digest,
+    BlockHistoryView, HistoricalBlockMeta, LipRegistry, bls_seed_reveal_digest,
     build_candidate_block,
 };
 use lemmarium_protocol::fec::{MAX_BLOCK_BODY_BYTES, s2d_rs_decode, s2d_rs_encode};
@@ -515,7 +515,6 @@ fn compile_fee_tip_u128_overflow_never_wraps_to_tiny_fee() {
     body.executed_tx_refs.push((tx_cid, cert_hash));
     let res = build_candidate_block(&store, &hist, &LipRegistry::new(), 1, nid, 0, 1_700_000_060, reveal, body, &recs, false);
     assert_eq!(res, Err(BlockError::ProtocolRule("compile f_tip overflow")));
-    let _ = apply_block;
 }
 
 proptest! {

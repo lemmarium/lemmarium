@@ -47,16 +47,6 @@ pub struct StateDelta {
     pub new_roots: [Hash32; 4],
 }
 
-impl StateDelta {
-    pub fn put(&mut self, tree: StateTreeId, key: Vec<u8>, val_cbor: Vec<u8>) {
-        self.mutations.insert((tree, key), Some(val_cbor));
-    }
-
-    pub fn delete(&mut self, tree: StateTreeId, key: Vec<u8>) {
-        self.mutations.insert((tree, key), None);
-    }
-}
-
 /// Pure deterministic block validation / execution error.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BlockError {

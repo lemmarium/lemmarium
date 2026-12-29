@@ -16,7 +16,10 @@ use crate::cbor::{CanonicalCbor, CborError, CborValue, decode_strict_cbor};
 use crate::executor::select_committee;
 use crate::merkle::{JmtTree, SmtProof, jmt_verify_inclusion, jmt_verify_non_existence};
 use crate::params::ProtocolParams;
-use crate::snapshot::{MAX_SNAPSHOT_CHUNK_BYTES, RawKvLeaf, SNAPSHOT_VERSION_V1};
+use crate::snapshot::{
+    ChunkAssemblyError, MAX_SNAPSHOT_CHUNK_BYTES, RawKvLeaf, SNAPSHOT_VERSION_V1,
+    decode_kv_list_strict, encode_kv_list, verify_and_assemble_chunks,
+};
 use crate::state_leaves::{
     GoalLeaf, PREFIX_DA_CONFIRMED, PREFIX_GOAL, PREFIX_STUB, RosterNodeLeaf, StubLeaf, U64Leaf,
     key_hash32,
@@ -69,78 +72,22 @@ impl From<CborError> for BundleError {
     }
 }
 
-fn encode_kv_list(entries: &[RawKvLeaf]) -> CborValue {
-    CborValue::Array(
-        entries
-            .iter()
-            .map(|(k, v)| {
-                CborValue::Array(vec![
-                    CborValue::bytes(k.clone()),
-                    CborValue::bytes(v.clone()),
-                ])
-            })
-            .collect(),
-    )
-}
-
-fn decode_kv_list_strict(v: &CborValue) -> Result<Vec<RawKvLeaf>, CborError> {
-    let arr = v.as_array()?;
-    let mut out = Vec::with_capacity(arr.len());
-    for item in arr {
-        let pair = item.as_array_exact(2)?;
-        let k = pair[0].as_bytes()?.to_vec();
-        let val = pair[1].as_bytes()?.to_vec();
-        if let Some((prev_k, _)) = out.last()
-            && prev_k >= &k
-        {
-            return Err(CborError::ConstraintViolation(
-                "bundle tree leaves not strictly ascending by key_bytes",
-            ));
+fn map_chunk_err(e: ChunkAssemblyError) -> BundleError {
+    match e {
+        ChunkAssemblyError::InvalidChunkCount { expected, actual } => {
+            BundleError::InvalidChunkCount { expected, actual }
         }
-        out.push((k, val));
+        ChunkAssemblyError::InvalidChunkSize {
+            index,
+            expected,
+            actual,
+        } => BundleError::InvalidChunkSize {
+            index,
+            expected,
+            actual,
+        },
+        ChunkAssemblyError::ChunkHashMismatch(idx) => BundleError::ChunkHashMismatch(idx),
     }
-    Ok(out)
-}
-
-fn verify_and_assemble_chunks(
-    chunk_size_bytes: u32,
-    total_payload_bytes: u64,
-    chunk_hashes: &[Hash32],
-    chunks: &[Vec<u8>],
-) -> Result<Vec<u8>, BundleError> {
-    if chunks.len() != chunk_hashes.len() {
-        return Err(BundleError::InvalidChunkCount {
-            expected: chunk_hashes.len(),
-            actual: chunks.len(),
-        });
-    }
-    let mut assembled = Vec::with_capacity(total_payload_bytes as usize);
-    let last_idx = chunks.len().saturating_sub(1);
-    for (idx, ch) in chunks.iter().enumerate() {
-        let expected_len = if idx < last_idx {
-            chunk_size_bytes as usize
-        } else {
-            (total_payload_bytes as usize)
-                .checked_sub(idx.saturating_mul(chunk_size_bytes as usize))
-                .ok_or(BundleError::InvalidChunkSize {
-                    index: idx,
-                    expected: 0,
-                    actual: ch.len(),
-                })?
-        };
-        if ch.len() != expected_len {
-            return Err(BundleError::InvalidChunkSize {
-                index: idx,
-                expected: expected_len,
-                actual: ch.len(),
-            });
-        }
-        if sha256(ch) != chunk_hashes[idx] {
-            return Err(BundleError::ChunkHashMismatch(idx));
-        }
-        assembled.extend_from_slice(ch);
-    }
-    Ok(assembled)
 }
 
 /// 11-element Canonical CBOR `GoalBundleManifest` (`SPEC-05 §4.2 #1`).
@@ -306,7 +253,8 @@ where
         manifest.total_payload_bytes,
         &manifest.chunk_hashes,
         chunks,
-    )?;
+    )
+    .map_err(map_chunk_err)?;
     let raw_cbor = decompress_zstd(&compressed).map_err(BundleError::DecompressionFailed)?;
     let payload = GoalBundlePayload::decode_canonical(&raw_cbor)?;
 
@@ -525,7 +473,8 @@ where
         manifest.total_payload_bytes,
         &manifest.chunk_hashes,
         chunks,
-    )?;
+    )
+    .map_err(map_chunk_err)?;
     let raw_cbor = decompress_zstd(&compressed).map_err(BundleError::DecompressionFailed)?;
     let payload = StubBundlePayload::decode_canonical(&raw_cbor)?;
 
@@ -1010,6 +959,18 @@ pub enum PreflightStaticError {
     BadNamespaceFormat(String),
     StaticEscape(String),
 }
+
+impl fmt::Display for PreflightStaticError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ForbiddenNamespace(msg) => write!(f, "forbidden namespace: {msg}"),
+            Self::BadNamespaceFormat(msg) => write!(f, "bad namespace format: {msg}"),
+            Self::StaticEscape(msg) => write!(f, "static escape detected: {msg}"),
+        }
+    }
+}
+
+impl core::error::Error for PreflightStaticError {}
 
 fn hex_encode_lower(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";

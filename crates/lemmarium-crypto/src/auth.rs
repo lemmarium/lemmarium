@@ -352,7 +352,7 @@ mod tests {
             derive_wallet_id(SIG_ALG_ML_DSA_44, &pk5),
             derive_node_id(SIG_ALG_ML_DSA_44, &pk5)
         );
-        // Verify exact hex against golden_vectors.json rc14
+        // Verify exact hex against golden_vectors.json rc17
         assert_eq!(
             hex::encode(w10_id),
             "e7b32b0fdffdf9fcced7c6b1f297fc5899afb0084142cf68b4f148449a118a8b"

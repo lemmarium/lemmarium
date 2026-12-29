@@ -19,7 +19,9 @@ use lemmarium_node::archive::encode_wire_zstd;
 use lemmarium_node::rpc::codec::{
     parse_block_header, parse_network, parse_smt_proof, parse_stub_leaf,
 };
-use lemmarium_node::rpc::strict_json::{encode_base64_standard, parse_hash32_hex, parse_u64_dec_str};
+use lemmarium_node::rpc::strict_json::{
+    encode_base64_standard, parse_hash32_hex, parse_hash32_str, parse_u64_dec_str,
+};
 use lemmarium_protocol::bundles::{
     FreshnessStatus, LightStubResponse, StubStateStatus, check_header_freshness,
     verify_light_stub_response,
@@ -229,18 +231,10 @@ async fn run(cli: Cli) -> Result<Value, String> {
     match cli.command {
         Commands::Wallet { action } => match action {
             WalletAction::Keygen { alg, out, seed_hex } => {
-                let seed_opt = match seed_hex {
-                    Some(sh) => {
-                        let b = hex::decode(sh.trim()).map_err(|e| format!("bad seed_hex: {e}"))?;
-                        if b.len() != 32 {
-                            return Err("seed_hex must be 64 hex chars (32 bytes)".into());
-                        }
-                        let mut arr = [0u8; 32];
-                        arr.copy_from_slice(&b);
-                        Some(arr)
-                    }
-                    None => None,
-                };
+                let seed_opt = seed_hex
+                    .as_deref()
+                    .map(|sh| parse_hash32_str(sh.trim(), "seed_hex"))
+                    .transpose()?;
                 let (ks, _) = WalletKeystore::generate(&alg, seed_opt)?;
                 ks.save_restricted(&out)?;
                 Ok(json!({
@@ -280,7 +274,7 @@ async fn run(cli: Cli) -> Result<Value, String> {
             let (_, kp) = WalletKeystore::load(&key)?;
             let client = RpcClient::new(&rpc);
             let recipient = match to {
-                Some(h) => parse_hex32(&h, "to")?,
+                Some(h) => parse_hash32_str(&h, "to")?,
                 None => kp.wallet_id(),
             };
             let (net, ctx, block_ref, seq, pubkey_cached, _transfer_fee, _foundations) =
@@ -298,15 +292,7 @@ async fn run(cli: Cli) -> Result<Value, String> {
                 header: hdr,
                 blobs: Vec::new(),
             };
-            let env_b64 = encode_base64_standard(&env.encode_canonical());
-            let mut out = client
-                .call("lmr_sendTx", json!({ "envelope_b64": env_b64 }))
-                .await?;
-            if wait && let Some(cid) = out.get("tx_cid").and_then(Value::as_str) {
-                let term = client.wait_for_tx_terminal(cid).await?;
-                out["terminal"] = term;
-            }
-            Ok(out)
+            send_tx_and_optionally_wait(&client, &env, wait).await
         }
         Commands::Transfer {
             rpc,
@@ -319,7 +305,7 @@ async fn run(cli: Cli) -> Result<Value, String> {
         } => {
             let (_, kp) = WalletKeystore::load(&key)?;
             let client = RpcClient::new(&rpc);
-            let to_wallet = parse_hex32(&to, "to")?;
+            let to_wallet = parse_hash32_str(&to, "to")?;
             let (net, ctx, block_ref, seq, pubkey_cached, transfer_fee, _foundations) =
                 fetch_submit_context(&client, &kp.wallet_id()).await?;
             let hdr = build_signed_tx_header(
@@ -340,15 +326,7 @@ async fn run(cli: Cli) -> Result<Value, String> {
                 header: hdr,
                 blobs: Vec::new(),
             };
-            let env_b64 = encode_base64_standard(&env.encode_canonical());
-            let mut out = client
-                .call("lmr_sendTx", json!({ "envelope_b64": env_b64 }))
-                .await?;
-            if wait && let Some(cid) = out.get("tx_cid").and_then(Value::as_str) {
-                let term = client.wait_for_tx_terminal(cid).await?;
-                out["terminal"] = term;
-            }
-            Ok(out)
+            send_tx_and_optionally_wait(&client, &env, wait).await
         }
         Commands::SubmitProof {
             rpc,
@@ -370,8 +348,7 @@ async fn run(cli: Cli) -> Result<Value, String> {
                 let (m, cid_hex) = entry
                     .split_once('=')
                     .ok_or_else(|| format!("--dep must be '<MOD_NAME>=<TX_CID_HEX>', got '{entry}'"))?;
-                let cid = parse_hash32_hex(&Value::String(cid_hex.to_string()), "--dep tx_cid")
-                    .map_err(|e| e.message)?;
+                let cid = parse_hash32_str(cid_hex, "--dep tx_cid")?;
                 deps_lock.insert(m.to_string(), cid);
             }
             let goal_close_pair = match (goal_id, target_decl) {
@@ -442,20 +419,13 @@ async fn run(cli: Cli) -> Result<Value, String> {
                 header: hdr,
                 blobs: vec![blob_zstd],
             };
-            let env_b64 = encode_base64_standard(&env.encode_canonical());
             if preflight_only {
+                let env_b64 = encode_base64_standard(&env.encode_canonical());
                 return client
                     .call("lmr_preflightTx", json!({ "envelope_b64": env_b64 }))
                     .await;
             }
-            let mut out = client
-                .call("lmr_sendTx", json!({ "envelope_b64": env_b64 }))
-                .await?;
-            if wait && let Some(cid) = out.get("tx_cid").and_then(Value::as_str) {
-                let term = client.wait_for_tx_terminal(cid).await?;
-                out["terminal"] = term;
-            }
-            Ok(out)
+            send_tx_and_optionally_wait(&client, &env, wait).await
         }
         Commands::Tx { rpc, tx_cid } => {
             let client = RpcClient::new(&rpc);
@@ -560,8 +530,20 @@ async fn run(cli: Cli) -> Result<Value, String> {
     }
 }
 
-fn parse_hex32(s: &str, field: &str) -> Result<Hash32, String> {
-    parse_hash32_hex(&Value::String(s.to_string()), field).map_err(|e| e.message)
+async fn send_tx_and_optionally_wait(
+    client: &RpcClient,
+    env: &TxEnvelope,
+    wait: bool,
+) -> Result<Value, String> {
+    let env_b64 = encode_base64_standard(&env.encode_canonical());
+    let mut out = client
+        .call("lmr_sendTx", json!({ "envelope_b64": env_b64 }))
+        .await?;
+    if wait && let Some(cid) = out.get("tx_cid").and_then(Value::as_str) {
+        let term = client.wait_for_tx_terminal(cid).await?;
+        out["terminal"] = term;
+    }
+    Ok(out)
 }
 
 async fn fetch_submit_context(

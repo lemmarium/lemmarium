@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use lemmarium_crypto::{AuthKeypair, AuthPubKey, Hash32, NodeId, verify_auth_sig};
+use lemmarium_crypto::{AuthKeypair, AuthPubKey, AuthSig, Hash32, NodeId, verify_auth_sig};
 use lemmarium_protocol::cbor::CanonicalCbor;
 use lemmarium_protocol::consensus::double_sign_header_lt;
 use lemmarium_protocol::types::{
@@ -182,7 +182,10 @@ impl BftEngine {
             body,
             locked_qc,
             evidence,
-            sig: keypair.sign_deterministic(&[0u8; 32]).expect("sign"),
+            sig: AuthSig {
+                alg_id: keypair.alg_id(),
+                sig_bytes: Vec::new(),
+            },
         };
         let digest = propose.sign_digest(self.cfg.network, &self.cfg.chain_context_hash);
         propose.sig = keypair.sign_deterministic(&digest).expect("sign");
@@ -857,7 +860,10 @@ impl BftEngine {
                 round,
                 header_hash_opt,
                 witness_id,
-                sig: keypair.sign_deterministic(&[0u8; 32]).expect("sign"),
+                sig: AuthSig {
+                    alg_id: keypair.alg_id(),
+                    sig_bytes: Vec::new(),
+                },
             };
             let digest = if step == WAL_STEP_PREVOTE {
                 v.prevote_digest(network, &chain_ctx)
@@ -893,7 +899,10 @@ impl BftEngine {
             vote_a,
             vote_b,
             whistleblower_node_id: self.node_id,
-            whistleblower_sig: keypair.sign_deterministic(&[0u8; 32]).expect("sign"),
+            whistleblower_sig: AuthSig {
+                alg_id: keypair.alg_id(),
+                sig_bytes: Vec::new(),
+            },
         };
         let digest = report.whistleblower_digest(self.cfg.network, &self.cfg.chain_context_hash);
         report.whistleblower_sig = keypair.sign_deterministic(&digest).expect("sign");

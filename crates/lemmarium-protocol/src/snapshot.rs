@@ -225,7 +225,7 @@ pub struct SnapshotStateTrees {
     pub trees: [Vec<RawKvLeaf>; 4],
 }
 
-fn encode_kv_list(entries: &[RawKvLeaf]) -> CborValue {
+pub(crate) fn encode_kv_list(entries: &[RawKvLeaf]) -> CborValue {
     CborValue::Array(
         entries
             .iter()
@@ -234,7 +234,7 @@ fn encode_kv_list(entries: &[RawKvLeaf]) -> CborValue {
     )
 }
 
-fn decode_kv_list_strict(v: &CborValue) -> Result<Vec<RawKvLeaf>, CborError> {
+pub(crate) fn decode_kv_list_strict(v: &CborValue) -> Result<Vec<RawKvLeaf>, CborError> {
     let arr = v.as_array()?;
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
@@ -245,12 +245,89 @@ fn decode_kv_list_strict(v: &CborValue) -> Result<Vec<RawKvLeaf>, CborError> {
             && prev_k >= &k
         {
             return Err(CborError::ConstraintViolation(
-                "snapshot tree leaves not strictly ascending by key_bytes",
+                "tree leaves not strictly ascending by key_bytes",
             ));
         }
         out.push((k, val));
     }
     Ok(out)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ChunkAssemblyError {
+    InvalidChunkCount { expected: usize, actual: usize },
+    InvalidChunkSize { index: usize, expected: usize, actual: usize },
+    ChunkHashMismatch(usize),
+}
+
+pub(crate) fn verify_and_assemble_chunks(
+    chunk_size_bytes: u32,
+    total_payload_bytes: u64,
+    chunk_hashes: &[Hash32],
+    chunks: &[Vec<u8>],
+) -> Result<Vec<u8>, ChunkAssemblyError> {
+    if chunks.len() != chunk_hashes.len() {
+        return Err(ChunkAssemblyError::InvalidChunkCount {
+            expected: chunk_hashes.len(),
+            actual: chunks.len(),
+        });
+    }
+    let total_len =
+        usize::try_from(total_payload_bytes).map_err(|_| ChunkAssemblyError::InvalidChunkSize {
+            index: 0,
+            expected: usize::MAX,
+            actual: 0,
+        })?;
+    let chunk_size = chunk_size_bytes as usize;
+    let actual_total: usize = chunks
+        .iter()
+        .map(Vec::len)
+        .fold(0usize, usize::saturating_add);
+    let mut assembled = Vec::with_capacity(total_len.min(actual_total));
+    let last_idx = chunks.len().saturating_sub(1);
+    for (idx, ch) in chunks.iter().enumerate() {
+        let expected_len = if idx < last_idx {
+            chunk_size
+        } else {
+            total_len
+                .checked_sub(idx.saturating_mul(chunk_size))
+                .ok_or(ChunkAssemblyError::InvalidChunkSize {
+                    index: idx,
+                    expected: 0,
+                    actual: ch.len(),
+                })?
+        };
+        if ch.len() != expected_len {
+            return Err(ChunkAssemblyError::InvalidChunkSize {
+                index: idx,
+                expected: expected_len,
+                actual: ch.len(),
+            });
+        }
+        if sha256(ch) != chunk_hashes[idx] {
+            return Err(ChunkAssemblyError::ChunkHashMismatch(idx));
+        }
+        assembled.extend_from_slice(ch);
+    }
+    Ok(assembled)
+}
+
+fn map_chunk_err(e: ChunkAssemblyError) -> SnapshotError {
+    match e {
+        ChunkAssemblyError::InvalidChunkCount { expected, actual } => {
+            SnapshotError::InvalidChunkCount { expected, actual }
+        }
+        ChunkAssemblyError::InvalidChunkSize {
+            index,
+            expected,
+            actual,
+        } => SnapshotError::InvalidChunkSize {
+            index,
+            expected,
+            actual,
+        },
+        ChunkAssemblyError::ChunkHashMismatch(idx) => SnapshotError::ChunkHashMismatch(idx),
+    }
 }
 
 impl CanonicalCbor for SnapshotStateTrees {
@@ -556,32 +633,13 @@ pub fn verify_snapshot_payload(
     }
 
     // 2. Verify chunk count, exact chunk sizes, and per-chunk SHA-256
-    if chunks.len() != manifest.chunk_hashes.len() {
-        return Err(SnapshotError::InvalidChunkCount {
-            expected: manifest.chunk_hashes.len(),
-            actual: chunks.len(),
-        });
-    }
-    let mut raw_payload = Vec::with_capacity(manifest.total_payload_bytes as usize);
-    let last_idx = chunks.len().saturating_sub(1);
-    for (idx, ch) in chunks.iter().enumerate() {
-        let expected_len = if idx < last_idx {
-            manifest.chunk_size_bytes as usize
-        } else {
-            (manifest.total_payload_bytes as usize) - idx * (manifest.chunk_size_bytes as usize)
-        };
-        if ch.len() != expected_len {
-            return Err(SnapshotError::InvalidChunkSize {
-                index: idx,
-                expected: expected_len,
-                actual: ch.len(),
-            });
-        }
-        if sha256(ch) != manifest.chunk_hashes[idx] {
-            return Err(SnapshotError::ChunkHashMismatch(idx));
-        }
-        raw_payload.extend_from_slice(ch);
-    }
+    let raw_payload = verify_and_assemble_chunks(
+        manifest.chunk_size_bytes,
+        manifest.total_payload_bytes,
+        &manifest.chunk_hashes,
+        chunks,
+    )
+    .map_err(map_chunk_err)?;
 
     // 3. Strict Canonical CBOR decode of 5-element StateSnapshotPayload
     let payload = StateSnapshotPayload::decode_canonical(&raw_payload)?;
