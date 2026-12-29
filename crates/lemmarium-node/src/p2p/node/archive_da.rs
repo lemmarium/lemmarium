@@ -196,113 +196,125 @@ impl LiveP2pNode {
         expected_manifest_sha256: &Hash32,
         chunks: &[Vec<u8>],
     ) -> Result<(), String> {
-        let mut core = self.inner.core.lock().unwrap();
-        let h_before = core.store.latest_height();
-        let min_floor = h_before.max(core.wal.max_signed_height());
-        {
-            let NodeCore { store, archive, .. } = &mut *core;
-            import_checkpoint_snapshot_with_floor(
-                store,
-                Some(archive),
-                manifest,
-                expected_manifest_sha256,
-                chunks,
-                min_floor,
-            )
-            .map_err(|e| e.to_string())?;
-        }
-        let h_cp = core.store.latest_height();
-        // #15: Idempotent equal-height snapshot import preserves full local block/tx state
-        // without rewriting SQLite or clobbering active BFT/mempool/S2d caches.
-        if h_cp == h_before {
-            return Ok(());
-        }
-
-        let params_cp = core.store.params_at(h_cp.max(1));
-        core.archive
-            .set_chain_tip_params(h_cp, params_cp.tx_inclusion_window_blocks);
-
-        // #16: NEVER return early with `?` on WAL cleanup after SQLite already committed `h_cp`!
-        // Capture any WAL cleanup error, ALWAYS clear stale memory caches & rebuild `BftEngine`
-        // at `h_cp + 1`, and enter `SafetyHalted` fail-closed if WAL cleanup failed.
-        let next_ctx = core.store.active_chain_hash(h_cp + 1);
-        let wal_err = if core
-            .wal
-            .context()
-            .is_some_and(|c| c.chain_context_hash != next_ctx)
-        {
-            core.wal
-                .rotate_domain_for_recovery(
-                    WalContext {
-                        network: self.inner.network,
-                        genesis_hash: self.inner.genesis_hash,
-                        chain_context_hash: next_ctx,
-                        node_id: self.inner.node_id,
-                    },
-                    h_cp,
+        let wal_err_msg = {
+            let mut core = self.inner.core.lock().unwrap();
+            let h_before = core.store.latest_height();
+            let min_floor = h_before.max(core.wal.max_signed_height());
+            {
+                let NodeCore { store, archive, .. } = &mut *core;
+                import_checkpoint_snapshot_with_floor(
+                    store,
+                    Some(archive),
+                    manifest,
+                    expected_manifest_sha256,
+                    chunks,
+                    min_floor,
                 )
-                .err()
-        } else {
-            core.wal.truncate_committed_through(h_cp).err()
+                .map_err(|e| e.to_string())?;
+            }
+            let h_cp = core.store.latest_height();
+            // #15: Idempotent equal-height snapshot import preserves full local block/tx state
+            // without rewriting SQLite or clobbering active BFT/mempool/S2d caches.
+            if h_cp == h_before {
+                return Ok(());
+            }
+
+            let params_cp = core.store.params_at(h_cp.max(1));
+            core.archive
+                .set_chain_tip_params(h_cp, params_cp.tx_inclusion_window_blocks);
+
+            // #16: NEVER return early with `?` on WAL cleanup after SQLite already committed `h_cp`!
+            // Capture any WAL cleanup error, ALWAYS clear stale memory caches & rebuild `BftEngine`
+            // at `h_cp + 1`, and enter `SafetyHalted` fail-closed if WAL cleanup failed.
+            let next_ctx = core.store.active_chain_hash(h_cp + 1);
+            let wal_err = if core
+                .wal
+                .context()
+                .is_some_and(|c| c.chain_context_hash != next_ctx)
+            {
+                core.wal
+                    .rotate_domain_for_recovery(
+                        WalContext {
+                            network: self.inner.network,
+                            genesis_hash: self.inner.genesis_hash,
+                            chain_context_hash: next_ctx,
+                            node_id: self.inner.node_id,
+                        },
+                        h_cp,
+                    )
+                    .err()
+            } else {
+                core.wal.truncate_committed_through(h_cp).err()
+            };
+
+            // Purge ALL stale in-memory mempool / BFT / S2d / committee / RPC / DA caches (`P3D-18`)
+            core.pending_ledger_txs.clear();
+            core.pending_records.clear();
+            core.records_by_cert.clear();
+            core.tx_manifest_hashes.clear();
+            core.pending_da_receipts.clear();
+            core.local_promoted_receipts.clear();
+            core.pending_archive_audits.clear();
+            core.emitted_audit_heights.clear();
+            core.pending_node_updates.clear();
+            core.pending_node_leaves.clear();
+            core.last_committed_control_ref.clear();
+            core.pending_double_signs.clear();
+            core.pending_disputes.clear();
+            core.pending_review_votes.clear();
+            core.pending_review_certs.clear();
+            core.genesis_ready_sigs.clear();
+            core.committee = CommitteeManager::new();
+            core.committee_escalations.clear();
+            core.s2d = S2dAssembler::new(64);
+            core.rpc_tracked.clear();
+            core.rpc_seq_locks.clear();
+            core.proposed_rounds.clear();
+            core.queued_bodies.retain(|&h, _| h > h_cp);
+            core.last_heartbeat_sent_height = 0;
+            core.max_seen_peer_height = core.max_seen_peer_height.max(h_cp);
+
+            // R2D-08: Refresh `archive_peers` exclusively from the newly imported on-chain state
+            // (`Roster[h_cp]` active Archive nodes, with `GasSingletonLeaf` fallback) so checkpoint-synced
+            // nodes never retain stale pre-import archive peers!
+            core.archive_peers = if let Some(roster_cp) = core.store.roster_at(h_cp) {
+                roster_cp
+                    .into_iter()
+                    .filter_map(|(nid, leaf)| leaf.is_archive.then_some(nid))
+                    .collect()
+            } else {
+                core.store
+                    .get_leaf(StateTreeId::Gas, &key_gas_singleton())
+                    .and_then(|raw| GasSingletonLeaf::decode_canonical(&raw).ok())
+                    .map(|g| g.active_archives_sorted.into_iter().collect())
+                    .unwrap_or_default()
+            };
+
+            let next_cfg = make_bft_config_for_height(&core.store, h_cp + 1);
+            core.bft = BftEngine::new(self.inner.node_id, next_cfg, &core.wal);
+            core.last_block_committed_at = Instant::now();
+            core.round_started_at = Instant::now();
+
+            if let Some(e) = wal_err {
+                let reason = format!(
+                    "snapshot committed h={h_cp} in SQLite but WAL cleanup failed: {e}"
+                );
+                eprintln!("[CRITICAL][SNAPSHOT_WAL] {reason}");
+                core.bft.set_safety_halt(reason);
+                Some(format!(
+                    "snapshot committed h={h_cp} but WAL cleanup failed: {e}"
+                ))
+            } else {
+                None
+            }
         };
 
-        // Purge ALL stale in-memory mempool / BFT / S2d / committee / RPC / DA caches (`P3D-18`)
-        core.pending_ledger_txs.clear();
-        core.pending_records.clear();
-        core.records_by_cert.clear();
-        core.tx_manifest_hashes.clear();
-        core.pending_da_receipts.clear();
-        core.local_promoted_receipts.clear();
-        core.pending_archive_audits.clear();
-        core.emitted_audit_heights.clear();
-        core.pending_node_updates.clear();
-        core.pending_node_leaves.clear();
-        core.last_committed_control_ref.clear();
-        core.pending_double_signs.clear();
-        core.pending_disputes.clear();
-        core.pending_review_votes.clear();
-        core.pending_review_certs.clear();
-        core.genesis_ready_sigs.clear();
-        core.committee = CommitteeManager::new();
-        core.committee_escalations.clear();
-        core.s2d = S2dAssembler::new(64);
-        core.rpc_tracked.clear();
-        core.rpc_seq_locks.clear();
-        core.proposed_rounds.clear();
-        core.queued_bodies.retain(|&h, _| h > h_cp);
-        core.last_heartbeat_sent_height = 0;
-        core.max_seen_peer_height = core.max_seen_peer_height.max(h_cp);
+        // #13: Project any peer already cached in `peer_dir` belonging to the newly imported
+        // snapshot's `Roster` into `MemoryLookup` so it is immediately dialable.
+        super::committee_disputes::refresh_roster_lookup_from_directory(&self.inner);
 
-        // R2D-08: Refresh `archive_peers` exclusively from the newly imported on-chain state
-        // (`Roster[h_cp]` active Archive nodes, with `GasSingletonLeaf` fallback) so checkpoint-synced
-        // nodes never retain stale pre-import archive peers!
-        core.archive_peers = if let Some(roster_cp) = core.store.roster_at(h_cp) {
-            roster_cp
-                .into_iter()
-                .filter_map(|(nid, leaf)| leaf.is_archive.then_some(nid))
-                .collect()
-        } else {
-            core.store
-                .get_leaf(StateTreeId::Gas, &key_gas_singleton())
-                .and_then(|raw| GasSingletonLeaf::decode_canonical(&raw).ok())
-                .map(|g| g.active_archives_sorted.into_iter().collect())
-                .unwrap_or_default()
-        };
-
-        let next_cfg = make_bft_config_for_height(&core.store, h_cp + 1);
-        core.bft = BftEngine::new(self.inner.node_id, next_cfg, &core.wal);
-        core.last_block_committed_at = Instant::now();
-        core.round_started_at = Instant::now();
-
-        if let Some(e) = wal_err {
-            let reason = format!(
-                "snapshot committed h={h_cp} in SQLite but WAL cleanup failed: {e}"
-            );
-            eprintln!("[CRITICAL][SNAPSHOT_WAL] {reason}");
-            core.bft.set_safety_halt(reason);
-            return Err(format!(
-                "snapshot committed h={h_cp} but WAL cleanup failed: {e}"
-            ));
+        if let Some(err_msg) = wal_err_msg {
+            return Err(err_msg);
         }
         Ok(())
     }

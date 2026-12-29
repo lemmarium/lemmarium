@@ -11,13 +11,14 @@ mod wire_server;
 
 pub(super) use archive_da::{maybe_seal_new_sectors_and_heartbeat, seal_pending_sectors_inner};
 pub(super) use committee_disputes::submit_tx_envelope_inner;
+pub use s2d_sync::SyncOutcome;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use iroh::address_lookup::memory::MemoryLookup;
 use iroh::endpoint::{Connection, presets};
@@ -47,6 +48,7 @@ use crate::bundles::{BundleConfig, BundleStore};
 use crate::dir_lock::DataDirLock;
 use crate::p2p::committee::CommitteeManager;
 use crate::p2p::peer_dir::{PEER_DIR_ALPN, PeerDirectory, SignedEndpointRecord};
+use crate::p2p::peer_score::{PeerScoreSummary, PeerScoreTable};
 use crate::p2p::s2d::{
     GeoRttSelector, MAX_SHARD_PUSH_CONCURRENCY, MAX_SHARD_UPLOAD_SLOTS, S2dAssembler,
     SHARD_PULL_INTERVAL,
@@ -189,6 +191,7 @@ pub struct NodeMetricsSnapshot {
     pub heartbeats_sent: u64,
     pub peer_dir_records_learned: u64,
     pub connected_peers: usize,
+    pub peer_scores: PeerScoreSummary,
     pub safety_halt_reason: Option<String>,
 }
 
@@ -227,6 +230,13 @@ pub(super) struct NodeCore {
     pub(super) geo: GeoRttSelector,
     pub(super) committee: CommitteeManager,
     pub(super) peer_dir: PeerDirectory,
+    pub(super) peer_scores: PeerScoreTable,
+    pub(super) cached_roster_key: Option<(u64, Hash32)>,
+    pub(super) cached_roster_ids: Arc<BTreeSet<NodeId>>,
+    pub(super) self_dir_seq: u64,
+    pub(super) dir_roster_cursor: usize,
+    pub(super) dir_other_cursor: usize,
+    pub(super) dir_peer_cursor: usize,
     pub(super) pending_ledger_txs: Vec<TxHeader>,
     pub(super) pending_records: BTreeMap<Hash32, TxExecutionRecord>,
     /// Multi-quorum certificate cache keyed by `(tx_cid, cert_hash)` so honest proposers
@@ -275,6 +285,25 @@ pub(super) struct NodeCore {
     pub(super) max_seen_peer_height: u64,
 }
 
+impl NodeCore {
+    /// Cached `O(1)` lookup of active on-chain pre-roster `NodeId`s for `h_next = latest_height() + 1`,
+    /// keyed by `(h_next, active_chain_hash(h_next))` so hot loops (`S2d` 100ms tick, `0x40` handshakes,
+    /// `PeerDirectory` sync) NEVER re-decode `historical_rosters` from SQLite while tip height is unchanged!
+    pub(super) fn active_roster_ids(&mut self) -> Arc<BTreeSet<NodeId>> {
+        let h_next = self.store.latest_height() + 1;
+        let key = (h_next, self.store.active_chain_hash(h_next));
+        if self.cached_roster_key != Some(key) {
+            let ids: BTreeSet<NodeId> =
+                bft_driver::resolve_effective_pre_roster(&self.store, h_next)
+                    .map(|r| r.into_keys().collect())
+                    .unwrap_or_default();
+            self.cached_roster_ids = Arc::new(ids);
+            self.cached_roster_key = Some(key);
+        }
+        self.cached_roster_ids.clone()
+    }
+}
+
 pub(super) struct NodeInner {
     pub(super) node_id: NodeId,
     pub(super) endpoint_id: EndpointId,
@@ -290,6 +319,9 @@ pub(super) struct NodeInner {
     pub(super) byzantine: ByzantineMode,
     pub(super) verifier: Arc<dyn ProofVerifier>,
     pub(super) udp_lookup: Option<MemoryLookup>,
+    /// Static operator-configured bootstrap addresses seeded from `P2pTransportMode::Udp { static_lookup, .. }`
+    /// so `#14` `MemoryLookup::set_endpoint_info` replacement and `#13` non-roster pruning preserve them.
+    pub(super) static_bootstrap_addrs: StdMutex<BTreeMap<EndpointId, BTreeSet<SocketAddr>>>,
     pub(super) round_timeout: Duration,
     pub(super) block_interval: Duration,
     pub(super) auto_produce_blocks: bool,
@@ -354,7 +386,6 @@ pub(super) struct NodeInner {
     pub(super) metrics: NodeMetrics,
     pub(super) stopped: AtomicBool,
     pub(super) nonce_counter: AtomicU64,
-    pub(super) peer_dir_seq: AtomicU64,
     pub(super) committee_attempt_timeout_ms: AtomicU64,
 }
 
@@ -478,6 +509,21 @@ impl LiveP2pNode {
             }
         };
 
+        // #14: Snapshot static operator-configured bootstrap addresses from `static_lookup`
+        // before moving `bootstrap_gossip_peers` into gossip subscriptions so later
+        // `MemoryLookup::set_endpoint_info` replacements & non-roster prunes preserve them!
+        let mut initial_static_addrs: BTreeMap<EndpointId, BTreeSet<SocketAddr>> = BTreeMap::new();
+        if let Some(ref lk) = udp_lookup {
+            for &ep in &bootstrap_gossip_peers {
+                if let Some(info) = lk.get_endpoint_info(ep) {
+                    let addrs: BTreeSet<SocketAddr> = info.ip_addrs().copied().collect();
+                    if !addrs.is_empty() {
+                        initial_static_addrs.insert(ep, addrs);
+                    }
+                }
+            }
+        }
+
         // Dual isolated `iroh-gossip` instances on the same Endpoint (`SPEC-01 §0.4`):
         // - `gossip_blk`: 32 KiB + 1 KiB cap (Lane 0)
         // - `gossip_tx`:  256 KiB + 1 KiB cap (Lane 1)
@@ -514,13 +560,24 @@ impl LiveP2pNode {
         let (gossip_tx_tx, gossip_tx_rx) = tx_topic.split();
 
         let now = Instant::now();
-        // F-15: Initialize peer_dir_seq from monotonic Unix-ms timestamp so restarts never
-        // emit stale seq=1 records rejected by peers caching higher sequences!
-        let init_peer_dir_seq = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
-            .unwrap_or(1)
-            .max(1);
+        // #12: Clock-rewind-safe persisted directory sequence number.
+        // Load persisted `dir_seq_<node_id_hex>` from SQLite `meta`, bump strictly past any
+        // previously persisted sequence (or current Unix-ms if higher), and persist BEFORE signing
+        // our startup `SignedEndpointRecord` so restarts after a VM/NTP clock rewind + port change
+        // immediately outrank pre-restart cached records on peers!
+        let unix_ms = committee_disputes::current_unix_ms();
+        let dir_seq_key = committee_disputes::dir_seq_meta_key(&node_id);
+        let persisted_seq = store.get_meta_u64(&dir_seq_key).unwrap_or(0);
+        let init_peer_dir_seq = if persisted_seq == 0 {
+            unix_ms
+        } else {
+            persisted_seq.saturating_add(1).max(unix_ms)
+        };
+        if init_peer_dir_seq != persisted_seq {
+            store
+                .set_meta_u64(&dir_seq_key, init_peer_dir_seq)
+                .map_err(|e| format!("failed to persist startup peer dir seq: {e}"))?;
+        }
         let mut peer_dir = PeerDirectory::new();
         let self_dir_rec = SignedEndpointRecord::build_signed(
             cfg.genesis.network,
@@ -589,6 +646,7 @@ impl LiveP2pNode {
             byzantine: cfg.byzantine,
             verifier,
             udp_lookup,
+            static_bootstrap_addrs: StdMutex::new(initial_static_addrs),
             round_timeout: cfg.round_timeout,
             block_interval: cfg.block_interval,
             auto_produce_blocks: cfg.auto_produce_blocks,
@@ -609,6 +667,13 @@ impl LiveP2pNode {
                 geo: GeoRttSelector::default(),
                 committee: CommitteeManager::new(),
                 peer_dir,
+                peer_scores: PeerScoreTable::new(),
+                cached_roster_key: None,
+                cached_roster_ids: Arc::new(BTreeSet::new()),
+                self_dir_seq: init_peer_dir_seq,
+                dir_roster_cursor: 0,
+                dir_other_cursor: 0,
+                dir_peer_cursor: 0,
                 pending_ledger_txs: Vec::new(),
                 pending_records: BTreeMap::new(),
                 records_by_cert: BTreeMap::new(),
@@ -677,7 +742,6 @@ impl LiveP2pNode {
             metrics: NodeMetrics::default(),
             stopped: AtomicBool::new(false),
             nonce_counter: AtomicU64::new(1),
-            peer_dir_seq: AtomicU64::new(init_peer_dir_seq.saturating_add(1)),
             committee_attempt_timeout_ms: AtomicU64::new(DEFAULT_COMMITTEE_ATTEMPT_TIMEOUT_MS),
         });
 
@@ -718,13 +782,39 @@ impl LiveP2pNode {
                 let mut last_pull = Instant::now();
                 let mut last_sync = Instant::now();
                 let mut last_peer_dir_sync = Instant::now();
+                let mut last_peer_score_maint = Instant::now();
                 let mut last_da_retry = Instant::now();
                 let mut last_genesis_ready: Option<Instant> = None;
+                let mut last_observed_height = node.core.lock().unwrap().store.latest_height();
                 let mut replayed_wal = false;
                 while !node.stopped.load(Ordering::Acquire) {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     if node.stopped.load(Ordering::Acquire) {
                         break;
+                    }
+
+                    // #13 & PeerScoreTable roster sync: whenever committed tip height advances
+                    // (block commit or snapshot import), immediately project newly-bonded
+                    // pre-discovered Roster peers into `MemoryLookup`, prune exited non-roster
+                    // endpoints, and refresh `PeerScoreTable` roster flags!
+                    let cur_height = node.core.lock().unwrap().store.latest_height();
+                    if cur_height != last_observed_height {
+                        last_observed_height = cur_height;
+                        committee_disputes::refresh_roster_lookup_from_directory(&node);
+                        let mut core = node.core.lock().unwrap();
+                        let roster_ids = core.active_roster_ids();
+                        core.peer_scores.prune_expired(Instant::now());
+                        core.peer_scores.sync_roster(&roster_ids);
+                    }
+
+                    // Periodic `PeerScoreTable` maintenance: prune expired endpoint hard bans and
+                    // keep cached `is_roster` flags aligned with the active on-chain Roster.
+                    if last_peer_score_maint.elapsed() >= Duration::from_secs(10) {
+                        last_peer_score_maint = Instant::now();
+                        let mut core = node.core.lock().unwrap();
+                        let roster_ids = core.active_roster_ids();
+                        core.peer_scores.prune_expired(Instant::now());
+                        core.peer_scores.sync_roster(&roster_ids);
                     }
 
                     // #08: On production networks (`Mainnet | Testnet`), automatically broadcast
@@ -777,13 +867,15 @@ impl LiveP2pNode {
                     bft_driver::run_bft_auto_produce_tick(&node).await;
 
                     // Periodic `SHARD_PULL_INTERVAL` (`100 ms`) S2d rarest-first `0x7A(WANT_SHARD)` pulls
-                    // & `6.0 s` `0x74` fallback. Spawned non-blockingly so dead peers NEVER freeze BFT timers!
+                    // & `6.0 s` `0x74` fallback. Skip spawn completely when no S2d block is in-flight!
                     if last_pull.elapsed() >= SHARD_PULL_INTERVAL {
                         last_pull = Instant::now();
-                        let node_c = node.clone();
-                        tokio::spawn(async move {
-                            s2d_sync::run_s2d_pull_and_fallback_tick(node_c).await;
-                        });
+                        if node.core.lock().unwrap().s2d.has_active_inflight() {
+                            let node_c = node.clone();
+                            tokio::spawn(async move {
+                                s2d_sync::run_s2d_pull_and_fallback_tick(node_c).await;
+                            });
+                        }
                     }
 
                     // Periodic lagging catch-up check (`0x74 WANT_BLOCK`), strictly skipped while S2d
@@ -1010,13 +1102,23 @@ impl LiveP2pNode {
             .map(str::to_string)
     }
 
+    pub fn peer_score_summary(&self) -> PeerScoreSummary {
+        self.inner
+            .core
+            .lock()
+            .unwrap()
+            .peer_scores
+            .summary(Instant::now())
+    }
+
     pub async fn metrics_snapshot(&self) -> NodeMetricsSnapshot {
         let connected_peers = self.inner.peers.read().await.len();
-        let (latest_height, roots, safety_halt_reason) = {
+        let (latest_height, roots, peer_scores, safety_halt_reason) = {
             let core = self.inner.core.lock().unwrap();
             (
                 core.store.latest_height(),
                 core.store.current_roots(),
+                core.peer_scores.summary(Instant::now()),
                 core.bft.safety_halt_reason().map(str::to_string),
             )
         };
@@ -1062,6 +1164,7 @@ impl LiveP2pNode {
             heartbeats_sent: m.heartbeats_sent.load(Ordering::Relaxed),
             peer_dir_records_learned: m.peer_dir_records_learned.load(Ordering::Relaxed),
             connected_peers,
+            peer_scores,
             safety_halt_reason,
         }
     }
@@ -1788,6 +1891,627 @@ mod tests {
         node.submit_node_heartbeat_now().await.unwrap();
         assert!(!node.inner.core.lock().unwrap().local_leave_intended);
         assert_eq!(node.metrics_snapshot().await.heartbeats_sent, 2);
+
+        node.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn audit_11_rotated_peer_dir_batch_covers_160_mldsa44_roster_records_and_prioritizes_witnesses() {
+        use std::collections::BTreeSet;
+
+        use iroh::{EndpointAddr, TransportAddr};
+        use lemmarium_crypto::{SIG_ALG_ML_DSA_44, sha256};
+
+        use crate::p2p::peer_dir::{MAX_PEER_DIR_FRAME_BYTES, PeerDirectory, SignedEndpointRecord};
+
+        let keys: Vec<TestKeys> = (50..54).map(make_keys).collect();
+        let mut params = ProtocolParams::devnet_v1();
+        params.lease_expiry_blocks = 200;
+        let genesis = make_genesis(Network::Devnet, &keys, &[], 0x11);
+        let gh = genesis.genesis_hash();
+
+        let node = LiveP2pNode::start(
+            make_cfg(
+                genesis,
+                vec![],
+                params,
+                &keys[0],
+                None,
+                MemoryLookup::new(),
+                None,
+            ),
+            vec![],
+        )
+        .await
+        .unwrap();
+
+        let protected_witnesses = {
+            let core = node.inner.core.lock().unwrap();
+            committee_disputes::active_protected_witnesses(&core)
+        };
+        assert_eq!(protected_witnesses.len(), 4);
+
+        // Insert all 4 genesis witnesses + 156 additional ML-DSA-44 roster records (~3.8 KiB each)
+        let mut full_roster: BTreeSet<[u8; 32]> = protected_witnesses.clone();
+        {
+            let mut core = node.inner.core.lock().unwrap();
+            for k in &keys[1..] {
+                let ep_addr = EndpointAddr::from_parts(
+                    k.iroh.public(),
+                    [TransportAddr::Ip("127.0.0.1:24001".parse().unwrap())],
+                );
+                let rec = SignedEndpointRecord::build_signed(
+                    Network::Devnet,
+                    &gh,
+                    &k.auth,
+                    &ep_addr,
+                    10,
+                    true,
+                );
+                core.peer_dir
+                    .insert_verified_with_roster(rec, &full_roster);
+            }
+            for i in 0u32..156 {
+                let seed = sha256(&format!("audit11-mldsa-{i}").into_bytes());
+                let kp = AuthKeypair::from_seed(SIG_ALG_ML_DSA_44, &seed).unwrap();
+                let ep = SecretKey::from_bytes(&seed).public();
+                let sa: SocketAddr = format!("127.0.0.1:{}", 25_000 + (i as u16)).parse().unwrap();
+                let ep_addr = EndpointAddr::from_parts(ep, [TransportAddr::Ip(sa)]);
+                let rec = SignedEndpointRecord::build_signed(
+                    Network::Devnet,
+                    &gh,
+                    &kp,
+                    &ep_addr,
+                    10,
+                    true,
+                );
+                full_roster.insert(rec.node_id);
+                assert!(
+                    core.peer_dir
+                        .insert_verified_with_roster(rec, &full_roster)
+                        .0
+                );
+            }
+        }
+        assert_eq!(full_roster.len(), 160);
+
+        let mut seen = BTreeSet::new();
+        for round in 0..3 {
+            let (batch, _) =
+                committee_disputes::encode_rotated_peer_dir_batch(&node.inner, &full_roster);
+            assert!(
+                batch.len() <= MAX_PEER_DIR_FRAME_BYTES,
+                "round {round} batch exceeded 256 KiB cap"
+            );
+            let decoded = PeerDirectory::decode_batch(&batch).unwrap();
+            assert_eq!(
+                decoded[0].node_id,
+                node.node_id(),
+                "self record must always be priority_ids[0]"
+            );
+            let prefix_ids: BTreeSet<[u8; 32]> =
+                decoded.iter().take(4).map(|r| r.node_id).collect();
+            assert_eq!(
+                prefix_ids, protected_witnesses,
+                "active protected witnesses must always lead priority_ids"
+            );
+            for rec in decoded {
+                seen.insert(rec.node_id);
+            }
+        }
+        assert_eq!(
+            seen, full_roster,
+            "3 rounds of rotated batch encoding must cover all 160 ML-DSA-44 roster records"
+        );
+        assert!(node.inner.core.lock().unwrap().dir_roster_cursor > 0);
+
+        node.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn audit_12_clock_rewind_persisted_dir_seq_and_incoming_higher_seq_self_bump() {
+        use iroh::{EndpointAddr, TransportAddr};
+
+        use crate::p2p::peer_dir::{PeerDirectory, SignedEndpointRecord};
+
+        let dir_a = temp_node_dir("audit12_a");
+        let keys_a = make_keys(60);
+        let keys_b = make_keys(61);
+        let keys_pair = vec![keys_a, keys_b];
+        let mut params = ProtocolParams::devnet_v1();
+        params.allow_single_node_bootstrap = true;
+        let genesis = make_genesis(Network::Devnet, &keys_pair, &[], 0x12);
+        let gh = genesis.genesis_hash();
+        let nid_a = keys_pair[0].auth.public_key().derive_node_id();
+        let seq_key = committee_disputes::dir_seq_meta_key(&nid_a);
+
+        // 1. Start Node A on ephemeral port P1, then simulate a far-future clock (+10,000s) persisted
+        //    in SQLite `meta` AND cached by Peer Node B before Node A crashes/restarts with rewound clock!
+        let node_a1 = LiveP2pNode::start(
+            make_cfg(
+                genesis.clone(),
+                vec![],
+                params.clone(),
+                &keys_pair[0],
+                Some(dir_a.clone()),
+                MemoryLookup::new(),
+                None,
+            ),
+            vec![],
+        )
+        .await
+        .unwrap();
+        let p1_addr = node_a1.endpoint_addr();
+        let p1_ips: Vec<SocketAddr> = p1_addr.ip_addrs().copied().collect();
+        let future_seq = committee_disputes::current_unix_ms().saturating_add(10_000_000);
+        {
+            let core = node_a1.inner.core.lock().unwrap();
+            assert!(core.store.get_meta_u64(&seq_key).is_some());
+            core.store.set_meta_u64(&seq_key, future_seq).unwrap();
+        }
+        let pre_restart_a_rec = SignedEndpointRecord::build_signed(
+            Network::Devnet,
+            &gh,
+            &keys_pair[0].auth,
+            &p1_addr,
+            future_seq,
+            true,
+        );
+        node_a1.shutdown().await;
+
+        // Peer B caches Node A's pre-restart record `(P1, future_seq)`
+        let lookup_b = MemoryLookup::new();
+        let node_b = LiveP2pNode::start(
+            make_cfg(
+                genesis.clone(),
+                vec![],
+                params.clone(),
+                &keys_pair[1],
+                None,
+                lookup_b.clone(),
+                None,
+            ),
+            vec![],
+        )
+        .await
+        .unwrap();
+        let mut pre_dir = PeerDirectory::new();
+        pre_dir.insert_verified(pre_restart_a_rec.clone());
+        let pre_batch = pre_dir.encode_batch(64 * 1024);
+        committee_disputes::ingest_peer_dir_batch(&node_b.inner, &pre_batch).await;
+        assert_eq!(
+            lookup_b
+                .get_endpoint_info(keys_pair[0].iroh.public())
+                .unwrap()
+                .ip_addrs()
+                .copied()
+                .collect::<Vec<_>>(),
+            p1_ips
+        );
+
+        // 2. Restart Node A on SAME `dir_a` with wall clock 10,000s BEHIND `future_seq` and a new
+        //    ephemeral port P2: Node A MUST start at `future_seq + 1` (persisted) and outrank P1!
+        let node_a2 = LiveP2pNode::start(
+            make_cfg(
+                genesis.clone(),
+                vec![],
+                params.clone(),
+                &keys_pair[0],
+                Some(dir_a.clone()),
+                MemoryLookup::new(),
+                None,
+            ),
+            vec![],
+        )
+        .await
+        .unwrap();
+        let p2_ips: Vec<SocketAddr> = node_a2.endpoint_addr().ip_addrs().copied().collect();
+        let (a2_seq, a2_persisted, a2_batch) = {
+            let core = node_a2.inner.core.lock().unwrap();
+            let s = core.self_dir_seq;
+            let p = core.store.get_meta_u64(&seq_key).unwrap();
+            let b = core.peer_dir.encode_batch(64 * 1024);
+            (s, p, b)
+        };
+        assert_eq!(a2_seq, future_seq + 1);
+        assert_eq!(a2_persisted, future_seq + 1);
+
+        // Feed Node A2's batch to Peer B -> Peer B immediately upgrades to `(P2, future_seq + 1)`!
+        committee_disputes::ingest_peer_dir_batch(&node_b.inner, &a2_batch).await;
+        assert_eq!(
+            node_b
+                .inner
+                .core
+                .lock()
+                .unwrap()
+                .peer_dir
+                .get(&nid_a)
+                .unwrap()
+                .seq,
+            future_seq + 1
+        );
+        assert_eq!(
+            lookup_b
+                .get_endpoint_info(keys_pair[0].iroh.public())
+                .unwrap()
+                .ip_addrs()
+                .copied()
+                .collect::<Vec<_>>(),
+            p2_ips
+        );
+        node_a2.shutdown().await;
+        node_b.shutdown().await;
+
+        // 3. Incoming higher-seq self-record recovery (even on fresh/wiped DB!) + forged spam rejection
+        let node_a3 = LiveP2pNode::start(
+            make_cfg(
+                genesis,
+                vec![],
+                params,
+                &keys_pair[0],
+                None,
+                MemoryLookup::new(),
+                None,
+            ),
+            vec![],
+        )
+        .await
+        .unwrap();
+        let seq_before = node_a3.inner.core.lock().unwrap().self_dir_seq;
+        let a3_cur_addrs: Vec<String> = {
+            let mut v: Vec<String> = node_a3
+                .endpoint_addr()
+                .ip_addrs()
+                .map(ToString::to_string)
+                .collect();
+            v.sort();
+            v.dedup();
+            v
+        };
+
+        // 3a. Forged self-record with `seq = u64::MAX` MUST be rejected!
+        let stale_sa: SocketAddr = "127.0.0.1:49999".parse().unwrap();
+        let stale_ep_addr = EndpointAddr::from_parts(
+            keys_pair[0].iroh.public(),
+            [TransportAddr::Ip(stale_sa)],
+        );
+        let mut forged_self = SignedEndpointRecord::build_signed(
+            Network::Devnet,
+            &gh,
+            &keys_pair[0].auth,
+            &stale_ep_addr,
+            u64::MAX,
+            true,
+        );
+        forged_self.sig.sig_bytes[0] ^= 0xFF;
+        let forged_batch = encode_cbor(&CborValue::Array(vec![forged_self.to_cbor()]));
+        committee_disputes::ingest_peer_dir_batch(&node_a3.inner, &forged_batch).await;
+        assert_eq!(
+            node_a3.inner.core.lock().unwrap().self_dir_seq,
+            seq_before,
+            "forged high-seq self-record must never bump self_dir_seq"
+        );
+
+        // 3b. Verified higher-seq self-record (stale port) MUST bump to `higher_seq + 1`, persist
+        //     in SQLite `meta`, and re-sign with Node A3's CURRENT local addresses!
+        let higher_seq = seq_before.saturating_add(50_000);
+        let valid_higher_self = SignedEndpointRecord::build_signed(
+            Network::Devnet,
+            &gh,
+            &keys_pair[0].auth,
+            &stale_ep_addr,
+            higher_seq,
+            true,
+        );
+        let valid_batch = encode_cbor(&CborValue::Array(vec![valid_higher_self.to_cbor()]));
+        committee_disputes::ingest_peer_dir_batch(&node_a3.inner, &valid_batch).await;
+        {
+            let core = node_a3.inner.core.lock().unwrap();
+            assert_eq!(core.self_dir_seq, higher_seq + 1);
+            assert_eq!(core.store.get_meta_u64(&seq_key), Some(higher_seq + 1));
+            let own_rec = core.peer_dir.get(&nid_a).unwrap();
+            assert_eq!(own_rec.seq, higher_seq + 1);
+            assert_eq!(
+                own_rec.direct_addrs, a3_cur_addrs,
+                "re-published self record must carry current local addresses, not stale port"
+            );
+        }
+
+        node_a3.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir_a);
+    }
+
+    #[tokio::test]
+    async fn audit_13_pre_bond_discovered_peer_populates_memory_lookup_after_node_bond() {
+        use iroh::{EndpointAddr, TransportAddr};
+        use lemmarium_protocol::types::{
+            DOMAIN_BLS_POP_V1, DOMAIN_NODE_REG_V1, NodeRegisterSpec, TxHeader, TxPayloadHead,
+            sign_digest,
+        };
+
+        use crate::p2p::peer_dir::SignedEndpointRecord;
+
+        let keys0 = make_keys(70);
+        let keys_new = make_keys(71);
+        let funder_keys = make_keys(72);
+        let mut params = ProtocolParams::devnet_v1();
+        params.allow_single_node_bootstrap = true;
+        params.lease_expiry_blocks = 200;
+        params.archive_audit_interval_blocks = 100;
+        let genesis = make_genesis(Network::Devnet, std::slice::from_ref(&keys0), &[], 0x13);
+        let gh = genesis.genesis_hash();
+
+        let lookup = MemoryLookup::new();
+        let node = LiveP2pNode::start(
+            make_cfg(
+                genesis,
+                vec![],
+                params.clone(),
+                &keys0,
+                None,
+                lookup.clone(),
+                None,
+            ),
+            vec![],
+        )
+        .await
+        .unwrap();
+
+        let new_nid = keys_new.auth.public_key().derive_node_id();
+        let new_ep = keys_new.iroh.public();
+        let new_sa: SocketAddr = "127.0.0.1:41234".parse().unwrap();
+        let new_rec = SignedEndpointRecord::build_signed(
+            Network::Devnet,
+            &gh,
+            &keys_new.auth,
+            &EndpointAddr::from_parts(new_ep, [TransportAddr::Ip(new_sa)]),
+            42,
+            true,
+        );
+        let batch = encode_cbor(&CborValue::Array(vec![new_rec.to_cbor()]));
+
+        // 1. Discover `keys_new` BEFORE `NODE_BOND`: cached in `peer_dir`, NOT in `MemoryLookup`!
+        committee_disputes::ingest_peer_dir_batch(&node.inner, &batch).await;
+        assert!(
+            node.inner.core.lock().unwrap().peer_dir.get(&new_nid).is_some(),
+            "unbonded record must be cached in PeerDirectory"
+        );
+        assert!(
+            lookup.get_endpoint_info(new_ep).is_none(),
+            "unbonded peer must NOT be projected into MemoryLookup before NODE_BOND"
+        );
+
+        // 2. Blocks #1..=#26: Fund a wallet via 26 `DevnetAirdrop` txs (1 QED/block -> 26 QED > 25 QED bond floor + fee)
+        let funder_wallet = funder_keys.auth.public_key().derive_wallet_id();
+        for seq in 1u64..=26 {
+            let mut airdrop_tx = TxHeader {
+                version: 1,
+                network: Network::Devnet,
+                chain_context_hash: gh,
+                sender: funder_wallet,
+                sender_pubkey_opt: (seq == 1).then(|| funder_keys.auth.public_key()),
+                seq_num: seq,
+                block_ref: seq - 1,
+                payload_head: TxPayloadHead::DevnetAirdrop {
+                    recipient: funder_wallet,
+                },
+                sig: funder_keys.auth.sign_deterministic(&[0u8; 32]).unwrap(),
+            };
+            let ad_cid = airdrop_tx.tx_cid();
+            airdrop_tx.sig = funder_keys.auth.sign_deterministic(&ad_cid).unwrap();
+            let mut body_airdrop = BlockBody::default();
+            body_airdrop.ledger_txs.push(airdrop_tx);
+            let b_airdrop = build_signed_block_for_height(
+                &node,
+                std::slice::from_ref(&keys0),
+                body_airdrop,
+                1_700_000_000 + seq * 60,
+            );
+            node.seed_finalized_block_s2d(b_airdrop).await.unwrap();
+        }
+        assert_eq!(node.latest_height(), 26);
+        // Still unbonded after height 26 -> must STILL NOT be in `MemoryLookup`!
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            lookup.get_endpoint_info(new_ep).is_none(),
+            "unbonded peer must stay absent from MemoryLookup before NODE_BOND"
+        );
+
+        // 3. Block #27: Execute `0x11 NODE_BOND` registering `keys_new` into the on-chain Roster!
+        let mut reg_spec = NodeRegisterSpec {
+            auth_pubkey: keys_new.auth.public_key(),
+            seed_pubkey: keys_new.bls.public_key(),
+            seed_pop_sig: keys_new.bls.sign_pop(&[0u8; 32]),
+            reward_wallet: funder_wallet,
+            is_archive: false,
+            kernel_stack: "lean-cpp-4.36.0".to_string(),
+            supported_foundations_sorted: vec!["mathlib-v4.36.0".to_string()],
+            supported_features_sorted: Vec::new(),
+            node_sig: keys_new.auth.sign_deterministic(&[0u8; 32]).unwrap(),
+        };
+        let pop_dig = sign_digest(
+            DOMAIN_BLS_POP_V1,
+            Network::Devnet,
+            &gh,
+            reg_spec.bls_pop_unsigned_body(&new_nid),
+        );
+        reg_spec.seed_pop_sig = keys_new.bls.sign_pop(&pop_dig);
+        let reg_dig = sign_digest(
+            DOMAIN_NODE_REG_V1,
+            Network::Devnet,
+            &gh,
+            reg_spec.node_reg_unsigned_body(&funder_wallet, &new_nid),
+        );
+        reg_spec.node_sig = keys_new.auth.sign_deterministic(&reg_dig).unwrap();
+
+        let mut bond_tx = TxHeader {
+            version: 1,
+            network: Network::Devnet,
+            chain_context_hash: gh,
+            sender: funder_wallet,
+            sender_pubkey_opt: None,
+            seq_num: 27,
+            block_ref: 26,
+            payload_head: TxPayloadHead::NodeBond {
+                node_id: new_nid,
+                amount_lemma: params.earned_bond_floor_lemma,
+                max_fee_lemma: params.transfer_base_fee_lemma.saturating_mul(10),
+                register_opt: Some(reg_spec),
+            },
+            sig: funder_keys.auth.sign_deterministic(&[0u8; 32]).unwrap(),
+        };
+        let bond_cid = bond_tx.tx_cid();
+        bond_tx.sig = funder_keys.auth.sign_deterministic(&bond_cid).unwrap();
+        let mut body_bond = BlockBody::default();
+        body_bond.ledger_txs.push(bond_tx);
+        let b_bond = build_signed_block_for_height(
+            &node,
+            std::slice::from_ref(&keys0),
+            body_bond,
+            1_700_000_000 + 27 * 60,
+        );
+        node.seed_finalized_block_s2d(b_bond).await.unwrap();
+        assert_eq!(node.latest_height(), 27);
+
+        // 4a. Background height-advance monitor MUST automatically populate `MemoryLookup` without
+        //     requiring any new PeerDirectory `seq`!
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if lookup.get_endpoint_info(new_ep).is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let info = lookup
+            .get_endpoint_info(new_ep)
+            .expect("newly-bonded peer must be projected into MemoryLookup on height advance");
+        assert_eq!(info.ip_addrs().copied().collect::<Vec<_>>(), vec![new_sa]);
+
+        // 4b. Even if `MemoryLookup` lacked the entry and the EXACT SAME `seq = 42` batch arrives
+        //     again (`insert_verified_with_roster` returns `inserted == false`), `ingest_peer_dir_batch`
+        //     MUST still project the bonded peer into `MemoryLookup`!
+        lookup.remove_endpoint_info(new_ep);
+        assert!(lookup.get_endpoint_info(new_ep).is_none());
+        committee_disputes::ingest_peer_dir_batch(&node.inner, &batch).await;
+        let info2 = lookup
+            .get_endpoint_info(new_ep)
+            .expect("same-seq re-ingest for newly-bonded peer must still populate MemoryLookup");
+        assert_eq!(info2.ip_addrs().copied().collect::<Vec<_>>(), vec![new_sa]);
+
+        node.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn audit_14_port_rotations_replace_memory_lookup_preserving_static_bootstrap_and_peer_scores_summary() {
+        use iroh::{EndpointAddr, TransportAddr};
+
+        use crate::p2p::peer_dir::SignedEndpointRecord;
+        use crate::p2p::peer_score::PeerScoreSummary;
+
+        let keys: Vec<TestKeys> = (80..83).map(make_keys).collect();
+        let mut params = ProtocolParams::devnet_v1();
+        params.allow_single_node_bootstrap = true;
+        let genesis = make_genesis(Network::Devnet, &keys, &[], 0x14);
+        let gh = genesis.genesis_hash();
+
+        let ep1 = keys[1].iroh.public();
+        let ep2 = keys[2].iroh.public();
+        let static_sa2: SocketAddr = "127.0.0.1:29002".parse().unwrap();
+
+        let lookup = MemoryLookup::new();
+        lookup.add_endpoint_info(EndpointAddr::from_parts(
+            ep2,
+            [TransportAddr::Ip(static_sa2)],
+        ));
+
+        // Pass `ep2` as a static bootstrap peer; leave `ep1` purely dynamic.
+        let node = LiveP2pNode::start(
+            make_cfg(genesis, vec![], params, &keys[0], None, lookup.clone(), None),
+            vec![ep2],
+        )
+        .await
+        .unwrap();
+
+        // 1. 32 port rotations on SAME `EndpointId` (`ep1`) -> `MemoryLookup` retains ONLY 1 address!
+        for step in 1u16..=32 {
+            let sa: SocketAddr = format!("127.0.0.1:{}", 35_000 + step).parse().unwrap();
+            let rec = SignedEndpointRecord::build_signed(
+                Network::Devnet,
+                &gh,
+                &keys[1].auth,
+                &EndpointAddr::from_parts(ep1, [TransportAddr::Ip(sa)]),
+                u64::from(step),
+                true,
+            );
+            let batch = encode_cbor(&CborValue::Array(vec![rec.to_cbor()]));
+            committee_disputes::ingest_peer_dir_batch(&node.inner, &batch).await;
+        }
+        let ips1: Vec<SocketAddr> = lookup
+            .get_endpoint_info(ep1)
+            .expect("ep1 must be in MemoryLookup")
+            .ip_addrs()
+            .copied()
+            .collect();
+        assert_eq!(
+            ips1,
+            vec!["127.0.0.1:35032".parse::<SocketAddr>().unwrap()],
+            "MemoryLookup must keep ONLY the latest 1 address after 32 port rotations"
+        );
+
+        // 2. 5 dynamic port rotations on static-bootstrap peer `ep2` -> preserves `static_sa2` AND
+        //    retains ONLY the latest dynamic port (all 4 old dynamic ports evicted)!
+        for step in 1u16..=5 {
+            let sa: SocketAddr = format!("127.0.0.1:{}", 36_000 + step).parse().unwrap();
+            let rec = SignedEndpointRecord::build_signed(
+                Network::Devnet,
+                &gh,
+                &keys[2].auth,
+                &EndpointAddr::from_parts(ep2, [TransportAddr::Ip(sa)]),
+                u64::from(step),
+                true,
+            );
+            let batch = encode_cbor(&CborValue::Array(vec![rec.to_cbor()]));
+            committee_disputes::ingest_peer_dir_batch(&node.inner, &batch).await;
+        }
+        let ips2: Vec<SocketAddr> = lookup
+            .get_endpoint_info(ep2)
+            .expect("ep2 must be in MemoryLookup")
+            .ip_addrs()
+            .copied()
+            .collect();
+        assert_eq!(ips2.len(), 2);
+        assert!(ips2.contains(&static_sa2), "static bootstrap addr must be preserved");
+        assert!(
+            ips2.contains(&"127.0.0.1:36005".parse::<SocketAddr>().unwrap()),
+            "latest dynamic addr must be present"
+        );
+
+        // 3. PeerScoreTable summary exposure via both `peer_score_summary()` and `metrics_snapshot()`
+        {
+            let mut core = node.inner.core.lock().unwrap();
+            let now = Instant::now();
+            core.peer_scores.record_shard_delivered(
+                keys[1].auth.public_key().derive_node_id(),
+                true,
+                Some(25.0),
+                now,
+            );
+            for _ in 0..3 {
+                core.peer_scores.record_timeout(
+                    keys[2].auth.public_key().derive_node_id(),
+                    true,
+                    now,
+                );
+            }
+        }
+        let expected_summary = PeerScoreSummary {
+            tracked: 2,
+            healthy: 1,
+            soft_isolated: 1,
+            hard_banned: 0,
+        };
+        assert_eq!(node.peer_score_summary(), expected_summary);
+        assert_eq!(node.metrics_snapshot().await.peer_scores, expected_summary);
 
         node.shutdown().await;
     }

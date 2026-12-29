@@ -35,10 +35,11 @@ use tokio::sync::{RwLock, Semaphore, mpsc};
 
 use crate::bft::BftAction;
 use crate::p2p::handshake::{
-    build_peer_hello, perform_inbound_handshake_checked_budgeted,
+    HandshakeError, build_peer_hello, perform_inbound_handshake_checked_budgeted,
     perform_outbound_handshake_checked,
 };
 use crate::p2p::peer_dir::MAX_PEER_DIR_FRAME_BYTES;
+use crate::p2p::peer_score::PeerScoreTable;
 use crate::p2p::wire::{
     DEFAULT_STREAM_IO_TIMEOUT, ROSTER_PEER_INBOUND_BUDGET_KIB, UNBONDED_PEER_INBOUND_BUDGET_KIB,
     WireIoError, read_frame_budgeted_checked, read_status, write_frame_timeout, write_status,
@@ -46,7 +47,8 @@ use crate::p2p::wire::{
 };
 
 use super::{
-    LiveP2pNode, NodeInner, PeerSession, archive_da, bft_driver, committee_disputes, s2d_sync,
+    LiveP2pNode, NodeCore, NodeInner, PeerSession, archive_da, bft_driver, committee_disputes,
+    s2d_sync,
 };
 
 /// Global cap on active authenticated peer connections (`F-06`), reserving `>= 48` slots for
@@ -157,15 +159,114 @@ async fn remove_peer_if_matching_in_map(
     false
 }
 
+/// Returns `true` iff a `0x40 PEER_HELLO` failure represents an explicit cryptographic,
+/// framing, binding, or wrong-genesis protocol violation (as opposed to transient network
+/// timeout, disconnect, or local budget exhaustion).
+fn is_handshake_protocol_violation(err: &HandshakeError) -> bool {
+    matches!(
+        err,
+        HandshakeError::WrongTag(_)
+            | HandshakeError::ProtocolVersionMismatch { .. }
+            | HandshakeError::NetworkOrGenesisMismatch
+            | HandshakeError::EndpointIdBindingMismatch
+            | HandshakeError::MissingOrMismatchedPubKey
+            | HandshakeError::InvalidSignature
+            | HandshakeError::Io(
+                WireIoError::Frame(_)
+                    | WireIoError::Cbor(_)
+                    | WireIoError::UnexpectedTag { .. }
+                    | WireIoError::RejectedByHeader(_)
+                    | WireIoError::InvalidStatus(_)
+            )
+    )
+}
+
+/// Returns `true` iff an inbound stream read error represents malformed framing / CBOR or
+/// illegal header policy violation (never timeout, stream EOF, or local budget exhaustion).
+fn is_stream_read_protocol_violation(err: &WireIoError) -> bool {
+    matches!(
+        err,
+        WireIoError::Frame(_)
+            | WireIoError::Cbor(_)
+            | WireIoError::UnexpectedTag { .. }
+            | WireIoError::RejectedByHeader(_)
+            | WireIoError::InvalidStatus(_)
+    )
+}
+
+/// Enforce `PeerScoreTable` inbound hard-ban gate with the active-witness safety red line:
+/// current/next-height active witnesses are NEVER hard-banned on inbound handshakes, and
+/// soft `dial_cooldown_until` NEVER rejects inbound handshakes.
+fn check_inbound_hard_ban(
+    core: &NodeCore,
+    peer_nid: &NodeId,
+    remote_ep: &EndpointId,
+    now: Instant,
+) -> bool {
+    let is_active_witness =
+        committee_disputes::active_protected_witnesses(core).contains(peer_nid);
+    core.peer_scores.is_hard_banned_for_inbound(
+        Some(peer_nid),
+        Some(remote_ep),
+        is_active_witness,
+        now,
+    )
+}
+
+/// Score-aware connection slot eviction policy when `peers.len() >= MAX_ACTIVE_PEERS`:
+/// - Active protected witnesses are NEVER evicted (`pick_eviction_victim` red line).
+/// - An arriving active witness always reclaims a slot from the lowest-score non-witness peer
+///   (preferring non-roster first, then lowest-score non-witness roster).
+/// - An arriving Roster peer reclaims a slot from the lowest-score non-roster peer, or from a
+///   non-witness Roster peer only if that victim is hard-banned or strictly lower-scored.
+/// - Unbonded peers never evict existing connections.
+fn select_eviction_victim_for_arrival(
+    peer_scores: &mut PeerScoreTable,
+    connected_ids: &[NodeId],
+    arriving_nid: NodeId,
+    is_arriving_roster: bool,
+    protected_witnesses: &BTreeSet<NodeId>,
+    roster_ids: &BTreeSet<NodeId>,
+    now: Instant,
+) -> Option<NodeId> {
+    let is_arriving_witness = protected_witnesses.contains(&arriving_nid);
+    if !is_arriving_roster && !is_arriving_witness {
+        return None;
+    }
+    let victim =
+        peer_scores.pick_eviction_victim(connected_ids, protected_witnesses, roster_ids, now)?;
+    let victim_is_roster = roster_ids.contains(&victim);
+    if !victim_is_roster
+        || is_arriving_witness
+        || peer_scores.is_hard_banned(Some(&victim), None, now)
+        || peer_scores.score_of(&victim, true, now)
+            < peer_scores.score_of(&arriving_nid, true, now)
+    {
+        Some(victim)
+    } else {
+        None
+    }
+}
+
 /// Remove `peer_nid` from `node.peers` ONLY if the currently registered `PeerSession` still
 /// holds `dead_conn_stable_id` (or is already closed), so a dying superseded connection can
 /// never evict a freshly reconnected live `PeerSession` (`R3A-03`).
+/// Records a soft `record_disconnect_or_dead` once when a live session unexpectedly dies.
 pub(super) async fn remove_peer_if_matching(
     node: &NodeInner,
     peer_nid: &NodeId,
     dead_conn_stable_id: usize,
 ) {
-    let _ = remove_peer_if_matching_in_map(&node.peers, peer_nid, dead_conn_stable_id).await;
+    let removed =
+        remove_peer_if_matching_in_map(&node.peers, peer_nid, dead_conn_stable_id).await;
+    if removed && !node.stopped.load(Ordering::Acquire) {
+        let is_roster = is_on_chain_roster_peer(node, peer_nid);
+        node.core
+            .lock()
+            .unwrap()
+            .peer_scores
+            .record_disconnect_or_dead(*peer_nid, is_roster, Instant::now());
+    }
 }
 
 impl LiveP2pNode {
@@ -318,10 +419,17 @@ impl ProtocolHandler for LemmariumWireHandler {
             .await
             {
                 Ok(v) => v,
-                Err(_) => {
+                Err(err) => {
                     node.metrics
                         .handshakes_rejected
                         .fetch_add(1, Ordering::Relaxed);
+                    if is_handshake_protocol_violation(&err) {
+                        node.core
+                            .lock()
+                            .unwrap()
+                            .peer_scores
+                            .record_endpoint_protocol_violation(remote_ep, Instant::now());
+                    }
                     conn.close(1u32.into(), b"peer_hello_rejected");
                     return Ok(());
                 }
@@ -329,6 +437,20 @@ impl ProtocolHandler for LemmariumWireHandler {
         };
 
         let peer_nid = verified.node_id;
+        // PeerScoreTable inbound hard-ban gate (with active-witness red-line exemption;
+        // soft `dial_cooldown_until` NEVER rejects inbound handshakes!).
+        let is_hard_banned = {
+            let core = node.core.lock().unwrap();
+            check_inbound_hard_ban(&core, &peer_nid, &remote_ep, Instant::now())
+        };
+        if is_hard_banned {
+            node.metrics
+                .handshakes_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            conn.close(1u32.into(), b"peer_hard_banned");
+            return Ok(());
+        }
+
         let Some(limits) = admit_peer_connection(&node, peer_nid, conn.clone(), true).await else {
             node.metrics
                 .handshakes_rejected
@@ -340,7 +462,14 @@ impl ProtocolHandler for LemmariumWireHandler {
         let is_roster = is_on_chain_roster_peer(&node, &peer_nid);
         {
             let mut core = node.core.lock().unwrap();
+            let now = Instant::now();
             core.geo.record_rtt(peer_nid, verified.initial_rtt);
+            core.peer_scores.record_rtt_sample(
+                peer_nid,
+                is_roster,
+                verified.initial_rtt.as_secs_f64() * 1_000.0,
+                now,
+            );
             // F-16: Only trust `latest_block` hints from bonded on-chain `Roster` peers, and
             // NEVER populate `archive_peers` from self-asserted `0x40.is_archive`!
             if is_roster {
@@ -532,6 +661,7 @@ fn run_authenticated_connection_loop(
 ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
     Box::pin(async move {
         let conn_id = conn.stable_id();
+        let remote_ep = conn.remote_id();
         while !node.stopped.load(Ordering::Acquire) {
             // F-06 / R2A-02: Bound concurrent streams per authenticated `NodeId` via QUIC backpressure.
             let Ok(stream_permit) = peer_stream_sem.clone().acquire_owned().await else {
@@ -549,6 +679,7 @@ fn run_authenticated_connection_loop(
                 handle_wire_stream(
                     node_c,
                     peer_node_id,
+                    remote_ep,
                     byte_sem_c,
                     byte_sem_is_roster_c,
                     send,
@@ -565,6 +696,7 @@ fn run_authenticated_connection_loop(
 async fn handle_wire_stream(
     node: Arc<NodeInner>,
     peer_node_id: NodeId,
+    remote_ep: EndpointId,
     peer_byte_sem: Arc<Semaphore>,
     peer_byte_sem_is_roster: Arc<AtomicBool>,
     mut send: SendStream,
@@ -573,19 +705,9 @@ async fn handle_wire_stream(
     // R2A-03: Resolve peer role ONCE before reading payload so Roster vs Unbonded pools stay
     // strictly isolated and response-only / unauthorized large frames are rejected on the 5-byte header!
     let (is_roster, is_current_witness) = {
-        let core = node.core.lock().unwrap();
+        let mut core = node.core.lock().unwrap();
         let is_w = core.bft.cfg.witnesses.contains(&peer_node_id);
-        let h_next = core.store.latest_height() + 1;
-        let is_r = if is_w {
-            true
-        } else if core.store.recovery_for_block(h_next).is_none() {
-            core.store
-                .get_leaf(StateTreeId::Roster, &key_hash32(PREFIX_ROSTER_NODE, &peer_node_id))
-                .is_some()
-        } else {
-            bft_driver::resolve_effective_pre_roster(&core.store, h_next)
-                .is_some_and(|r| r.contains_key(&peer_node_id))
-        };
+        let is_r = is_w || core.active_roster_ids().contains(&peer_node_id);
         (is_r, is_w)
     };
     // R3A-04: If this peer connected before bonding and is now on-chain `Roster`, dynamically
@@ -597,6 +719,7 @@ async fn handle_wire_stream(
         &node.unbonded_inbound_bytes_sem
     };
 
+    let mut header_violation = false;
     let (frame, val, byte_guard) = match read_frame_budgeted_checked(
         &mut recv,
         Duration::from_secs(25),
@@ -614,12 +737,19 @@ async fn handle_wire_stream(
                     | TAG_COMMITTEE_REJECT
                     | TAG_BLOCK_FINALIZED_ANNOUNCE
             ) {
+                header_violation = true;
                 return Err(StreamStatus::InvalidMsg);
             }
             if msg_tag == TAG_BLOCK_PROPOSE && !is_current_witness {
+                // Benign height skew (`h-1`/`h+1`) is normal for bonded Roster peers whose
+                // witness set differs from our local height; only hard-ban unbonded peers!
+                if !is_roster {
+                    header_violation = true;
+                }
                 return Err(StreamStatus::InvalidMsg);
             }
             if !is_roster && body_len > MAX_UNBONDED_INBOUND_FRAME_BYTES {
+                header_violation = true;
                 return Err(StreamStatus::InvalidMsg);
             }
             Ok(())
@@ -634,11 +764,41 @@ async fn handle_wire_stream(
             return;
         }
         Err(WireIoError::RejectedByHeader(status)) => {
+            if header_violation {
+                node.core
+                    .lock()
+                    .unwrap()
+                    .peer_scores
+                    .record_protocol_violation(
+                        peer_node_id,
+                        Some(remote_ep),
+                        is_roster,
+                        Instant::now(),
+                    );
+            }
             let _ = write_status(&mut send, status).await;
             let _ = send.finish();
             return;
         }
-        Err(_) => {
+        Err(err) => {
+            if is_stream_read_protocol_violation(&err) {
+                node.core
+                    .lock()
+                    .unwrap()
+                    .peer_scores
+                    .record_protocol_violation(
+                        peer_node_id,
+                        Some(remote_ep),
+                        is_roster,
+                        Instant::now(),
+                    );
+            } else if matches!(err, WireIoError::Timeout) {
+                node.core
+                    .lock()
+                    .unwrap()
+                    .peer_scores
+                    .record_timeout(peer_node_id, is_roster, Instant::now());
+            }
             let _ = write_status(&mut send, StreamStatus::InvalidMsg).await;
             let _ = send.finish();
             return;
@@ -655,21 +815,31 @@ async fn handle_wire_stream(
             let Ok(prop) = BlockPropose::from_cbor(&val) else {
                 drop(val);
                 drop(byte_guard);
+                node.core
+                    .lock()
+                    .unwrap()
+                    .peer_scores
+                    .record_protocol_violation(
+                        peer_node_id,
+                        Some(remote_ep),
+                        is_roster,
+                        Instant::now(),
+                    );
                 let _ = write_status(&mut send, StreamStatus::InvalidMsg).await;
                 let _ = send.finish();
                 return;
             };
             drop(val);
             drop(byte_guard);
-            bft_driver::handle_block_propose(node, peer_node_id, prop, send).await;
+            bft_driver::handle_block_propose(node, peer_node_id, remote_ep, prop, send).await;
         }
         TAG_BLOCK_PREVOTE => {
             drop(byte_guard);
-            bft_driver::handle_bft_vote(node, &val, false, send).await;
+            bft_driver::handle_bft_vote(node, peer_node_id, remote_ep, &val, false, send).await;
         }
         TAG_BLOCK_PRECOMMIT => {
             drop(byte_guard);
-            bft_driver::handle_bft_vote(node, &val, true, send).await;
+            bft_driver::handle_bft_vote(node, peer_node_id, remote_ep, &val, true, send).await;
         }
         TAG_LEDGER_TX_FORWARD => {
             drop(byte_guard);
@@ -683,6 +853,16 @@ async fn handle_wire_stream(
             let Ok(prop) = CommitteePropose::from_cbor(&val) else {
                 drop(val);
                 drop(byte_guard);
+                node.core
+                    .lock()
+                    .unwrap()
+                    .peer_scores
+                    .record_protocol_violation(
+                        peer_node_id,
+                        Some(remote_ep),
+                        is_roster,
+                        Instant::now(),
+                    );
                 let _ = write_status(&mut send, StreamStatus::InvalidMsg).await;
                 let _ = send.finish();
                 return;
@@ -749,6 +929,16 @@ async fn handle_wire_stream(
             let Ok(push) = BlockShardPush::from_cbor(&val) else {
                 drop(val);
                 drop(byte_guard);
+                node.core
+                    .lock()
+                    .unwrap()
+                    .peer_scores
+                    .record_protocol_violation(
+                        peer_node_id,
+                        Some(remote_ep),
+                        is_roster,
+                        Instant::now(),
+                    );
                 let _ = write_status(&mut send, StreamStatus::InvalidMsg).await;
                 let _ = send.finish();
                 return;
@@ -763,6 +953,16 @@ async fn handle_wire_stream(
         }
         _ => {
             drop(byte_guard);
+            node.core
+                .lock()
+                .unwrap()
+                .peer_scores
+                .record_protocol_violation(
+                    peer_node_id,
+                    Some(remote_ep),
+                    is_roster,
+                    Instant::now(),
+                );
             let _ = write_status(&mut send, StreamStatus::InvalidMsg).await;
             let _ = send.finish();
         }
@@ -796,27 +996,12 @@ pub(super) fn is_node_revoked_local(node: &NodeInner, nid: &NodeId) -> bool {
         .is_some()
 }
 
-pub(super) fn snapshot_active_roster_ids(node: &NodeInner) -> BTreeSet<NodeId> {
-    let core = node.core.lock().unwrap();
-    let h_next = core.store.latest_height() + 1;
-    bft_driver::resolve_effective_pre_roster(&core.store, h_next)
-        .map(|r| r.into_keys().collect())
-        .unwrap_or_default()
+pub(super) fn snapshot_active_roster_ids(node: &NodeInner) -> Arc<BTreeSet<NodeId>> {
+    node.core.lock().unwrap().active_roster_ids()
 }
 
 pub(super) fn is_on_chain_roster_peer(node: &NodeInner, nid: &NodeId) -> bool {
-    let core = node.core.lock().unwrap();
-    let h_next = core.store.latest_height() + 1;
-    // Fast O(1) point lookup for the 99.9999% non-recovery path (avoids decoding entire
-    // `historical_rosters` CBOR blob on every `WantShard` / `0x74` / `0x40`!).
-    if core.store.recovery_for_block(h_next).is_none() {
-        return core
-            .store
-            .get_leaf(StateTreeId::Roster, &key_hash32(PREFIX_ROSTER_NODE, nid))
-            .is_some();
-    }
-    bft_driver::resolve_effective_pre_roster(&core.store, h_next)
-        .is_some_and(|r| r.contains_key(nid))
+    node.core.lock().unwrap().active_roster_ids().contains(nid)
 }
 
 pub(super) fn lookup_roster_pk(node: &NodeInner, nid: &NodeId) -> Option<AuthPubKey> {
@@ -887,7 +1072,23 @@ async fn admit_peer_connection(
         UNBONDED_PEER_INBOUND_BUDGET_KIB
     };
     let mut peers = node.peers.write().await;
-    peers.retain(|id, sess| *id == peer_nid || sess.conn.close_reason().is_none());
+    let mut dead_swept: Vec<NodeId> = Vec::new();
+    peers.retain(|id, sess| {
+        if *id != peer_nid && sess.conn.close_reason().is_some() {
+            dead_swept.push(*id);
+            false
+        } else {
+            true
+        }
+    });
+    if !dead_swept.is_empty() && !node.stopped.load(Ordering::Acquire) {
+        let mut core = node.core.lock().unwrap();
+        let now = Instant::now();
+        for dead_id in dead_swept {
+            core.peer_scores
+                .record_disconnect_or_dead(dead_id, roster_ids.contains(&dead_id), now);
+        }
+    }
 
     if let Some(sess) = peers.get_mut(&peer_nid) {
         if sess.conn.close_reason().is_some() {
@@ -939,10 +1140,22 @@ async fn admit_peer_connection(
                 byte_sem_is_roster: sess.byte_sem_is_roster.clone(),
             });
         }
+        // Duplicate-connection churn cooldown hit (same-direction reconnect within `< 3s`).
+        drop(peers);
+        node.core
+            .lock()
+            .unwrap()
+            .peer_scores
+            .record_churn(peer_nid, is_roster, Instant::now());
         conn.close(2u32.into(), b"duplicate_peer_conn");
         return None;
     }
-    if !is_roster {
+    let is_protected_witness = {
+        let core = node.core.lock().unwrap();
+        committee_disputes::active_protected_witnesses(&core).contains(&peer_nid)
+    };
+    let is_privileged = is_roster || is_protected_witness;
+    if !is_privileged {
         let unbonded = peers
             .keys()
             .filter(|id| !roster_ids.contains(*id))
@@ -952,11 +1165,21 @@ async fn admit_peer_connection(
             return None;
         }
     } else if peers.len() >= MAX_ACTIVE_PEERS {
-        let Some(victim) = peers
-            .keys()
-            .find(|id| !roster_ids.contains(*id))
-            .copied()
-        else {
+        let connected_ids: Vec<NodeId> = peers.keys().copied().collect();
+        let victim_opt = {
+            let mut core = node.core.lock().unwrap();
+            let protected_witnesses = committee_disputes::active_protected_witnesses(&core);
+            select_eviction_victim_for_arrival(
+                &mut core.peer_scores,
+                &connected_ids,
+                peer_nid,
+                is_roster,
+                &protected_witnesses,
+                &roster_ids,
+                Instant::now(),
+            )
+        };
+        let Some(victim) = victim_opt else {
             conn.close(2u32.into(), b"peer_limit_reached");
             return None;
         };
@@ -1072,13 +1295,45 @@ pub(super) async fn get_or_connect_peer(
             .get(&peer_node_id)
             .ok_or_else(|| "unknown peer EndpointId".to_string())?,
     };
-    let conn = tokio::time::timeout(
+    // Skip automatic outbound dials to non-witness peers in active cooldown or hard ban;
+    // NEVER block explicit operator `connect_peer` (`explicit_ep.is_some()`) or active witnesses!
+    if explicit_ep.is_none() {
+        let blocked_by_score = {
+            let core = node.core.lock().unwrap();
+            let is_active_witness =
+                committee_disputes::active_protected_witnesses(&core).contains(&peer_node_id);
+            if is_active_witness {
+                false
+            } else {
+                let now = Instant::now();
+                core.peer_scores.is_dial_cooled_down(&peer_node_id, now)
+                    || core
+                        .peer_scores
+                        .is_hard_banned(Some(&peer_node_id), Some(&ep_id), now)
+            }
+        };
+        if blocked_by_score {
+            return Err("peer in dial cooldown or hard-banned".into());
+        }
+    }
+    let conn = match tokio::time::timeout(
         Duration::from_secs(5),
         node.endpoint.connect(ep_id, WIRE_ALPN),
     )
     .await
-    .map_err(|_| "connect timeout".to_string())?
-    .map_err(|e| e.to_string())?;
+    {
+        Ok(Ok(conn)) => conn,
+        Ok(Err(e)) => return Err(e.to_string()),
+        Err(_) => {
+            let is_roster = is_on_chain_roster_peer(&node, &peer_node_id);
+            node.core
+                .lock()
+                .unwrap()
+                .peer_scores
+                .record_timeout(peer_node_id, is_roster, Instant::now());
+            return Err("connect timeout".to_string());
+        }
+    };
 
     let local_hello = make_local_hello(&node);
     let enabled_algs = {
@@ -1086,7 +1341,7 @@ pub(super) async fn get_or_connect_peer(
         let h = core.store.latest_height() + 1;
         core.store.params_at(h).enabled_sig_algs
     };
-    let verified = perform_outbound_handshake_checked(
+    let verified = match perform_outbound_handshake_checked(
         &conn,
         &local_hello,
         node.network,
@@ -1096,13 +1351,41 @@ pub(super) async fn get_or_connect_peer(
         |nid| is_node_revoked_local(&node, nid),
     )
     .await
-    .map_err(|e| {
-        node.metrics
-            .handshakes_rejected
-            .fetch_add(1, Ordering::Relaxed);
-        conn.close(1u32.into(), b"outbound_hello_failed");
-        e.to_string()
-    })?;
+    {
+        Ok(v) => v,
+        Err(e) => {
+            // R2A-02 simultaneous-dial convergence: if the remote closed our losing outbound
+            // connection mid-handshake because its winning inbound connection is already live
+            // in `node.peers`, reuse that winning connection cleanly without error or penalty!
+            if matches!(e, HandshakeError::Io(_))
+                && let Some(sess) = node.peers.read().await.get(&peer_node_id)
+                && sess.conn.close_reason().is_none()
+            {
+                conn.close(2u32.into(), b"duplicate_peer_conn");
+                return Ok(sess.conn.clone());
+            }
+            node.metrics
+                .handshakes_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            let is_roster = is_on_chain_roster_peer(&node, &peer_node_id);
+            let now = Instant::now();
+            if is_handshake_protocol_violation(&e) {
+                node.core
+                    .lock()
+                    .unwrap()
+                    .peer_scores
+                    .record_protocol_violation(peer_node_id, Some(ep_id), is_roster, now);
+            } else if matches!(e, HandshakeError::Io(WireIoError::Timeout)) {
+                node.core
+                    .lock()
+                    .unwrap()
+                    .peer_scores
+                    .record_timeout(peer_node_id, is_roster, now);
+            }
+            conn.close(1u32.into(), b"outbound_hello_failed");
+            return Err(e.to_string());
+        }
+    };
 
     if verified.node_id != peer_node_id {
         conn.close(1u32.into(), b"node_id_mismatch");
@@ -1124,7 +1407,14 @@ pub(super) async fn get_or_connect_peer(
     let is_roster = is_on_chain_roster_peer(&node, &peer_node_id);
     {
         let mut core = node.core.lock().unwrap();
+        let now = Instant::now();
         core.geo.record_rtt(peer_node_id, verified.initial_rtt);
+        core.peer_scores.record_rtt_sample(
+            peer_node_id,
+            is_roster,
+            verified.initial_rtt.as_secs_f64() * 1_000.0,
+            now,
+        );
         if is_roster {
             core.max_seen_peer_height = core.max_seen_peer_height.max(verified.latest_block);
         }
@@ -1422,5 +1712,364 @@ mod tests {
         drop(accepted);
         cli.close().await;
         srv.close().await;
+    }
+
+    #[test]
+    fn peer_score_eviction_and_handshake_violation_classification() {
+        use std::collections::BTreeSet;
+
+        use lemmarium_crypto::sha256;
+        use lemmarium_protocol::types::FrameError;
+
+        use crate::p2p::handshake::HandshakeError;
+        use crate::p2p::peer_score::PeerScoreTable;
+        use crate::p2p::wire::WireIoError;
+
+        use super::{is_handshake_protocol_violation, select_eviction_victim_for_arrival};
+
+        // 1. Handshake error classification: explicit crypto/framing violations vs soft network errors
+        assert!(is_handshake_protocol_violation(
+            &HandshakeError::InvalidSignature
+        ));
+        assert!(is_handshake_protocol_violation(
+            &HandshakeError::NetworkOrGenesisMismatch
+        ));
+        assert!(is_handshake_protocol_violation(&HandshakeError::WrongTag(
+            0x74
+        )));
+        assert!(is_handshake_protocol_violation(
+            &HandshakeError::EndpointIdBindingMismatch
+        ));
+        assert!(is_handshake_protocol_violation(&HandshakeError::Io(
+            WireIoError::Frame(FrameError::EmptyBody)
+        )));
+        assert!(!is_handshake_protocol_violation(&HandshakeError::Io(
+            WireIoError::Timeout
+        )));
+        assert!(!is_handshake_protocol_violation(&HandshakeError::Io(
+            WireIoError::BudgetExhausted
+        )));
+        assert!(!is_handshake_protocol_violation(
+            &HandshakeError::Connection("reset".into())
+        ));
+        assert!(!is_handshake_protocol_violation(
+            &HandshakeError::SelfConnection
+        ));
+
+        // 2. Score-aware connection slot eviction with active-witness red-line protection
+        let now = Instant::now();
+        let wit_a = sha256(b"wit-a");
+        let wit_b = sha256(b"wit-b");
+        let roster_good = sha256(b"roster-good");
+        let roster_flaky = sha256(b"roster-flaky");
+        let roster_incoming = sha256(b"roster-incoming");
+        let unbonded_good = sha256(b"unbonded-good");
+        let unbonded_bad = sha256(b"unbonded-bad");
+        let unbonded_incoming = sha256(b"unbonded-incoming");
+
+        let mut protected = BTreeSet::new();
+        protected.insert(wit_a);
+        protected.insert(wit_b);
+
+        let mut roster = BTreeSet::new();
+        roster.insert(wit_a);
+        roster.insert(wit_b);
+        roster.insert(roster_good);
+        roster.insert(roster_flaky);
+        roster.insert(roster_incoming);
+
+        let mut table = PeerScoreTable::new();
+        // Degrade wit_a heavily -> MUST STILL NEVER be evicted!
+        table.record_protocol_violation(wit_a, None, true, now);
+        table.record_block_delivered(roster_good, true, Some(20.0), now);
+        for _ in 0..4 {
+            table.record_timeout(roster_flaky, true, now);
+        }
+        table.record_healthy_heartbeat(unbonded_good, false, now);
+        table.record_timeout(unbonded_bad, false, now);
+
+        // Arriving unbonded peer never evicts anyone
+        let connected = vec![wit_a, roster_good, roster_flaky, unbonded_good, unbonded_bad];
+        assert_eq!(
+            select_eviction_victim_for_arrival(
+                &mut table,
+                &connected,
+                unbonded_incoming,
+                false,
+                &protected,
+                &roster,
+                now,
+            ),
+            None
+        );
+
+        // Arriving roster peer evicts the lowest-score non-roster peer first
+        assert_eq!(
+            select_eviction_victim_for_arrival(
+                &mut table,
+                &connected,
+                roster_incoming,
+                true,
+                &protected,
+                &roster,
+                now,
+            ),
+            Some(unbonded_bad)
+        );
+
+        // When only roster/witness peers are connected:
+        // - Healthy arriving roster peer evicts degraded non-witness roster peer (never wit_a!)
+        let connected_roster_only = vec![wit_a, roster_good, roster_flaky];
+        assert_eq!(
+            select_eviction_victim_for_arrival(
+                &mut table,
+                &connected_roster_only,
+                roster_incoming,
+                true,
+                &protected,
+                &roster,
+                now,
+            ),
+            Some(roster_flaky)
+        );
+
+        // - Equal-score healthy arriving roster peer does NOT churn-evict healthy roster peer
+        let connected_healthy_only = vec![wit_a, roster_good];
+        assert_eq!(
+            select_eviction_victim_for_arrival(
+                &mut table,
+                &connected_healthy_only,
+                roster_incoming,
+                true,
+                &protected,
+                &roster,
+                now,
+            ),
+            None
+        );
+
+        // - Arriving active witness `wit_b` ALWAYS reclaims a non-witness roster slot (never `wit_a`)
+        assert_eq!(
+            select_eviction_victim_for_arrival(
+                &mut table,
+                &connected_healthy_only,
+                wit_b,
+                true,
+                &protected,
+                &roster,
+                now,
+            ),
+            Some(roster_good)
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_score_inbound_hard_ban_rejects_malicious_non_witness_and_exempts_active_witness()
+    {
+        use std::time::Duration;
+
+        use lemmarium_crypto::{AuthKeypair, BlsSecretKey, SIG_ALG_ED25519};
+        use lemmarium_protocol::executor::LipRegistry;
+        use lemmarium_protocol::merkle::merkle_root;
+        use lemmarium_protocol::params::{GenesisConfig, GenesisSeed, ProtocolParams};
+        use lemmarium_protocol::types::Network;
+
+        use super::super::{ByzantineMode, LiveNodeConfig, LiveP2pNode, P2pTransportMode};
+
+        let make_keys = |tag: u8| {
+            let mut s_auth = [0u8; 32];
+            s_auth[0] = tag;
+            s_auth[1] = 0xD1;
+            let mut s_bls = [0u8; 32];
+            s_bls[0] = tag;
+            s_bls[1] = 0xD2;
+            let mut s_iroh = [0u8; 32];
+            s_iroh[0] = tag;
+            s_iroh[1] = 0xD3;
+            (
+                AuthKeypair::from_seed(SIG_ALG_ED25519, &s_auth).unwrap(),
+                BlsSecretKey::keygen_ietf(&s_bls, b"wire-hard-ban-test").unwrap(),
+                SecretKey::from_bytes(&s_iroh),
+            )
+        };
+
+        // 4 genesis seeds => all 4 are active witnesses at h = 1 (`W = 4 <= 5`).
+        let (srv_auth, srv_bls, srv_iroh) = make_keys(1);
+        let (wit_auth, wit_bls, wit_iroh) = make_keys(2);
+        let (s3_auth, s3_bls, _) = make_keys(3);
+        let (s4_auth, s4_bls, _) = make_keys(4);
+        // Two unbonded non-witness peers (`bad` = hard-banned; `soft` = soft dial cooldown only).
+        let (bad_auth, bad_bls, bad_iroh) = make_keys(5);
+        let (soft_auth, soft_bls, soft_iroh) = make_keys(6);
+
+        let mut genesis_seeds = vec![
+            GenesisSeed {
+                auth_pubkey: srv_auth.public_key(),
+                seed_pubkey: srv_bls.public_key(),
+                reward_wallet: [1u8; 32],
+                is_archive: false,
+            },
+            GenesisSeed {
+                auth_pubkey: wit_auth.public_key(),
+                seed_pubkey: wit_bls.public_key(),
+                reward_wallet: [2u8; 32],
+                is_archive: false,
+            },
+            GenesisSeed {
+                auth_pubkey: s3_auth.public_key(),
+                seed_pubkey: s3_bls.public_key(),
+                reward_wallet: [3u8; 32],
+                is_archive: false,
+            },
+            GenesisSeed {
+                auth_pubkey: s4_auth.public_key(),
+                seed_pubkey: s4_bls.public_key(),
+                reward_wallet: [4u8; 32],
+                is_archive: false,
+            },
+        ];
+        genesis_seeds.sort_by_key(GenesisSeed::node_id);
+
+        let genesis = GenesisConfig {
+            version: 1,
+            network: Network::Devnet,
+            genesis_seed: [0x2D; 32],
+            initial_foundation: "mathlib-v4.36.0".into(),
+            mathlib_manifest_sha256: [0x77; 32],
+            genesis_seeds,
+            genesis_goals_merkle_root: merkle_root(&[]),
+        };
+        let params = ProtocolParams::devnet_v1();
+        let lookup = MemoryLookup::new();
+
+        let mk_cfg = |auth, bls, iroh_sk, lk| LiveNodeConfig {
+            genesis: genesis.clone(),
+            genesis_goals: vec![],
+            params: params.clone(),
+            lips: LipRegistry::new(),
+            auth_keypair: auth,
+            bls_secret: bls,
+            iroh_secret: iroh_sk,
+            is_archive: false,
+            data_dir: None,
+            round_timeout: Duration::from_secs(5),
+            block_interval: Duration::from_secs(5),
+            auto_produce_blocks: false,
+            max_auto_height: 0,
+            byzantine: ByzantineMode::Honest,
+            transport: P2pTransportMode::Udp {
+                bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                static_lookup: lk,
+            },
+        };
+
+        let srv = LiveP2pNode::start(mk_cfg(srv_auth, srv_bls, srv_iroh, lookup.clone()), vec![])
+            .await
+            .unwrap();
+        let wit = LiveP2pNode::start(mk_cfg(wit_auth, wit_bls, wit_iroh, lookup.clone()), vec![])
+            .await
+            .unwrap();
+        let bad = LiveP2pNode::start(mk_cfg(bad_auth, bad_bls, bad_iroh, lookup.clone()), vec![])
+            .await
+            .unwrap();
+        let soft = LiveP2pNode::start(
+            mk_cfg(soft_auth, soft_bls, soft_iroh, lookup.clone()),
+            vec![],
+        )
+        .await
+        .unwrap();
+
+        lookup.add_endpoint_info(srv.endpoint_addr());
+        lookup.add_endpoint_info(wit.endpoint_addr());
+        lookup.add_endpoint_info(bad.endpoint_addr());
+        lookup.add_endpoint_info(soft.endpoint_addr());
+
+        // Hard-ban BOTH malicious non-witness `bad` AND active witness `wit`;
+        // put `soft` into soft `dial_cooldown_until` (3 timeouts, NO hard ban).
+        {
+            let mut core = srv.inner.core.lock().unwrap();
+            let now = Instant::now();
+            core.peer_scores.record_protocol_violation(
+                bad.node_id(),
+                Some(bad.endpoint_id()),
+                false,
+                now,
+            );
+            core.peer_scores.record_protocol_violation(
+                wit.node_id(),
+                Some(wit.endpoint_id()),
+                true,
+                now,
+            );
+            for _ in 0..3 {
+                core.peer_scores.record_timeout(soft.node_id(), false, now);
+            }
+            assert!(core.peer_scores.is_hard_banned(
+                Some(&bad.node_id()),
+                Some(&bad.endpoint_id()),
+                now
+            ));
+            assert!(core.peer_scores.is_hard_banned(
+                Some(&wit.node_id()),
+                Some(&wit.endpoint_id()),
+                now
+            ));
+            assert!(core.peer_scores.is_soft_isolated(&soft.node_id(), now));
+        }
+
+        // 1. Hard-banned non-witness `bad` MUST be rejected inbound and NEVER consume a session slot!
+        let _ = bad.connect_peer(srv.node_id(), srv.endpoint_id()).await;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if srv.metrics_snapshot().await.handshakes_rejected >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            srv.metrics_snapshot().await.handshakes_rejected >= 1,
+            "hard-banned non-witness inbound handshake MUST be rejected"
+        );
+        assert!(
+            !srv.inner.peers.read().await.contains_key(&bad.node_id()),
+            "hard-banned non-witness MUST NOT enter active peers map"
+        );
+
+        // 2. Soft-isolated peer `soft` MUST STILL be allowed inbound so recovered peers can heal!
+        soft.connect_peer(srv.node_id(), srv.endpoint_id())
+            .await
+            .expect("soft dial cooldown must NEVER reject inbound handshakes");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if srv.inner.peers.read().await.contains_key(&soft.node_id()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            srv.inner.peers.read().await.contains_key(&soft.node_id()),
+            "soft-isolated peer must be admitted inbound"
+        );
+
+        // 3. Active witness `wit` MUST be exempt from inbound hard-ban (witness red-line)!
+        wit.connect_peer(srv.node_id(), srv.endpoint_id())
+            .await
+            .expect("active witness must be exempted from inbound hard-ban");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if srv.inner.peers.read().await.contains_key(&wit.node_id()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            srv.inner.peers.read().await.contains_key(&wit.node_id()),
+            "active witness MUST be admitted inbound despite hard-ban record"
+        );
+
+        soft.shutdown().await;
+        bad.shutdown().await;
+        wit.shutdown().await;
+        srv.shutdown().await;
     }
 }

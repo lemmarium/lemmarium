@@ -417,6 +417,27 @@ impl SqliteChainStore {
         u64::from_be_bytes(raw.try_into().expect("8-byte latest_height"))
     }
 
+    /// Read a big-endian 8-byte `u64` value from the `meta` table (`#12`).
+    pub fn get_meta_u64(&self, key: &str) -> Option<u64> {
+        let raw: Vec<u8> = self
+            .conn
+            .query_row("SELECT v FROM meta WHERE k = ?1", params![key], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten()?;
+        let arr: [u8; 8] = raw.try_into().ok()?;
+        Some(u64::from_be_bytes(arr))
+    }
+
+    /// Persist a big-endian 8-byte `u64` value into the `meta` table (`#12`).
+    pub fn set_meta_u64(&self, key: &str, value: u64) -> Result<(), StorageError> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO meta (k, v) VALUES (?1, ?2)",
+            params![key, value.to_be_bytes().as_slice()],
+        )?;
+        Ok(())
+    }
+
     pub fn base_params(&self) -> &ProtocolParams {
         &self.base_params
     }
@@ -2262,6 +2283,79 @@ mod tests {
         });
         assert_corrupt(&p, "h3 corrupted recovery prev_chain_hash");
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn meta_u64_persists_big_endian_across_reopen_and_ignores_malformed() {
+        use rusqlite::params;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "lemmarium_storage_meta_u64_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("state.sqlite");
+
+        let kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x71; 32]).unwrap();
+        let bls = BlsSecretKey::keygen_ietf(&[0x72; 32], b"meta-u64-test").unwrap();
+        let mut params_cfg = ProtocolParams::devnet_v1();
+        params_cfg.allow_single_node_bootstrap = true;
+        let genesis = GenesisConfig {
+            version: 1,
+            network: Network::Devnet,
+            genesis_seed: [0x73; 32],
+            initial_foundation: "mathlib-v4.36.0".into(),
+            mathlib_manifest_sha256: [0x74; 32],
+            genesis_seeds: vec![GenesisSeed {
+                auth_pubkey: kp.public_key(),
+                seed_pubkey: bls.public_key(),
+                reward_wallet: [0x75; 32],
+                is_archive: true,
+            }],
+            genesis_goals_merkle_root: merkle_root(&[]),
+        };
+        let key = "dir_seq_test_node";
+        let val = 0x0123_4567_89AB_CDEF_u64;
+
+        {
+            let store = SqliteChainStore::open(
+                &db_path,
+                &genesis,
+                &[],
+                params_cfg.clone(),
+                LipRegistry::new(),
+            )
+            .unwrap();
+            assert_eq!(store.get_meta_u64(key), None);
+            store.set_meta_u64(key, val).unwrap();
+            assert_eq!(store.get_meta_u64(key), Some(val));
+            store.set_meta_u64(key, val + 1).unwrap();
+            assert_eq!(store.get_meta_u64(key), Some(val + 1));
+            // Non-8-byte blob in meta must return None cleanly (no panic).
+            store
+                .conn
+                .execute(
+                    "INSERT OR REPLACE INTO meta (k, v) VALUES ('bad_u64', ?1)",
+                    params![b"short".as_slice()],
+                )
+                .unwrap();
+            assert_eq!(store.get_meta_u64("bad_u64"), None);
+        }
+
+        let reopened = SqliteChainStore::open(
+            &db_path,
+            &genesis,
+            &[],
+            params_cfg,
+            LipRegistry::new(),
+        )
+        .unwrap();
+        assert_eq!(reopened.get_meta_u64(key), Some(val + 1));
+        assert_eq!(reopened.get_meta_u64("bad_u64"), None);
+
+        drop(reopened);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

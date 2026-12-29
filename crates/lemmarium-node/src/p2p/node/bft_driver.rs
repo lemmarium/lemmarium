@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use iroh::EndpointId;
 use iroh::endpoint::SendStream;
 use lemmarium_crypto::{AuthPubKey, AuthSig, Hash32, NodeId, WalletId, sha256, verify_auth_sig};
 use lemmarium_protocol::bundles::StubStateStatus;
@@ -37,8 +38,10 @@ use crate::bft::{
     BftAction, BftEngine, BftHeightConfig, BftStep, propose_timestamp_within_wall_clock,
 };
 use crate::p2p::rpc_bridge::{NodeEvent, prune_expired_rpc_tracked};
+use crate::p2p::s2d::ShardBitmapNotify;
 use crate::p2p::wire::{
-    read_status_and_frame, write_status, write_status_and_frame_timeout, write_typed_frame,
+    WireIoError, read_status_and_frame, write_status, write_status_and_frame_timeout,
+    write_typed_frame,
 };
 use crate::storage::SqliteChainStore;
 use crate::wal::{ConsensusWal, WalContext, WalError};
@@ -47,9 +50,12 @@ use super::archive_da::{
     ensure_missing_tx_records, lookup_manifest_hash, resolve_records_for_body,
     spawn_post_commit_archive_tasks,
 };
-use super::s2d_sync::{announce_and_seed_s2d, spawn_lagging_block_sync_if_idle};
+use super::s2d_sync::{
+    announce_and_seed_s2d, broadcast_have_bitmask, spawn_lagging_block_sync_if_idle,
+};
 use super::wire_server::{
-    get_or_connect_peer, remove_peer_if_matching, send_one_way_typed, send_one_way_typed_timeout,
+    get_or_connect_peer, is_on_chain_roster_peer, remove_peer_if_matching, send_one_way_typed,
+    send_one_way_typed_timeout,
 };
 use super::{ByzantineMode, NodeCore, NodeInner};
 
@@ -676,6 +682,7 @@ pub(super) async fn run_bft_auto_produce_tick(node: &Arc<NodeInner>) {
 pub(super) async fn handle_block_propose(
     node: Arc<NodeInner>,
     peer_node_id: NodeId,
+    remote_ep: EndpointId,
     prop: BlockPropose,
     mut send: SendStream,
 ) {
@@ -695,15 +702,30 @@ pub(super) async fn handle_block_propose(
             let ts_ok = core.bft.has_quorum_qc_backing(&hh)
                 || propose_timestamp_within_wall_clock(node.network, &prop, now_utc);
             let params = core.store.params_at(h);
-            if ts_ok
-                && core.bft.precheck_propose_before_pulls(
-                    &prop,
-                    params.max_executed_txs_per_block,
-                    params.max_block_body_bytes,
-                )
-            {
+            let crypto_ok = core.bft.precheck_propose_before_pulls(
+                &prop,
+                params.max_executed_txs_per_block,
+                params.max_block_body_bytes,
+            );
+            if ts_ok && crypto_ok {
                 Ok(())
             } else {
+                // Record a protocol violation only for forged/invalid proposals targeting our
+                // active height (never penalize harmless height-skew or wall-clock skew).
+                if !crypto_ok
+                    && prop.block_height == h
+                    && !matches!(core.bft.step, BftStep::Finalized | BftStep::SafetyHalted)
+                {
+                    let is_roster = core.bft.cfg.witnesses.contains(&peer_node_id)
+                        || resolve_effective_pre_roster(&core.store, h)
+                            .is_some_and(|r| r.contains_key(&peer_node_id));
+                    core.peer_scores.record_protocol_violation(
+                        peer_node_id,
+                        Some(remote_ep),
+                        is_roster,
+                        Instant::now(),
+                    );
+                }
                 Err(StreamStatus::InvalidMsg)
             }
         }
@@ -735,11 +757,19 @@ pub(super) async fn handle_block_propose(
 
 pub(super) async fn handle_bft_vote(
     node: Arc<NodeInner>,
+    peer_node_id: NodeId,
+    remote_ep: EndpointId,
     val: &CborValue,
     is_precommit: bool,
     mut send: SendStream,
 ) {
     let Ok(vote) = Vote::from_cbor(val) else {
+        let is_roster = is_on_chain_roster_peer(&node, &peer_node_id);
+        node.core
+            .lock()
+            .unwrap()
+            .peer_scores
+            .record_protocol_violation(peer_node_id, Some(remote_ep), is_roster, Instant::now());
         let _ = write_status(&mut send, StreamStatus::InvalidMsg).await;
         let _ = send.finish();
         return;
@@ -750,6 +780,37 @@ pub(super) async fn handle_bft_vote(
     let (acts, relay_targets, relay_proposer, relay_votes) = {
         let mut core = node.core.lock().unwrap();
         let h = core.bft.cfg.height;
+        // PeerScoreTable vote accounting: reward valid witness votes with healthy heartbeat;
+        // hard-penalize cryptographically forged BFT votes at our active height!
+        if vote.block_height == h && core.bft.step != BftStep::SafetyHalted {
+            let is_peer_witness = core.bft.cfg.witnesses.contains(&peer_node_id);
+            let is_peer_roster = is_peer_witness
+                || resolve_effective_pre_roster(&core.store, h)
+                    .is_some_and(|r| r.contains_key(&peer_node_id));
+            if core.bft.cfg.witnesses.contains(&vote.witness_id)
+                && let Some(pk) = core.bft.cfg.witness_pubkeys.get(&vote.witness_id)
+            {
+                let digest = if is_precommit {
+                    vote.precommit_digest(core.bft.cfg.network, &core.bft.cfg.chain_context_hash)
+                } else {
+                    vote.prevote_digest(core.bft.cfg.network, &core.bft.cfg.chain_context_hash)
+                };
+                let now = Instant::now();
+                if verify_auth_sig(pk, &digest, &vote.sig, &core.bft.cfg.enabled_sig_algs).is_ok() {
+                    if is_peer_witness {
+                        core.peer_scores
+                            .record_healthy_heartbeat(peer_node_id, true, now);
+                    }
+                } else {
+                    core.peer_scores.record_protocol_violation(
+                        peer_node_id,
+                        Some(remote_ep),
+                        is_peer_roster,
+                        now,
+                    );
+                }
+            }
+        }
         // R2A-10: Ignore inbound `0x62`/`0x63` votes until the 100% ignition barrier is satisfied!
         if vote.block_height != h || !check_ignition_barrier_and_reset_clock(&mut core, h) {
             (Vec::new(), Vec::new(), None, Vec::new())
@@ -1910,101 +1971,231 @@ pub(super) fn dispatch_bft_actions(
                     }
                 }
                 BftAction::RequestProposal {
-                    mut target_witnesses,
+                    target_witnesses,
                     request,
                 } => {
-                    // Prefer lowest-RTT non-proposer witness that already prevoted `Some(hh)`!
-                    {
-                        let core = node.core.lock().unwrap();
-                        let prop_id = core.bft.proposer_for_round(request.round);
-                        target_witnesses.sort_by(|a, b| {
-                            (*a == prop_id)
-                                .cmp(&(*b == prop_id))
-                                .then_with(|| core.geo.rtt_ms(a).total_cmp(&core.geo.rtt_ms(b)))
-                                .then_with(|| a.cmp(b))
-                        });
-                    }
+                    // Rank `0x65 WANT_PROPOSAL` targets via `PeerScoreTable` so healthy low-RTT
+                    // witnesses are queried first instead of hitting flaky/offline witnesses first!
+                    let ranked_targets = {
+                        let mut core = node.core.lock().unwrap();
+                        let h_next = core.store.latest_height() + 1;
+                        let roster: BTreeSet<NodeId> =
+                            resolve_effective_pre_roster(&core.store, h_next)
+                                .map(|r| r.into_keys().collect())
+                                .unwrap_or_default();
+                        let mut ranked = core.peer_scores.rank_peers_for_pull(
+                            &target_witnesses,
+                            &roster,
+                            Instant::now(),
+                        );
+                        // Active-witness liveness safety net: append any remaining witnesses as
+                        // last-resort fallback so consensus can never self-lock on missing proposals.
+                        for &w in &target_witnesses {
+                            if !ranked.contains(&w) {
+                                ranked.push(w);
+                            }
+                        }
+                        ranked
+                    };
                     let node_c = node.clone();
                     tokio::spawn(async move {
-                        for t in target_witnesses {
+                        for t in ranked_targets {
                             if t == node_c.node_id {
                                 continue;
                             }
-                            let Ok(conn) = get_or_connect_peer(node_c.clone(), t, None).await
-                            else {
-                                continue;
+                            let is_roster = is_on_chain_roster_peer(&node_c, &t);
+                            let req_started = Instant::now();
+                            let conn = match get_or_connect_peer(node_c.clone(), t, None).await {
+                                Ok(c) => c,
+                                Err(err) => {
+                                    // `get_or_connect_peer` already records timeout on `"connect timeout"`.
+                                    if !err.contains("timeout")
+                                        && !err.contains("cooldown")
+                                        && !err.contains("hard-banned")
+                                    {
+                                        node_c.core.lock().unwrap().peer_scores.record_timeout(
+                                            t,
+                                            is_roster,
+                                            Instant::now(),
+                                        );
+                                    }
+                                    continue;
+                                }
                             };
+                            let remote_ep = conn.remote_id();
                             let Ok((mut send, mut recv)) = conn.open_bi().await else {
+                                if conn.close_reason().is_some() {
+                                    remove_peer_if_matching(&node_c, &t, conn.stable_id()).await;
+                                } else {
+                                    node_c.core.lock().unwrap().peer_scores.record_timeout(
+                                        t,
+                                        is_roster,
+                                        Instant::now(),
+                                    );
+                                }
                                 continue;
                             };
                             if write_typed_frame(&mut send, TAG_WANT_PROPOSAL, &request)
                                 .await
                                 .is_err()
                             {
+                                if conn.close_reason().is_some() {
+                                    remove_peer_if_matching(&node_c, &t, conn.stable_id()).await;
+                                } else {
+                                    node_c.core.lock().unwrap().peer_scores.record_timeout(
+                                        t,
+                                        is_roster,
+                                        Instant::now(),
+                                    );
+                                }
                                 continue;
                             }
                             let _ = send.finish();
-                            if let Ok(Ok((_, val))) = read_status_and_frame(
+                            match read_status_and_frame(
                                 &mut recv,
                                 TAG_BLOCK_PROPOSE,
                                 Duration::from_secs(25),
                             )
                             .await
-                                && let Ok(prop) = BlockPropose::from_cbor(&val)
                             {
-                                // F-05 + R2A-01: Pre-check pulled `0x65` proposal signature/hash/timestamp/quota BEFORE `0x70` pulls!
-                                let pre_ok = {
-                                    let core = node_c.core.lock().unwrap();
-                                    let now_utc = SystemTime::now()
-                                        .duration_since(UNIX_EPOCH)
-                                        .unwrap_or_default()
-                                        .as_secs();
-                                    let params = core.store.params_at(core.bft.cfg.height);
-                                    let ts_ok = core
-                                        .bft
-                                        .has_quorum_qc_backing(&request.header_hash)
-                                        || propose_timestamp_within_wall_clock(
-                                            node_c.network,
-                                            &prop,
-                                            now_utc,
-                                        );
-                                    ts_ok
-                                        && prop.header.header_hash() == request.header_hash
-                                        && core.bft.precheck_propose_before_pulls(
+                                Ok(Ok((_, val))) => {
+                                    let elapsed = req_started.elapsed();
+                                    let rtt_ms = elapsed.as_secs_f64() * 1_000.0;
+                                    let Ok(prop) = BlockPropose::from_cbor(&val) else {
+                                        node_c
+                                            .core
+                                            .lock()
+                                            .unwrap()
+                                            .peer_scores
+                                            .record_protocol_violation(
+                                                t,
+                                                Some(remote_ep),
+                                                is_roster,
+                                                Instant::now(),
+                                            );
+                                        continue;
+                                    };
+                                    // F-05 + R2A-01: Pre-check pulled `0x65` proposal signature/hash/timestamp/quota BEFORE `0x70` pulls!
+                                    let (pre_ok, is_forged) = {
+                                        let core = node_c.core.lock().unwrap();
+                                        let now_utc = SystemTime::now()
+                                            .duration_since(UNIX_EPOCH)
+                                            .unwrap_or_default()
+                                            .as_secs();
+                                        let params = core.store.params_at(core.bft.cfg.height);
+                                        let same_height =
+                                            core.bft.cfg.height == request.block_height;
+                                        let ts_ok = core
+                                            .bft
+                                            .has_quorum_qc_backing(&request.header_hash)
+                                            || propose_timestamp_within_wall_clock(
+                                                node_c.network,
+                                                &prop,
+                                                now_utc,
+                                            );
+                                        let hash_ok =
+                                            prop.header.header_hash() == request.header_hash;
+                                        let precheck_ok = core.bft.precheck_propose_before_pulls(
                                             &prop,
                                             params.max_executed_txs_per_block,
                                             params.max_block_body_bytes,
+                                        );
+                                        let ok = ts_ok && hash_ok && precheck_ok;
+                                        let forged = same_height
+                                            && !matches!(
+                                                core.bft.step,
+                                                BftStep::Finalized | BftStep::SafetyHalted
+                                            )
+                                            && (!hash_ok || !precheck_ok);
+                                        (ok, forged)
+                                    };
+                                    if !pre_ok {
+                                        if is_forged {
+                                            node_c
+                                                .core
+                                                .lock()
+                                                .unwrap()
+                                                .peer_scores
+                                                .record_protocol_violation(
+                                                    t,
+                                                    Some(remote_ep),
+                                                    is_roster,
+                                                    Instant::now(),
+                                                );
+                                        }
+                                        continue;
+                                    }
+                                    if !prop.body.executed_tx_refs.is_empty() {
+                                        ensure_missing_tx_records(
+                                            node_c.clone(),
+                                            &prop.body.executed_tx_refs,
+                                            vec![t],
                                         )
-                                };
-                                if !pre_ok {
-                                    continue;
+                                        .await;
+                                    }
+                                    let acts = verify_and_handle_propose(&node_c, prop);
+                                    if !acts.is_empty() {
+                                        dispatch_bft_actions(node_c.clone(), acts).await;
+                                    }
+                                    // R2A-09: Only stop pulling once `request.header_hash` was actually
+                                    // accepted (or height/step moved on), so a Byzantine witness stripping
+                                    // unsigned `ProposeEvidence` cannot abort fallback to honest witnesses!
+                                    let accepted_or_done = {
+                                        let mut core = node_c.core.lock().unwrap();
+                                        let done = core
+                                            .bft
+                                            .proposals
+                                            .contains_key(&request.header_hash)
+                                            || core.bft.cfg.height != request.block_height
+                                            || matches!(
+                                                core.bft.step,
+                                                BftStep::Finalized | BftStep::SafetyHalted
+                                            );
+                                        if done {
+                                            core.geo.record_rtt(t, elapsed);
+                                            core.peer_scores.record_proposal_delivered(
+                                                t,
+                                                is_roster,
+                                                Some(rtt_ms),
+                                                Instant::now(),
+                                            );
+                                        }
+                                        done
+                                    };
+                                    if accepted_or_done {
+                                        break;
+                                    }
                                 }
-                                if !prop.body.executed_tx_refs.is_empty() {
-                                    ensure_missing_tx_records(
-                                        node_c.clone(),
-                                        &prop.body.executed_tx_refs,
-                                        vec![t],
-                                    )
-                                    .await;
-                                }
-                                let acts = verify_and_handle_propose(&node_c, prop);
-                                if !acts.is_empty() {
-                                    dispatch_bft_actions(node_c.clone(), acts).await;
-                                }
-                                // R2A-09: Only stop pulling once `request.header_hash` was actually
-                                // accepted (or height/step moved on), so a Byzantine witness stripping
-                                // unsigned `ProposeEvidence` cannot abort fallback to honest witnesses!
-                                let accepted_or_done = {
-                                    let core = node_c.core.lock().unwrap();
-                                    core.bft.proposals.contains_key(&request.header_hash)
-                                        || core.bft.cfg.height != request.block_height
-                                        || matches!(
-                                            core.bft.step,
-                                            BftStep::Finalized | BftStep::SafetyHalted
-                                        )
-                                };
-                                if accepted_or_done {
-                                    break;
+                                Ok(Err(_)) => {}
+                                Err(wire_err) => {
+                                    if matches!(
+                                        wire_err,
+                                        WireIoError::Frame(_)
+                                            | WireIoError::Cbor(_)
+                                            | WireIoError::UnexpectedTag { .. }
+                                            | WireIoError::InvalidStatus(_)
+                                    ) {
+                                        node_c
+                                            .core
+                                            .lock()
+                                            .unwrap()
+                                            .peer_scores
+                                            .record_protocol_violation(
+                                                t,
+                                                Some(remote_ep),
+                                                is_roster,
+                                                Instant::now(),
+                                            );
+                                    } else if conn.close_reason().is_some() {
+                                        remove_peer_if_matching(&node_c, &t, conn.stable_id())
+                                            .await;
+                                    } else {
+                                        node_c.core.lock().unwrap().peer_scores.record_timeout(
+                                            t,
+                                            is_roster,
+                                            Instant::now(),
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -2078,99 +2269,150 @@ pub(super) fn dispatch_bft_actions(
     })
 }
 
+/// Post-commit actions run strictly AFTER releasing `node.core`:
+/// - `#13`: Immediately refresh `MemoryLookup` from `PeerDirectory` for the newly committed/recovery Roster.
+/// - `#18`: Broadcast `0x7A(HAVE)` to connected peers if an in-flight S2d assembly was upgraded to
+///   completed servable shards right before pruning!
+fn post_commit_after_core_unlock(
+    node: &Arc<NodeInner>,
+    s2d_have_notify: Option<ShardBitmapNotify>,
+) {
+    super::committee_disputes::refresh_roster_lookup_from_directory(node);
+    if let Some(notify) = s2d_have_notify
+        && let Ok(handle) = tokio::runtime::Handle::try_current()
+    {
+        let node_c = node.clone();
+        handle.spawn(async move {
+            let peers: Vec<NodeId> = {
+                let guard = node_c.peers.read().await;
+                guard
+                    .iter()
+                    .filter(|(_, sess)| sess.conn.close_reason().is_none())
+                    .map(|(id, _)| *id)
+                    .collect()
+            };
+            if peers.is_empty() {
+                return;
+            }
+            broadcast_have_bitmask(
+                node_c,
+                &peers,
+                notify.block_height,
+                notify.header_hash,
+                notify.have_bitmask,
+            )
+            .await;
+        });
+    }
+}
+
 /// F-02 + F-03: Single-pass finalized-block verification & commit (`apply_block` runs ONCE!).
 /// Routes inline `0x82`, S2d-reconstructed blocks, and `0x74/0x75` strictly through
 /// `BftEngine::on_finalized_block` before committing, rolling back `BftStep::Finalized` if
 /// SQLite commit fails so a node can never brick at `Finalized`.
-pub(super) fn finalize_and_commit_block(node: &NodeInner, block: &Block) -> bool {
-    let mut core = node.core.lock().unwrap();
-    if core.bft.step == BftStep::SafetyHalted {
-        return false;
-    }
-    let h = block.header.block_height;
-    if h != core.store.latest_height() + 1 || h != core.bft.cfg.height {
-        return false;
-    }
-    let mut cached: Option<(BTreeMap<Hash32, TxExecutionRecord>, BlockApplyResult)> = None;
-    let acts = {
-        let NodeCore {
-            store,
-            lips,
-            bft,
-            pending_records,
-            records_by_cert,
-            ..
-        } = &mut *core;
-        bft.on_finalized_block(block.clone(), |hdr, body| {
-            let block_recs =
-                resolve_records_for_body(store, pending_records, records_by_cert, body);
-            if block_recs.len() != body.executed_tx_refs.len() {
-                return false;
-            }
-            match apply_block(store, store, lips, hdr, body, &block_recs) {
-                Ok(res) => {
-                    cached = Some((block_recs, res));
-                    true
-                }
-                Err(_) => false,
-            }
-        })
-    };
-    if let Some(BftAction::SafetyHalt(reason)) = acts
-        .iter()
-        .find(|a| matches!(a, BftAction::SafetyHalt(_)))
-    {
-        let logged_reason = core
-            .bft
-            .safety_halt_reason()
-            .unwrap_or(reason)
-            .to_string();
-        core.bft.set_safety_halt(logged_reason.clone());
-        eprintln!("[CRITICAL][SAFETY_HALT] height={h} reason={logged_reason}");
-        return false;
-    }
-    if !matches!(acts.as_slice(), [BftAction::FinalizeBlock(_)]) {
-        return false;
-    }
-    let Some((block_recs, res)) = cached else {
-        core.bft.reset_uncommitted_finalization();
-        return false;
-    };
-    commit_precomputed_block(node, &mut core, block, &block_recs, &res)
-}
-
-pub(super) fn commit_finalized_block(node: &NodeInner, block: &Block) -> bool {
-    let mut core = node.core.lock().unwrap();
-    // F-02: Never commit any block once `BftEngine` has entered `SafetyHalted`!
-    if core.bft.step == BftStep::SafetyHalted {
-        return false;
-    }
-    let h = block.header.block_height;
-    let cur_h = core.store.latest_height();
-    if h != cur_h + 1 {
-        return false;
-    }
-    let block_recs = resolve_records_for_body(
-        &core.store,
-        &core.pending_records,
-        &core.records_by_cert,
-        &block.body,
-    );
-    let res = match apply_block(
-        &core.store,
-        &core.store,
-        &core.lips,
-        &block.header,
-        &block.body,
-        &block_recs,
-    ) {
-        Ok(r) => r,
-        Err(_) => {
-            core.bft.reset_uncommitted_finalization();
+pub(super) fn finalize_and_commit_block(node: &Arc<NodeInner>, block: &Block) -> bool {
+    let commit_outcome = {
+        let mut core = node.core.lock().unwrap();
+        if core.bft.step == BftStep::SafetyHalted {
             return false;
         }
+        let h = block.header.block_height;
+        if h != core.store.latest_height() + 1 || h != core.bft.cfg.height {
+            return false;
+        }
+        let mut cached: Option<(BTreeMap<Hash32, TxExecutionRecord>, BlockApplyResult)> = None;
+        let acts = {
+            let NodeCore {
+                store,
+                lips,
+                bft,
+                pending_records,
+                records_by_cert,
+                ..
+            } = &mut *core;
+            bft.on_finalized_block(block.clone(), |hdr, body| {
+                let block_recs =
+                    resolve_records_for_body(store, pending_records, records_by_cert, body);
+                if block_recs.len() != body.executed_tx_refs.len() {
+                    return false;
+                }
+                match apply_block(store, store, lips, hdr, body, &block_recs) {
+                    Ok(res) => {
+                        cached = Some((block_recs, res));
+                        true
+                    }
+                    Err(_) => false,
+                }
+            })
+        };
+        if let Some(BftAction::SafetyHalt(reason)) = acts
+            .iter()
+            .find(|a| matches!(a, BftAction::SafetyHalt(_)))
+        {
+            let logged_reason = core
+                .bft
+                .safety_halt_reason()
+                .unwrap_or(reason)
+                .to_string();
+            core.bft.set_safety_halt(logged_reason.clone());
+            eprintln!("[CRITICAL][SAFETY_HALT] height={h} reason={logged_reason}");
+            return false;
+        }
+        if !matches!(acts.as_slice(), [BftAction::FinalizeBlock(_)]) {
+            return false;
+        }
+        let Some((block_recs, res)) = cached else {
+            core.bft.reset_uncommitted_finalization();
+            return false;
+        };
+        commit_precomputed_block(node, &mut core, block, &block_recs, &res)
     };
-    commit_precomputed_block(node, &mut core, block, &block_recs, &res)
+    let Some(s2d_have_notify) = commit_outcome else {
+        return false;
+    };
+    post_commit_after_core_unlock(node, s2d_have_notify);
+    true
+}
+
+pub(super) fn commit_finalized_block(node: &Arc<NodeInner>, block: &Block) -> bool {
+    let commit_outcome = {
+        let mut core = node.core.lock().unwrap();
+        // F-02: Never commit any block once `BftEngine` has entered `SafetyHalted`!
+        if core.bft.step == BftStep::SafetyHalted {
+            return false;
+        }
+        let h = block.header.block_height;
+        let cur_h = core.store.latest_height();
+        if h != cur_h + 1 {
+            return false;
+        }
+        let block_recs = resolve_records_for_body(
+            &core.store,
+            &core.pending_records,
+            &core.records_by_cert,
+            &block.body,
+        );
+        let res = match apply_block(
+            &core.store,
+            &core.store,
+            &core.lips,
+            &block.header,
+            &block.body,
+            &block_recs,
+        ) {
+            Ok(r) => r,
+            Err(_) => {
+                core.bft.reset_uncommitted_finalization();
+                return false;
+            }
+        };
+        commit_precomputed_block(node, &mut core, block, &block_recs, &res)
+    };
+    let Some(s2d_have_notify) = commit_outcome else {
+        return false;
+    };
+    post_commit_after_core_unlock(node, s2d_have_notify);
+    true
 }
 
 fn commit_precomputed_block(
@@ -2179,7 +2421,7 @@ fn commit_precomputed_block(
     block: &Block,
     block_recs: &BTreeMap<Hash32, TxExecutionRecord>,
     res: &BlockApplyResult,
-) -> bool {
+) -> Option<Option<ShardBitmapNotify>> {
     let h = block.header.block_height;
     // F-04 / F-14 / #16: Split SQLite atomic commit from post-commit WAL cleanup so once SQLite
     // commits (`Ok(outcome)`), we ALWAYS advance memory caches and BftEngine height; if WAL
@@ -2192,7 +2434,7 @@ fn commit_precomputed_block(
         Ok(outcome) => outcome,
         Err(_) => {
             core.bft.reset_uncommitted_finalization();
-            return false;
+            return None;
         }
     };
 
@@ -2338,7 +2580,12 @@ fn commit_precomputed_block(
     core.committee
         .prune_expired(h, params_h.tx_inclusion_window_blocks);
     core.pending_archive_audits.retain(|&ah, _| ah > h);
-    // F-10: Prune incomplete S2d entries for already-committed heights!
+    // #18: STRICTLY BEFORE pruning committed heights, upgrade any tracked incomplete S2d
+    // assembly for `(h, header_hash)` to completed servable shards so downstream relays can
+    // still pull missing shards (including after `0x74 WANT_BLOCK` fallback!).
+    let hh = block.header.header_hash();
+    let s2d_have_notify = core.s2d.mark_completed_before_prune(h, hh, block);
+    // F-10 / #18: Prune incomplete S2d entries while preserving recent completed servable blocks.
     core.s2d.prune_committed_through(h);
     // F-16: Refresh `archive_peers` exclusively from authoritative on-chain `Roster[h]`!
     if let Some(roster_h) = core.store.roster_at(h) {
@@ -2347,6 +2594,11 @@ fn commit_precomputed_block(
             .filter_map(|(nid, leaf)| leaf.is_archive.then_some(nid))
             .collect();
     }
+    if let Some(eff_roster) = resolve_effective_pre_roster(&core.store, h + 1) {
+        let roster_ids: BTreeSet<NodeId> = eff_roster.keys().copied().collect();
+        core.peer_scores.sync_roster(&roster_ids);
+    }
+    core.peer_scores.prune_expired(Instant::now());
     // F-24: Bound/prune auxiliary maps so long-running nodes have strictly bounded RAM.
     core.proposed_rounds.retain(|&(ph, _)| ph > h);
     core.broadcast_double_signs
@@ -2404,7 +2656,6 @@ fn commit_precomputed_block(
     }
 
     // Emit WS `FinalizedHeader` to BOTH `event_tx` AND isolated `header_event_tx` (`P3C-10`)!
-    let hh = block.header.header_hash();
     let hdr_event = NodeEvent::FinalizedHeader {
         height: h,
         header_hash: hh,
@@ -2529,7 +2780,7 @@ fn commit_precomputed_block(
     node.metrics
         .blocks_committed
         .fetch_add(1, Ordering::Relaxed);
-    true
+    Some(s2d_have_notify)
 }
 
 #[cfg(test)]
@@ -2845,5 +3096,207 @@ mod tests {
             reason.contains("disk full"),
             "expected concrete WAL error in reason, got: {reason}"
         );
+    }
+
+    #[tokio::test]
+    async fn audit_18_pre_prune_upgrade_preserves_servable_shards_on_commit() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        use iroh::SecretKey;
+        use iroh::address_lookup::memory::MemoryLookup;
+        use lemmarium_crypto::{SIG_ALG_ML_DSA_44, sha256};
+        use lemmarium_protocol::cbor::CanonicalCbor;
+        use lemmarium_protocol::executor::{
+            bls_seed_reveal_digest, build_candidate_block, select_witnesses,
+        };
+        use lemmarium_protocol::fec::s2d_fec_params;
+        use lemmarium_protocol::types::{
+            Block, BlockBody, BlockShardPush, FinalityCert, TxHeader, TxPayloadHead,
+        };
+
+        use crate::p2p::s2d::{ShardIngestOutcome, build_announce_and_shards};
+
+        use super::super::{ByzantineMode, LiveNodeConfig, LiveP2pNode, P2pTransportMode};
+        use super::finalize_and_commit_block;
+
+        let kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x71; 32]).unwrap();
+        let bls = BlsSecretKey::keygen_ietf(&[0x72; 32], b"audit-18-test").unwrap();
+        let iroh_sk = SecretKey::from_bytes(&[0x73; 32]);
+        let nid = kp.public_key().derive_node_id();
+
+        let mut params = ProtocolParams::devnet_v1();
+        params.allow_single_node_bootstrap = true;
+        let genesis = GenesisConfig {
+            version: 1,
+            network: Network::Devnet,
+            genesis_seed: [0x18; 32],
+            initial_foundation: "mathlib-v4.36.0".into(),
+            mathlib_manifest_sha256: [0x44; 32],
+            genesis_seeds: vec![GenesisSeed {
+                auth_pubkey: kp.public_key(),
+                seed_pubkey: bls.public_key(),
+                reward_wallet: [0x18; 32],
+                is_archive: true,
+            }],
+            genesis_goals_merkle_root: merkle_root(&[]),
+        };
+        let gh = genesis.genesis_hash();
+
+        let node = LiveP2pNode::start(
+            LiveNodeConfig {
+                genesis,
+                genesis_goals: vec![],
+                params: params.clone(),
+                lips: LipRegistry::new(),
+                auth_keypair: AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x71; 32]).unwrap(),
+                bls_secret: bls.clone(),
+                iroh_secret: iroh_sk,
+                is_archive: false,
+                data_dir: None,
+                round_timeout: Duration::from_secs(5),
+                block_interval: Duration::from_secs(5),
+                auto_produce_blocks: false,
+                max_auto_height: 0,
+                byzantine: ByzantineMode::Honest,
+                transport: P2pTransportMode::Udp {
+                    bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                    static_lookup: MemoryLookup::new(),
+                },
+            },
+            vec![],
+        )
+        .await
+        .expect("start single-node devnet");
+
+        // Build > 256 KiB valid Block #1 (`75` ML-DSA-44 airdrops ≈ 290 KiB -> `fec_scheme = 1, k = 2, r = 1`, 3 shards).
+        let mut ledger_txs = Vec::new();
+        for j in 0..75u64 {
+            let wkp =
+                AuthKeypair::from_seed(SIG_ALG_ML_DSA_44, &sha256(&j.to_be_bytes())).unwrap();
+            let wpk = wkp.public_key();
+            let mut tx = TxHeader {
+                version: 1,
+                network: Network::Devnet,
+                chain_context_hash: gh,
+                sender: wpk.derive_wallet_id(),
+                sender_pubkey_opt: Some(wpk),
+                seq_num: 1,
+                block_ref: 0,
+                payload_head: TxPayloadHead::DevnetAirdrop {
+                    recipient: sha256(&[b"r-".as_slice(), &j.to_be_bytes()].concat()),
+                },
+                sig: wkp.sign_deterministic(&[0u8; 32]).unwrap(),
+            };
+            let cid = tx.tx_cid();
+            tx.sig = wkp.sign_deterministic(&cid).unwrap();
+            ledger_txs.push(tx);
+        }
+        let body = BlockBody {
+            ledger_txs,
+            ..Default::default()
+        };
+        assert!(
+            body.encode_canonical().len() > 262_144,
+            "test block body must exceed 256 KiB multi-shard RS-FEC threshold"
+        );
+
+        let blk1 = {
+            let core = node.inner.core.lock().unwrap();
+            let prev_meta = core.store.block_meta(0).unwrap();
+            let roster = core.store.roster_at(0).unwrap();
+            let witnesses = select_witnesses(&roster, &prev_meta.next_block_seed, 1, &params);
+            assert_eq!(witnesses, vec![nid]);
+            let reveal = bls.sign_pop(&bls_seed_reveal_digest(
+                Network::Devnet,
+                &gh,
+                1,
+                &prev_meta.next_block_seed,
+            ));
+            let empty_recs = BTreeMap::new();
+            let (hdr, built_body, _) = build_candidate_block(
+                &core.store,
+                &core.store,
+                &core.lips,
+                1,
+                nid,
+                0,
+                1_700_000_060,
+                reveal,
+                body,
+                &empty_recs,
+                false,
+            )
+            .unwrap();
+            let hh = hdr.header_hash();
+            let mut v = Vote {
+                block_height: 1,
+                round: 0,
+                header_hash_opt: Some(hh),
+                witness_id: nid,
+                sig: kp.sign_deterministic(&[0u8; 32]).unwrap(),
+            };
+            let dig = v.precommit_digest(Network::Devnet, &gh);
+            v.sig = kp.sign_deterministic(&dig).unwrap();
+            Block {
+                header: hdr,
+                body: built_body,
+                finality_cert: FinalityCert {
+                    round: 0,
+                    precommits: vec![(nid, v.sig)],
+                },
+            }
+        };
+        let hh = blk1.header.header_hash();
+
+        // Register verified `0x82` announce + ONLY shard 0 (1 of k=2 needed -> incomplete assembly,
+        // simulating a relay that received partial shards before catching up via `0x74` fallback!).
+        let (ann, expected_shards) =
+            build_announce_and_shards(&blk1, nid, &kp, Network::Devnet, &gh).unwrap();
+        assert!(ann.inline_body_opt.is_none());
+        assert_eq!(expected_shards.len(), 3, "expected k=2, r=1 (3 shards)");
+        let fec = s2d_fec_params(ann.body_cbor_len as usize).unwrap();
+        {
+            let mut core = node.inner.core.lock().unwrap();
+            core.s2d.on_verified_announce(ann, fec).unwrap();
+            let push0 = BlockShardPush {
+                block_height: 1,
+                header_hash: hh,
+                shard_index: 0,
+                shard_bytes: expected_shards[0].clone(),
+                announce_opt: None,
+            };
+            let ingest = core.s2d.on_shard_push(nid, &push0).unwrap();
+            assert!(matches!(ingest, ShardIngestOutcome::StoredNew { .. }));
+            assert!(core.s2d.has_active_inflight());
+            assert!(core.s2d.get_shard(1, &hh, 0).is_some());
+            assert!(core.s2d.get_shard(1, &hh, 1).is_none());
+            assert!(core.s2d.get_shard(1, &hh, 2).is_none());
+        }
+
+        // Commit via `finalize_and_commit_block` (the exact `0x74` fallback commit path):
+        // `#18` MUST upgrade via `mark_completed_before_prune` BEFORE `prune_committed_through(1)`!
+        assert!(
+            finalize_and_commit_block(&node.inner, &blk1),
+            "finalize_and_commit_block must commit Block #1"
+        );
+        assert_eq!(node.latest_height(), 1);
+
+        {
+            let core = node.inner.core.lock().unwrap();
+            assert!(
+                !core.s2d.has_active_inflight(),
+                "committed height 1 must no longer be tracked as incomplete"
+            );
+            for (idx, expected) in expected_shards.iter().enumerate() {
+                let got = core.s2d.get_shard(1, &hh, idx as u8);
+                assert_eq!(
+                    got.as_deref(),
+                    Some(expected.as_slice()),
+                    "shard {idx} MUST be upgraded and preserved servable after commit+prune (#18)"
+                );
+            }
+        }
+
+        node.shutdown().await;
     }
 }

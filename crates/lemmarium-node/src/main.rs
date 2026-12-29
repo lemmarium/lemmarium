@@ -14,7 +14,7 @@
 
 mod node_cli;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 use iroh::EndpointId;
 use iroh::address_lookup::memory::MemoryLookup;
-use lemmarium_crypto::{Hash32, WalletId, sha256};
+use lemmarium_crypto::{Hash32, NodeId, WalletId, sha256};
 use lemmarium_node::admin::{AdminServerHandle, start_admin_rpc_server};
 use lemmarium_node::bundles::{BundleKind, DEFAULT_BUNDLE_INTERVAL_BLOCKS};
 use lemmarium_node::dir_lock::DataDirLock;
@@ -158,6 +158,168 @@ pub(crate) async fn attach_services(
         admin,
         export_task,
     })
+}
+
+const BOOTSTRAP_MAX_CONCURRENT_DIALS: usize = 8;
+const BOOTSTRAP_BACKOFF_INITIAL: Duration = Duration::from_secs(2);
+const BOOTSTRAP_BACKOFF_MAX: Duration = Duration::from_secs(30);
+const BOOTSTRAP_IDLE_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Per-bootstrap-peer exponential dial backoff state (`#41`): `2s -> 4s -> 8s -> 16s -> 30s`
+/// on consecutive failures, resetting to `2s` on success.
+#[derive(Clone, Debug)]
+pub(crate) struct BootstrapPeerState {
+    pub(crate) node_id: NodeId,
+    pub(crate) endpoint_id: EndpointId,
+    pub(crate) backoff: Duration,
+    pub(crate) next_attempt_at: Instant,
+}
+
+impl BootstrapPeerState {
+    pub(crate) fn new(node_id: NodeId, endpoint_id: EndpointId, now: Instant) -> Self {
+        Self {
+            node_id,
+            endpoint_id,
+            backoff: BOOTSTRAP_BACKOFF_INITIAL,
+            next_attempt_at: now,
+        }
+    }
+
+    pub(crate) fn record_success(&mut self, now: Instant) {
+        self.backoff = BOOTSTRAP_BACKOFF_INITIAL;
+        self.next_attempt_at = now + self.backoff;
+    }
+
+    pub(crate) fn record_failure(&mut self, now: Instant) {
+        let delay = self.backoff;
+        self.next_attempt_at = now + delay;
+        self.backoff = delay.saturating_mul(2).min(BOOTSTRAP_BACKOFF_MAX);
+    }
+}
+
+/// Dial ready disconnected bootstrap peers in parallel with bounded concurrency (`<= max_concurrent`),
+/// rotating the starting offset across rounds, skipping self and already-connected peers, and
+/// updating each peer's exponential backoff (`#41`).
+///
+/// Returns `(attempted, succeeded)`.
+pub(crate) async fn dial_bootstrap_round_concurrent(
+    node: Arc<LiveP2pNode>,
+    my_nid: NodeId,
+    states: &mut [BootstrapPeerState],
+    round_cursor: &mut usize,
+    max_concurrent: usize,
+) -> (usize, usize) {
+    if states.is_empty() {
+        return (0, 0);
+    }
+    let connected: BTreeSet<NodeId> = node.connected_peers().await.into_iter().collect();
+    let now = Instant::now();
+    let len = states.len();
+    let start = *round_cursor % len;
+    *round_cursor = (start + 1) % len;
+
+    let mut ready_indices = Vec::new();
+    for offset in 0..len {
+        let idx = (start + offset) % len;
+        let st = &mut states[idx];
+        if st.node_id == my_nid {
+            continue;
+        }
+        if connected.contains(&st.node_id) {
+            st.backoff = BOOTSTRAP_BACKOFF_INITIAL;
+            st.next_attempt_at = now;
+            continue;
+        }
+        if now >= st.next_attempt_at {
+            ready_indices.push(idx);
+        }
+    }
+
+    if ready_indices.is_empty() {
+        return (0, 0);
+    }
+
+    let cap = max_concurrent.max(1);
+    let mut join_set: tokio::task::JoinSet<(usize, bool)> = tokio::task::JoinSet::new();
+    let mut next_pos = 0usize;
+    let mut attempted = 0usize;
+    let mut succeeded = 0usize;
+
+    while next_pos < ready_indices.len() && join_set.len() < cap {
+        let idx = ready_indices[next_pos];
+        next_pos += 1;
+        let nid = states[idx].node_id;
+        let ep_id = states[idx].endpoint_id;
+        let dial_node = node.clone();
+        attempted += 1;
+        join_set.spawn(async move {
+            let ok = dial_node.connect_peer(nid, ep_id).await.is_ok();
+            (idx, ok)
+        });
+    }
+
+    while let Some(res) = join_set.join_next().await {
+        if let Ok((idx, ok)) = res {
+            let finish_now = Instant::now();
+            if ok {
+                succeeded += 1;
+                states[idx].record_success(finish_now);
+            } else {
+                states[idx].record_failure(finish_now);
+            }
+        }
+        if next_pos < ready_indices.len() {
+            let idx = ready_indices[next_pos];
+            next_pos += 1;
+            let nid = states[idx].node_id;
+            let ep_id = states[idx].endpoint_id;
+            let dial_node = node.clone();
+            attempted += 1;
+            join_set.spawn(async move {
+                let ok = dial_node.connect_peer(nid, ep_id).await.is_ok();
+                (idx, ok)
+            });
+        }
+    }
+
+    (attempted, succeeded)
+}
+
+/// Long-running bounded-concurrency parallel bootstrap dialer (`#41`):
+/// dials up to `BOOTSTRAP_MAX_CONCURRENT_DIALS` (`8`) ready bootstrap peers in parallel so
+/// unreachable/offline prefix entries never block healthy tail peers.
+pub(crate) async fn run_parallel_bootstrap_dialer(
+    node: Arc<LiveP2pNode>,
+    my_nid: NodeId,
+    bootstrap_peers: Vec<(NodeId, EndpointId)>,
+) {
+    let now = Instant::now();
+    let mut seen = BTreeSet::new();
+    let mut states: Vec<BootstrapPeerState> = bootstrap_peers
+        .into_iter()
+        .filter(|&(nid, _)| nid != my_nid && seen.insert(nid))
+        .map(|(nid, ep_id)| BootstrapPeerState::new(nid, ep_id, now))
+        .collect();
+    if states.is_empty() {
+        return;
+    }
+    let mut cursor = 0usize;
+    loop {
+        let (attempted, _) = dial_bootstrap_round_concurrent(
+            node.clone(),
+            my_nid,
+            &mut states,
+            &mut cursor,
+            BOOTSTRAP_MAX_CONCURRENT_DIALS,
+        )
+        .await;
+        let delay = if attempted == 0 {
+            BOOTSTRAP_IDLE_POLL_INTERVAL
+        } else {
+            Duration::from_millis(250)
+        };
+        tokio::time::sleep(delay).await;
+    }
 }
 
 pub(crate) async fn run_event_loop(
@@ -454,16 +616,11 @@ async fn run_standalone_node(
 
     let dial_task = if !bootstrap_peers.is_empty() {
         let dial_node = node.clone();
-        Some(tokio::spawn(async move {
-            loop {
-                for &(nid, ep_id) in &bootstrap_peers {
-                    if nid != my_nid {
-                        let _ = dial_node.connect_peer(nid, ep_id).await;
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(2_000)).await;
-            }
-        }))
+        Some(tokio::spawn(run_parallel_bootstrap_dialer(
+            dial_node,
+            my_nid,
+            bootstrap_peers,
+        )))
     } else {
         None
     };
@@ -608,5 +765,212 @@ mod tests {
 
         drop(active_lock);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_41_bootstrap_backoff_ladder_and_success_reset() {
+        let now = Instant::now();
+        let ep = iroh::SecretKey::from_bytes(&[0x41; 32]).public();
+        let mut st = BootstrapPeerState::new([0x11; 32], ep, now);
+        assert_eq!(st.backoff, Duration::from_secs(2));
+        assert_eq!(st.next_attempt_at, now);
+
+        let expected_delays = [2u64, 4, 8, 16, 30, 30];
+        let mut cursor_t = now;
+        for secs in expected_delays {
+            st.record_failure(cursor_t);
+            assert_eq!(
+                st.next_attempt_at.duration_since(cursor_t),
+                Duration::from_secs(secs),
+                "unexpected exponential backoff delay"
+            );
+            cursor_t = st.next_attempt_at;
+        }
+
+        // Success resets backoff back to 2s
+        st.record_success(cursor_t);
+        assert_eq!(st.backoff, Duration::from_secs(2));
+        assert_eq!(
+            st.next_attempt_at.duration_since(cursor_t),
+            Duration::from_secs(2)
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_41_parallel_bootstrap_connects_healthy_tail_under_1s_past_3_offline_peers() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+
+        use iroh::{EndpointAddr, SecretKey, TransportAddr};
+        use lemmarium_crypto::{AuthKeypair, BlsSecretKey, SIG_ALG_ED25519};
+
+        let make_sk = |tag: u8| {
+            let mut sa = [0u8; 32];
+            sa[0] = tag;
+            sa[1] = 0x41;
+            let mut sb = [0u8; 32];
+            sb[0] = tag;
+            sb[1] = 0x42;
+            let mut si = [0u8; 32];
+            si[0] = tag;
+            si[1] = 0x43;
+            (
+                AuthKeypair::from_seed(SIG_ALG_ED25519, &sa).unwrap(),
+                BlsSecretKey::keygen_ietf(&sb, b"audit-41-bls").unwrap(),
+                SecretKey::from_bytes(&si),
+            )
+        };
+
+        let (h_auth, h_bls, h_iroh) = make_sk(1);
+        let (d_auth, d_bls, d_iroh) = make_sk(2);
+        let mut params = ProtocolParams::devnet_v1();
+        params.allow_single_node_bootstrap = true;
+
+        let genesis = GenesisConfig {
+            version: 1,
+            network: Network::Devnet,
+            genesis_seed: sha256(b"audit-41-parallel-bootstrap"),
+            initial_foundation: "mathlib-v4.36.0".into(),
+            mathlib_manifest_sha256: sha256(b"audit-41-manifest"),
+            genesis_seeds: vec![GenesisSeed {
+                auth_pubkey: h_auth.public_key(),
+                seed_pubkey: h_bls.public_key(),
+                reward_wallet: [0x01; 32],
+                is_archive: false,
+            }],
+            genesis_goals_merkle_root: merkle_root(&[]),
+        };
+
+        let lookup = MemoryLookup::new();
+        let healthy = LiveP2pNode::start(
+            LiveNodeConfig {
+                genesis: genesis.clone(),
+                genesis_goals: Vec::new(),
+                params: params.clone(),
+                lips: LipRegistry::new(),
+                auth_keypair: h_auth,
+                bls_secret: h_bls,
+                iroh_secret: h_iroh,
+                is_archive: false,
+                data_dir: None,
+                round_timeout: Duration::from_secs(5),
+                block_interval: Duration::from_secs(60),
+                auto_produce_blocks: false,
+                max_auto_height: 0,
+                byzantine: ByzantineMode::Honest,
+                transport: P2pTransportMode::Udp {
+                    bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                    static_lookup: lookup.clone(),
+                },
+            },
+            vec![],
+        )
+        .await
+        .unwrap();
+
+        let dialer = Arc::new(
+            LiveP2pNode::start(
+                LiveNodeConfig {
+                    genesis,
+                    genesis_goals: Vec::new(),
+                    params,
+                    lips: LipRegistry::new(),
+                    auth_keypair: d_auth,
+                    bls_secret: d_bls,
+                    iroh_secret: d_iroh,
+                    is_archive: false,
+                    data_dir: None,
+                    round_timeout: Duration::from_secs(5),
+                    block_interval: Duration::from_secs(60),
+                    auto_produce_blocks: false,
+                    max_auto_height: 0,
+                    byzantine: ByzantineMode::Honest,
+                    transport: P2pTransportMode::Udp {
+                        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                        static_lookup: lookup.clone(),
+                    },
+                },
+                vec![],
+            )
+            .await
+            .unwrap(),
+        );
+        lookup.add_endpoint_info(healthy.endpoint_addr());
+        lookup.add_endpoint_info(dialer.endpoint_addr());
+
+        // Bind 3 silent blackhole UDP sockets at the front of `--bootstrap`.
+        // A sequential dialer would stall for 3 * 5s = 15s before touching the healthy 4th peer!
+        let mut blackholes = Vec::new();
+        let mut bootstrap_peers = Vec::new();
+        for idx in 0u8..3 {
+            let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let addr = sock.local_addr().unwrap();
+            let ep = SecretKey::from_bytes(&[0xD0 + idx; 32]).public();
+            let nid: NodeId = [0xE0 + idx; 32];
+            lookup.add_endpoint_info(EndpointAddr::from_parts(ep, [TransportAddr::Ip(addr)]));
+            dialer.register_known_endpoint(nid, ep).await;
+            blackholes.push(sock);
+            bootstrap_peers.push((nid, ep));
+        }
+        // Put the healthy peer strictly LAST (index 3) behind the 3 offline prefix peers!
+        dialer
+            .register_known_endpoint(healthy.node_id(), healthy.endpoint_id())
+            .await;
+        bootstrap_peers.push((healthy.node_id(), healthy.endpoint_id()));
+
+        let start = Instant::now();
+        let dial_task = tokio::spawn(run_parallel_bootstrap_dialer(
+            dialer.clone(),
+            dialer.node_id(),
+            bootstrap_peers.clone(),
+        ));
+
+        let mut connected_at = None;
+        while start.elapsed() < Duration::from_secs(2) {
+            if dialer.connected_peers().await.contains(&healthy.node_id()) {
+                connected_at = Some(start.elapsed());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        dial_task.abort();
+        let _ = dial_task.await;
+
+        let elapsed = connected_at.expect("healthy tail peer MUST connect despite 3 offline prefix peers");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "parallel bootstrap dialer must connect healthy tail peer in < 1s (got {elapsed:?})"
+        );
+
+        // Verify `dial_bootstrap_round_concurrent` skips already-connected healthy peer and
+        // respects per-peer backoff while advancing `round_cursor`.
+        let now = Instant::now();
+        let mut states: Vec<BootstrapPeerState> = bootstrap_peers
+            .iter()
+            .map(|&(nid, ep)| {
+                let mut s = BootstrapPeerState::new(nid, ep, now);
+                if nid != healthy.node_id() {
+                    s.record_failure(now); // put offline peers in backoff
+                }
+                s
+            })
+            .collect();
+        let mut cursor = 0usize;
+        let (attempted, succeeded) = dial_bootstrap_round_concurrent(
+            dialer.clone(),
+            dialer.node_id(),
+            &mut states,
+            &mut cursor,
+            BOOTSTRAP_MAX_CONCURRENT_DIALS,
+        )
+        .await;
+        assert_eq!(attempted, 0, "connected healthy peer & backed-off offline peers must not be redialed");
+        assert_eq!(succeeded, 0);
+        assert_eq!(cursor, 1, "round cursor must rotate across rounds");
+
+        drop(blackholes);
+        healthy.shutdown().await;
+        if let Ok(owned) = Arc::try_unwrap(dialer) {
+            owned.shutdown().await;
+        }
     }
 }

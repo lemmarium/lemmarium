@@ -339,6 +339,30 @@ async fn test_m3_scale_100_live_quic_nodes_global_wan_medium_and_light_blocks() 
         }
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
+    if arr1.len() != n_nodes {
+        for (i, nd) in nodes_arc.iter().enumerate() {
+            if !arr1.contains_key(&i) {
+                let m = nd.metrics_snapshot().await;
+                let peers = nd.connected_peers().await;
+                eprintln!(
+                    "[STUCK h=1] node={i} h={} peers={} s2d=({}) scores={:?} m={:?}",
+                    nd.latest_height(),
+                    peers.len(),
+                    nd.s2d_debug_summary(),
+                    nd.peer_score_summary(),
+                    m
+                );
+            }
+        }
+        let pm = nodes_arc[prop1].metrics_snapshot().await;
+        eprintln!(
+            "[PROP1={prop1}] peers={} s2d=({}) scores={:?} m={:?}",
+            nodes_arc[prop1].connected_peers().await.len(),
+            nodes_arc[prop1].s2d_debug_summary(),
+            nodes_arc[prop1].peer_score_summary(),
+            pm
+        );
+    }
     assert_eq!(
         arr1.len(),
         n_nodes,
@@ -426,6 +450,23 @@ async fn test_m3_scale_100_live_quic_nodes_global_wan_medium_and_light_blocks() 
     storm_stop.store(true, Ordering::Release);
     let _ = storm_task.await;
 
+    if arr2.len() != survivors.len() {
+        for &i in &survivors {
+            if !arr2.contains_key(&i) {
+                let nd = &nodes_arc[i];
+                let m = nd.metrics_snapshot().await;
+                let peers = nd.connected_peers().await;
+                eprintln!(
+                    "[STUCK h=2] node={i} h={} peers={} s2d=({}) scores={:?} m={:?}",
+                    nd.latest_height(),
+                    peers.len(),
+                    nd.s2d_debug_summary(),
+                    nd.peer_score_summary(),
+                    m
+                );
+            }
+        }
+    }
     assert_eq!(
         arr2.len(),
         survivors.len(),
@@ -499,6 +540,20 @@ async fn test_m3_scale_100_live_quic_nodes_global_wan_medium_and_light_blocks() 
     let mut fb74_total = 0u64;
     let mut avg_peers = 0usize;
     for (i, nd) in nodes_arc.iter().enumerate() {
+        if nd.latest_height() != 3 {
+            let m = nd.metrics_snapshot().await;
+            let peers = nd.connected_peers().await;
+            eprintln!(
+                "[STUCK h=3] node={i} ({:?}) dead={} h={} peers={} s2d=({}) scores={:?} m={:?}",
+                regions[i % 4],
+                dead_set.contains(&i),
+                nd.latest_height(),
+                peers.len(),
+                nd.s2d_debug_summary(),
+                nd.peer_score_summary(),
+                m
+            );
+        }
         assert_eq!(
             nd.latest_height(),
             3,

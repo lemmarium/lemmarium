@@ -30,6 +30,9 @@ pub const MAX_INFLIGHT_PULLS_PER_NODE: usize = 6;
 pub const SHARD_PULL_INTERVAL: Duration = Duration::from_millis(100);
 pub const BLOCK_FALLBACK_TIMEOUT: Duration = Duration::from_millis(6_000);
 pub const BLOCK_HARD_FALLBACK_TIMEOUT: Duration = Duration::from_millis(15_000);
+pub const BLOCK_FALLBACK_RETRY_COOLDOWN: Duration = Duration::from_secs(4);
+pub const FALLBACK_IN_FLIGHT_STALE_TIMEOUT: Duration = Duration::from_secs(30);
+pub const RECENT_SERVABLE_HEIGHTS: u64 = 8;
 
 /// Compute the bitmask with the lowest `total` shard bits set (clamped at 32 bits).
 #[inline]
@@ -170,7 +173,7 @@ struct BlockAssembly {
     /// Permanently blacklisted poisoned `shard_set_id`s that failed RS decode / `body_hash` (`F-10`).
     blacklisted_ssids: BTreeSet<Hash32>,
     peer_have: BTreeMap<NodeId, u32>,
-    completed: Option<(Block, BlockFinalizedAnnounce, Vec<Vec<u8>>)>,
+    completed: Option<(Block, Option<BlockFinalizedAnnounce>, Vec<Vec<u8>>)>,
     last_fallback_at: Option<Instant>,
 }
 
@@ -221,6 +224,15 @@ pub enum ShardIngestOutcome {
     },
 }
 
+/// Full-shard `0x7A(HAVE)` notification returned when a pending S2d block assembly is
+/// upgraded to completed servable shards (e.g. from a `0x74 WANT_BLOCK` fallback commit).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShardBitmapNotify {
+    pub block_height: u64,
+    pub header_hash: Hash32,
+    pub have_bitmask: u32,
+}
+
 /// Stateful S2d RS-FEC assembly cache + per-peer `HAVE` tracker + rarest-first pull planner.
 #[derive(Default)]
 pub struct S2dAssembler {
@@ -233,6 +245,8 @@ pub struct S2dAssembler {
     /// Persistent sliding window of ACTUALLY in-flight `WantShard` pulls: `(h, hh, shard_idx) -> (peer, started_at)`.
     /// Tracks real per-peer concurrency across ticks so we NEVER blast 300 duplicate pulls!
     inflight_pulls: BTreeMap<(u64, Hash32, u8), (NodeId, Instant)>,
+    /// Coalesced single-in-flight `0x74 WANT_BLOCK` fallback tasks indexed by `height -> started_at` (#19).
+    fallback_in_flight: BTreeMap<u64, Instant>,
     peer_backoff_until: BTreeMap<NodeId, Instant>,
     pull_tick: u64,
 }
@@ -245,6 +259,7 @@ impl S2dAssembler {
             completed_order: Vec::new(),
             max_cached_blocks: max_cached_blocks.max(8),
             inflight_pulls: BTreeMap::new(),
+            fallback_in_flight: BTreeMap::new(),
             peer_backoff_until: BTreeMap::new(),
             pull_tick: 0,
         }
@@ -291,11 +306,13 @@ impl S2dAssembler {
                 signer_to_ssid,
                 blacklisted_ssids: BTreeSet::new(),
                 peer_have: BTreeMap::new(),
-                completed: Some((block, announce, all_shards)),
+                completed: Some((block, Some(announce), all_shards)),
                 last_fallback_at: None,
             },
         );
         self.pending_peer_have.remove(&key);
+        self.inflight_pulls.retain(|(h, _, _), _| *h != key.0);
+        self.fallback_in_flight.remove(&key.0);
         self.track_completed(key);
     }
 
@@ -351,7 +368,11 @@ impl S2dAssembler {
                 body,
                 finality_cert: ann.finality_cert.clone(),
             };
-            entry.completed = Some((blk.clone(), ann, all_shards.clone()));
+            entry.completed = Some((blk.clone(), Some(ann), all_shards.clone()));
+            entry.last_fallback_at = None;
+            self.inflight_pulls
+                .retain(|(h, hh, _), _| !(*h == key.0 && *hh == key.1));
+            self.fallback_in_flight.remove(&key.0);
             self.track_completed(key);
             return Ok(AnnounceOutcome::ReconstructedInline {
                 block: Box::new(blk),
@@ -527,9 +548,11 @@ impl S2dAssembler {
         }
 
         if let Some((blk, ann, all_shards, full_mask)) = reconstructed {
-            entry.completed = Some((blk.clone(), ann.clone(), all_shards.clone()));
+            entry.completed = Some((blk.clone(), Some(ann.clone()), all_shards.clone()));
+            entry.last_fallback_at = None;
             self.inflight_pulls
                 .retain(|(h, hh, _), _| !(*h == key.0 && *hh == key.1));
+            self.fallback_in_flight.remove(&key.0);
             self.track_completed(key);
             return Ok(ShardIngestOutcome::Reconstructed {
                 block: Box::new(blk),
@@ -561,13 +584,22 @@ impl S2dAssembler {
         Ok(ShardIngestOutcome::Duplicate)
     }
 
-    /// Prune incomplete S2d assemblies, pending `HAVE` buffers, and in-flight pulls for heights
-    /// already committed on chain (`<= latest_height`, `F-10`).
+    /// Prune incomplete S2d assemblies, pending `HAVE` buffers, in-flight pulls, and in-flight
+    /// `0x74` fallback markers for heights already committed on chain (`<= latest_height`, `F-10` / `#18` / `#19`).
+    ///
+    /// Preserves completed servable entries within the bounded recent retention window
+    /// (`height + RECENT_SERVABLE_HEIGHTS >= latest_height`) so downstream relays can still pull
+    /// shards for recently committed blocks while pruning older completed entries to bound RAM.
     pub fn prune_committed_through(&mut self, latest_height: u64) {
-        self.blocks
-            .retain(|(h, _), e| *h > latest_height || e.completed.is_some());
+        self.blocks.retain(|(h, _), e| {
+            *h > latest_height
+                || (e.completed.is_some()
+                    && h.saturating_add(RECENT_SERVABLE_HEIGHTS) >= latest_height)
+        });
+        self.completed_order.retain(|k| self.blocks.contains_key(k));
         self.pending_peer_have.retain(|(h, _), _| *h > latest_height);
         self.inflight_pulls.retain(|(h, _, _), _| *h > latest_height);
+        self.fallback_in_flight.retain(|&h, _| h > latest_height);
     }
 
     /// Clear a misbehaving peer's advertised `HAVE` bitmask for `(height, hh)` (`F-17`).
@@ -605,26 +637,106 @@ impl S2dAssembler {
         }
     }
 
+    /// Upgrade an in-flight S2d assembly for `(height, header_hash)` to completed servable shards
+    /// from a verified full `Block` (e.g. received via `0x74 WANT_BLOCK` fallback) BEFORE calling
+    /// `prune_committed_through(height)` (`#18`).
+    ///
+    /// Verifies `block` matches `(height, header_hash)` and `header.body_hash`, deterministically
+    /// re-encodes all `k + r` RS-FEC shards, matches/selects the honest announcement `shard_set_id`
+    /// (blacklisting any mismatched poisoned shard sets), stores completed servable shards, clears
+    /// pending pull/fallback state for `height`, and returns `Some(ShardBitmapNotify)` so the caller
+    /// can immediately broadcast `0x7A(HAVE)` to peers.
+    pub fn mark_completed_before_prune(
+        &mut self,
+        height: u64,
+        header_hash: Hash32,
+        block: &Block,
+    ) -> Option<ShardBitmapNotify> {
+        if block.header.block_height != height || block.header.header_hash() != header_hash {
+            return None;
+        }
+        let key = (height, header_hash);
+        self.pending_peer_have.remove(&key);
+        let entry = self.blocks.get_mut(&key)?;
+        if entry.completed.is_some() {
+            self.inflight_pulls
+                .retain(|(h, hh, _), _| !(*h == height && *hh == header_hash));
+            self.fallback_in_flight.remove(&height);
+            return None;
+        }
+        let body_raw = block.body.encode_canonical();
+        if sha256(&body_raw) != block.header.body_hash {
+            return None;
+        }
+        let (fec, all_shards) = s2d_rs_encode(&body_raw).ok()?;
+        let computed_len = u32::try_from(body_raw.len()).ok()?;
+        let computed_hashes: Vec<Hash32> = all_shards.iter().map(|s| sha256(s)).collect();
+        let full_mask = full_shard_bitmask(all_shards.len());
+
+        let matching_ann = entry
+            .shard_sets
+            .iter()
+            .filter(|(ssid, ss)| {
+                !entry.blacklisted_ssids.contains(*ssid)
+                    && ss.announce.body_cbor_len == computed_len
+                    && ss.announce.fec_scheme == fec.fec_scheme
+                    && ss.announce.shard_hashes == computed_hashes
+            })
+            .max_by_key(|(_, ss)| {
+                (
+                    ss.endorsers.len() >= 2,
+                    ss.endorsers.contains(&ss.announce.header.orig_proposer_id),
+                    ss.shards.len(),
+                )
+            })
+            .map(|(_, ss)| ss.announce.clone());
+
+        let mismatched_ssids: Vec<Hash32> = entry
+            .shard_sets
+            .iter()
+            .filter(|(_, ss)| {
+                ss.announce.body_cbor_len != computed_len
+                    || ss.announce.fec_scheme != fec.fec_scheme
+                    || ss.announce.shard_hashes != computed_hashes
+            })
+            .map(|(&ssid, _)| ssid)
+            .collect();
+        for bad_ssid in mismatched_ssids {
+            entry.shard_sets.remove(&bad_ssid);
+            entry.blacklisted_ssids.insert(bad_ssid);
+        }
+        for ss in entry.shard_sets.values_mut() {
+            ss.shards.clear();
+            ss.have_bitmask = full_mask;
+        }
+
+        entry.completed = Some((block.clone(), matching_ann, all_shards));
+        entry.last_fallback_at = None;
+        self.inflight_pulls.retain(|(h, _, _), _| *h != height);
+        self.fallback_in_flight.remove(&height);
+        self.track_completed(key);
+        Some(ShardBitmapNotify {
+            block_height: height,
+            header_hash,
+            have_bitmask: full_mask,
+        })
+    }
+
     /// Mark an in-flight block as completed after receiving the full `Block` via `0x74 WANT_BLOCK`
     /// fallback, re-encoding all `k + r` shards so this node immediately stops pulling and begins
     /// serving shards to lagging peers! Returns `(header_hash, full_have_bitmask)` if an existing
     /// announce was upgraded to completed.
+    ///
+    /// Backward-compatible wrapper around [`Self::mark_completed_before_prune`]. Call BEFORE
+    /// [`Self::prune_committed_through`] so the tracked announcement is upgraded and retained for
+    /// serving downstream `0x7A(WANT_SHARD)` requests.
     pub fn mark_completed_from_block(&mut self, block: &Block) -> Option<(Hash32, u32)> {
-        let h = block.header.block_height;
-        let hh = block.header.header_hash();
-        let key = (h, hh);
-        self.pending_peer_have.remove(&key);
-        let entry = self.blocks.get_mut(&key)?;
-        if entry.completed.is_some() {
-            return None;
-        }
-        let ann = entry.preferred_shard_set()?.announce.clone();
-        let body_raw = block.body.encode_canonical();
-        let (_, all_shards) = s2d_rs_encode(&body_raw).ok()?;
-        let full_mask = full_shard_bitmask(all_shards.len());
-        entry.completed = Some((block.clone(), ann, all_shards));
-        self.track_completed(key);
-        Some((hh, full_mask))
+        let notify = self.mark_completed_before_prune(
+            block.header.block_height,
+            block.header.header_hash(),
+            block,
+        )?;
+        Some((notify.header_hash, notify.have_bitmask))
     }
 
     /// Fetch a verified shard from either completed blocks or active assembly for `0x7A(WANT_SHARD)`.
@@ -812,25 +924,63 @@ impl S2dAssembler {
         pulls
     }
 
+    /// Explicitly mark a `0x74 WANT_BLOCK` fallback task for `height` as in-flight at `now` (`#19`).
+    /// Note: [`Self::take_fallback_heights`] automatically marks every returned height in-flight.
+    pub fn mark_fallback_started(&mut self, height: u64, now: Instant) {
+        self.fallback_in_flight.insert(height, now);
+        for (&(h, _), entry) in &mut self.blocks {
+            if h == height && entry.completed.is_none() {
+                entry.last_fallback_at = Some(now);
+            }
+        }
+    }
+
+    /// Clear the in-flight `0x74 WANT_BLOCK` fallback marker for `height` once the spawned task
+    /// finishes (whether it succeeded or failed), allowing retry after the `4.0s` cooldown ONLY if
+    /// `height` still has not committed (`#19`).
+    pub fn mark_fallback_finished(&mut self, height: u64) {
+        self.fallback_in_flight.remove(&height);
+    }
+
+    /// Returns `true` if a `0x74` fallback task for `height` is currently tracked as in-flight
+    /// and younger than `FALLBACK_IN_FLIGHT_STALE_TIMEOUT`.
+    pub fn is_fallback_in_flight(&self, height: u64, now: Instant) -> bool {
+        self.fallback_in_flight
+            .get(&height)
+            .is_some_and(|&started_at| {
+                now.saturating_duration_since(started_at) < FALLBACK_IN_FLIGHT_STALE_TIMEOUT
+            })
+    }
+
     /// Return heights (plus known full-block holders) of incomplete blocks that stalled
     /// (`>= BLOCK_FALLBACK_TIMEOUT` / `6.0s` without new shard progress) or exceeded the hard global
     /// assembly cap (`BLOCK_HARD_FALLBACK_TIMEOUT` / `15.0s`) and need `0x74 WANT_BLOCK` fallback!
-    /// Retries every `4.0s` if still incomplete.
+    ///
+    /// Coalesced to at most one in-flight `0x74` fallback task per height (`#19`): every returned
+    /// height is immediately marked in `fallback_in_flight` and skipped on subsequent ticks until
+    /// [`Self::mark_fallback_finished`], [`Self::prune_committed_through`], or
+    /// `FALLBACK_IN_FLIGHT_STALE_TIMEOUT` (`30s`) clears it. Once cleared without commit, retries
+    /// respect `BLOCK_FALLBACK_RETRY_COOLDOWN` (`4.0s`).
     pub fn take_fallback_heights(&mut self, now: Instant) -> Vec<(u64, Vec<NodeId>)> {
+        self.fallback_in_flight.retain(|_, started_at| {
+            now.saturating_duration_since(*started_at) < FALLBACK_IN_FLIGHT_STALE_TIMEOUT
+        });
         let mut out = Vec::new();
         for (&(height, _), entry) in &mut self.blocks {
-            if entry.completed.is_some() {
+            if entry.completed.is_some() || self.fallback_in_flight.contains_key(&height) {
                 continue;
             }
             let due = match entry.last_fallback_at {
                 None => {
-                    now.duration_since(entry.last_progress) >= BLOCK_FALLBACK_TIMEOUT
-                        || now.duration_since(entry.first_seen) >= BLOCK_HARD_FALLBACK_TIMEOUT
+                    now.saturating_duration_since(entry.last_progress) >= BLOCK_FALLBACK_TIMEOUT
+                        || now.saturating_duration_since(entry.first_seen)
+                            >= BLOCK_HARD_FALLBACK_TIMEOUT
                 }
-                Some(prev) => now.duration_since(prev) >= Duration::from_secs(4),
+                Some(prev) => now.saturating_duration_since(prev) >= BLOCK_FALLBACK_RETRY_COOLDOWN,
             };
             if due {
                 entry.last_fallback_at = Some(now);
+                self.fallback_in_flight.insert(height, now);
                 // Prefer peers advertising the highest shard bitmask popcount (likely full block holders!)
                 let mut holders: Vec<(u32, NodeId)> = entry
                     .peer_have
@@ -847,10 +997,19 @@ impl S2dAssembler {
     pub fn debug_summary(&self) -> String {
         let mut parts = Vec::new();
         for ((h, _), entry) in &self.blocks {
-            let uniq = entry
-                .preferred_shard_set()
-                .map(|ss| (ss.shards.len(), ss.fec.k, ss.fec.total_shards()))
-                .unwrap_or((0, 0, 0));
+            let uniq = if let Some((_, _, all_shards)) = &entry.completed {
+                let total = all_shards.len();
+                let k = entry
+                    .preferred_shard_set()
+                    .map(|ss| ss.fec.k)
+                    .unwrap_or(total);
+                (total, k, total)
+            } else {
+                entry
+                    .preferred_shard_set()
+                    .map(|ss| (ss.shards.len(), ss.fec.k, ss.fec.total_shards()))
+                    .unwrap_or((0, 0, 0))
+            };
             parts.push(format!(
                 "h={h}:uniq={}/{}(n={}),done={},have_peers={}",
                 uniq.0,
@@ -868,6 +1027,9 @@ impl S2dAssembler {
     }
 
     fn track_completed(&mut self, key: (u64, Hash32)) {
+        if let Some(pos) = self.completed_order.iter().position(|k| k == &key) {
+            self.completed_order.remove(pos);
+        }
         self.completed_order.push(key);
         while self.completed_order.len() > self.max_cached_blocks {
             let old = self.completed_order.remove(0);
@@ -964,6 +1126,47 @@ mod tests {
         let mut body = BlockBody::default();
         for i in 0u32..100 {
             let h = sha256(&i.to_be_bytes());
+            body.executed_tx_refs.push((h, h));
+        }
+        let header = BlockHeader {
+            genesis_hash: [0x11; 32],
+            block_height: height,
+            prev_block_hash: [0x22; 32],
+            orig_proposer_id: proposer,
+            orig_round: 0,
+            timestamp_utc: 1_700_000_000 + height,
+            body_hash: body.body_hash(),
+            proposer_bls_reveal: SeedReveal {
+                seed_alg_id: SEED_ALG_BLS12_381,
+                sig_bytes: vec![0u8; BLS12_381_SIG_LEN],
+            },
+            roster_merkle_root: [0u8; 32],
+            stubs_merkle_root: [0u8; 32],
+            goals_state_merkle_root: [0u8; 32],
+            gas_state_merkle_root: [0u8; 32],
+            next_block_seed: [0x33; 32],
+            next_base_rate: 1,
+            next_ema_base_rate: 1,
+            next_transfer_fee_lemma: 1,
+        };
+        Block {
+            header,
+            body,
+            finality_cert: FinalityCert {
+                round: 0,
+                precommits: Vec::new(),
+            },
+        }
+    }
+
+    /// Build a >512 KiB block that crosses `FEC_SINGLE_SHARD_THRESHOLD` (256 KiB) so RS-FEC
+    /// produces `k >= 3, r >= 1` (`total_shards >= 4`) for genuine partial-shard testing.
+    fn make_multi_shard_block(height: u64, proposer: NodeId) -> Block {
+        let mut body = BlockBody::default();
+        for i in 0u32..9_000 {
+            let mut h = [0u8; 32];
+            h[0..4].copy_from_slice(&i.to_be_bytes());
+            h[4..12].copy_from_slice(&height.to_be_bytes());
             body.executed_tx_refs.push((h, h));
         }
         let header = BlockHeader {
@@ -1164,5 +1367,245 @@ mod tests {
             asm.on_shard_push(pid, &push),
             Ok(ShardIngestOutcome::Duplicate)
         ));
+    }
+
+    #[test]
+    fn s2d_issue18_mark_completed_before_prune_preserves_servable_shards_and_emits_have() {
+        let kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x18; 32]).unwrap();
+        let pid = kp.public_key().derive_node_id();
+        let holder = [0x44; 32];
+        let ctx = sha256(b"s2d-issue18");
+
+        let blk = make_multi_shard_block(20, pid);
+        let hh = blk.header.header_hash();
+        let (ann, all_shards) =
+            build_announce_and_shards(&blk, pid, &kp, Network::Devnet, &ctx).unwrap();
+        assert!(ann.inline_body_opt.is_none());
+        let fec = s2d_fec_params(ann.body_cbor_len as usize).unwrap();
+        assert!(fec.k >= 3, "expected multi-shard RS-FEC block, got k={}", fec.k);
+        let total = fec.total_shards();
+        let expected_full_mask = full_shard_bitmask(total);
+
+        let mut asm = S2dAssembler::new(16);
+        assert!(matches!(
+            asm.on_verified_announce(ann, fec),
+            Ok(AnnounceOutcome::Registered { .. })
+        ));
+        // Feed only 2 partial shards (< k) so block remains incomplete and triggers fallback.
+        for (idx, shard) in all_shards.iter().enumerate().take(2) {
+            let push = BlockShardPush {
+                block_height: 20,
+                header_hash: hh,
+                shard_index: idx as u8,
+                shard_bytes: shard.clone(),
+                announce_opt: None,
+            };
+            assert!(matches!(
+                asm.on_shard_push(holder, &push),
+                Ok(ShardIngestOutcome::StoredNew { .. })
+            ));
+        }
+        asm.on_peer_have(holder, 20, hh, expected_full_mask);
+        let geo = GeoRttSelector::default();
+        let t_pull = Instant::now() + Duration::from_secs(1);
+        let planned = asm.plan_rarest_pulls(t_pull, 2, &[holder], &geo);
+        assert!(!planned.is_empty());
+        let t_fb = t_pull + BLOCK_FALLBACK_TIMEOUT;
+        let fallbacks = asm.take_fallback_heights(t_fb);
+        assert_eq!(fallbacks.len(), 1);
+        assert_eq!(fallbacks[0].0, 20);
+        assert!(asm.is_fallback_in_flight(20, t_fb));
+
+        // Also register an unrelated incomplete announcement at height 19 to ensure prune drops it.
+        let old_incomplete = make_large_block(19, pid);
+        let old_hh = old_incomplete.header.header_hash();
+        let (old_ann, _) =
+            build_announce_and_shards(&old_incomplete, pid, &kp, Network::Devnet, &ctx).unwrap();
+        let old_fec = s2d_fec_params(old_ann.body_cbor_len as usize).unwrap();
+        asm.on_verified_announce(old_ann, old_fec).unwrap();
+
+        // Upgrade height 20 BEFORE prune_committed_through(20): emits full HAVE bitmap and clears
+        // pending pulls/fallback state.
+        let notify = asm
+            .mark_completed_before_prune(20, hh, &blk)
+            .expect("must emit full HAVE bitmap on fallback completion");
+        assert_eq!(
+            notify,
+            ShardBitmapNotify {
+                block_height: 20,
+                header_hash: hh,
+                have_bitmask: expected_full_mask,
+            }
+        );
+        // Second call is idempotent (returns None so we never double-broadcast HAVE).
+        assert!(asm.mark_completed_from_block(&blk).is_none());
+        assert!(!asm.is_fallback_in_flight(20, t_fb));
+        assert!(asm.inflight_pulls.is_empty());
+
+        // Prune committed through 20: drops incomplete h=19, keeps completed servable h=20!
+        asm.prune_committed_through(20);
+        assert!(!asm.has_active_inflight());
+        assert!(asm.get_shard(19, &old_hh, 0).is_none());
+
+        // Downstream peers can pull EVERY shard (including shards 3..total never received via 0x79).
+        for (idx, expected_shard) in all_shards.iter().enumerate() {
+            let served = asm
+                .get_shard(20, &hh, idx as u8)
+                .expect("completed fallback block must serve all RS shards");
+            assert_eq!(served, *expected_shard);
+        }
+
+        // Retained through recent servable window (20 + RECENT_SERVABLE_HEIGHTS == 28), then pruned at 29.
+        asm.prune_committed_through(20 + RECENT_SERVABLE_HEIGHTS);
+        assert!(asm.get_shard(20, &hh, 0).is_some());
+        asm.prune_committed_through(20 + RECENT_SERVABLE_HEIGHTS + 1);
+        assert!(asm.get_shard(20, &hh, 0).is_none());
+        assert!(asm.completed_order.is_empty());
+    }
+
+    #[test]
+    fn s2d_issue18_backward_compat_poisoned_set_and_validation() {
+        let kp_prop = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x19; 32]).unwrap();
+        let kp_byz = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x1A; 32]).unwrap();
+        let prop_id = kp_prop.public_key().derive_node_id();
+        let byz_id = kp_byz.public_key().derive_node_id();
+        let ctx = sha256(b"s2d-issue18-compat");
+
+        let blk = make_multi_shard_block(25, prop_id);
+        let hh = blk.header.header_hash();
+        let (honest_ann, honest_shards) =
+            build_announce_and_shards(&blk, prop_id, &kp_prop, Network::Devnet, &ctx).unwrap();
+        let fec = s2d_fec_params(honest_ann.body_cbor_len as usize).unwrap();
+        assert!(fec.k >= 3, "expected multi-shard RS-FEC block, got k={}", fec.k);
+        let expected_full_mask = full_shard_bitmask(honest_shards.len());
+
+        // Untracked block (e.g. historical 0x74 catch-up sync) returns None without spamming HAVE.
+        let mut asm = S2dAssembler::new(16);
+        assert!(asm.mark_completed_from_block(&blk).is_none());
+
+        // Register poisoned set first (with 2 poisoned shards so it would beat honest in preferred_shard_set),
+        // then honest set alongside it.
+        let bogus_raw = vec![0xCD; honest_ann.body_cbor_len as usize];
+        let (_, bogus_shards) = s2d_rs_encode(&bogus_raw).unwrap();
+        let mut poison_ann = honest_ann.clone();
+        poison_ann.shard_hashes = bogus_shards.iter().map(|s| sha256(s)).collect();
+        poison_ann.announce_signer_id = byz_id;
+
+        asm.on_verified_announce(poison_ann.clone(), fec).unwrap();
+        asm.on_verified_announce(honest_ann, fec).unwrap();
+        for (i, shard) in bogus_shards.iter().enumerate().take(2) {
+            let push = BlockShardPush {
+                block_height: 25,
+                header_hash: hh,
+                shard_index: i as u8,
+                shard_bytes: shard.clone(),
+                announce_opt: None,
+            };
+            assert!(matches!(
+                asm.on_shard_push(byz_id, &push),
+                Ok(ShardIngestOutcome::StoredNew { .. })
+            ));
+        }
+
+        // Corrupted block body or mismatched height/header_hash MUST be rejected.
+        let mut bad_blk = blk.clone();
+        bad_blk.body.executed_tx_refs.pop();
+        assert!(asm.mark_completed_before_prune(25, hh, &bad_blk).is_none());
+        assert!(asm.mark_completed_before_prune(26, hh, &blk).is_none());
+        assert!(asm.mark_completed_before_prune(25, [0xEE; 32], &blk).is_none());
+
+        // Backward-compatible `mark_completed_from_block` upgrades with honest shards, blacklists
+        // the poisoned shard set, and survives `prune_committed_through(25)`.
+        let (out_hh, out_mask) = asm
+            .mark_completed_from_block(&blk)
+            .expect("must upgrade tracked block");
+        assert_eq!(out_hh, hh);
+        assert_eq!(out_mask, expected_full_mask);
+        asm.prune_committed_through(25);
+        for (i, expected) in honest_shards.iter().enumerate() {
+            assert_eq!(asm.get_shard(25, &hh, i as u8).unwrap(), *expected);
+        }
+    }
+
+    #[test]
+    fn s2d_issue19_fallback_coalescing_prevents_4s_stacking_and_retriggers_on_finish() {
+        let kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x1B; 32]).unwrap();
+        let pid = kp.public_key().derive_node_id();
+        let holder = [0x55; 32];
+        let ctx = sha256(b"s2d-issue19");
+
+        let blk = make_large_block(15, pid);
+        let hh = blk.header.header_hash();
+        let (ann, _) = build_announce_and_shards(&blk, pid, &kp, Network::Devnet, &ctx).unwrap();
+        let fec = s2d_fec_params(ann.body_cbor_len as usize).unwrap();
+
+        let mut asm = S2dAssembler::new(16);
+        asm.on_verified_announce(ann, fec).unwrap();
+        asm.on_peer_have(holder, 15, hh, 0xFFFF);
+
+        let t0 = Instant::now();
+        // Before BLOCK_FALLBACK_TIMEOUT (6s): no fallback emitted.
+        assert!(
+            asm.take_fallback_heights(t0 + Duration::from_secs(5))
+                .is_empty()
+        );
+
+        // First due fallback fires at t1 = t0 + 6s and marks height 15 in-flight.
+        let t1 = t0 + BLOCK_FALLBACK_TIMEOUT;
+        let first = asm.take_fallback_heights(t1);
+        assert_eq!(first, vec![(15, vec![holder])]);
+        assert!(asm.is_fallback_in_flight(15, t1));
+
+        // Advance across 1s ticks for 29 full seconds after t1 (35s total since announce, crossing
+        // seven 4s retry intervals and BLOCK_HARD_FALLBACK_TIMEOUT): MUST emit ZERO extra triggers!
+        let mut extra_triggers = 0usize;
+        for secs in 1..30 {
+            let tick = t1 + Duration::from_secs(secs);
+            extra_triggers += asm.take_fallback_heights(tick).len();
+        }
+        assert_eq!(
+            extra_triggers, 0,
+            "in-flight fallback must never stack 4s retries"
+        );
+        assert!(asm.is_fallback_in_flight(15, t1 + Duration::from_secs(29)));
+
+        // Once the in-flight 0x74 task finishes (without committing), the next due tick cleanly re-triggers!
+        asm.mark_fallback_finished(15);
+        assert!(!asm.is_fallback_in_flight(15, t1 + Duration::from_secs(29)));
+        let t2 = t1 + Duration::from_secs(29);
+        let second = asm.take_fallback_heights(t2);
+        assert_eq!(second, vec![(15, vec![holder])]);
+        assert!(asm.is_fallback_in_flight(15, t2));
+
+        // Fast failure: if task finishes after 1s, 4s cooldown is still enforced before re-triggering.
+        asm.mark_fallback_finished(15);
+        assert!(
+            asm.take_fallback_heights(t2 + Duration::from_secs(1))
+                .is_empty()
+        );
+        assert!(
+            asm.take_fallback_heights(t2 + Duration::from_secs(3))
+                .is_empty()
+        );
+        let t3 = t2 + BLOCK_FALLBACK_RETRY_COOLDOWN;
+        let third = asm.take_fallback_heights(t3);
+        assert_eq!(third, vec![(15, vec![holder])]);
+
+        // Safety stale-task timeout: if mark_fallback_finished is never called, after 30s it recovers.
+        assert!(
+            asm.take_fallback_heights(t3 + Duration::from_secs(29))
+                .is_empty()
+        );
+        let t4 = t3 + FALLBACK_IN_FLIGHT_STALE_TIMEOUT;
+        let fourth = asm.take_fallback_heights(t4);
+        assert_eq!(fourth, vec![(15, vec![holder])]);
+
+        // prune_committed_through clears fallback_in_flight <= committed height and keeps > committed height.
+        asm.mark_fallback_started(16, t4);
+        assert!(asm.is_fallback_in_flight(15, t4));
+        assert!(asm.is_fallback_in_flight(16, t4));
+        asm.prune_committed_through(15);
+        assert!(!asm.is_fallback_in_flight(15, t4));
+        assert!(asm.is_fallback_in_flight(16, t4));
     }
 }

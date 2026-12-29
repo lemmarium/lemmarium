@@ -270,6 +270,104 @@ impl PeerDirectory {
         self.entries.is_empty()
     }
 
+    /// Returns all currently cached records whose `node_id` is in `roster` in deterministic
+    /// `NodeId` order (`#13`), allowing callers to project newly-bonded roster nodes into
+    /// `iroh::address_lookup::memory::MemoryLookup` after block commit, snapshot import, or recovery.
+    pub fn roster_records(&self, roster: &BTreeSet<NodeId>) -> Vec<SignedEndpointRecord> {
+        self.entries
+            .iter()
+            .filter(|(nid, _)| roster.contains(*nid))
+            .map(|(_, rec)| rec.clone())
+            .collect()
+    }
+
+    /// Compute the authoritative current `EndpointAddr` for `ep_id` across active `roster` records
+    /// (`#14`), bounded to `MAX_DIRECT_ADDRS`. Callers should apply this with
+    /// `MemoryLookup::set_endpoint_info` (replacing stale historical IP/ports instead of unioning)
+    /// or `MemoryLookup::remove_endpoint_info` when `None`.
+    pub fn endpoint_addr_for_roster(
+        &self,
+        ep_id: &EndpointId,
+        roster: &BTreeSet<NodeId>,
+    ) -> Option<EndpointAddr> {
+        let target = ep_id.as_bytes();
+        let mut matched = false;
+        let mut unique_addrs: BTreeSet<SocketAddr> = BTreeSet::new();
+        for (nid, rec) in &self.entries {
+            if roster.contains(nid) && &rec.iroh_endpoint_id == target {
+                matched = true;
+                for s in &rec.direct_addrs {
+                    if let Ok(sa) = s.parse::<SocketAddr>() {
+                        unique_addrs.insert(sa);
+                    }
+                }
+            }
+        }
+        if !matched {
+            return None;
+        }
+        let addrs: Vec<TransportAddr> = unique_addrs
+            .into_iter()
+            .take(MAX_DIRECT_ADDRS)
+            .map(TransportAddr::Ip)
+            .collect();
+        Some(EndpointAddr::from_parts(*ep_id, addrs))
+    }
+
+    /// Compute deduplicated, authoritative `EndpointAddr`s for every `EndpointId` owned by cached
+    /// active `roster` records (`#13` + `#14`), ready for `MemoryLookup::set_endpoint_info`.
+    pub fn roster_endpoint_addrs(&self, roster: &BTreeSet<NodeId>) -> Vec<EndpointAddr> {
+        let mut by_ep: BTreeMap<EndpointId, BTreeSet<SocketAddr>> = BTreeMap::new();
+        for (nid, rec) in &self.entries {
+            if !roster.contains(nid) {
+                continue;
+            }
+            let Ok(ep_id) = EndpointId::from_bytes(&rec.iroh_endpoint_id) else {
+                continue;
+            };
+            let set = by_ep.entry(ep_id).or_default();
+            for s in &rec.direct_addrs {
+                if let Ok(sa) = s.parse::<SocketAddr>() {
+                    set.insert(sa);
+                }
+            }
+        }
+        by_ep
+            .into_iter()
+            .map(|(ep_id, addrs)| {
+                let transport_addrs: Vec<TransportAddr> = addrs
+                    .into_iter()
+                    .take(MAX_DIRECT_ADDRS)
+                    .map(TransportAddr::Ip)
+                    .collect();
+                EndpointAddr::from_parts(ep_id, transport_addrs)
+            })
+            .collect()
+    }
+
+    /// Returns `EndpointId`s currently present in this directory that are NOT referenced by any
+    /// active `roster` node (allowing callers to prune exited/unbonded endpoints from `MemoryLookup`).
+    pub fn non_roster_endpoints(&self, roster: &BTreeSet<NodeId>) -> Vec<EndpointId> {
+        let mut roster_eps: BTreeSet<Hash32> = BTreeSet::new();
+        for (nid, rec) in &self.entries {
+            if roster.contains(nid) {
+                roster_eps.insert(rec.iroh_endpoint_id);
+            }
+        }
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        for (nid, rec) in &self.entries {
+            if !roster.contains(nid)
+                && !roster_eps.contains(&rec.iroh_endpoint_id)
+                && seen.insert(rec.iroh_endpoint_id)
+                && let Ok(ep_id) = EndpointId::from_bytes(&rec.iroh_endpoint_id)
+            {
+                out.push(ep_id);
+            }
+        }
+        out
+    }
+
     pub fn encode_batch(&self, max_bytes: usize) -> Vec<u8> {
         self.encode_batch_prioritized(max_bytes, &BTreeSet::new())
     }
@@ -292,6 +390,126 @@ impl PeerDirectory {
             est += encoded_len;
             items.push(rec.to_cbor());
         }
+        lemmarium_protocol::cbor::encode_cbor(&CborValue::Array(items))
+    }
+
+    /// Select a rotated peer-directory batch fitting within `max_bytes` of canonical CBOR (`#11`):
+    ///
+    /// 1. Pack verified records for `priority_ids` (deduped, preserving order — e.g. self plus
+    ///    current/next-height witnesses) first while respecting `max_bytes`.
+    /// 2. Collect remaining `roster` records in deterministic `NodeId`-sorted order, start from
+    ///    `*roster_cursor % len`, wrap around and pack as many contiguous records as fit in
+    ///    `max_bytes`, advancing `*roster_cursor`.
+    /// 3. Fill any remaining byte budget from non-roster records starting at `*other_cursor % len`,
+    ///    advancing `*other_cursor`.
+    pub fn select_batch_rotated(
+        &self,
+        roster: &BTreeSet<NodeId>,
+        priority_ids: &[NodeId],
+        roster_cursor: &mut usize,
+        other_cursor: &mut usize,
+        max_bytes: usize,
+    ) -> Vec<SignedEndpointRecord> {
+        const CBOR_ARRAY_OVERHEAD: usize = 8;
+        if max_bytes < CBOR_ARRAY_OVERHEAD {
+            return Vec::new();
+        }
+        let mut selected: Vec<SignedEndpointRecord> = Vec::new();
+        let mut included: BTreeSet<NodeId> = BTreeSet::new();
+        let mut est = CBOR_ARRAY_OVERHEAD;
+
+        // 1. Priority records first (deduped, preserving caller order)
+        for nid in priority_ids {
+            if included.contains(nid) {
+                continue;
+            }
+            if let Some(rec) = self.entries.get(nid) {
+                let encoded_len = rec.encode_canonical().len();
+                if est + encoded_len <= max_bytes {
+                    est += encoded_len;
+                    selected.push(rec.clone());
+                    included.insert(*nid);
+                }
+            }
+        }
+
+        // 2. Remaining on-chain roster records with wrap-around rotating cursor
+        let remaining_roster: Vec<&SignedEndpointRecord> = self
+            .entries
+            .values()
+            .filter(|r| roster.contains(&r.node_id) && !included.contains(&r.node_id))
+            .collect();
+        if !remaining_roster.is_empty() {
+            let len = remaining_roster.len();
+            let start = *roster_cursor % len;
+            let mut advanced = 0usize;
+            for offset in 0..len {
+                let rec = remaining_roster[(start + offset) % len];
+                let encoded_len = rec.encode_canonical().len();
+                if CBOR_ARRAY_OVERHEAD + encoded_len > max_bytes {
+                    // Single record cannot fit in any batch of `max_bytes`; advance past it.
+                    advanced += 1;
+                    continue;
+                }
+                if est + encoded_len > max_bytes {
+                    break;
+                }
+                est += encoded_len;
+                selected.push((*rec).clone());
+                included.insert(rec.node_id);
+                advanced += 1;
+            }
+            *roster_cursor = (start + advanced) % len;
+        }
+
+        // 3. Remaining non-roster records with wrap-around rotating cursor
+        let remaining_other: Vec<&SignedEndpointRecord> = self
+            .entries
+            .values()
+            .filter(|r| !roster.contains(&r.node_id) && !included.contains(&r.node_id))
+            .collect();
+        if !remaining_other.is_empty() {
+            let len = remaining_other.len();
+            let start = *other_cursor % len;
+            let mut advanced = 0usize;
+            for offset in 0..len {
+                let rec = remaining_other[(start + offset) % len];
+                let encoded_len = rec.encode_canonical().len();
+                if CBOR_ARRAY_OVERHEAD + encoded_len > max_bytes {
+                    advanced += 1;
+                    continue;
+                }
+                if est + encoded_len > max_bytes {
+                    break;
+                }
+                est += encoded_len;
+                selected.push((*rec).clone());
+                advanced += 1;
+            }
+            *other_cursor = (start + advanced) % len;
+        }
+
+        selected
+    }
+
+    /// Encode a rotated peer-directory sync batch (`#11`) into canonical CBOR bytes guaranteed to
+    /// fit within `max_bytes` (for `max_bytes >= 8`), advancing `roster_cursor` and `other_cursor`.
+    pub fn encode_batch_rotated(
+        &self,
+        roster: &BTreeSet<NodeId>,
+        priority_ids: &[NodeId],
+        roster_cursor: &mut usize,
+        other_cursor: &mut usize,
+        max_bytes: usize,
+    ) -> Vec<u8> {
+        let records = self.select_batch_rotated(
+            roster,
+            priority_ids,
+            roster_cursor,
+            other_cursor,
+            max_bytes,
+        );
+        let items: Vec<CborValue> = records.iter().map(CanonicalCbor::to_cbor).collect();
         lemmarium_protocol::cbor::encode_cbor(&CborValue::Array(items))
     }
 
@@ -416,5 +634,178 @@ mod tests {
         let ids: BTreeSet<NodeId> = decoded.into_iter().map(|r| r.node_id).collect();
         assert!(ids.contains(&r1.node_id));
         assert!(ids.contains(&r2.node_id));
+    }
+
+    fn make_mldsa44_record(seed_u32: u32, seq: u64, port: u16) -> SignedEndpointRecord {
+        use lemmarium_crypto::SIG_ALG_ML_DSA_44;
+        let seed = sha256(&seed_u32.to_be_bytes());
+        let kp = AuthKeypair::from_seed(SIG_ALG_ML_DSA_44, &seed).unwrap();
+        let ep_secret = iroh::SecretKey::from_bytes(&seed);
+        let sa: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let ep_addr = EndpointAddr::from_parts(ep_secret.public(), [TransportAddr::Ip(sa)]);
+        SignedEndpointRecord::build_signed(Network::Devnet, &[0x42; 32], &kp, &ep_addr, seq, true)
+    }
+
+    #[test]
+    fn peer_dir_encode_batch_rotated_covers_160_mldsa44_roster_records_within_3_rounds() {
+        let mut dir = PeerDirectory::new();
+        let mut roster = BTreeSet::new();
+        let mut all_ids = Vec::with_capacity(160);
+
+        for i in 0u32..160 {
+            let rec = make_mldsa44_record(50_000 + i, 1, 20_000 + (i as u16));
+            // Sanity check ML-DSA-44 record size matches audit #11 (~3.8 KiB)
+            let encoded_len = rec.encode_canonical().len();
+            assert!(
+                (3_700..=4_100).contains(&encoded_len),
+                "unexpected ML-DSA-44 record size: {encoded_len}"
+            );
+            roster.insert(rec.node_id);
+            all_ids.push(rec.node_id);
+            assert!(dir.insert_verified_with_roster(rec, &roster).0);
+        }
+
+        // Control: legacy fixed-prefix `encode_batch_prioritized` gets stuck at ~68 IDs forever
+        let mut legacy_seen = BTreeSet::new();
+        for _ in 0..3 {
+            let raw = dir.encode_batch_prioritized(MAX_PEER_DIR_FRAME_BYTES, &roster);
+            assert!(raw.len() <= MAX_PEER_DIR_FRAME_BYTES);
+            for r in PeerDirectory::decode_batch(&raw).unwrap() {
+                legacy_seen.insert(r.node_id);
+            }
+        }
+        assert!(
+            legacy_seen.len() < 80,
+            "expected legacy prefix encoding to saturate around 68, got {}",
+            legacy_seen.len()
+        );
+
+        // #11 Fix: `encode_batch_rotated` with self + 5 active witnesses in `priority_ids`
+        // (plus a duplicate priority ID to test deduping) covers 160/160 unique roster IDs in 3 rounds!
+        let priority_ids = vec![
+            all_ids[0],
+            all_ids[1],
+            all_ids[2],
+            all_ids[3],
+            all_ids[4],
+            all_ids[5],
+            all_ids[0], // duplicate must be ignored
+        ];
+        let mut roster_cursor = 0usize;
+        let mut other_cursor = 0usize;
+        let mut rotated_seen = BTreeSet::new();
+
+        for round in 0..3 {
+            let raw = dir.encode_batch_rotated(
+                &roster,
+                &priority_ids,
+                &mut roster_cursor,
+                &mut other_cursor,
+                MAX_PEER_DIR_FRAME_BYTES,
+            );
+            assert!(
+                raw.len() <= MAX_PEER_DIR_FRAME_BYTES,
+                "round {round} exceeded 256 KiB limit: {}",
+                raw.len()
+            );
+            let decoded = PeerDirectory::decode_batch(&raw).unwrap();
+            // First 6 entries MUST be the deduped priority_ids in exact caller order
+            let prefix: Vec<NodeId> = decoded.iter().take(6).map(|r| r.node_id).collect();
+            assert_eq!(prefix, all_ids[..6]);
+            // No duplicate NodeIds inside a single batch
+            let batch_unique: BTreeSet<NodeId> = decoded.iter().map(|r| r.node_id).collect();
+            assert_eq!(batch_unique.len(), decoded.len());
+            rotated_seen.extend(batch_unique);
+        }
+
+        assert_eq!(
+            rotated_seen.len(),
+            160,
+            "encode_batch_rotated must cover 160/160 roster IDs within 3 rounds"
+        );
+        assert_eq!(rotated_seen, roster);
+    }
+
+    #[test]
+    fn peer_dir_rotated_other_cursor_and_roster_projection_helpers_13_and_14() {
+        use iroh::address_lookup::memory::MemoryLookup;
+
+        let mut dir = PeerDirectory::new();
+        let mut roster = BTreeSet::new();
+
+        let r1 = make_record(101, 1);
+        let u1 = make_record(102, 1);
+        let u2 = make_record(103, 1);
+        let u3 = make_record(104, 1);
+        roster.insert(r1.node_id);
+
+        for rec in [&r1, &u1, &u2, &u3] {
+            assert!(dir.insert_verified_with_roster(rec.clone(), &roster).0);
+        }
+
+        // Tight budget fitting 1 roster + 1 non-roster record: `other_cursor` rotates across all 3 non-roster peers
+        let rec_len = r1.encode_canonical().len();
+        let budget = 8 + rec_len * 2;
+        let mut r_cur = 0usize;
+        let mut o_cur = 0usize;
+        let mut seen_non_roster = BTreeSet::new();
+        for _ in 0..3 {
+            let raw = dir.encode_batch_rotated(&roster, &[], &mut r_cur, &mut o_cur, budget);
+            for rec in PeerDirectory::decode_batch(&raw).unwrap() {
+                if !roster.contains(&rec.node_id) {
+                    seen_non_roster.insert(rec.node_id);
+                }
+            }
+        }
+        assert_eq!(seen_non_roster.len(), 3);
+
+        // #13: Previously-learned unbonded node `u1` joins on-chain `roster` without a new `seq`
+        assert_eq!(dir.roster_records(&roster).len(), 1);
+        assert_eq!(dir.non_roster_endpoints(&roster).len(), 3);
+        roster.insert(u1.node_id);
+        let roster_recs = dir.roster_records(&roster);
+        assert_eq!(roster_recs.len(), 2);
+        assert!(roster_recs.iter().any(|r| r.node_id == u1.node_id));
+        assert_eq!(dir.non_roster_endpoints(&roster).len(), 2);
+
+        // #14: Same EndpointId rotates IP/port 32 times -> authoritative `endpoint_addr_for_roster`
+        // + `MemoryLookup::set_endpoint_info` retains ONLY the latest 1 address (not 32 stale ports)
+        let seed_auth = sha256(&777u32.to_be_bytes());
+        let kp_auth = AuthKeypair::from_seed(SIG_ALG_ED25519, &seed_auth).unwrap();
+        let ep_secret = iroh::SecretKey::from_bytes(&sha256(b"fixed-ep-777"));
+        let ep_id = ep_secret.public();
+        let mut rotating_roster = BTreeSet::new();
+        rotating_roster.insert(kp_auth.public_key().derive_node_id());
+
+        let lookup = MemoryLookup::new();
+        for step in 1u16..=32 {
+            let sa: SocketAddr = format!("127.0.0.1:{}", 30_000 + step).parse().unwrap();
+            let ep_addr = EndpointAddr::from_parts(ep_id, [TransportAddr::Ip(sa)]);
+            let rec = SignedEndpointRecord::build_signed(
+                Network::Devnet,
+                &[0x42; 32],
+                &kp_auth,
+                &ep_addr,
+                u64::from(step),
+                true,
+            );
+            assert!(dir.insert_verified_with_roster(rec, &rotating_roster).0);
+            let auth_addr = dir
+                .endpoint_addr_for_roster(&ep_id, &rotating_roster)
+                .expect("authoritative addr must exist");
+            lookup.set_endpoint_info(auth_addr);
+        }
+
+        let final_addr = dir
+            .endpoint_addr_for_roster(&ep_id, &rotating_roster)
+            .unwrap();
+        let final_ips: Vec<SocketAddr> = final_addr.ip_addrs().copied().collect();
+        assert_eq!(
+            final_ips,
+            vec!["127.0.0.1:30032".parse::<SocketAddr>().unwrap()]
+        );
+        let lookup_info = lookup.get_endpoint_info(ep_id).expect("stored in lookup");
+        let lookup_ips: Vec<SocketAddr> = lookup_info.ip_addrs().copied().collect();
+        assert_eq!(lookup_ips, final_ips);
     }
 }
