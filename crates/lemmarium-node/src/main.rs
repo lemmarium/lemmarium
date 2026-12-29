@@ -26,6 +26,7 @@ use iroh::address_lookup::memory::MemoryLookup;
 use lemmarium_crypto::{Hash32, WalletId, sha256};
 use lemmarium_node::admin::{AdminServerHandle, start_admin_rpc_server};
 use lemmarium_node::bundles::{BundleKind, DEFAULT_BUNDLE_INTERVAL_BLOCKS};
+use lemmarium_node::dir_lock::DataDirLock;
 use lemmarium_node::p2p::node::{ByzantineMode, LiveNodeConfig, LiveP2pNode, P2pTransportMode};
 use lemmarium_node::p2p::rpc_bridge::{LiveNodeHandle, NodeEvent};
 use lemmarium_node::rpc::{RpcServerHandle, start_public_rpc_server};
@@ -240,15 +241,53 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
+/// Atomically persist `<data_dir>/genesis.cbor` for `--devnet-single-node` strictly AFTER
+/// `LiveP2pNode::start_with_verifier` holds `DataDirLock` and has validated genesis against SQLite.
+fn persist_devnet_genesis(data_dir: &Path, genesis: &GenesisConfig) -> Result<(), String> {
+    let gen_path = data_dir.join("genesis.cbor");
+    let canonical = genesis.encode_canonical();
+    let needs_write = match fs::symlink_metadata(&gen_path) {
+        Err(_) => true,
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!(
+                "SECURITY VIOLATION: devnet genesis path '{}' must not be a symlink",
+                gen_path.display()
+            ));
+        }
+        Ok(_) => fs::read(&gen_path).ok().as_deref() != Some(canonical.as_slice()),
+    };
+    if needs_write {
+        atomic_write_file(&gen_path, &canonical).map_err(|e| {
+            format!(
+                "failed to persist devnet genesis {}: {e}",
+                gen_path.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
 async fn run_standalone_node(
     cli: Cli,
     reward_wallet_opt: Option<WalletId>,
     trusted_cp_opt: Option<(u64, Hash32)>,
     verifier: Arc<dyn ProofVerifier>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    if !cli.devnet_single_node && cli.genesis.is_none() {
+        return Err(
+            "missing network genesis: pass --devnet-single-node for an instant local 1-node Devnet, \
+             --genesis <PATH> to join a multi-node network, or --cluster <PATH> for cluster stress testing"
+                .into(),
+        );
+    }
+
     let network: Network = cli.network.into();
     let is_archive = cli.is_archive();
-    fs::create_dir_all(&cli.data_dir)?;
+
+    // Fail fast before creating keys or mutating `<data_dir>` if another instance already holds
+    // the exclusive writer lock (`#06`). Hold this pre-flight guard through key initialization and
+    // drop it right before handing long-lived ownership to `LiveP2pNode::start_with_verifier`.
+    let preflight_lock = DataDirLock::acquire(&cli.data_dir)?;
 
     let (auth_keypair, bls_secret, iroh_secret) =
         load_or_create_node_keys(&cli.data_dir, cli.key_alg)?;
@@ -303,10 +342,6 @@ async fn run_standalone_node(
             }],
             genesis_goals_merkle_root: merkle_root(&goal_refs),
         };
-        let gen_path = cli.data_dir.join("genesis.cbor");
-        fs::write(&gen_path, genesis.encode_canonical()).map_err(|e| {
-            format!("failed to persist devnet genesis {}: {e}", gen_path.display())
-        })?;
         (genesis, goals, params, Vec::new(), MemoryLookup::new())
     } else if let Some(genesis_path) = &cli.genesis {
         let raw = fs::read(genesis_path)
@@ -334,11 +369,7 @@ async fn run_standalone_node(
         };
         (genesis, goals, params, peers, lookup)
     } else {
-        return Err(
-            "missing network genesis: pass --devnet-single-node for an instant local 1-node Devnet, \
-             --genesis <PATH> to join a multi-node network, or --cluster <PATH> for cluster stress testing"
-                .into(),
-        );
+        unreachable!("validated above that either --devnet-single-node or --genesis is set");
     };
 
     if let Some((cp_h, cp_sha)) = trusted_cp_opt {
@@ -359,6 +390,10 @@ async fn run_standalone_node(
         cli.max_height
     };
     let bootstrap_eps: Vec<EndpointId> = bootstrap_peers.iter().map(|&(_, ep)| ep).collect();
+
+    // Release the pre-flight guard right before handing long-lived `DataDirLock` ownership to
+    // `LiveP2pNode::start_with_verifier` (`#06`).
+    drop(preflight_lock);
 
     let node = Arc::new(
         LiveP2pNode::start_with_verifier(
@@ -387,6 +422,15 @@ async fn run_standalone_node(
         )
         .await?,
     );
+
+    if cli.devnet_single_node
+        && let Err(e) = persist_devnet_genesis(&cli.data_dir, &genesis)
+    {
+        if let Ok(owned) = Arc::try_unwrap(node) {
+            owned.shutdown().await;
+        }
+        return Err(e.into());
+    }
 
     for &(nid, ep_id) in &bootstrap_peers {
         if nid != my_nid {
@@ -439,4 +483,130 @@ async fn run_standalone_node(
         owned.shutdown().await;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_main_dir(tag: &str) -> PathBuf {
+        let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "lemmarium_node_main_{tag}_{}_{}",
+            std::process::id(),
+            n
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn persist_devnet_genesis_writes_atomically_and_preserves_matching_file() {
+        let dir = temp_main_dir("persist_genesis");
+        let genesis = GenesisConfig {
+            version: 1,
+            network: Network::Devnet,
+            genesis_seed: sha256(b"test-devnet-seed"),
+            initial_foundation: "mathlib-v4.36.0".into(),
+            mathlib_manifest_sha256: sha256(b"test-manifest"),
+            genesis_seeds: Vec::new(),
+            genesis_goals_merkle_root: merkle_root(&[]),
+        };
+        let gen_path = dir.join("genesis.cbor");
+        assert!(!gen_path.exists());
+
+        persist_devnet_genesis(&dir, &genesis).expect("first persist must succeed");
+        assert_eq!(fs::read(&gen_path).unwrap(), genesis.encode_canonical());
+
+        // Calling again with the same genesis is idempotent and preserves exact bytes.
+        persist_devnet_genesis(&dir, &genesis).expect("idempotent persist must succeed");
+        assert_eq!(fs::read(&gen_path).unwrap(), genesis.encode_canonical());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persist_devnet_genesis_rejects_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let dir = temp_main_dir("persist_genesis_symlink");
+        let decoy = dir.join("decoy.cbor");
+        fs::write(&decoy, b"untouched").unwrap();
+        symlink(&decoy, dir.join("genesis.cbor")).unwrap();
+
+        let genesis = GenesisConfig {
+            version: 1,
+            network: Network::Devnet,
+            genesis_seed: sha256(b"test-devnet-seed"),
+            initial_foundation: "mathlib-v4.36.0".into(),
+            mathlib_manifest_sha256: sha256(b"test-manifest"),
+            genesis_seeds: Vec::new(),
+            genesis_goals_merkle_root: merkle_root(&[]),
+        };
+        let err = persist_devnet_genesis(&dir, &genesis)
+            .expect_err("symlink at genesis.cbor must fail closed");
+        assert!(
+            err.contains("SECURITY VIOLATION") && err.contains("symlink"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(fs::read(&decoy).unwrap(), b"untouched");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn standalone_startup_fails_fast_when_data_dir_locked_without_clobbering_files() {
+        let dir = temp_main_dir("locked_startup");
+        let existing_genesis = b"original-active-node-genesis-bytes";
+        let gen_path = dir.join("genesis.cbor");
+        fs::write(&gen_path, existing_genesis).unwrap();
+
+        let active_lock = DataDirLock::acquire(&dir).expect("acquire active DataDirLock");
+
+        let cli = Cli::try_parse_from([
+            "lemmarium-node",
+            "--devnet-single-node",
+            "--data-dir",
+            dir.to_str().unwrap(),
+            "--bind",
+            "127.0.0.1:0",
+        ])
+        .unwrap();
+        let validated = validate_early_cli(&cli).unwrap();
+
+        let err = run_standalone_node(
+            cli,
+            validated.reward_wallet,
+            validated.trusted_checkpoint,
+            validated.verifier,
+        )
+        .await
+        .expect_err("second standalone node on locked data_dir must fail fast");
+        assert!(
+            err.to_string().contains("DATA_DIR_LOCKED"),
+            "expected DATA_DIR_LOCKED error, got: {err}"
+        );
+        assert_eq!(fs::read(&gen_path).unwrap(), existing_genesis);
+        assert!(
+            !dir.join("keys").join("node.key.json").exists(),
+            "keys/node.key.json must not be created while data_dir is locked"
+        );
+        assert!(
+            !dir.join("state.sqlite").exists(),
+            "state.sqlite must not be created while data_dir is locked"
+        );
+        assert!(
+            !dir.join("consensus.wal").exists(),
+            "consensus.wal must not be created while data_dir is locked"
+        );
+
+        drop(active_lock);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

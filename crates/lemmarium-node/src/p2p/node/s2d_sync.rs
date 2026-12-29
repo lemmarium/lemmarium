@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use iroh::endpoint::{Connection, ConnectionError, PathId, SendStream};
-use lemmarium_crypto::{AuthPubKey, Hash32, NodeId};
+use lemmarium_crypto::{AuthPubKey, Hash32, NodeId, verify_auth_sig};
 use lemmarium_protocol::cbor::{CanonicalCbor, CborValue, decode_strict_cbor};
 use lemmarium_protocol::executor::{
     BlockHistoryView, apply_block, bft_quorum_for_roster, select_witnesses,
@@ -18,12 +18,12 @@ use lemmarium_protocol::executor::{
 use lemmarium_protocol::merkle::merkle_root;
 use lemmarium_protocol::params::{GenesisConfig, GenesisGoalEntry};
 use lemmarium_protocol::types::{
-    Block, BlockFinalizedAnnounce, BlockResponse, BlockShardPush, BlockShardSync, StreamStatus,
-    TAG_BLOCK_FINALIZED_ANNOUNCE, TAG_BLOCK_RESPONSE, TAG_BLOCK_SHARD_PUSH, TAG_BLOCK_SHARD_SYNC,
-    TAG_WANT_BLOCK, WantBlock,
+    Block, BlockFinalizedAnnounce, BlockHeader, BlockResponse, BlockShardPush, BlockShardSync,
+    FinalityCert, StreamStatus, TAG_BLOCK_FINALIZED_ANNOUNCE, TAG_BLOCK_RESPONSE,
+    TAG_BLOCK_SHARD_PUSH, TAG_BLOCK_SHARD_SYNC, TAG_WANT_BLOCK, Vote, WantBlock,
 };
 
-use crate::archive::decode_wire_zstd;
+use crate::archive::decode_genesis_goals_zstd;
 use crate::bft::BftEngine;
 use crate::p2p::s2d::{
     AnnounceOutcome, MAX_SHARD_UPLOAD_PER_PEER, ShardIngestOutcome, build_announce_and_shards,
@@ -76,13 +76,14 @@ impl LiveP2pNode {
                         if parsed_gen.genesis_hash() != self.inner.genesis_hash {
                             return Err("0x75 genesis_cbor hash mismatch".into());
                         }
-                        // F-24: Strictly verify `genesis_goals_zstd` decodes to sorted `GenesisGoalEntry`
-                        // list whose Merkle root matches `parsed_gen.genesis_goals_merkle_root`!
+                        // F-24 + #39: Strictly verify `genesis_goals_zstd` decodes via the dedicated
+                        // SPEC-01:707 codec (`<= 1 MiB` compressed, `<= 16 MiB` raw) to a sorted
+                        // `GenesisGoalEntry` list whose Merkle root matches `parsed_gen.genesis_goals_merkle_root`!
                         let goals_vec: Vec<GenesisGoalEntry> = if let Some(goals_zstd) =
                             resp.genesis_goals_zstd
                             && !goals_zstd.is_empty()
                         {
-                            let goals_raw = decode_wire_zstd(&goals_zstd, 1024 * 1024)
+                            let goals_raw = decode_genesis_goals_zstd(&goals_zstd)
                                 .map_err(|e| format!("invalid genesis_goals_zstd: {e}"))?;
                             let cval = decode_strict_cbor(&goals_raw)
                                 .map_err(|e| format!("invalid genesis_goals CBOR: {e}"))?;
@@ -227,6 +228,21 @@ impl LiveP2pNode {
         {
             Ok((_, val)) => {
                 let resp = BlockResponse::from_cbor(&val).map_err(|e| e.to_string())?;
+                {
+                    let mut core = self.inner.core.lock().unwrap();
+                    let tip = core.store.latest_height();
+                    for blk in &resp.blocks {
+                        let h = blk.header.block_height;
+                        if h >= 1 && h <= tip {
+                            detect_and_halt_on_conflicting_committed_finality(
+                                &self.inner,
+                                &mut core,
+                                &blk.header,
+                                &blk.finality_cert,
+                            );
+                        }
+                    }
+                }
                 Ok(Ok(resp))
             }
             Err(status) => Ok(Err(status)),
@@ -654,13 +670,107 @@ pub(super) async fn handle_block_announce_0x82(node: Arc<NodeInner>, bytes: &[u8
     }
 }
 
+/// #20: Cryptographically verify an inbound `(header, finality_cert)` targeting an already-committed
+/// height `1 <= h <= core.store.latest_height()` when `incoming_header_hash != local_meta.header_hash`.
+///
+/// - Normal duplicate/replay (`incoming_header_hash == local_meta.header_hash`): returns `false`.
+/// - Missing historical lookback state OR forged/insufficient `FinalityCert`: ignored (`false`),
+///   NEVER halting on unverified claims.
+/// - Valid conflicting `FinalityCert` (`orig_round <= fc.round`, `>= quorum` distinct strictly
+///   sorted valid witness precommits against historical `resolve_effective_pre_roster(h)`):
+///   transitions `core.bft` to `SafetyHalted`, logs `[CRITICAL][SAFETY_HALT]`, and returns `true`.
+fn detect_and_halt_on_conflicting_committed_finality(
+    node: &NodeInner,
+    core: &mut NodeCore,
+    header: &BlockHeader,
+    fc: &FinalityCert,
+) -> bool {
+    let h = header.block_height;
+    if h == 0 || h > core.store.latest_height() {
+        return false;
+    }
+    let Some(local_meta) = core.store.block_meta(h) else {
+        return false;
+    };
+    let incoming_header_hash = header.header_hash();
+    if incoming_header_hash == local_meta.header_hash {
+        return false;
+    }
+    if header.orig_round > fc.round {
+        return false;
+    }
+    let Some(roster) = resolve_effective_pre_roster(&core.store, h) else {
+        return false;
+    };
+    let Some(prev_meta) = core.store.block_meta(h - 1) else {
+        return false;
+    };
+    let params = core.store.params_at(h);
+    let witnesses = select_witnesses(&roster, &prev_meta.next_block_seed, h, &params);
+    let Some(quorum) = bft_quorum_for_roster(node.network, &params, witnesses.len()) else {
+        return false;
+    };
+    if fc.precommits.len() < quorum || fc.precommits.len() > witnesses.len() {
+        return false;
+    }
+    let ctx = core.store.active_chain_hash(h);
+    let mut prev_nid: Option<NodeId> = None;
+    for (nid, sig) in &fc.precommits {
+        if let Some(p) = prev_nid
+            && p >= *nid
+        {
+            return false;
+        }
+        prev_nid = Some(*nid);
+        if !witnesses.contains(nid) {
+            return false;
+        }
+        let Some(leaf) = roster.get(nid) else {
+            return false;
+        };
+        let dummy = Vote {
+            block_height: h,
+            round: fc.round,
+            header_hash_opt: Some(incoming_header_hash),
+            witness_id: *nid,
+            sig: sig.clone(),
+        };
+        let digest = dummy.precommit_digest(node.network, &ctx);
+        if verify_auth_sig(&leaf.auth_pubkey, &digest, sig, &params.enabled_sig_algs).is_err() {
+            return false;
+        }
+    }
+
+    let reason = format!(
+        "conflicting valid FinalityCert detected at committed height h={h}: local={} remote={}",
+        hex::encode(&local_meta.header_hash[..8]),
+        hex::encode(&incoming_header_hash[..8]),
+    );
+    if core.bft.safety_halt_reason() != Some(reason.as_str()) {
+        eprintln!("[CRITICAL][SAFETY_HALT] {reason}");
+        core.bft.set_safety_halt(reason);
+    }
+    true
+}
+
 fn verify_and_register_announce(
     node: &NodeInner,
     ann: BlockFinalizedAnnounce,
 ) -> Result<AnnounceOutcome, &'static str> {
     let mut core = node.core.lock().unwrap();
     let h = ann.header.block_height;
-    if h == 0 || h <= core.store.latest_height() {
+    if h == 0 {
+        return Ok(AnnounceOutcome::AlreadyCompleted);
+    }
+    if h <= core.store.latest_height() {
+        if detect_and_halt_on_conflicting_committed_finality(
+            node,
+            &mut core,
+            &ann.header,
+            &ann.finality_cert,
+        ) {
+            return Err("conflicting_finality_cert");
+        }
         return Ok(AnnounceOutcome::AlreadyCompleted);
     }
     if h > core.store.latest_height() + 1 {
@@ -1184,12 +1294,21 @@ async fn pull_blocks_via_0x74(
                     let mut committed_any = false;
                     let mut expected_h = from_block;
                     for blk in resp.blocks {
-                        // F-05 + F-24: Verify contiguous height, body_hash, executed_tx_refs quota,
-                        // and `FinalityCert` Q(W) quorum BEFORE triggering any `0x70` pulls!
+                        // F-05 + F-24 + #20: Verify committed-height conflicting FinalityCerts,
+                        // contiguous height, body_hash, executed_tx_refs quota, and `FinalityCert`
+                        // Q(W) quorum BEFORE triggering any `0x70` pulls!
                         let pre_ok = {
-                            let core = node.core.lock().unwrap();
+                            let mut core = node.core.lock().unwrap();
                             let h = blk.header.block_height;
-                            if h != expected_h || h != core.store.latest_height() + 1 {
+                            if h >= 1 && h <= core.store.latest_height() {
+                                detect_and_halt_on_conflicting_committed_finality(
+                                    &node,
+                                    &mut core,
+                                    &blk.header,
+                                    &blk.finality_cert,
+                                );
+                                false
+                            } else if h != expected_h || h != core.store.latest_height() + 1 {
                                 false
                             } else {
                                 let params = core.store.params_at(h);

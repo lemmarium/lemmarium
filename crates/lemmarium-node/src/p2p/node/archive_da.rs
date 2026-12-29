@@ -45,8 +45,9 @@ use crate::p2p::wire::{
     write_status_and_frame, write_status_and_frame_timeout, write_typed_frame,
     write_typed_frame_timeout,
 };
-use crate::snapshot::{export_checkpoint_snapshot, import_checkpoint_snapshot_with_archive};
+use crate::snapshot::{export_checkpoint_snapshot, import_checkpoint_snapshot_with_floor};
 use crate::storage::SqliteChainStore;
+use crate::wal::WalContext;
 
 use super::bft_driver::make_bft_config_for_height;
 use super::committee_disputes::{emit_node_control_now, verify_tx_header_signature_only};
@@ -185,9 +186,10 @@ impl LiveP2pNode {
             .map_err(|e| e.to_string())
     }
 
-    /// Strictly verify and atomically import a `SPEC-03 §4.1` checkpoint snapshot, advancing
-    /// SQLite, JMT caches, WAL, and `BftEngine` to `H_cp + 1` while clearing ALL stale
-    /// in-memory mempool, BFT, S2d, committee, and RPC state (`P3D-18`).
+    /// Strictly verify and atomically import a `SPEC-03 §4.1` checkpoint snapshot, enforcing
+    /// a monotonic `max(latest_height, wal.max_signed_height)` floor (`#15`), advancing SQLite,
+    /// JMT caches, WAL, and `BftEngine` to `H_cp + 1` while clearing ALL stale in-memory mempool,
+    /// BFT, S2d, committee, and RPC state even if post-commit WAL cleanup fails (`P3D-18`, `#16`).
     pub fn import_snapshot(
         &self,
         manifest: &StateSnapshotManifest,
@@ -195,24 +197,54 @@ impl LiveP2pNode {
         chunks: &[Vec<u8>],
     ) -> Result<(), String> {
         let mut core = self.inner.core.lock().unwrap();
+        let h_before = core.store.latest_height();
+        let min_floor = h_before.max(core.wal.max_signed_height());
         {
             let NodeCore { store, archive, .. } = &mut *core;
-            import_checkpoint_snapshot_with_archive(
+            import_checkpoint_snapshot_with_floor(
                 store,
                 Some(archive),
                 manifest,
                 expected_manifest_sha256,
                 chunks,
+                min_floor,
             )
             .map_err(|e| e.to_string())?;
         }
         let h_cp = core.store.latest_height();
+        // #15: Idempotent equal-height snapshot import preserves full local block/tx state
+        // without rewriting SQLite or clobbering active BFT/mempool/S2d caches.
+        if h_cp == h_before {
+            return Ok(());
+        }
+
         let params_cp = core.store.params_at(h_cp.max(1));
         core.archive
             .set_chain_tip_params(h_cp, params_cp.tx_inclusion_window_blocks);
-        core.wal
-            .truncate_committed_through(h_cp)
-            .map_err(|e| format!("snapshot WAL truncation failed: {e}"))?;
+
+        // #16: NEVER return early with `?` on WAL cleanup after SQLite already committed `h_cp`!
+        // Capture any WAL cleanup error, ALWAYS clear stale memory caches & rebuild `BftEngine`
+        // at `h_cp + 1`, and enter `SafetyHalted` fail-closed if WAL cleanup failed.
+        let next_ctx = core.store.active_chain_hash(h_cp + 1);
+        let wal_err = if core
+            .wal
+            .context()
+            .is_some_and(|c| c.chain_context_hash != next_ctx)
+        {
+            core.wal
+                .rotate_domain_for_recovery(
+                    WalContext {
+                        network: self.inner.network,
+                        genesis_hash: self.inner.genesis_hash,
+                        chain_context_hash: next_ctx,
+                        node_id: self.inner.node_id,
+                    },
+                    h_cp,
+                )
+                .err()
+        } else {
+            core.wal.truncate_committed_through(h_cp).err()
+        };
 
         // Purge ALL stale in-memory mempool / BFT / S2d / committee / RPC / DA caches (`P3D-18`)
         core.pending_ledger_txs.clear();
@@ -225,10 +257,12 @@ impl LiveP2pNode {
         core.emitted_audit_heights.clear();
         core.pending_node_updates.clear();
         core.pending_node_leaves.clear();
+        core.last_committed_control_ref.clear();
         core.pending_double_signs.clear();
         core.pending_disputes.clear();
         core.pending_review_votes.clear();
         core.pending_review_certs.clear();
+        core.genesis_ready_sigs.clear();
         core.committee = CommitteeManager::new();
         core.committee_escalations.clear();
         core.s2d = S2dAssembler::new(64);
@@ -259,6 +293,17 @@ impl LiveP2pNode {
         core.bft = BftEngine::new(self.inner.node_id, next_cfg, &core.wal);
         core.last_block_committed_at = Instant::now();
         core.round_started_at = Instant::now();
+
+        if let Some(e) = wal_err {
+            let reason = format!(
+                "snapshot committed h={h_cp} in SQLite but WAL cleanup failed: {e}"
+            );
+            eprintln!("[CRITICAL][SNAPSHOT_WAL] {reason}");
+            core.bft.set_safety_halt(reason);
+            return Err(format!(
+                "snapshot committed h={h_cp} but WAL cleanup failed: {e}"
+            ));
+        }
         Ok(())
     }
 
@@ -2160,7 +2205,7 @@ async fn maybe_send_seal_heartbeat(node: Arc<NodeInner>) {
         } else if let Some(comm) = core.archive.seal_commitment()
             && let Some(roster) = core.store.roster_at(h)
             && let Some(me) = roster.get(&node.node_id)
-            && !me.leave_deferred
+            && (!me.leave_deferred || !core.local_leave_intended)
         {
             comm.sealed_sectors > on_chain_sealed_sectors(&core.store, &node.node_id)
         } else {

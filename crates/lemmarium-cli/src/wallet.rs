@@ -267,7 +267,7 @@ mod tests {
         bad_alg.save_restricted(&path).unwrap();
         let err = WalletKeystore::load(&path)
             .err()
-            .expect("version != 1 must fail");
+            .expect("inconsistent alg/alg_id must fail");
         assert!(
             err.contains("does not match alg_id"),
             "expected alg/alg_id mismatch error, got: {err}"
@@ -279,7 +279,7 @@ mod tests {
         unknown_alg.save_restricted(&path).unwrap();
         let err = WalletKeystore::load(&path)
             .err()
-            .expect("version != 1 must fail");
+            .expect("unsupported alg_id must fail");
         assert!(
             err.contains("unsupported alg_id"),
             "expected unsupported alg_id error, got: {err}"
@@ -292,8 +292,8 @@ mod tests {
             use std::os::unix::fs::{PermissionsExt, symlink};
             fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
             let err = WalletKeystore::load(&path)
-            .err()
-            .expect("version != 1 must fail");
+                .err()
+                .expect("permissive mode must fail");
             assert!(
                 err.contains("SECURITY VIOLATION") && err.contains("permissive"),
                 "expected permissive mode rejection, got: {err}"
@@ -302,7 +302,9 @@ mod tests {
 
             let link_path = dir.join("wallet_link.json");
             symlink(&path, &link_path).unwrap();
-            let err = WalletKeystore::load(&link_path).unwrap_err();
+            let err = WalletKeystore::load(&link_path)
+                .err()
+                .expect("symlink must be rejected");
             assert!(
                 err.contains("SECURITY VIOLATION") && err.contains("symlink"),
                 "expected symlink rejection, got: {err}"

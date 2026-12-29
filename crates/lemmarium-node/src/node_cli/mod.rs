@@ -198,8 +198,8 @@ pub(crate) struct Cli {
     #[arg(long)]
     pub(crate) block_interval_ms: Option<u64>,
 
-    /// Base BFT round timeout in milliseconds (exponential backoff `base * 1.5^r`, capped at 60s)
-    #[arg(long, default_value_t = 5_000)]
+    /// Base BFT round timeout in milliseconds (SPEC-01 §3.3 default 8000 ms; exponential backoff `base * 1.5^r`, capped at 60s)
+    #[arg(long, default_value_t = 8_000)]
     pub(crate) round_timeout_ms: u64,
 
     /// Stop automatic block production after reaching this height (`0` = unlimited)
@@ -465,5 +465,23 @@ mod tests {
             .err()
             .expect("--sync-mode checkpoint must fail closed");
         assert!(err.contains("Phase 4"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn default_round_timeout_matches_spec_01_and_allows_override() {
+        let cli_default = Cli::try_parse_from(["lemmarium-node"]).unwrap();
+        assert_eq!(cli_default.round_timeout_ms, 8_000);
+
+        for net in ["devnet", "testnet", "mainnet"] {
+            let cli_net = Cli::try_parse_from(["lemmarium-node", "--network", net]).unwrap();
+            assert_eq!(
+                cli_net.round_timeout_ms, 8_000,
+                "default round_timeout_ms for {net} must match SPEC-01 §3.3 (8000 ms)"
+            );
+        }
+
+        let cli_override =
+            Cli::try_parse_from(["lemmarium-node", "--round-timeout-ms", "12000"]).unwrap();
+        assert_eq!(cli_override.round_timeout_ms, 12_000);
     }
 }

@@ -191,57 +191,7 @@ impl LiveP2pNode {
     /// Sign and broadcast `0x60 GENESIS_READY` ignition barrier frame to all connected peers,
     /// returning the current verified `GenesisReady` signer count for `active_chain_hash`.
     pub async fn broadcast_genesis_ready(&self) -> Result<usize, String> {
-        let (msg, count) = {
-            let mut core = self.inner.core.lock().unwrap();
-            let h_next = core.store.latest_height() + 1;
-            // F-23: Only allow `0x60` at ignition heights (or recovery heights), signed by an
-            // authorized ignition/recovery seed!
-            let seeds = ignition_seed_pubkeys(&core.store, h_next)
-                .ok_or_else(|| "0x60 GENESIS_READY not permitted at non-ignition height".to_string())?;
-            if !seeds.contains_key(&self.inner.node_id) {
-                return Err("local node is not an authorized ignition seed".into());
-            }
-            let ctx = core.store.active_chain_hash(h_next);
-            let mut msg = GenesisReady {
-                chain_context_hash: ctx,
-                seed_node_id: self.inner.node_id,
-                sig: AuthSig {
-                    alg_id: self.inner.auth_keypair.alg_id(),
-                    sig_bytes: Vec::new(),
-                },
-            };
-            let dig = msg.sign_digest(self.inner.network);
-            msg.sig = self
-                .inner
-                .auth_keypair
-                .sign_deterministic(&dig)
-                .map_err(|e| e.to_string())?;
-            let count = {
-                let entry = core.genesis_ready_sigs.entry(ctx).or_default();
-                entry.insert(self.inner.node_id, msg.clone());
-                entry.len()
-            };
-            // R2A-10: Persist ignition immediately once 100% of seeds have signed!
-            let _ = ignition_barrier_satisfied(&core, h_next);
-            (msg, count)
-        };
-        let peers: Vec<NodeId> = self.inner.peers.read().await.keys().copied().collect();
-        for p in peers {
-            let node_c = self.inner.clone();
-            let mc = msg.clone();
-            tokio::spawn(async move {
-                if let Ok(conn) = get_or_connect_peer(node_c, p, None).await {
-                    let _ = send_one_way_typed_timeout(
-                        &conn,
-                        TAG_GENESIS_READY,
-                        &mc,
-                        Duration::from_secs(3),
-                    )
-                    .await;
-                }
-            });
-        }
-        Ok(count)
+        broadcast_genesis_ready_inner(&self.inner).await
     }
 
     pub fn genesis_ready_count(&self, chain_ctx: &Hash32) -> usize {
@@ -272,6 +222,63 @@ impl LiveP2pNode {
 // ---------------------------------------------------------------------------
 // Inbound Wire Stream Handlers (`0x31/0x32`, `0x50/0x51/0x53`, `0x55/0x56`, `0x60`, `0x64`)
 // ---------------------------------------------------------------------------
+
+/// Shared `0x60 GENESIS_READY` signer & broadcaster used by both `LiveP2pNode::broadcast_genesis_ready`
+/// and the production automatic ignition background loop (`#08`).
+pub(super) async fn broadcast_genesis_ready_inner(
+    node: &Arc<NodeInner>,
+) -> Result<usize, String> {
+    let (msg, count) = {
+        let mut core = node.core.lock().unwrap();
+        let h_next = core.store.latest_height() + 1;
+        // F-23: Only allow `0x60` at ignition heights (or recovery heights), signed by an
+        // authorized ignition/recovery seed!
+        let seeds = ignition_seed_pubkeys(&core.store, h_next)
+            .ok_or_else(|| "0x60 GENESIS_READY not permitted at non-ignition height".to_string())?;
+        if !seeds.contains_key(&node.node_id) {
+            return Err("local node is not an authorized ignition seed".into());
+        }
+        let ctx = core.store.active_chain_hash(h_next);
+        let mut msg = GenesisReady {
+            chain_context_hash: ctx,
+            seed_node_id: node.node_id,
+            sig: AuthSig {
+                alg_id: node.auth_keypair.alg_id(),
+                sig_bytes: Vec::new(),
+            },
+        };
+        let dig = msg.sign_digest(node.network);
+        msg.sig = node
+            .auth_keypair
+            .sign_deterministic(&dig)
+            .map_err(|e| e.to_string())?;
+        let count = {
+            let entry = core.genesis_ready_sigs.entry(ctx).or_default();
+            entry.insert(node.node_id, msg.clone());
+            entry.len()
+        };
+        // R2A-10: Persist ignition immediately once 100% of seeds have signed!
+        let _ = ignition_barrier_satisfied(&core, h_next);
+        (msg, count)
+    };
+    let peers: Vec<NodeId> = node.peers.read().await.keys().copied().collect();
+    for p in peers {
+        let node_c = node.clone();
+        let mc = msg.clone();
+        tokio::spawn(async move {
+            if let Ok(conn) = get_or_connect_peer(node_c, p, None).await {
+                let _ = send_one_way_typed_timeout(
+                    &conn,
+                    TAG_GENESIS_READY,
+                    &mc,
+                    Duration::from_secs(3),
+                )
+                .await;
+            }
+        });
+    }
+    Ok(count)
+}
 
 pub(super) async fn handle_ledger_tx_forward(
     node: &NodeInner,
@@ -2159,7 +2166,11 @@ pub(super) async fn maybe_emit_auto_heartbeat(node: Arc<NodeInner>) {
                 && core.archive.seal_commitment().is_some_and(|c| {
                     c.sealed_sectors > on_chain_sealed_sectors(&core.store, &node.node_id)
                 });
-            need_lease || need_seal
+            // #28: Four-seat guard recovery — if this node is on-chain `leave_deferred = true`
+            // without an intentional local graceful leave, emit `0x32 NODE_HEARTBEAT` to clear
+            // `leave_deferred` and restore normal lease/archive/voting eligibility!
+            let need_clear_deferred = me.leave_deferred && !core.local_leave_intended;
+            need_lease || need_seal || need_clear_deferred
         } else {
             false
         }
@@ -2229,8 +2240,13 @@ async fn emit_node_control_with_seal_override(
             .sign_deterministic(&dig)
             .map_err(|e| e.to_string())?;
 
-        // Also store locally so if we are the proposer we pack our own control immediately
-        if !is_leave {
+        // Also store locally so if we are the proposer we pack our own control immediately.
+        // #28: Track local graceful leave intent so auto-heartbeat does not undo an explicit
+        // operator `0x31 NODE_LEAVE`, while an explicit `0x32 NODE_HEARTBEAT` clears leave intent.
+        if is_leave {
+            core.local_leave_intended = true;
+        } else {
+            core.local_leave_intended = false;
             core.last_heartbeat_sent_height = h;
         }
         insert_pending_node_control(&mut core, env.clone(), seal_override.is_some());

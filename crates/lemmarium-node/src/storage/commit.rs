@@ -1,9 +1,9 @@
 //! Atomic SQLite block commits, WAL cleanup, recovery registration, and verified checkpoint
 //! snapshot import (`SPEC-03 §3.2 & §4.1`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use lemmarium_crypto::Hash32;
+use lemmarium_crypto::{Hash32, NodeId, validate_seed_pubkey};
 use lemmarium_protocol::bundles::StubBundlePayload;
 use lemmarium_protocol::cbor::{CanonicalCbor, decode_strict_cbor};
 use lemmarium_protocol::executor::{BlockApplyResult, BlockHistoryView};
@@ -11,26 +11,208 @@ use lemmarium_protocol::merkle::JmtTree;
 use lemmarium_protocol::snapshot::{
     SnapshotAnchorHeader, StateSnapshotManifest, StateSnapshotPayload,
 };
-use lemmarium_protocol::state_leaves::{LipStateLeaf, PREFIX_LIP_STATE, PREFIX_STUB, StubLeaf};
-use lemmarium_protocol::state_view::StateTreeId;
+use lemmarium_protocol::state_leaves::{
+    LipStateLeaf, PREFIX_LIP_STATE, PREFIX_REVOKED, PREFIX_ROSTER_NODE, PREFIX_STUB, PREFIX_UNBOND,
+    RosterNodeLeaf, StubLeaf, UnbondLeaf, key_hash32,
+};
+use lemmarium_protocol::state_view::{StateTreeId, StateView};
 use lemmarium_protocol::types::{
     Block, CommitteeOutcome, RecoveryTuple, TAG_TX_PROOF_SUBMIT, TxExecutionRecord, TxPayloadHead,
 };
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 use crate::archive::{archivable_chunk_count, decode_wire_zstd, encode_wire_zstd};
-use crate::wal::ConsensusWal;
+use crate::wal::{ConsensusWal, WalError};
 
 use super::{SqliteChainStore, StorageError, encode_roster_snapshot};
 
+/// Outcome of a two-step `SPEC-03 §3.2` block commit: SQLite commit has ALREADY succeeded
+/// whenever `Ok(CommitBlockOutcome)` is returned, while any post-commit WAL truncation failure
+/// is reported separately in `wal_cleanup_err` so callers never mistake WAL cleanup failure for
+/// an uncommitted block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitBlockOutcome {
+    pub committed_height: u64,
+    pub wal_cleanup_err: Option<WalError>,
+}
+
 impl SqliteChainStore {
     pub fn register_recovery(&mut self, recovery: RecoveryTuple) -> Result<(), StorageError> {
+        if recovery.version != 1 {
+            return Err(StorageError::Protocol(format!(
+                "invalid recovery version: expected 1, got {}",
+                recovery.version
+            )));
+        }
+        if recovery.network != self.network {
+            return Err(StorageError::Protocol(format!(
+                "recovery network mismatch: expected {:?}, got {:?}",
+                self.network, recovery.network
+            )));
+        }
+        if recovery.halt_block > i64::MAX as u64 {
+            return Err(StorageError::Protocol(
+                "recovery halt_block exceeds i64::MAX".into(),
+            ));
+        }
+
+        let min_seeds = if self.network.is_production() { 4 } else { 1 };
+        if recovery.recovery_seeds.len() < min_seeds {
+            return Err(StorageError::Protocol(format!(
+                "recovery_seeds count {} below minimum {min_seeds} for {:?}",
+                recovery.recovery_seeds.len(),
+                self.network
+            )));
+        }
+        let mut prev_nid: Option<NodeId> = None;
+        let mut seen_seed_pks = BTreeSet::new();
+        for s in &recovery.recovery_seeds {
+            s.auth_pubkey.validate_shape().map_err(|_| {
+                StorageError::Protocol("recovery seed has invalid auth_pubkey shape".into())
+            })?;
+            if !self
+                .base_params
+                .enabled_sig_algs
+                .contains(&s.auth_pubkey.alg_id)
+            {
+                return Err(StorageError::Protocol(
+                    "recovery seed uses disabled auth sig_alg".into(),
+                ));
+            }
+            validate_seed_pubkey(&s.seed_pubkey, &self.base_params.enabled_seed_algs).map_err(
+                |_| StorageError::Protocol("recovery seed has invalid seed_pubkey".into()),
+            )?;
+            let nid = s.node_id();
+            if let Some(prev) = prev_nid
+                && prev >= nid
+            {
+                return Err(StorageError::Protocol(
+                    "recovery_seeds must be strictly ascending with unique node_id".into(),
+                ));
+            }
+            prev_nid = Some(nid);
+            if !seen_seed_pks.insert(s.seed_pubkey.clone()) {
+                return Err(StorageError::Protocol(
+                    "duplicate seed_pubkey in recovery_seeds".into(),
+                ));
+            }
+        }
+
+        if let Some(existing) = self.recoveries.get(&recovery.halt_block) {
+            if existing == &recovery {
+                return Ok(());
+            }
+            return Err(StorageError::Protocol(format!(
+                "conflicting recovery already registered at halt_block {}",
+                recovery.halt_block
+            )));
+        }
+
+        // Forbid retroactive insertion into already-committed history and enforce strict monotonicity
+        let tip = self.latest_height();
+        if recovery.halt_block < tip {
+            return Err(StorageError::Protocol(format!(
+                "cannot register recovery retroactively below latest_height: halt_block={} < latest_height={tip}",
+                recovery.halt_block
+            )));
+        }
+        if let Some((&last_hb, _)) = self.recoveries.last_key_value()
+            && last_hb > recovery.halt_block
+        {
+            return Err(StorageError::Protocol(format!(
+                "non-monotonic recovery halt_block {} < existing recovery halt_block {last_hb}",
+                recovery.halt_block
+            )));
+        }
+
+        // Verify halt_block exists in `blocks` and matches `halt_block_hash`
+        let halt_meta = self.block_meta(recovery.halt_block).ok_or_else(|| {
+            StorageError::Protocol(format!(
+                "recovery halt_block {} does not exist in blocks (latest_height={tip})",
+                recovery.halt_block
+            ))
+        })?;
+        if recovery.halt_block_hash != halt_meta.header_hash {
+            return Err(StorageError::Protocol(format!(
+                "recovery halt_block_hash mismatch at height {}",
+                recovery.halt_block
+            )));
+        }
+
+        // Verify strict `prev_chain_hash` linkage from genesis_hash -> prior recovery_hash()
+        let expected_prev_ctx = self
+            .recoveries
+            .range(..recovery.halt_block)
+            .next_back()
+            .map(|(_, prev)| prev.recovery_hash())
+            .unwrap_or(self.genesis_hash);
+        if recovery.prev_chain_hash != expected_prev_ctx {
+            return Err(StorageError::Protocol(
+                "recovery prev_chain_hash does not match expected prior chain context".into(),
+            ));
+        }
+
+        // Validate recovery_seeds against State[halt_block] when halt_block == tip (`SPEC-01:396`)
+        if recovery.halt_block == tip {
+            for s in &recovery.recovery_seeds {
+                let nid = s.node_id();
+                if self
+                    .get_leaf(StateTreeId::Roster, &key_hash32(PREFIX_REVOKED, &nid))
+                    .is_some()
+                {
+                    return Err(StorageError::Protocol(
+                        "slash-banned (0x03) node cannot appear in recovery_seeds".into(),
+                    ));
+                }
+                if let Some(raw_roster) =
+                    self.get_leaf(StateTreeId::Roster, &key_hash32(PREFIX_ROSTER_NODE, &nid))
+                {
+                    let cv = decode_strict_cbor(&raw_roster).map_err(|e| {
+                        StorageError::Protocol(format!(
+                            "CORRUPT_DB_INTEGRITY: invalid 0x01 roster leaf: {e}"
+                        ))
+                    })?;
+                    let leaf = RosterNodeLeaf::from_cbor(&cv).map_err(|e| {
+                        StorageError::Protocol(format!(
+                            "CORRUPT_DB_INTEGRITY: invalid 0x01 roster leaf: {e}"
+                        ))
+                    })?;
+                    if leaf.reward_wallet != s.reward_wallet {
+                        return Err(StorageError::Protocol(
+                            "recovery seed reward_wallet mismatch with active 0x01 roster leaf"
+                                .into(),
+                        ));
+                    }
+                }
+                if let Some(raw_ub) =
+                    self.get_leaf(StateTreeId::Roster, &key_hash32(PREFIX_UNBOND, &nid))
+                {
+                    let cv = decode_strict_cbor(&raw_ub).map_err(|e| {
+                        StorageError::Protocol(format!(
+                            "CORRUPT_DB_INTEGRITY: invalid 0x02 unbonding leaf: {e}"
+                        ))
+                    })?;
+                    let ub = UnbondLeaf::from_cbor(&cv).map_err(|e| {
+                        StorageError::Protocol(format!(
+                            "CORRUPT_DB_INTEGRITY: invalid 0x02 unbonding leaf: {e}"
+                        ))
+                    })?;
+                    if ub.reward_wallet != s.reward_wallet {
+                        return Err(StorageError::Protocol(
+                            "returning recovery seed reward_wallet mismatch with 0x02 unbonding leaf"
+                                .into(),
+                        ));
+                    }
+                }
+            }
+        }
+
         let raw = recovery.encode_canonical();
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
-            "INSERT OR REPLACE INTO recoveries (halt_block, recovery_cbor) VALUES (?1, ?2)",
+            "INSERT INTO recoveries (halt_block, recovery_cbor) VALUES (?1, ?2)",
             params![recovery.halt_block as i64, raw.as_slice()],
         )?;
         tx.commit()?;
@@ -316,7 +498,32 @@ impl SqliteChainStore {
         Ok(())
     }
 
+    /// Strict `SPEC-03 §3.2` two-step commit that separates atomic SQLite commit failure
+    /// (`Err(StorageError)`) from post-commit WAL cleanup failure (`Ok(CommitBlockOutcome { wal_cleanup_err: Some(...) })`).
+    ///
+    /// Whenever `Ok(outcome)` is returned, SQLite has already durably committed `outcome.committed_height`,
+    /// so callers MUST advance BFT state even if `outcome.wal_cleanup_err` is `Some(_)`.
+    pub fn commit_block_then_clean_wal(
+        &mut self,
+        wal: &mut ConsensusWal,
+        block: &Block,
+        records: &BTreeMap<Hash32, TxExecutionRecord>,
+        apply_res: &BlockApplyResult,
+    ) -> Result<CommitBlockOutcome, StorageError> {
+        self.commit_block_atomic(block, records, apply_res)?;
+        let committed_height = block.header.block_height;
+        let wal_cleanup_err = wal.truncate_committed_through(committed_height).err();
+        Ok(CommitBlockOutcome {
+            committed_height,
+            wal_cleanup_err,
+        })
+    }
+
     /// Strict `SPEC-03 §3.2` two-step commit: SQLite atomic commit FIRST, WAL purge SECOND!
+    ///
+    /// Backward-compatible wrapper returning `Err(StorageError::Wal(_))` if post-commit WAL
+    /// cleanup fails after SQLite has already committed. Prefer [`Self::commit_block_then_clean_wal`]
+    /// in consensus drivers so SQLite commit failure is never conflated with post-commit WAL cleanup failure.
     pub fn commit_block_and_clean_wal(
         &mut self,
         wal: &mut ConsensusWal,
@@ -324,17 +531,36 @@ impl SqliteChainStore {
         records: &BTreeMap<Hash32, TxExecutionRecord>,
         apply_res: &BlockApplyResult,
     ) -> Result<(), StorageError> {
-        self.commit_block_atomic(block, records, apply_res)?;
-        wal.truncate_committed_through(block.header.block_height)?;
+        let outcome = self.commit_block_then_clean_wal(wal, block, records, apply_res)?;
+        if let Some(err) = outcome.wal_cleanup_err {
+            return Err(StorageError::Wal(err));
+        }
         Ok(())
     }
 
     /// Atomically import an ALREADY-VERIFIED `StateSnapshotPayload` into SQLite in a single
-    /// `BEGIN IMMEDIATE ... COMMIT` transaction and rebuild all 4 JMT caches (`SPEC-03 §4.1`).
+    /// `BEGIN IMMEDIATE ... COMMIT` transaction and rebuild all 4 JMT caches (`SPEC-03 §4.1`),
+    /// enforcing monotonic height against `self.latest_height()` (`min_floor_height = 0`).
     pub fn import_verified_snapshot(
         &mut self,
         manifest: &StateSnapshotManifest,
         payload: &StateSnapshotPayload,
+    ) -> Result<(), StorageError> {
+        self.import_verified_snapshot_with_floor(manifest, payload, 0)
+    }
+
+    /// Atomically import an ALREADY-VERIFIED `StateSnapshotPayload` into SQLite with an explicit
+    /// monotonic height floor (`effective_floor = self.latest_height().max(min_floor_height)`):
+    /// - Rejects any downgrade (`manifest.height < effective_floor`).
+    /// - At equal committed height (`manifest.height == self.latest_height()`), returns `Ok(())`
+    ///   as an idempotent no-op (preserving full `body_cbor`, `tx_records`, `active_stubs`, etc.)
+    ///   when `manifest.block_header_hash` matches the committed block header hash, or strictly
+    ///   rejects conflicting header hashes!
+    pub fn import_verified_snapshot_with_floor(
+        &mut self,
+        manifest: &StateSnapshotManifest,
+        payload: &StateSnapshotPayload,
+        min_floor_height: u64,
     ) -> Result<(), StorageError> {
         if manifest.genesis_hash != self.genesis_hash || manifest.network != self.network {
             return Err(StorageError::Protocol(
@@ -342,6 +568,36 @@ impl SqliteChainStore {
             ));
         }
         let h_cp = manifest.height;
+        if h_cp > i64::MAX as u64 {
+            return Err(StorageError::Protocol(
+                "snapshot height exceeds i64::MAX".into(),
+            ));
+        }
+        let h_db = self.latest_height();
+        let effective_floor = h_db.max(min_floor_height);
+        if h_cp < effective_floor {
+            return Err(StorageError::Protocol(format!(
+                "snapshot height downgrade rejected: manifest.height={h_cp} < floor={effective_floor}"
+            )));
+        }
+        if h_cp == h_db {
+            let local_meta = self.block_meta(h_db).ok_or_else(|| {
+                StorageError::Protocol(format!(
+                    "CORRUPT_DB_INTEGRITY: missing block_meta at committed height {h_db}"
+                ))
+            })?;
+            if local_meta.header_hash == manifest.block_header_hash {
+                if self.current_roots() != manifest.state_roots {
+                    return Err(StorageError::Protocol(format!(
+                        "CORRUPT_DB_INTEGRITY: local state roots diverge from committed header at height {h_db}"
+                    )));
+                }
+                return Ok(());
+            }
+            return Err(StorageError::Protocol(format!(
+                "conflicting snapshot header hash at equal committed height {h_db}"
+            )));
+        }
         let recoveries = match &payload.anchor_header {
             SnapshotAnchorHeader::Genesis { .. } => Vec::new(),
             SnapshotAnchorHeader::Block {

@@ -49,6 +49,10 @@ pub const MAX_TX_TOTAL_RAW_BYTES: usize = 384 * 1024; // 384 KiB (`SPEC-01 §1.2
 /// Hard defensive ceiling on `decode_wire_zstd` output (`16 MiB`), preventing 2+ GiB zip-bomb OOMs
 /// while remaining large enough for genesis goals and catalog bundles.
 pub const MAX_DECODE_ZSTD_RAW_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum compressed size of `genesis-goals.cbor.zst` (`1 MiB`, `SPEC-01:707`).
+pub const MAX_GENESIS_GOALS_ZSTD_BYTES: usize = 1024 * 1024;
+/// Maximum decompressed canonical CBOR size of `genesis-goals.cbor.zst` (`16 MiB`, `SPEC-01:707`).
+pub const MAX_GENESIS_GOALS_RAW_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_STAGING_MAX_BYTES: usize = 32 * 1024 * 1024; // 32 MiB (`SPEC-03 §2.1 #3`)
 pub const DEFAULT_STAGING_TTL: Duration = Duration::from_secs(300); // 300 s (`SPEC-03 §2.1 #3`)
 pub const DEFAULT_HOT_CACHE_MAX_BYTES: usize = 1536 * 1024 * 1024; // 1.5 GiB (`SPEC-03 §3.1`)
@@ -180,6 +184,62 @@ pub fn decode_wire_zstd(zstd_bytes: &[u8], max_raw_bytes: usize) -> Result<Vec<u
     if out.is_empty() {
         return Err(ArchiveError::IntegrityMismatch(
             "decompressed blob is empty",
+        ));
+    }
+    Ok(out)
+}
+
+/// Encode canonical CBOR `genesis-goals` bytes into a single-frame Zstd archive (`SPEC-01:707`):
+/// `1 ..= 16 MiB` raw (`MAX_GENESIS_GOALS_RAW_BYTES`, allowing empty canonical CBOR array `0x80`),
+/// single frame, no dictionary, `level = 3`, `window_log <= 19` (`512 KiB`), and
+/// `<= 1 MiB` compressed (`MAX_GENESIS_GOALS_ZSTD_BYTES`).
+pub fn encode_genesis_goals_zstd(raw: &[u8]) -> Result<Vec<u8>, ArchiveError> {
+    if raw.is_empty() {
+        return Err(ArchiveError::IntegrityMismatch(
+            "empty genesis goals payload forbidden",
+        ));
+    }
+    if raw.len() > MAX_GENESIS_GOALS_RAW_BYTES {
+        return Err(ArchiveError::PayloadTooLarge {
+            actual: raw.len(),
+            max: MAX_GENESIS_GOALS_RAW_BYTES,
+        });
+    }
+    let out = zstd_compress_bounded(raw).map_err(|e| ArchiveError::Zstd(e.to_string()))?;
+    if out.len() > MAX_GENESIS_GOALS_ZSTD_BYTES {
+        return Err(ArchiveError::PayloadTooLarge {
+            actual: out.len(),
+            max: MAX_GENESIS_GOALS_ZSTD_BYTES,
+        });
+    }
+    Ok(out)
+}
+
+/// Streaming bounded single-frame Zstd decoder for `genesis-goals.cbor.zst` (`SPEC-01:707`),
+/// enforcing `<= 1 MiB` compressed (`MAX_GENESIS_GOALS_ZSTD_BYTES`), `window_log <= 19`,
+/// exact single-frame EOF (no concatenated frames or trailing garbage), and
+/// `<= 16 MiB` decompressed raw bytes (`MAX_GENESIS_GOALS_RAW_BYTES`).
+pub fn decode_genesis_goals_zstd(zstd_bytes: &[u8]) -> Result<Vec<u8>, ArchiveError> {
+    if zstd_bytes.is_empty() {
+        return Err(ArchiveError::Zstd("empty zstd frame".into()));
+    }
+    if zstd_bytes.len() > MAX_GENESIS_GOALS_ZSTD_BYTES {
+        return Err(ArchiveError::PayloadTooLarge {
+            actual: zstd_bytes.len(),
+            max: MAX_GENESIS_GOALS_ZSTD_BYTES,
+        });
+    }
+    let Some(out) = zstd_decompress_bounded(zstd_bytes, MAX_GENESIS_GOALS_RAW_BYTES)
+        .map_err(|e| ArchiveError::Zstd(e.to_string()))?
+    else {
+        return Err(ArchiveError::PayloadTooLarge {
+            actual: MAX_GENESIS_GOALS_RAW_BYTES.saturating_add(1),
+            max: MAX_GENESIS_GOALS_RAW_BYTES,
+        });
+    };
+    if out.is_empty() {
+        return Err(ArchiveError::IntegrityMismatch(
+            "decompressed genesis goals payload is empty",
         ));
     }
     Ok(out)
@@ -801,4 +861,138 @@ fn ensure_archive_column_exists(
         conn.execute(&alter_sql, [])?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn compressible_payload(len: usize) -> Vec<u8> {
+        let template = b"theorem genesis_goal_seed (n : Nat) : n + 0 = n := Nat.add_zero n\n";
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            let rem = len - out.len();
+            let take = rem.min(template.len());
+            out.extend_from_slice(&template[..take]);
+        }
+        out
+    }
+
+    fn incompressible_payload(len: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(len);
+        let mut counter = 0u64;
+        while out.len() < len {
+            let block = sha256(&counter.to_be_bytes());
+            let rem = len - out.len();
+            let take = rem.min(block.len());
+            out.extend_from_slice(&block[..take]);
+            counter += 1;
+        }
+        out
+    }
+
+    #[test]
+    fn genesis_goals_zstd_roundtrip_on_audit_repro_sizes() {
+        // Empty canonical CBOR array `[]` (`0x80`, 1 byte) is valid; truly empty `&[]` is rejected.
+        let empty_cbor = [0x80u8];
+        let enc_empty_cbor = encode_genesis_goals_zstd(&empty_cbor).unwrap();
+        assert_eq!(decode_genesis_goals_zstd(&enc_empty_cbor).unwrap(), empty_cbor);
+        assert_eq!(
+            encode_genesis_goals_zstd(&[]),
+            Err(ArchiveError::IntegrityMismatch(
+                "empty genesis goals payload forbidden"
+            ))
+        );
+
+        // Audit #39 exact reproduction sizes: 262_144 B, 262_145 B, and 1_048_577 B raw.
+        for size in [262_144usize, 262_145usize, 1_048_577usize] {
+            let raw = compressible_payload(size);
+            let encoded = encode_genesis_goals_zstd(&raw)
+                .unwrap_or_else(|e| panic!("encode_genesis_goals_zstd failed for {size} B: {e}"));
+            assert!(
+                encoded.len() <= MAX_GENESIS_GOALS_ZSTD_BYTES,
+                "encoded length {} exceeded 1 MiB for {size} B raw",
+                encoded.len()
+            );
+            let decoded = decode_genesis_goals_zstd(&encoded)
+                .unwrap_or_else(|e| panic!("decode_genesis_goals_zstd failed for {size} B: {e}"));
+            assert_eq!(decoded, raw);
+        }
+
+        // Confirm standard wire blob codec remains capped at 256 KiB (262_144 B).
+        let over_wire = compressible_payload(262_145);
+        assert_eq!(
+            encode_wire_zstd(&over_wire),
+            Err(ArchiveError::PayloadTooLarge {
+                actual: 262_145,
+                max: MAX_RAW_BLOB_BYTES,
+            })
+        );
+    }
+
+    #[test]
+    fn genesis_goals_zstd_rejects_oversized_compressed_and_raw() {
+        // 1. Incompressible payload under 16 MiB raw whose compressed frame exceeds 1 MiB must fail
+        //    with `PayloadTooLarge` (and NEVER silently return an empty payload).
+        let incompressible = incompressible_payload(MAX_GENESIS_GOALS_ZSTD_BYTES + 64 * 1024);
+        match encode_genesis_goals_zstd(&incompressible) {
+            Err(ArchiveError::PayloadTooLarge { actual, max }) => {
+                assert!(actual > MAX_GENESIS_GOALS_ZSTD_BYTES);
+                assert_eq!(max, MAX_GENESIS_GOALS_ZSTD_BYTES);
+            }
+            other => panic!("expected PayloadTooLarge for >1 MiB compressed, got: {other:?}"),
+        }
+
+        // 2. Decoder rejects any compressed buffer exceeding 1 MiB (`MAX_GENESIS_GOALS_ZSTD_BYTES`).
+        let oversized_zstd = zstd_compress_bounded(&incompressible).unwrap();
+        assert!(oversized_zstd.len() > MAX_GENESIS_GOALS_ZSTD_BYTES);
+        assert_eq!(
+            decode_genesis_goals_zstd(&oversized_zstd),
+            Err(ArchiveError::PayloadTooLarge {
+                actual: oversized_zstd.len(),
+                max: MAX_GENESIS_GOALS_ZSTD_BYTES,
+            })
+        );
+
+        // 3. Encoder rejects raw payload exceeding 16 MiB (`MAX_GENESIS_GOALS_RAW_BYTES`).
+        let oversized_raw = vec![0x80u8; MAX_GENESIS_GOALS_RAW_BYTES + 1];
+        assert_eq!(
+            encode_genesis_goals_zstd(&oversized_raw),
+            Err(ArchiveError::PayloadTooLarge {
+                actual: MAX_GENESIS_GOALS_RAW_BYTES + 1,
+                max: MAX_GENESIS_GOALS_RAW_BYTES,
+            })
+        );
+
+        // 4. Decoder rejects zip-bomb frame (`<= 1 MiB` compressed expanding to `> 16 MiB` raw).
+        let bomb_zstd = zstd_compress_bounded(&oversized_raw).unwrap();
+        assert!(bomb_zstd.len() <= MAX_GENESIS_GOALS_ZSTD_BYTES);
+        assert_eq!(
+            decode_genesis_goals_zstd(&bomb_zstd),
+            Err(ArchiveError::PayloadTooLarge {
+                actual: MAX_GENESIS_GOALS_RAW_BYTES + 1,
+                max: MAX_GENESIS_GOALS_RAW_BYTES,
+            })
+        );
+
+        // 5. Decoder rejects empty input, empty-decompressed frame, and concatenated frames.
+        assert!(matches!(
+            decode_genesis_goals_zstd(&[]),
+            Err(ArchiveError::Zstd(_))
+        ));
+        let empty_frame = zstd_compress_bounded(&[]).unwrap();
+        assert_eq!(
+            decode_genesis_goals_zstd(&empty_frame),
+            Err(ArchiveError::IntegrityMismatch(
+                "decompressed genesis goals payload is empty"
+            ))
+        );
+        let one_frame = encode_genesis_goals_zstd(&[0x80]).unwrap();
+        let mut two_frames = one_frame.clone();
+        two_frames.extend_from_slice(&one_frame);
+        assert!(matches!(
+            decode_genesis_goals_zstd(&two_frames),
+            Err(ArchiveError::Zstd(_))
+        ));
+    }
 }

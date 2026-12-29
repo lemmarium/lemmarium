@@ -1,6 +1,7 @@
 //! Persistent node key loading/generation, genesis goals decoding, and bootstrap peer loading.
 
 use std::fs;
+use std::io::Read;
 use std::net::SocketAddr;
 use std::path::Path;
 
@@ -12,15 +13,13 @@ use lemmarium_crypto::{
 use lemmarium_node::admin::{
     verify_restricted_file_permissions, write_restricted_file, zeroize_bytes,
 };
-use lemmarium_node::archive::decode_wire_zstd;
+use lemmarium_node::archive::{MAX_GENESIS_GOALS_ZSTD_BYTES, decode_genesis_goals_zstd};
 use lemmarium_node::rpc::strict_json::parse_hash32_str;
 use lemmarium_protocol::cbor::{CanonicalCbor, CborValue, decode_strict_cbor};
 use lemmarium_protocol::params::GenesisGoalEntry;
 use serde::{Deserialize, Serialize};
 
 use super::KeyAlgArg;
-
-const MAX_GENESIS_GOALS_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct NodeKeyFile {
@@ -189,9 +188,20 @@ pub(crate) fn load_or_create_node_keys(
 }
 
 pub(crate) fn load_genesis_goals_file(path: &Path) -> Result<Vec<GenesisGoalEntry>, String> {
-    let compressed =
-        fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-    let raw = decode_wire_zstd(&compressed, MAX_GENESIS_GOALS_DECOMPRESSED_BYTES)
+    let file =
+        fs::File::open(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let mut compressed = Vec::new();
+    file.take((MAX_GENESIS_GOALS_ZSTD_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut compressed)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    if compressed.len() > MAX_GENESIS_GOALS_ZSTD_BYTES {
+        return Err(format!(
+            "genesis goals file {} exceeds maximum compressed size of {} bytes",
+            path.display(),
+            MAX_GENESIS_GOALS_ZSTD_BYTES
+        ));
+    }
+    let raw = decode_genesis_goals_zstd(&compressed)
         .map_err(|e| format!("failed to decompress {}: {e}", path.display()))?;
     let cv = decode_strict_cbor(&raw).map_err(|e| format!("invalid genesis goals CBOR: {e:?}"))?;
     let CborValue::Array(items) = cv else {
@@ -225,4 +235,82 @@ pub(crate) fn load_bootstrap_peers(
         peers.push((nid, ep_id));
     }
     Ok((peers, lookup))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use lemmarium_node::archive::encode_genesis_goals_zstd;
+    use lemmarium_protocol::LEMMA_PER_QED;
+    use lemmarium_protocol::cbor::encode_cbor;
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_keys_dir(tag: &str) -> std::path::PathBuf {
+        let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "lemmarium_node_keys_{tag}_{}_{}",
+            std::process::id(),
+            n
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn load_genesis_goals_file_handles_empty_large_and_rejects_over_1_mib_compressed() {
+        let dir = temp_keys_dir("genesis_goals");
+
+        // 1. Empty canonical CBOR array `[]` (`0x80`) loads cleanly.
+        let empty_path = dir.join("empty.cbor.zst");
+        let empty_raw = encode_cbor(&CborValue::Array(Vec::new()));
+        assert_eq!(empty_raw, vec![0x80]);
+        fs::write(&empty_path, encode_genesis_goals_zstd(&empty_raw).unwrap()).unwrap();
+        assert!(load_genesis_goals_file(&empty_path).unwrap().is_empty());
+
+        // 2. Large (> 256 KiB raw, <= 1 MiB compressed) genesis goals file loads cleanly.
+        let large_stmt = b"module\n@[expose] public def GoalStatement : Prop := True\n".repeat(400);
+        let mut goals = Vec::new();
+        for idx in 0..20usize {
+            goals.push(GenesisGoalEntry {
+                goal_id: format!("seed/goal-{idx:03}"),
+                title: format!("Seed Goal #{idx}"),
+                foundation: "mathlib-v4.36.0".into(),
+                deps_lock: BTreeMap::new(),
+                escrow_lemma: 10 * LEMMA_PER_QED,
+                statement_raw_bytes: large_stmt.clone(),
+            });
+        }
+        let raw_large = encode_cbor(&CborValue::Array(
+            goals.iter().map(CanonicalCbor::to_cbor).collect(),
+        ));
+        assert!(raw_large.len() > 262_145);
+        let large_zstd = encode_genesis_goals_zstd(&raw_large).unwrap();
+        assert!(large_zstd.len() <= MAX_GENESIS_GOALS_ZSTD_BYTES);
+        let large_path = dir.join("large.cbor.zst");
+        fs::write(&large_path, &large_zstd).unwrap();
+        let loaded = load_genesis_goals_file(&large_path).unwrap();
+        assert_eq!(loaded.len(), goals.len());
+        assert_eq!(loaded[0].goal_id, "seed/goal-000");
+
+        // 3. Compressed file exceeding 1 MiB (`MAX_GENESIS_GOALS_ZSTD_BYTES`) is rejected before decode.
+        let oversized_path = dir.join("oversized.cbor.zst");
+        fs::write(
+            &oversized_path,
+            vec![0xAAu8; MAX_GENESIS_GOALS_ZSTD_BYTES + 1],
+        )
+        .unwrap();
+        let err = load_genesis_goals_file(&oversized_path)
+            .expect_err("file > 1 MiB compressed must fail");
+        assert!(
+            err.contains("exceeds maximum compressed size"),
+            "unexpected error: {err}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

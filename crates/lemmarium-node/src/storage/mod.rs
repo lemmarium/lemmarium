@@ -10,11 +10,13 @@
 mod commit;
 mod queries;
 
-use std::collections::BTreeMap;
+pub use self::commit::CommitBlockOutcome;
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
 
-use lemmarium_crypto::{Hash32, NodeId};
+use lemmarium_crypto::{Hash32, NodeId, sha256};
 use lemmarium_protocol::cbor::{CanonicalCbor, CborValue, decode_strict_cbor, encode_cbor};
 use lemmarium_protocol::executor::{BlockHistoryView, HistoricalBlockMeta, LipRegistry};
 use lemmarium_protocol::merkle::{JmtTree, SmtProof};
@@ -23,7 +25,7 @@ use lemmarium_protocol::state_leaves::{
     LipStateLeaf, PREFIX_LIP_STATE, PREFIX_ROSTER_NODE, RosterNodeLeaf, key_hash32,
 };
 use lemmarium_protocol::state_view::{StateTreeId, StateView};
-use lemmarium_protocol::types::{ArchivableItem, Network, RecoveryTuple};
+use lemmarium_protocol::types::{ArchivableItem, BlockHeader, Network, RecoveryTuple};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::wal::WalError;
@@ -207,10 +209,12 @@ impl SqliteChainStore {
                     |r| r.get(0),
                 )
                 .optional()?;
-            if let Some(grr_bytes) = existing_grr
-                && grr_bytes.len() == 32
-            {
-                grr_bytes.try_into().unwrap()
+            if let Some(grr_bytes) = existing_grr {
+                grr_bytes.try_into().map_err(|_| {
+                    StorageError::Protocol(
+                        "CORRUPT_DB_INTEGRITY: genesis_roster_root in meta is not 32 bytes".into(),
+                    )
+                })?
             } else {
                 // Legacy DB without persisted `genesis_roster_root`: derive from height-0 roster
                 // snapshot if present, else recompute deterministically from genesis seeds!
@@ -292,19 +296,55 @@ impl SqliteChainStore {
             roots0.roster_merkle_root_0
         };
 
-        // Reload any saved recoveries
+        // Read and validate `latest_height` from `meta` without panicking
+        let latest_height_raw: Vec<u8> = conn
+            .query_row("SELECT v FROM meta WHERE k = 'latest_height'", [], |r| r.get(0))
+            .optional()?
+            .ok_or_else(|| {
+                StorageError::Protocol("CORRUPT_DB_INTEGRITY: missing latest_height in meta".into())
+            })?;
+        let latest_height_arr: [u8; 8] = latest_height_raw.try_into().map_err(|_| {
+            StorageError::Protocol(
+                "CORRUPT_DB_INTEGRITY: latest_height in meta is not 8 bytes".into(),
+            )
+        })?;
+        let latest_height = u64::from_be_bytes(latest_height_arr);
+        if latest_height > i64::MAX as u64 {
+            return Err(StorageError::Protocol(
+                "CORRUPT_DB_INTEGRITY: latest_height exceeds i64::MAX".into(),
+            ));
+        }
+
+        // Reload any saved recoveries in strictly ascending halt_block order
         let mut recoveries = BTreeMap::new();
         {
-            let mut stmt = conn.prepare("SELECT halt_block, recovery_cbor FROM recoveries")?;
+            let mut stmt = conn.prepare(
+                "SELECT halt_block, recovery_cbor FROM recoveries ORDER BY halt_block ASC",
+            )?;
             let rows = stmt.query_map([], |r| {
                 let hb: i64 = r.get(0)?;
                 let raw: Vec<u8> = r.get(1)?;
-                Ok((hb as u64, raw))
+                Ok((hb, raw))
             })?;
             for row in rows {
-                let (hb, raw) = row?;
-                let rec = RecoveryTuple::decode_canonical(&raw)
-                    .map_err(|e| StorageError::Protocol(e.to_string()))?;
+                let (hb_i64, raw) = row?;
+                if hb_i64 < 0 {
+                    return Err(StorageError::Protocol(format!(
+                        "CORRUPT_DB_INTEGRITY: negative recovery halt_block {hb_i64}"
+                    )));
+                }
+                let hb = hb_i64 as u64;
+                let rec = RecoveryTuple::decode_canonical(&raw).map_err(|e| {
+                    StorageError::Protocol(format!(
+                        "CORRUPT_DB_INTEGRITY: invalid recovery_cbor at halt_block {hb}: {e}"
+                    ))
+                })?;
+                if rec.halt_block != hb {
+                    return Err(StorageError::Protocol(format!(
+                        "CORRUPT_DB_INTEGRITY: recovery key halt_block {hb} != tuple halt_block {}",
+                        rec.halt_block
+                    )));
+                }
                 recoveries.insert(hb, rec);
             }
         }
@@ -321,11 +361,27 @@ impl SqliteChainStore {
             })?;
             for row in rows {
                 let (tid, k, v) = row?;
-                if (0..4).contains(&tid) {
-                    jmt_trees[tid as usize].insert_raw(&k, &v);
+                if !(0..4).contains(&tid) {
+                    return Err(StorageError::Protocol(format!(
+                        "CORRUPT_DB_INTEGRITY: invalid state_leaves tree_id {tid}"
+                    )));
                 }
+                jmt_trees[tid as usize].insert_raw(&k, &v);
             }
         }
+
+        // Startup 4-tree JMT root, finalized header, historical roster, and recovery chain
+        // integrity verification: refuse to open ANY corrupted database so the node can never
+        // serve or sign over inconsistent state.
+        verify_startup_db_integrity(
+            &conn,
+            genesis.network,
+            &genesis_hash,
+            &genesis_roster_root,
+            latest_height,
+            &recoveries,
+            &jmt_trees,
+        )?;
 
         Ok(Self {
             conn,
@@ -401,14 +457,316 @@ fn ensure_column_exists(
     Ok(())
 }
 
+fn compute_genesis_state_hash(genesis_hash: &Hash32, roots: &[Hash32; 4]) -> Hash32 {
+    sha256(&encode_cbor(&CborValue::Array(vec![
+        CborValue::text("LMR_GENESIS_STATE_V1"),
+        CborValue::hash32(genesis_hash),
+        CborValue::hash32(&roots[0]),
+        CborValue::hash32(&roots[1]),
+        CborValue::hash32(&roots[2]),
+        CborValue::hash32(&roots[3]),
+    ])))
+}
+
+fn active_chain_hash_from(
+    genesis_hash: &Hash32,
+    recoveries: &BTreeMap<u64, RecoveryTuple>,
+    height: u64,
+) -> Hash32 {
+    let mut cur = *genesis_hash;
+    for (&halt_block, rec) in recoveries {
+        if height > halt_block {
+            cur = rec.recovery_hash();
+        }
+    }
+    cur
+}
+
+fn verify_blocks_active_chain_hashes(
+    conn: &Connection,
+    genesis_hash: &Hash32,
+    recoveries: &BTreeMap<u64, RecoveryTuple>,
+) -> Result<(), StorageError> {
+    let mut lower_exclusive: Option<i64> = None;
+    let mut expected_ctx = *genesis_hash;
+    for (&hb, rec) in recoveries {
+        let upper_inclusive = hb as i64;
+        let mismatch_h: Option<i64> = match lower_exclusive {
+            None => conn
+                .query_row(
+                    "SELECT height FROM blocks WHERE height <= ?1 AND active_chain_hash != ?2 LIMIT 1",
+                    params![upper_inclusive, expected_ctx.as_slice()],
+                    |r| r.get(0),
+                )
+                .optional()?,
+            Some(lo) => conn
+                .query_row(
+                    "SELECT height FROM blocks WHERE height > ?1 AND height <= ?2 AND active_chain_hash != ?3 LIMIT 1",
+                    params![lo, upper_inclusive, expected_ctx.as_slice()],
+                    |r| r.get(0),
+                )
+                .optional()?,
+        };
+        if let Some(h) = mismatch_h {
+            return Err(StorageError::Protocol(format!(
+                "CORRUPT_DB_INTEGRITY: blocks[{h}].active_chain_hash mismatches expected chain context"
+            )));
+        }
+        lower_exclusive = Some(upper_inclusive);
+        expected_ctx = rec.recovery_hash();
+    }
+    let mismatch_h: Option<i64> = match lower_exclusive {
+        None => conn
+            .query_row(
+                "SELECT height FROM blocks WHERE active_chain_hash != ?1 LIMIT 1",
+                params![expected_ctx.as_slice()],
+                |r| r.get(0),
+            )
+            .optional()?,
+        Some(lo) => conn
+            .query_row(
+                "SELECT height FROM blocks WHERE height > ?1 AND active_chain_hash != ?2 LIMIT 1",
+                params![lo, expected_ctx.as_slice()],
+                |r| r.get(0),
+            )
+            .optional()?,
+    };
+    if let Some(h) = mismatch_h {
+        return Err(StorageError::Protocol(format!(
+            "CORRUPT_DB_INTEGRITY: blocks[{h}].active_chain_hash mismatches expected chain context"
+        )));
+    }
+    Ok(())
+}
+
+fn verify_startup_db_integrity(
+    conn: &Connection,
+    network: Network,
+    genesis_hash: &Hash32,
+    genesis_roster_root: &Hash32,
+    latest_height: u64,
+    recoveries: &BTreeMap<u64, RecoveryTuple>,
+    jmt_trees: &[JmtTree; 4],
+) -> Result<(), StorageError> {
+    // 1. Validate recovery chain ordering, prev_chain_hash chaining, halt_block bounds/hashes,
+    //    and every committed block's active_chain_hash consistency.
+    let mut expected_prev_chain = *genesis_hash;
+    let mut prev_halt: Option<u64> = None;
+    for (&hb, rec) in recoveries {
+        if rec.version != 1 || rec.network != network {
+            return Err(StorageError::Protocol(format!(
+                "CORRUPT_DB_INTEGRITY: recovery at halt_block {hb} has invalid version or network"
+            )));
+        }
+        if hb > latest_height {
+            return Err(StorageError::Protocol(format!(
+                "CORRUPT_DB_INTEGRITY: recovery halt_block {hb} exceeds latest_height {latest_height}"
+            )));
+        }
+        if let Some(prev) = prev_halt
+            && hb <= prev
+        {
+            return Err(StorageError::Protocol(format!(
+                "CORRUPT_DB_INTEGRITY: non-monotonic recovery halt_block {hb} <= {prev}"
+            )));
+        }
+        if rec.prev_chain_hash != expected_prev_chain {
+            return Err(StorageError::Protocol(format!(
+                "CORRUPT_DB_INTEGRITY: recovery at halt_block {hb} prev_chain_hash mismatch"
+            )));
+        }
+        if let Some(stored_halt_hh) = conn
+            .query_row(
+                "SELECT header_hash FROM blocks WHERE height = ?1",
+                params![hb as i64],
+                |r| r.get::<_, Vec<u8>>(0),
+            )
+            .optional()?
+            && stored_halt_hh.as_slice() != rec.halt_block_hash.as_slice()
+        {
+            return Err(StorageError::Protocol(format!(
+                "CORRUPT_DB_INTEGRITY: recovery at halt_block {hb} halt_block_hash mismatch"
+            )));
+        }
+        prev_halt = Some(hb);
+        expected_prev_chain = rec.recovery_hash();
+    }
+
+    let out_of_range_h: Option<i64> = conn
+        .query_row(
+            "SELECT height FROM blocks WHERE height < 0 OR height > ?1 LIMIT 1",
+            params![latest_height as i64],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(bad_h) = out_of_range_h {
+        return Err(StorageError::Protocol(format!(
+            "CORRUPT_DB_INTEGRITY: blocks row height {bad_h} outside 0..={latest_height}"
+        )));
+    }
+
+    verify_blocks_active_chain_hashes(conn, genesis_hash, recoveries)?;
+
+    // 2. Verify 4-tree JMT roots, tip block header/hash/context, and tip historical roster snapshot.
+    let current_roots: [Hash32; 4] = [
+        jmt_trees[0].root(),
+        jmt_trees[1].root(),
+        jmt_trees[2].root(),
+        jmt_trees[3].root(),
+    ];
+    let expected_tip_ctx = active_chain_hash_from(genesis_hash, recoveries, latest_height);
+
+    if latest_height == 0 {
+        let row: Option<(Vec<u8>, Vec<u8>)> = conn
+            .query_row(
+                "SELECT header_hash, active_chain_hash FROM blocks WHERE height = 0",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((stored_hh, stored_ctx)) = row else {
+            return Err(StorageError::Protocol(
+                "CORRUPT_DB_INTEGRITY: missing blocks row at height 0".into(),
+            ));
+        };
+        if stored_hh.len() != 32 || stored_ctx.len() != 32 {
+            return Err(StorageError::Protocol(
+                "CORRUPT_DB_INTEGRITY: malformed blocks[0] hash length".into(),
+            ));
+        }
+        if current_roots[0] != *genesis_roster_root {
+            return Err(StorageError::Protocol(
+                "CORRUPT_DB_INTEGRITY: Tree 0 JMT root mismatches genesis_roster_root at height 0"
+                    .into(),
+            ));
+        }
+        let expected_gsh = compute_genesis_state_hash(genesis_hash, &current_roots);
+        if stored_hh.as_slice() != expected_gsh.as_slice() {
+            return Err(StorageError::Protocol(
+                "CORRUPT_DB_INTEGRITY: genesis_state_hash mismatches blocks[0].header_hash".into(),
+            ));
+        }
+        if stored_ctx.as_slice() != expected_tip_ctx.as_slice() {
+            return Err(StorageError::Protocol(
+                "CORRUPT_DB_INTEGRITY: blocks[0].active_chain_hash mismatch".into(),
+            ));
+        }
+        let roster0_cbor: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT roster_cbor FROM historical_rosters WHERE height = 0",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(roster0_cbor) = roster0_cbor else {
+            return Err(StorageError::Protocol(
+                "CORRUPT_DB_INTEGRITY: missing historical_rosters row at height 0".into(),
+            ));
+        };
+        let roster0_root = compute_roster_root_from_cbor(&roster0_cbor).ok_or_else(|| {
+            StorageError::Protocol("CORRUPT_DB_INTEGRITY: corrupt historical_rosters[0] CBOR".into())
+        })?;
+        if roster0_root != *genesis_roster_root {
+            return Err(StorageError::Protocol(
+                "CORRUPT_DB_INTEGRITY: historical_rosters[0] JMT root mismatches genesis_roster_root"
+                    .into(),
+            ));
+        }
+    } else {
+        type TipBlockRow = (Vec<u8>, Vec<u8>, Vec<u8>);
+        let row: Option<TipBlockRow> = conn
+            .query_row(
+                "SELECT header_hash, header_cbor, active_chain_hash FROM blocks WHERE height = ?1",
+                params![latest_height as i64],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((stored_hh, header_cbor, stored_ctx)) = row else {
+            return Err(StorageError::Protocol(format!(
+                "CORRUPT_DB_INTEGRITY: missing blocks row at latest_height {latest_height}"
+            )));
+        };
+        if stored_hh.len() != 32 || stored_ctx.len() != 32 || header_cbor.is_empty() {
+            return Err(StorageError::Protocol(format!(
+                "CORRUPT_DB_INTEGRITY: malformed blocks[{latest_height}] row"
+            )));
+        }
+        let header = BlockHeader::decode_canonical(&header_cbor).map_err(|e| {
+            StorageError::Protocol(format!(
+                "CORRUPT_DB_INTEGRITY: corrupt BlockHeader CBOR at height {latest_height}: {e}"
+            ))
+        })?;
+        if header.genesis_hash != *genesis_hash {
+            return Err(StorageError::Protocol(format!(
+                "CORRUPT_DB_INTEGRITY: blocks[{latest_height}] header genesis_hash mismatch"
+            )));
+        }
+        if header.block_height != latest_height {
+            return Err(StorageError::Protocol(format!(
+                "CORRUPT_DB_INTEGRITY: blocks[{latest_height}] header.block_height={} != latest_height",
+                header.block_height
+            )));
+        }
+        if header.header_hash().as_slice() != stored_hh.as_slice() {
+            return Err(StorageError::Protocol(format!(
+                "CORRUPT_DB_INTEGRITY: blocks[{latest_height}] header_hash mismatch"
+            )));
+        }
+        let header_roots = [
+            header.roster_merkle_root,
+            header.stubs_merkle_root,
+            header.goals_state_merkle_root,
+            header.gas_state_merkle_root,
+        ];
+        if header_roots != current_roots {
+            return Err(StorageError::Protocol(format!(
+                "CORRUPT_DB_INTEGRITY: 4-tree JMT state roots mismatch BlockHeader at height {latest_height}"
+            )));
+        }
+        if stored_ctx.as_slice() != expected_tip_ctx.as_slice() {
+            return Err(StorageError::Protocol(format!(
+                "CORRUPT_DB_INTEGRITY: blocks[{latest_height}].active_chain_hash mismatch"
+            )));
+        }
+        let roster_tip_cbor: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT roster_cbor FROM historical_rosters WHERE height = ?1",
+                params![latest_height as i64],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(roster_tip_cbor) = roster_tip_cbor else {
+            return Err(StorageError::Protocol(format!(
+                "CORRUPT_DB_INTEGRITY: missing historical_rosters row at latest_height {latest_height}"
+            )));
+        };
+        let roster_tip_root = compute_roster_root_from_cbor(&roster_tip_cbor).ok_or_else(|| {
+            StorageError::Protocol(format!(
+                "CORRUPT_DB_INTEGRITY: corrupt historical_rosters[{latest_height}] CBOR"
+            ))
+        })?;
+        if roster_tip_root != header.roster_merkle_root {
+            return Err(StorageError::Protocol(format!(
+                "CORRUPT_DB_INTEGRITY: historical_rosters[{latest_height}] JMT root mismatches header.roster_merkle_root"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
 fn compute_roster_root_from_cbor(raw: &[u8]) -> Option<Hash32> {
     let val = decode_strict_cbor(raw).ok()?;
     let arr = val.as_array().ok()?;
     let mut jmt = JmtTree::new();
+    let mut seen_keys: BTreeSet<&[u8]> = BTreeSet::new();
     for item in arr {
         let pair = item.as_array_exact(2).ok()?;
         let k = pair[0].as_bytes().ok()?;
         let v = pair[1].as_bytes().ok()?;
+        if !seen_keys.insert(k) {
+            return None;
+        }
         jmt.insert_raw(k, v);
     }
     Some(jmt.root())
@@ -524,13 +882,7 @@ impl BlockHistoryView for SqliteChainStore {
     }
 
     fn active_chain_hash(&self, height: u64) -> Hash32 {
-        let mut cur = self.genesis_hash;
-        for (&halt_block, rec) in &self.recoveries {
-            if height > halt_block {
-                cur = rec.recovery_hash();
-            }
-        }
-        cur
+        active_chain_hash_from(&self.genesis_hash, &self.recoveries, height)
     }
 
     fn block_meta(&self, height: u64) -> Option<HistoricalBlockMeta> {
@@ -701,6 +1053,7 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use lemmarium_crypto::{AuthKeypair, BlsSecretKey, SIG_ALG_ED25519};
+    use lemmarium_protocol::cbor::CanonicalCbor;
     use lemmarium_protocol::executor::{
         BlockHistoryView, LipParamOverride, LipRegistry, apply_block, bls_seed_reveal_digest,
         build_candidate_block, compute_archive_audit_slice,
@@ -902,12 +1255,23 @@ mod tests {
             genesis_goals_merkle_root: groot,
         };
 
+        let mut src = SqliteChainStore::open_in_memory(
+            &genesis,
+            std::slice::from_ref(&g_entry),
+            params_cfg.clone(),
+            lips.clone(),
+        )
+        .unwrap();
+        let (blk1, res1) = build_single_node_block(&src, &kp, &bls, &lips, BlockBody::default());
+        src.commit_block_atomic(&blk1, &BTreeMap::new(), &res1)
+            .unwrap();
+
+        // Export clean H_cp = 1 snapshot (> destination height 0 so import advances and clears aux tables!)
+        let (man1, chunks1) = export_checkpoint_snapshot(&src, None, 65_536).unwrap();
+        let msha1 = man1.manifest_sha256();
+
         let mut store =
             SqliteChainStore::open_in_memory(&genesis, &[g_entry], params_cfg, lips).unwrap();
-
-        // Export clean H_cp = 0 snapshot first
-        let (man0, chunks0) = export_checkpoint_snapshot(&store, None, 65_536).unwrap();
-        let msha0 = man0.manifest_sha256();
 
         // Populate all 4 auxiliary tables (including `active_stubs.transitive_axioms_json`)
         let fake_cid = [0xAAu8; 32];
@@ -950,8 +1314,9 @@ mod tests {
             Some(vec!["Classical.choice".to_string(), "propext".to_string()])
         );
 
-        // Import snapshot -> ALL 4 stale auxiliary tables MUST be empty!
-        import_checkpoint_snapshot(&mut store, &man0, &msha0, &chunks0).unwrap();
+        // Import H_cp = 1 snapshot -> ALL 4 stale auxiliary tables MUST be empty!
+        import_checkpoint_snapshot(&mut store, &man1, &msha1, &chunks1).unwrap();
+        assert_eq!(store.latest_height(), 1);
         for table in ["tx_records", "block_state_deltas", "active_stubs", "tx_index"] {
             let sql = format!("SELECT COUNT(*) FROM {table}");
             let cnt: i64 = store.conn.query_row(&sql, [], |r| r.get(0)).unwrap();
@@ -1045,6 +1410,858 @@ mod tests {
         assert!(reopened.is_ignition_persisted(&ctx_a));
         assert!(!reopened.is_ignition_persisted(&ctx_b));
         drop(reopened);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn unique_storage_tmp_dir(tag: &str) -> std::path::PathBuf {
+        let mut rnd = [0u8; 8];
+        let _ = getrandom::fill(&mut rnd);
+        let dir = std::env::temp_dir().join(format!("lemmarium_storage_{tag}_{}", hex::encode(rnd)));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn build_single_node_block(
+        store: &SqliteChainStore,
+        kp: &AuthKeypair,
+        bls: &BlsSecretKey,
+        lips: &LipRegistry,
+        mut body: BlockBody,
+    ) -> (Block, lemmarium_protocol::executor::BlockApplyResult) {
+        let h = store.latest_height() + 1;
+        let params_h = store.params_at(h);
+        if h.is_multiple_of(params_h.archive_audit_interval_blocks)
+            && store.archivable_list_len(h - 1) == 0
+            && body.passed_archive_nodes.is_empty()
+        {
+            body.passed_archive_nodes =
+                compute_archive_audit_slice(store, store, h, &BTreeSet::new());
+        }
+        let nid = kp.public_key().derive_node_id();
+        let prev_meta = store.block_meta(h - 1).unwrap();
+        let ctx = store.active_chain_hash(h);
+        let reveal = bls.sign_pop(&bls_seed_reveal_digest(
+            store.network(),
+            &ctx,
+            h,
+            &prev_meta.next_block_seed,
+        ));
+        let empty_recs = BTreeMap::new();
+        let ts = 1_700_000_000 + h * 60;
+        let (hdr, built_body, _) = build_candidate_block(
+            store,
+            store,
+            lips,
+            h,
+            nid,
+            0,
+            ts,
+            reveal,
+            body,
+            &empty_recs,
+            false,
+        )
+        .unwrap();
+        let apply_res = apply_block(store, store, lips, &hdr, &built_body, &empty_recs).unwrap();
+        let hh = hdr.header_hash();
+        let vote = Vote {
+            block_height: h,
+            round: 0,
+            header_hash_opt: Some(hh),
+            witness_id: nid,
+            sig: kp.sign_deterministic(&[0u8; 32]).unwrap(),
+        };
+        let sig = kp
+            .sign_deterministic(&vote.precommit_digest(store.network(), &ctx))
+            .unwrap();
+        let block = Block {
+            header: hdr,
+            body: built_body,
+            finality_cert: FinalityCert {
+                round: 0,
+                precommits: vec![(nid, sig)],
+            },
+        };
+        (block, apply_res)
+    }
+
+    struct TestNodeCred {
+        nid: lemmarium_crypto::NodeId,
+        kp: AuthKeypair,
+        bls: BlsSecretKey,
+        reward_wallet: lemmarium_crypto::WalletId,
+    }
+
+    fn make_test_nodes(count: usize, seed_base: u8) -> Vec<TestNodeCred> {
+        let mut nodes: Vec<TestNodeCred> = (0..count)
+            .map(|i| {
+                let s = seed_base.wrapping_add(i as u8);
+                let kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[s; 32]).unwrap();
+                let bls = BlsSecretKey::keygen_ietf(&[s.wrapping_add(50); 32], b"storage-test")
+                    .unwrap();
+                let nid = kp.public_key().derive_node_id();
+                let reward_wallet =
+                    lemmarium_crypto::sha256(&[b"wallet".as_slice(), &[s][..]].concat());
+                TestNodeCred {
+                    nid,
+                    kp,
+                    bls,
+                    reward_wallet,
+                }
+            })
+            .collect();
+        nodes.sort_by_key(|n| n.nid);
+        nodes
+    }
+
+    fn produce_multi_node_block(
+        store: &mut SqliteChainStore,
+        nodes: &[TestNodeCred],
+        lips: &LipRegistry,
+        mut body: BlockBody,
+    ) -> Block {
+        use lemmarium_protocol::executor::{build_recovery_view, select_witnesses};
+
+        let h = store.latest_height() + 1;
+        let params_h = store.params_at(h);
+        if h.is_multiple_of(params_h.archive_audit_interval_blocks)
+            && store.archivable_list_len(h - 1) == 0
+            && body.passed_archive_nodes.is_empty()
+        {
+            body.passed_archive_nodes =
+                compute_archive_audit_slice(store, store, h, &BTreeSet::new());
+        }
+        let prev_meta = store.block_meta(h - 1).unwrap();
+        let prev_roster = store.roster_at(h - 1).unwrap();
+        let effective_pre_roster = if let Some(rec) = store.recovery_for_block(h) {
+            let foundations = store.active_foundations_at(rec.halt_block);
+            build_recovery_view(store, rec, &prev_roster, &foundations, &params_h).unwrap()
+        } else {
+            prev_roster
+        };
+        let witnesses =
+            select_witnesses(&effective_pre_roster, &prev_meta.next_block_seed, h, &params_h);
+        let proposer_nid = witnesses[0];
+        let proposer = nodes.iter().find(|n| n.nid == proposer_nid).unwrap();
+        let ctx = store.active_chain_hash(h);
+        let reveal = proposer.bls.sign_pop(&bls_seed_reveal_digest(
+            store.network(),
+            &ctx,
+            h,
+            &prev_meta.next_block_seed,
+        ));
+        let empty_recs = BTreeMap::new();
+        let ts = 1_700_000_000 + h * 60;
+        let (hdr, built_body, _) = build_candidate_block(
+            store,
+            store,
+            lips,
+            h,
+            proposer_nid,
+            0,
+            ts,
+            reveal,
+            body,
+            &empty_recs,
+            false,
+        )
+        .unwrap();
+        let apply_res = apply_block(store, store, lips, &hdr, &built_body, &empty_recs).unwrap();
+        let hh = hdr.header_hash();
+        let mut precommits = Vec::new();
+        for &wid in &witnesses {
+            let wnode = nodes.iter().find(|n| n.nid == wid).unwrap();
+            let vote = Vote {
+                block_height: h,
+                round: 0,
+                header_hash_opt: Some(hh),
+                witness_id: wid,
+                sig: wnode.kp.sign_deterministic(&[0u8; 32]).unwrap(),
+            };
+            let sig = wnode
+                .kp
+                .sign_deterministic(&vote.precommit_digest(store.network(), &ctx))
+                .unwrap();
+            precommits.push((wid, sig));
+        }
+        precommits.sort_by_key(|(nid, _)| *nid);
+        let block = Block {
+            header: hdr,
+            body: built_body,
+            finality_cert: FinalityCert {
+                round: 0,
+                precommits,
+            },
+        };
+        store
+            .commit_block_atomic(&block, &empty_recs, &apply_res)
+            .unwrap();
+        block
+    }
+
+    #[test]
+    fn commit_block_then_clean_wal_distinguishes_sqlite_commit_from_wal_cleanup_err() {
+        use crate::storage::{CommitBlockOutcome, StorageError};
+        use crate::wal::{ConsensusWal, WAL_STEP_PREVOTE, WalError};
+
+        let tmp = unique_storage_tmp_dir("audit16_wal");
+        let db_path = tmp.join("state.sqlite");
+        let wal_path = tmp.join("consensus.wal");
+
+        let kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0xA1; 32]).unwrap();
+        let bls = BlsSecretKey::keygen_ietf(&[0xA2; 32], b"audit16").unwrap();
+        let nid = kp.public_key().derive_node_id();
+        let mut params_cfg = ProtocolParams::devnet_v1();
+        params_cfg.allow_single_node_bootstrap = true;
+        params_cfg.archive_audit_interval_blocks = 100;
+        let lips = LipRegistry::new();
+        let genesis = GenesisConfig {
+            version: 1,
+            network: Network::Devnet,
+            genesis_seed: [0x31; 32],
+            initial_foundation: "mathlib-v4.36.0".into(),
+            mathlib_manifest_sha256: [0x32; 32],
+            genesis_seeds: vec![GenesisSeed {
+                auth_pubkey: kp.public_key(),
+                seed_pubkey: bls.public_key(),
+                reward_wallet: [0x33; 32],
+                is_archive: true,
+            }],
+            genesis_goals_merkle_root: merkle_root(&[]),
+        };
+
+        let mut store =
+            SqliteChainStore::open(&db_path, &genesis, &[], params_cfg, lips.clone()).unwrap();
+        let mut wal = ConsensusWal::open_and_recover(&wal_path, 0).unwrap();
+        let empty_recs = BTreeMap::new();
+
+        // 1. Happy path: SQLite commits height 1 and WAL cleans cleanly (`wal_cleanup_err == None`)
+        let (blk1, res1) = build_single_node_block(&store, &kp, &bls, &lips, BlockBody::default());
+        let h1_hash = blk1.header.header_hash();
+        let _ = wal
+            .record_vote_before_send(1, 0, WAL_STEP_PREVOTE, Some(h1_hash), || Vote {
+                block_height: 1,
+                round: 0,
+                header_hash_opt: Some(h1_hash),
+                witness_id: nid,
+                sig: kp.sign_deterministic(&h1_hash).unwrap(),
+            })
+            .unwrap();
+        let out1 = store
+            .commit_block_then_clean_wal(&mut wal, &blk1, &empty_recs, &res1)
+            .unwrap();
+        assert_eq!(
+            out1,
+            CommitBlockOutcome {
+                committed_height: 1,
+                wal_cleanup_err: None,
+            }
+        );
+        assert_eq!(store.latest_height(), 1);
+        assert!(wal.get_vote(1, 0, WAL_STEP_PREVOTE).is_none());
+
+        // 2. Pre-commit SQLite failure (non-contiguous height) returns `Err` and does NOT touch WAL!
+        let (blk2, res2) = build_single_node_block(&store, &kp, &bls, &lips, BlockBody::default());
+        let h2_hash = blk2.header.header_hash();
+        let _ = wal
+            .record_vote_before_send(2, 0, WAL_STEP_PREVOTE, Some(h2_hash), || Vote {
+                block_height: 2,
+                round: 0,
+                header_hash_opt: Some(h2_hash),
+                witness_id: nid,
+                sig: kp.sign_deterministic(&h2_hash).unwrap(),
+            })
+            .unwrap();
+        let mut bad_blk = blk2.clone();
+        bad_blk.header.block_height = 9;
+        assert!(matches!(
+            store.commit_block_then_clean_wal(&mut wal, &bad_blk, &empty_recs, &res2),
+            Err(StorageError::Protocol(_))
+        ));
+        assert_eq!(store.latest_height(), 1);
+        assert!(wal.get_vote(2, 0, WAL_STEP_PREVOTE).is_some());
+
+        // 3. Post-commit WAL cleanup failure: block `<wal>.tmp` with a directory so `atomic_write_file`
+        //    fails deterministically -> `commit_block_then_clean_wal` MUST return `Ok(CommitBlockOutcome)`
+        //    with `committed_height == 2` and `wal_cleanup_err == Some(WalError::Io(_))`!
+        let mut tmp_os = wal_path.as_os_str().to_os_string();
+        tmp_os.push(".tmp");
+        let blocking_tmp_dir = std::path::PathBuf::from(tmp_os);
+        std::fs::create_dir_all(&blocking_tmp_dir).unwrap();
+
+        let out2 = store
+            .commit_block_then_clean_wal(&mut wal, &blk2, &empty_recs, &res2)
+            .expect("SQLite committed height 2; WAL cleanup failure must NOT return Err!");
+        assert_eq!(out2.committed_height, 2);
+        assert!(
+            matches!(out2.wal_cleanup_err, Some(WalError::Io(_))),
+            "expected WalError::Io in CommitBlockOutcome, got {:?}",
+            out2.wal_cleanup_err
+        );
+        assert_eq!(store.latest_height(), 2);
+        assert!(store.get_block(2).unwrap().is_some());
+        assert!(
+            wal.get_vote(2, 0, WAL_STEP_PREVOTE).is_some(),
+            "failed WAL truncate must keep in-memory WAL entries intact"
+        );
+
+        // 4. Backward-compatible `commit_block_and_clean_wal` still surfaces `Err(StorageError::Wal(_))`
+        let (blk3, res3) = build_single_node_block(&store, &kp, &bls, &lips, BlockBody::default());
+        assert!(matches!(
+            store.commit_block_and_clean_wal(&mut wal, &blk3, &empty_recs, &res3),
+            Err(StorageError::Wal(WalError::Io(_)))
+        ));
+        assert_eq!(store.latest_height(), 3);
+
+        // Unblock `.tmp` and confirm WAL cleanly truncates through height 3
+        std::fs::remove_dir_all(&blocking_tmp_dir).unwrap();
+        wal.truncate_committed_through(3).unwrap();
+        assert!(wal.get_vote(2, 0, WAL_STEP_PREVOTE).is_none());
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn register_recovery_enforces_strict_monotonic_non_retroactive_and_state_checks() {
+        use lemmarium_crypto::sha256;
+        use lemmarium_protocol::state_leaves::{PREFIX_REVOKED, PREFIX_UNBOND, UnbondLeaf, key_hash32};
+        use lemmarium_protocol::state_view::{StateTreeId, StateView};
+        use lemmarium_protocol::types::{DoubleSignReport, RecoveryTuple};
+
+        let tmp = unique_storage_tmp_dir("audit22_rec");
+        let db_path = tmp.join("state.sqlite");
+
+        let nodes = make_test_nodes(6, 0x41);
+        let mut params_cfg = ProtocolParams::devnet_v1();
+        params_cfg.blocks_per_epoch = 4;
+        params_cfg.reward_bucket_blocks = 1;
+        params_cfg.archive_audit_interval_blocks = 100;
+        let lips = LipRegistry::new();
+
+        let genesis_seeds: Vec<GenesisSeed> = nodes
+            .iter()
+            .map(|n| GenesisSeed {
+                auth_pubkey: n.kp.public_key(),
+                seed_pubkey: n.bls.public_key(),
+                reward_wallet: n.reward_wallet,
+                is_archive: true,
+            })
+            .collect();
+        let genesis = GenesisConfig {
+            version: 1,
+            network: Network::Devnet,
+            genesis_seed: [0x51; 32],
+            initial_foundation: "mathlib-v4.36.0".into(),
+            mathlib_manifest_sha256: [0x52; 32],
+            genesis_seeds: genesis_seeds.clone(),
+            genesis_goals_merkle_root: merkle_root(&[]),
+        };
+
+        let mut store = SqliteChainStore::open(
+            &db_path,
+            &genesis,
+            &[],
+            params_cfg.clone(),
+            lips.clone(),
+        )
+        .unwrap();
+
+        // Block 1: all 6 archive nodes earn `0x32` bond from archive stipend
+        let blk1 = produce_multi_node_block(&mut store, &nodes, &lips, BlockBody::default());
+
+        // Block 2: gracefully drop `nodes[0]` (creates `0x02` unbond leaf!) and double-sign slash
+        // `nodes[1]` (creates `0x03` slash-ban leaf!), leaving 4 active nodes `nodes[2..6]`!
+        let n_ret = &nodes[0];
+        let n_ban = &nodes[1];
+        let wb = &nodes[2];
+        let ctx1 = store.active_chain_hash(1);
+        let mut v_a = Vote {
+            block_height: 1,
+            round: 0,
+            header_hash_opt: Some([0x11; 32]),
+            witness_id: n_ban.nid,
+            sig: n_ban.kp.sign_deterministic(&[0u8; 32]).unwrap(),
+        };
+        v_a.sig = n_ban
+            .kp
+            .sign_deterministic(&v_a.prevote_digest(Network::Devnet, &ctx1))
+            .unwrap();
+        let mut v_b = Vote {
+            block_height: 1,
+            round: 0,
+            header_hash_opt: Some([0x22; 32]),
+            witness_id: n_ban.nid,
+            sig: n_ban.kp.sign_deterministic(&[0u8; 32]).unwrap(),
+        };
+        v_b.sig = n_ban
+            .kp
+            .sign_deterministic(&v_b.prevote_digest(Network::Devnet, &ctx1))
+            .unwrap();
+        let mut ds = DoubleSignReport {
+            witness_id: n_ban.nid,
+            block_height: 1,
+            round: 0,
+            step: 1,
+            vote_a: v_a,
+            vote_b: v_b,
+            whistleblower_node_id: wb.nid,
+            whistleblower_sig: wb.kp.sign_deterministic(&[0u8; 32]).unwrap(),
+        };
+        ds.whistleblower_sig = wb
+            .kp
+            .sign_deterministic(&ds.whistleblower_digest(Network::Devnet, &ctx1))
+            .unwrap();
+
+        let mut b2_body = BlockBody::default();
+        b2_body.dropped_nodes.push((n_ret.nid, 1));
+        b2_body.double_sign_slashes.push(ds);
+        let blk2 = produce_multi_node_block(&mut store, &nodes, &lips, b2_body);
+        assert_eq!(store.latest_height(), 2);
+
+        // Verify `0x02` unbonding and `0x03` slash-ban leaves exist in State[2]
+        assert!(
+            store
+                .get_leaf(StateTreeId::Roster, &key_hash32(PREFIX_REVOKED, &n_ban.nid))
+                .is_some()
+        );
+        let raw_ub = store
+            .get_leaf(StateTreeId::Roster, &key_hash32(PREFIX_UNBOND, &n_ret.nid))
+            .expect("n_ret must have 0x02 unbonding leaf");
+        let ub = UnbondLeaf::decode_canonical(&raw_ub).unwrap();
+        assert_eq!(ub.reward_wallet, n_ret.reward_wallet);
+
+        // Valid 4-seed set: returning `nodes[0]` + active `nodes[2], nodes[3], nodes[4]`
+        let make_valid_seeds = || -> Vec<GenesisSeed> {
+            let mut s: Vec<GenesisSeed> = [&nodes[0], &nodes[2], &nodes[3], &nodes[4]]
+                .into_iter()
+                .map(|n| GenesisSeed {
+                    auth_pubkey: n.kp.public_key(),
+                    seed_pubkey: n.bls.public_key(),
+                    reward_wallet: n.reward_wallet,
+                    is_archive: true,
+                })
+                .collect();
+            s.sort_by_key(GenesisSeed::node_id);
+            s
+        };
+        let valid_rec2 = RecoveryTuple {
+            version: 1,
+            network: Network::Devnet,
+            prev_chain_hash: store.genesis_hash(),
+            halt_block: 2,
+            halt_block_hash: blk2.header.header_hash(),
+            recovery_seeds: make_valid_seeds(),
+        };
+
+        // 1. Invalid version / network / empty seeds / unsorted / duplicate seed_pubkey rejected
+        let mut bad_ver = valid_rec2.clone();
+        bad_ver.version = 2;
+        assert!(store.register_recovery(bad_ver).is_err());
+
+        let mut bad_net = valid_rec2.clone();
+        bad_net.network = Network::Mainnet;
+        assert!(store.register_recovery(bad_net).is_err());
+
+        let mut empty_seeds = valid_rec2.clone();
+        empty_seeds.recovery_seeds.clear();
+        assert!(store.register_recovery(empty_seeds).is_err());
+
+        let mut unsorted_seeds = valid_rec2.clone();
+        unsorted_seeds.recovery_seeds.swap(0, 1);
+        assert!(store.register_recovery(unsorted_seeds).is_err());
+
+        let mut dup_seed_pk = valid_rec2.clone();
+        dup_seed_pk.recovery_seeds[1].seed_pubkey = dup_seed_pk.recovery_seeds[0].seed_pubkey.clone();
+        assert!(store.register_recovery(dup_seed_pk).is_err());
+
+        // 2. Retroactive recovery (`halt_block = 1 < tip = 2`) & future (`halt_block = 3 > tip = 2`) rejected
+        let mut retro = valid_rec2.clone();
+        retro.halt_block = 1;
+        retro.halt_block_hash = blk1.header.header_hash();
+        assert!(store.register_recovery(retro).is_err());
+
+        let mut future = valid_rec2.clone();
+        future.halt_block = 3;
+        assert!(store.register_recovery(future).is_err());
+
+        // 3. Bad halt_block_hash & bad prev_chain_hash rejected
+        let mut bad_hash = valid_rec2.clone();
+        bad_hash.halt_block_hash[0] ^= 0x01;
+        assert!(store.register_recovery(bad_hash).is_err());
+
+        let mut bad_prev = valid_rec2.clone();
+        bad_prev.prev_chain_hash[0] ^= 0x01;
+        assert!(store.register_recovery(bad_prev).is_err());
+
+        // 4. Returning seed with `0x03` slash-ban rejected
+        let mut with_banned = valid_rec2.clone();
+        with_banned.recovery_seeds = [&nodes[1], &nodes[2], &nodes[3], &nodes[4]]
+            .into_iter()
+            .map(|n| GenesisSeed {
+                auth_pubkey: n.kp.public_key(),
+                seed_pubkey: n.bls.public_key(),
+                reward_wallet: n.reward_wallet,
+                is_archive: true,
+            })
+            .collect();
+        with_banned.recovery_seeds.sort_by_key(GenesisSeed::node_id);
+        assert!(store.register_recovery(with_banned).is_err());
+
+        // 5. Returning seed with `0x02` unbond mismatched `reward_wallet` rejected (`SPEC-01:396`)
+        let mut hijack_0x02 = valid_rec2.clone();
+        for s in &mut hijack_0x02.recovery_seeds {
+            if s.node_id() == n_ret.nid {
+                s.reward_wallet = sha256(b"hijacked-0x02-wallet");
+            }
+        }
+        assert!(store.register_recovery(hijack_0x02).is_err());
+
+        // 6. Active `0x01` seed with mismatched `reward_wallet` rejected
+        let mut hijack_0x01 = valid_rec2.clone();
+        for s in &mut hijack_0x01.recovery_seeds {
+            if s.node_id() == nodes[2].nid {
+                s.reward_wallet = sha256(b"hijacked-0x01-wallet");
+            }
+        }
+        assert!(store.register_recovery(hijack_0x01).is_err());
+
+        // 7. Valid recovery at `halt_block == tip == 2` is accepted & idempotent, while conflict is rejected!
+        store.register_recovery(valid_rec2.clone()).unwrap();
+        store.register_recovery(valid_rec2.clone()).unwrap(); // idempotent
+
+        let mut conflicting_rec2 = valid_rec2.clone();
+        conflicting_rec2.recovery_seeds = [&nodes[2], &nodes[3], &nodes[4], &nodes[5]]
+            .into_iter()
+            .map(|n| GenesisSeed {
+                auth_pubkey: n.kp.public_key(),
+                seed_pubkey: n.bls.public_key(),
+                reward_wallet: n.reward_wallet,
+                is_archive: true,
+            })
+            .collect();
+        conflicting_rec2
+            .recovery_seeds
+            .sort_by_key(GenesisSeed::node_id);
+        assert!(store.register_recovery(conflicting_rec2.clone()).is_err());
+
+        // 8. Commit block 3 under `valid_rec2.recovery_hash()` -> idempotent re-register of `valid_rec2`
+        //    STILL succeeds, conflicting re-register fails, retroactive `halt_block=1` fails,
+        //    and next recovery at `halt_block=3` MUST chain from `valid_rec2.recovery_hash()`!
+        let blk3 = produce_multi_node_block(&mut store, &nodes, &lips, BlockBody::default());
+        assert_eq!(store.latest_height(), 3);
+        store.register_recovery(valid_rec2.clone()).unwrap();
+        assert!(store.register_recovery(conflicting_rec2).is_err());
+
+        let mut rec3_bad_prev = RecoveryTuple {
+            version: 1,
+            network: Network::Devnet,
+            prev_chain_hash: store.genesis_hash(), // WRONG: must be valid_rec2.recovery_hash()!
+            halt_block: 3,
+            halt_block_hash: blk3.header.header_hash(),
+            recovery_seeds: make_valid_seeds(),
+        };
+        assert!(store.register_recovery(rec3_bad_prev.clone()).is_err());
+
+        rec3_bad_prev.prev_chain_hash = valid_rec2.recovery_hash();
+        store.register_recovery(rec3_bad_prev).unwrap();
+
+        // 9. Production network (`Mainnet`) strictly requires `>= 4` recovery seeds!
+        let mainnet_params = ProtocolParams::mainnet_v1();
+        let mainnet_genesis = GenesisConfig {
+            version: 1,
+            network: Network::Mainnet,
+            genesis_seed: [0x61; 32],
+            initial_foundation: "mathlib-v4.36.0".into(),
+            mathlib_manifest_sha256: [0x62; 32],
+            genesis_seeds: genesis_seeds.clone(),
+            genesis_goals_merkle_root: merkle_root(&[]),
+        };
+        let mut mainnet_store =
+            SqliteChainStore::open_in_memory(&mainnet_genesis, &[], mainnet_params, lips.clone())
+                .unwrap();
+        let mainnet_rec_3seeds = RecoveryTuple {
+            version: 1,
+            network: Network::Mainnet,
+            prev_chain_hash: mainnet_store.genesis_hash(),
+            halt_block: 0,
+            halt_block_hash: mainnet_store.block_meta(0).unwrap().header_hash,
+            recovery_seeds: genesis_seeds[..3].to_vec(),
+        };
+        assert!(mainnet_store.register_recovery(mainnet_rec_3seeds).is_err());
+
+        // Reopen persisted DB from disk -> passes #23 startup verification with multi-recovery chain!
+        drop(store);
+        let reopened =
+            SqliteChainStore::open(&db_path, &genesis, &[], params_cfg, lips).unwrap();
+        assert_eq!(reopened.latest_height(), 3);
+        assert_eq!(reopened.get_recoveries_sorted().len(), 2);
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn startup_integrity_verification_detects_corrupt_meta_state_rosters_headers_and_recoveries() {
+        use rusqlite::{Connection, params};
+
+        use crate::storage::StorageError;
+
+        let tmp = unique_storage_tmp_dir("audit23_open");
+
+        let nodes = make_test_nodes(4, 0x71);
+        let mut params_cfg = ProtocolParams::devnet_v1();
+        params_cfg.archive_audit_interval_blocks = 100;
+        let lips = LipRegistry::new();
+        let g_entry = GenesisGoalEntry {
+            goal_id: "g-open-0".into(),
+            title: "Open Goal 0".into(),
+            foundation: "mathlib-v4.36.0".into(),
+            deps_lock: BTreeMap::new(),
+            escrow_lemma: 1_000_000_000,
+            statement_raw_bytes: b"def OpenGoal0 : Prop := True\n".to_vec(),
+        };
+        let enc = lemmarium_protocol::cbor::CanonicalCbor::encode_canonical(&g_entry);
+        let groot = merkle_root(&[(b"g-open-0".as_slice(), enc.as_slice())]);
+        let genesis = GenesisConfig {
+            version: 1,
+            network: Network::Devnet,
+            genesis_seed: [0x77; 32],
+            initial_foundation: "mathlib-v4.36.0".into(),
+            mathlib_manifest_sha256: [0x78; 32],
+            genesis_seeds: nodes
+                .iter()
+                .map(|n| GenesisSeed {
+                    auth_pubkey: n.kp.public_key(),
+                    seed_pubkey: n.bls.public_key(),
+                    reward_wallet: n.reward_wallet,
+                    is_archive: true,
+                })
+                .collect(),
+            genesis_goals_merkle_root: groot,
+        };
+
+        let assert_corrupt = |path: &std::path::Path, label: &str| {
+            let res = SqliteChainStore::open(
+                path,
+                &genesis,
+                std::slice::from_ref(&g_entry),
+                params_cfg.clone(),
+                lips.clone(),
+            );
+            match res {
+                Err(StorageError::Protocol(msg)) => {
+                    assert!(
+                        msg.contains("CORRUPT_DB_INTEGRITY"),
+                        "{label}: expected CORRUPT_DB_INTEGRITY error, got: {msg}"
+                    );
+                }
+                other => panic!("{label}: expected Err(StorageError::Protocol), got {:?}", other.err()),
+            }
+        };
+
+        // --- Part A: Height 0 DB corruption checks ---
+        let base_h0 = tmp.join("base_h0.sqlite");
+        {
+            let _ = SqliteChainStore::open(
+                &base_h0,
+                &genesis,
+                std::slice::from_ref(&g_entry),
+                params_cfg.clone(),
+                lips.clone(),
+            )
+            .unwrap();
+        }
+        // Clean height-0 DB reopens cleanly
+        assert!(
+            SqliteChainStore::open(
+                &base_h0,
+                &genesis,
+                std::slice::from_ref(&g_entry),
+                params_cfg.clone(),
+                lips.clone(),
+            )
+            .is_ok()
+        );
+
+        let clone_and_tamper = |src: &std::path::Path, name: &str, f: &dyn Fn(&Connection)| {
+            let dst = tmp.join(format!("{name}.sqlite"));
+            std::fs::copy(src, &dst).unwrap();
+            {
+                let conn = Connection::open(&dst).unwrap();
+                f(&conn);
+            }
+            dst
+        };
+
+        // A1: Missing latest_height in meta (must return Err, NOT panic!)
+        let p = clone_and_tamper(&base_h0, "h0_no_lh", &|c| {
+            c.execute("DELETE FROM meta WHERE k = 'latest_height'", [])
+                .unwrap();
+        });
+        assert_corrupt(&p, "h0 missing latest_height");
+
+        // A2: Non-8-byte latest_height in meta (must return Err, NOT panic!)
+        let p = clone_and_tamper(&base_h0, "h0_bad_lh", &|c| {
+            c.execute(
+                "UPDATE meta SET v = ?1 WHERE k = 'latest_height'",
+                params![&[0u8; 4][..]],
+            )
+            .unwrap();
+        });
+        assert_corrupt(&p, "h0 non-8-byte latest_height");
+
+        // A3: Missing Tree 0 leaf at height 0
+        let p = clone_and_tamper(&base_h0, "h0_missing_t0", &|c| {
+            c.execute(
+                "DELETE FROM state_leaves WHERE rowid = (SELECT rowid FROM state_leaves WHERE tree_id = 0 LIMIT 1)",
+                [],
+            )
+            .unwrap();
+        });
+        assert_corrupt(&p, "h0 missing Tree 0 leaf");
+
+        // A4: Missing historical_rosters[0]
+        let p = clone_and_tamper(&base_h0, "h0_missing_hr", &|c| {
+            c.execute("DELETE FROM historical_rosters WHERE height = 0", [])
+                .unwrap();
+        });
+        assert_corrupt(&p, "h0 missing historical_rosters[0]");
+
+        // A5: Corrupted blocks[0].header_hash
+        let p = clone_and_tamper(&base_h0, "h0_bad_b0_hash", &|c| {
+            c.execute(
+                "UPDATE blocks SET header_hash = ?1 WHERE height = 0",
+                params![&[0xFFu8; 32][..]],
+            )
+            .unwrap();
+        });
+        assert_corrupt(&p, "h0 corrupted blocks[0].header_hash");
+
+        // --- Part B: Height > 0 DB (with recovery + post-recovery block) corruption checks ---
+        let base_h3 = tmp.join("base_h3.sqlite");
+        {
+            let mut store = SqliteChainStore::open(
+                &base_h3,
+                &genesis,
+                std::slice::from_ref(&g_entry),
+                params_cfg.clone(),
+                lips.clone(),
+            )
+            .unwrap();
+            let _ = produce_multi_node_block(&mut store, &nodes, &lips, BlockBody::default());
+            let blk2 = produce_multi_node_block(&mut store, &nodes, &lips, BlockBody::default());
+            let rec2 = lemmarium_protocol::types::RecoveryTuple {
+                version: 1,
+                network: Network::Devnet,
+                prev_chain_hash: store.genesis_hash(),
+                halt_block: 2,
+                halt_block_hash: blk2.header.header_hash(),
+                recovery_seeds: genesis.genesis_seeds.clone(),
+            };
+            store.register_recovery(rec2).unwrap();
+            let _ = produce_multi_node_block(&mut store, &nodes, &lips, BlockBody::default());
+            assert_eq!(store.latest_height(), 3);
+        }
+        // Clean height-3 DB with recovery reopens cleanly!
+        let reopened_ok = SqliteChainStore::open(
+            &base_h3,
+            &genesis,
+            std::slice::from_ref(&g_entry),
+            params_cfg.clone(),
+            lips.clone(),
+        )
+        .unwrap();
+        assert_eq!(reopened_ok.latest_height(), 3);
+        drop(reopened_ok);
+
+        // B1: Missing Tree 0 leaf at height 3
+        let p = clone_and_tamper(&base_h3, "h3_missing_t0", &|c| {
+            c.execute(
+                "DELETE FROM state_leaves WHERE rowid = (SELECT rowid FROM state_leaves WHERE tree_id = 0 LIMIT 1)",
+                [],
+            )
+            .unwrap();
+        });
+        assert_corrupt(&p, "h3 missing Tree 0 leaf");
+
+        // B2: Tampered Tree 3 (Gas) leaf -> 4-tree JMT root mismatch
+        let p = clone_and_tamper(&base_h3, "h3_bad_t3", &|c| {
+            c.execute(
+                "UPDATE state_leaves SET val_cbor = ?1 WHERE tree_id = 3",
+                params![b"corrupt-gas".as_slice()],
+            )
+            .unwrap();
+        });
+        assert_corrupt(&p, "h3 tampered Tree 3 leaf");
+
+        // B3: Missing historical_rosters[3]
+        let p = clone_and_tamper(&base_h3, "h3_missing_hr", &|c| {
+            c.execute("DELETE FROM historical_rosters WHERE height = 3", [])
+                .unwrap();
+        });
+        assert_corrupt(&p, "h3 missing historical_rosters[3]");
+
+        // B4: Tampered historical_rosters[3] leaves
+        let p = clone_and_tamper(&base_h3, "h3_bad_hr", &|c| {
+            let empty_roster = super::encode_roster_snapshot(&[]);
+            c.execute(
+                "UPDATE historical_rosters SET roster_cbor = ?1 WHERE height = 3",
+                params![empty_roster.as_slice()],
+            )
+            .unwrap();
+        });
+        assert_corrupt(&p, "h3 tampered historical_rosters[3]");
+
+        // B5: Corrupted blocks[3].header_hash
+        let p = clone_and_tamper(&base_h3, "h3_bad_hdr_hash", &|c| {
+            c.execute(
+                "UPDATE blocks SET header_hash = ?1 WHERE height = 3",
+                params![&[0xEEu8; 32][..]],
+            )
+            .unwrap();
+        });
+        assert_corrupt(&p, "h3 corrupted header_hash");
+
+        // B6: Corrupted blocks[3].header_cbor
+        let p = clone_and_tamper(&base_h3, "h3_bad_hdr_cbor", &|c| {
+            c.execute(
+                "UPDATE blocks SET header_cbor = ?1 WHERE height = 3",
+                params![b"not-cbor".as_slice()],
+            )
+            .unwrap();
+        });
+        assert_corrupt(&p, "h3 corrupted header_cbor");
+
+        // B7: Mismatched blocks[3].active_chain_hash (does not match recovery_hash!)
+        let p = clone_and_tamper(&base_h3, "h3_bad_ctx", &|c| {
+            c.execute(
+                "UPDATE blocks SET active_chain_hash = ?1 WHERE height = 3",
+                params![genesis.genesis_hash().as_slice()],
+            )
+            .unwrap();
+        });
+        assert_corrupt(&p, "h3 mismatched blocks[3].active_chain_hash");
+
+        // B8: Corrupted recovery chain linkage (`prev_chain_hash` tampered in `recoveries` table)
+        let p = clone_and_tamper(&base_h3, "h3_bad_rec_prev", &|c| {
+            let raw: Vec<u8> = c
+                .query_row(
+                    "SELECT recovery_cbor FROM recoveries WHERE halt_block = 2",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let mut rec = lemmarium_protocol::types::RecoveryTuple::decode_canonical(&raw).unwrap();
+            rec.prev_chain_hash[0] ^= 0xFF;
+            let tampered = rec.encode_canonical();
+            c.execute(
+                "UPDATE recoveries SET recovery_cbor = ?1 WHERE halt_block = 2",
+                params![tampered.as_slice()],
+            )
+            .unwrap();
+        });
+        assert_corrupt(&p, "h3 corrupted recovery prev_chain_hash");
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

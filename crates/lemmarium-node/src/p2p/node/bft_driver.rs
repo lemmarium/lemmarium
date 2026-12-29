@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use iroh::endpoint::SendStream;
-use lemmarium_crypto::{AuthPubKey, AuthSig, Hash32, NodeId, WalletId, sha256};
+use lemmarium_crypto::{AuthPubKey, AuthSig, Hash32, NodeId, WalletId, sha256, verify_auth_sig};
 use lemmarium_protocol::bundles::StubStateStatus;
 use lemmarium_protocol::cbor::{CanonicalCbor, CborValue};
 use lemmarium_protocol::executor::{
@@ -26,10 +26,10 @@ use lemmarium_protocol::state_leaves::{
 };
 use lemmarium_protocol::state_view::{StateTreeId, StateView};
 use lemmarium_protocol::types::{
-    Block, BlockBody, BlockPropose, CommitteeOutcome, DoubleSignReport, ProposeEvidence,
-    StreamStatus, TAG_BLOCK_PRECOMMIT, TAG_BLOCK_PREVOTE, TAG_BLOCK_PROPOSE,
-    TAG_DOUBLE_SIGN_REPORT, TAG_TX_GOAL_COMMIT, TAG_WANT_PROPOSAL, TxExecutionRecord, TxHeader,
-    TxPayloadHead, Vote, WantProposal,
+    Block, BlockBody, BlockPropose, CommitteeOutcome, DoubleSignReport, GenesisReady, Network,
+    ProposeEvidence, StreamStatus, TAG_BLOCK_PRECOMMIT, TAG_BLOCK_PREVOTE, TAG_BLOCK_PROPOSE,
+    TAG_DOUBLE_SIGN_REPORT, TAG_GENESIS_READY, TAG_TX_GOAL_COMMIT, TAG_WANT_PROPOSAL,
+    TxExecutionRecord, TxHeader, TxPayloadHead, Vote, WantProposal,
 };
 use tokio::sync::Semaphore;
 
@@ -41,13 +41,13 @@ use crate::p2p::wire::{
     read_status_and_frame, write_status, write_status_and_frame_timeout, write_typed_frame,
 };
 use crate::storage::SqliteChainStore;
-use crate::wal::WalError;
+use crate::wal::{ConsensusWal, WalContext, WalError};
 
 use super::archive_da::{
     ensure_missing_tx_records, lookup_manifest_hash, resolve_records_for_body,
     spawn_post_commit_archive_tasks,
 };
-use super::s2d_sync::announce_and_seed_s2d;
+use super::s2d_sync::{announce_and_seed_s2d, spawn_lagging_block_sync_if_idle};
 use super::wire_server::{
     get_or_connect_peer, remove_peer_if_matching, send_one_way_typed, send_one_way_typed_timeout,
 };
@@ -60,14 +60,23 @@ const MAX_FRESH_PROPOSE_FRAME_BYTES: usize = 8_372_224;
 const MAX_TX_MANIFEST_HASHES_CACHE: usize = 8_192;
 const MAX_LOCAL_PROMOTED_RECEIPTS_CACHE: usize = 1_024;
 const MAX_EMITTED_AUDIT_HEIGHTS_CACHE: usize = 256;
+/// Maximum verified prior-round prevotes relayed to connected witnesses on round advance (`#38`).
+const MAX_RELAY_PREVOTES_ON_ROUND_ADVANCE: usize = 32;
+/// Retry interval for pending-finality `0x65` + `0x74` block pulls (`#36`, `#37`).
+const PENDING_FINALITY_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Fail-closed consensus WAL error handler (`F-04`): NEVER `.unwrap_or_default()` on `WalError`!
+/// Fail-closed consensus WAL error handler (`F-04`, `#20`): NEVER `.unwrap_or_default()` on
+/// `WalError`, and ALWAYS record the concrete diagnostic reason on `BftEngine`!
 fn handle_bft_wal_result(bft: &mut BftEngine, res: Result<Vec<BftAction>, WalError>) -> Vec<BftAction> {
     match res {
         Ok(acts) => acts,
         Err(e) => {
-            eprintln!("CRITICAL: consensus WAL error at height {} — halting BFT fail-closed: {e}", bft.cfg.height);
-            bft.step = BftStep::SafetyHalted;
+            let reason = format!("consensus WAL failure: {e}");
+            eprintln!(
+                "[CRITICAL][SAFETY_HALT] height={} reason={reason}",
+                bft.cfg.height
+            );
+            bft.set_safety_halt(reason);
             vec![BftAction::SafetyHalt("consensus WAL failure")]
         }
     }
@@ -137,7 +146,7 @@ pub(super) fn ignition_seed_pubkeys(
 }
 
 /// Enforce `SPEC-01 §3.3` 100% (`N-of-N`) `0x60 GENESIS_READY` ignition barrier on production
-/// networks (`Mainnet | Testnet`), persisting ignition state in SQLite so restarts never re-block (`R2A-10`).
+/// networks (`Mainnet | Testnet`), persisting ignition state in SQLite so restarts never re-block (`R2A-10`, `#08`).
 pub(super) fn ignition_barrier_satisfied(core: &NodeCore, height: u64) -> bool {
     if !core.store.network().is_production() || !is_ignition_height(&core.store, height) {
         return true;
@@ -157,10 +166,361 @@ pub(super) fn ignition_barrier_satisfied(core: &NodeCore, height: u64) -> bool {
         .get(&ctx)
         .map_or(0, |by_seed| by_seed.keys().filter(|id| seeds.contains_key(*id)).count());
     if count >= seeds.len() {
-        let _ = core.store.persist_ignition(&ctx);
+        if let Err(e) = core.store.persist_ignition(&ctx) {
+            eprintln!(
+                "[ERROR][IGNITION] failed to persist ignition for ctx={}: {e}",
+                hex::encode(&ctx[..4])
+            );
+            return false;
+        }
         true
     } else {
         false
+    }
+}
+
+/// Check `ignition_barrier_satisfied` and reset `core.round_started_at = Instant::now()`
+/// whenever ignition transitions from not-yet-persisted to newly satisfied (`#03`).
+fn check_ignition_barrier_and_reset_clock(core: &mut NodeCore, height: u64) -> bool {
+    let needs_barrier =
+        core.store.network().is_production() && is_ignition_height(&core.store, height);
+    let was_persisted = if needs_barrier {
+        let ctx = core.store.active_chain_hash(height);
+        core.store.is_ignition_persisted(&ctx)
+    } else {
+        true
+    };
+    let satisfied = ignition_barrier_satisfied(core, height);
+    if !was_persisted && satisfied {
+        core.round_started_at = Instant::now();
+    }
+    satisfied
+}
+
+/// Fetch or sign our local `0x60 GENESIS_READY` for `candidate_h` if both our node and `peer_nid`
+/// are authorized seeds for `candidate_h` AND our node has already authorized/completed ignition
+/// (either cached its own `GenesisReady` in `core.genesis_ready_sigs`, persisted ignition in SQLite,
+/// or already committed past an ignition height) (`#08`).
+fn build_local_genesis_ready_for_height(
+    node: &NodeInner,
+    core: &NodeCore,
+    candidate_h: u64,
+    peer_nid: NodeId,
+) -> Option<GenesisReady> {
+    if peer_nid == node.node_id {
+        return None;
+    }
+    let seeds = ignition_seed_pubkeys(&core.store, candidate_h)?;
+    if !seeds.contains_key(&node.node_id) || !seeds.contains_key(&peer_nid) {
+        return None;
+    }
+    let ctx = core.store.active_chain_hash(candidate_h);
+    if let Some(existing) = core
+        .genesis_ready_sigs
+        .get(&ctx)
+        .and_then(|by_seed| by_seed.get(&node.node_id))
+    {
+        return Some(existing.clone());
+    }
+    let already_ignited = core.store.is_ignition_persisted(&ctx)
+        || (core.store.network().is_production()
+            && is_ignition_height(&core.store, candidate_h)
+            && core.store.latest_height() >= candidate_h);
+    if !already_ignited {
+        return None;
+    }
+    let mut msg = GenesisReady {
+        chain_context_hash: ctx,
+        seed_node_id: node.node_id,
+        sig: AuthSig {
+            alg_id: node.auth_keypair.alg_id(),
+            sig_bytes: Vec::new(),
+        },
+    };
+    let dig = msg.sign_digest(node.network);
+    msg.sig = node.auth_keypair.sign_deterministic(&dig).ok()?;
+    Some(msg)
+}
+
+/// Resolve a signed local `0x60 GENESIS_READY` to send to a newly connected/reconnected seed peer
+/// at the current ignition height `h_next` OR the immediately preceding ignition height `h_next - 1`
+/// (e.g. `h_next == 2` or `halt_block + 2`) so lagging seeds can always complete ignition (`#08`).
+pub(super) fn local_genesis_ready_for_peer(
+    node: &NodeInner,
+    core: &NodeCore,
+    peer_nid: NodeId,
+) -> Option<GenesisReady> {
+    let h_next = core.store.latest_height() + 1;
+    if let Some(msg) = build_local_genesis_ready_for_height(node, core, h_next, peer_nid) {
+        return Some(msg);
+    }
+    if let Some(h_prev) = h_next.checked_sub(1)
+        && h_prev >= 1
+        && (h_next <= 2 || is_ignition_height(&core.store, h_prev))
+    {
+        return build_local_genesis_ready_for_height(node, core, h_prev, peer_nid);
+    }
+    None
+}
+
+/// Inbound `0x60 GENESIS_READY` wrapper (`#03`, `#08`):
+/// - Delegates canonical validation, persistence, and `StreamStatus` reply to `committee_disputes`.
+/// - Resets `core.round_started_at = Instant::now()` when ignition transitions from
+///   not-yet-satisfied to satisfied so round 0 gets a full `round_timeout` after ignition (`#03`).
+/// - If our node is an authorized seed for `ctx` and already has its own `GenesisReady` (or
+///   persisted ignition) for `ctx`, sends a one-shot reciprocal `0x60` reply to a lagging peer (`#08`).
+pub(super) async fn handle_genesis_ready(
+    node: Arc<NodeInner>,
+    peer_node_id: NodeId,
+    val: &CborValue,
+    send: SendStream,
+) {
+    let parsed_gr = GenesisReady::from_cbor(val).ok();
+    let (h_before, was_ignited, had_sender_sig) = {
+        let core = node.core.lock().unwrap();
+        let h = core.store.latest_height() + 1;
+        let was_ig = ignition_barrier_satisfied(&core, h);
+        let had_sig = parsed_gr.as_ref().is_some_and(|gr| {
+            core.genesis_ready_sigs
+                .get(&gr.chain_context_hash)
+                .is_some_and(|by_seed| by_seed.contains_key(&gr.seed_node_id))
+        });
+        (h, was_ig, had_sig)
+    };
+
+    super::committee_disputes::handle_genesis_ready_stream(&node, val, send).await;
+
+    let reply_msg = {
+        let mut core = node.core.lock().unwrap();
+        let h_now = core.store.latest_height() + 1;
+        let now_ignited = ignition_barrier_satisfied(&core, h_now);
+        if h_now == h_before && !was_ignited && now_ignited {
+            core.round_started_at = Instant::now();
+        }
+        if let Some(gr) = parsed_gr
+            && !had_sender_sig
+            && gr.seed_node_id != node.node_id
+        {
+            if core
+                .genesis_ready_sigs
+                .get(&gr.chain_context_hash)
+                .is_some_and(|by_seed| by_seed.contains_key(&gr.seed_node_id))
+            {
+                build_local_genesis_ready_for_height(&node, &core, h_now, peer_node_id)
+                    .filter(|m| m.chain_context_hash == gr.chain_context_hash)
+            } else if let Some(h_prev) = h_now.checked_sub(1)
+                && h_prev >= 1
+                && (h_now <= 2 || is_ignition_height(&core.store, h_prev))
+                && gr.chain_context_hash == core.store.active_chain_hash(h_prev)
+                && gr.seed_node_id == peer_node_id
+                && let Some(seeds) = ignition_seed_pubkeys(&core.store, h_prev)
+                && let Some(pk) = seeds.get(&gr.seed_node_id)
+                && verify_auth_sig(
+                    pk,
+                    &gr.sign_digest(node.network),
+                    &gr.sig,
+                    &core.store.params_at(h_prev).enabled_sig_algs,
+                )
+                .is_ok()
+            {
+                build_local_genesis_ready_for_height(&node, &core, h_prev, peer_node_id)
+                    .filter(|m| m.chain_context_hash == gr.chain_context_hash)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    if let Some(msg) = reply_msg {
+        tokio::spawn(async move {
+            if let Ok(conn) = get_or_connect_peer(node, peer_node_id, None).await {
+                let _ = send_one_way_typed_timeout(
+                    &conn,
+                    TAG_GENESIS_READY,
+                    &msg,
+                    Duration::from_secs(3),
+                )
+                .await;
+            }
+        });
+    }
+}
+
+/// Compute `(ready_for_height, timed_out)` for `(round, now)` (`#03`):
+/// - For `round == 0`, round 0's timeout deadline starts no earlier than
+///   `max(round_started_at, last_block_committed_at + block_interval)` so waiting `block_interval`
+///   (e.g. 60s) between blocks NEVER consumes round 0's `round_timeout`!
+/// - For `round > 0`, immediately ready and measured from `round_started_at` with SPEC-01 §3.2
+///   exponential backoff `base * 1.5^r` capped at `60s`.
+fn evaluate_round_clock(
+    round: u32,
+    now: Instant,
+    last_block_committed_at: Instant,
+    round_started_at: Instant,
+    block_interval: Duration,
+    round_timeout: Duration,
+) -> (bool, bool) {
+    let ready_for_height =
+        now.saturating_duration_since(last_block_committed_at) >= block_interval || round > 0;
+    // SPEC-01 §3.2: exponential round timeout backoff `base * 1.5^r` (capped at 60s)
+    // so heavy 3-4 MiB proposals across 40 Mbps / 1000ms WAN always reach GST liveness!
+    let r_exp = round.min(8) as i32;
+    let mult = 1.5_f64.powi(r_exp);
+    let cur_timeout = Duration::from_secs_f64((round_timeout.as_secs_f64() * mult).min(60.0));
+    let round_elapsed = if round == 0 {
+        let round0_start = match last_block_committed_at.checked_add(block_interval) {
+            Some(ready_at) => round_started_at.max(ready_at),
+            None => round_started_at,
+        };
+        now.saturating_duration_since(round0_start)
+    } else {
+        now.saturating_duration_since(round_started_at)
+    };
+    let timed_out = ready_for_height && round_elapsed >= cur_timeout;
+    (ready_for_height, timed_out)
+}
+
+/// Collect bounded prior-round verified `PREVOTE`s (`v.round < bft.round`) not already in
+/// `already_broadcast` for relay to connected witnesses on round advance (`#38`).
+fn collect_prior_round_prevotes_for_relay(
+    bft: &BftEngine,
+    self_id: NodeId,
+    already_broadcast: &[BftAction],
+) -> (Vec<NodeId>, Vec<Vote>) {
+    if bft.step == BftStep::Finalized || bft.step == BftStep::SafetyHalted {
+        return (Vec::new(), Vec::new());
+    }
+    let cur_r = bft.round;
+    let already_sent: BTreeSet<(u32, Option<Hash32>, NodeId)> = already_broadcast
+        .iter()
+        .filter_map(|act| match act {
+            BftAction::BroadcastPrevote(v) => Some((v.round, v.header_hash_opt, v.witness_id)),
+            _ => None,
+        })
+        .collect();
+    let votes: Vec<Vote> = bft
+        .verified_prevotes_for_relay(MAX_RELAY_PREVOTES_ON_ROUND_ADVANCE)
+        .into_iter()
+        .filter(|v| {
+            v.round < cur_r && !already_sent.contains(&(v.round, v.header_hash_opt, v.witness_id))
+        })
+        .collect();
+    if votes.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let targets: Vec<NodeId> = bft
+        .cfg
+        .witnesses
+        .iter()
+        .copied()
+        .filter(|&w| w != self_id)
+        .collect();
+    (targets, votes)
+}
+
+/// Relay bounded prior-round verified prevotes to currently connected live witnesses (ordering the
+/// new round's proposer first so it can immediately assemble `PrevoteQC`, `#38`).
+fn spawn_relay_prevotes_to_connected_witnesses(
+    node: Arc<NodeInner>,
+    mut witness_targets: Vec<NodeId>,
+    proposer_hint: Option<NodeId>,
+    votes: Vec<Vote>,
+) {
+    if witness_targets.is_empty() || votes.is_empty() {
+        return;
+    }
+    if let Some(prop) = proposer_hint {
+        witness_targets.sort_by_key(|&w| w != prop);
+    }
+    tokio::spawn(async move {
+        let conns: Vec<iroh::endpoint::Connection> = {
+            let peers = node.peers.read().await;
+            witness_targets
+                .into_iter()
+                .filter_map(|w| {
+                    peers
+                        .get(&w)
+                        .filter(|sess| sess.conn.close_reason().is_none())
+                        .map(|sess| sess.conn.clone())
+                })
+                .collect()
+        };
+        for conn in conns {
+            let votes_c = votes.clone();
+            tokio::spawn(async move {
+                for v in votes_c {
+                    let _ = send_one_way_typed_timeout(
+                        &conn,
+                        TAG_BLOCK_PREVOTE,
+                        &v,
+                        Duration::from_secs(3),
+                    )
+                    .await;
+                }
+            });
+        }
+    });
+}
+
+/// Rotate the consensus WAL domain on an authorized recovery transition height (`halt_block + 1 == next_h`)
+/// whenever `core.wal.context()` belongs to the pre-recovery chain context (`#21`).
+fn rotate_wal_for_recovery_if_needed(
+    store: &SqliteChainStore,
+    wal: &mut ConsensusWal,
+    network: Network,
+    genesis_hash: Hash32,
+    node_id: NodeId,
+    next_h: u64,
+) -> Result<bool, WalError> {
+    let next_ctx_hash = store.active_chain_hash(next_h);
+    let is_recovery_transition = store
+        .get_recoveries_sorted()
+        .iter()
+        .any(|r| r.halt_block.saturating_add(1) == next_h);
+    if is_recovery_transition
+        && wal
+            .context()
+            .is_some_and(|c| c.chain_context_hash != next_ctx_hash)
+    {
+        let new_ctx = WalContext {
+            network,
+            genesis_hash,
+            chain_context_hash: next_ctx_hash,
+            node_id,
+        };
+        wal.rotate_domain_for_recovery(new_ctx, next_h.saturating_sub(1))?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Rebuild `core.bft` for `next_h`, rotating the WAL domain on authorized recovery transitions (`#21`).
+pub(super) fn rebuild_bft_engine_for_height(node: &NodeInner, core: &mut NodeCore, next_h: u64) {
+    let wal_rotate_err = {
+        let NodeCore { store, wal, .. } = &mut *core;
+        rotate_wal_for_recovery_if_needed(
+            store,
+            wal,
+            node.network,
+            node.genesis_hash,
+            node.node_id,
+            next_h,
+        )
+        .err()
+    };
+    if let Some(ref e) = wal_rotate_err {
+        eprintln!(
+            "[CRITICAL][WAL_ROTATE] failed to rotate WAL domain for recovery at h={next_h}: {e}"
+        );
+    }
+    let next_cfg = make_bft_config_for_height(&core.store, next_h);
+    core.bft = BftEngine::new(node.node_id, next_cfg, &core.wal);
+    if let Some(e) = wal_rotate_err {
+        core.bft.set_safety_halt(format!(
+            "recovery WAL domain rotation failed at h={next_h}: {e}"
+        ));
     }
 }
 
@@ -204,57 +564,111 @@ pub(super) fn make_bft_config_for_height(store: &SqliteChainStore, height: u64) 
 }
 
 pub(super) async fn run_bft_auto_produce_tick(node: &Arc<NodeInner>) {
-    if !node.auto_produce_blocks || node.byzantine == ByzantineMode::Silent {
+    if node.byzantine == ByzantineMode::Silent {
         return;
     }
-    let (should_propose, should_timeout, cur_round) = {
-        let core = node.core.lock().unwrap();
+    enum TickAction {
+        None,
+        PendingFinalityRetry(Option<Box<BftAction>>),
+        Propose,
+        Timeout(u32),
+    }
+
+    let action = {
+        let mut core = node.core.lock().unwrap();
         let h = core.bft.cfg.height;
         let r = core.bft.round;
-        if h > node.max_auto_height.load(Ordering::Acquire)
-            || core.bft.step == BftStep::Finalized
-            || core.bft.step == BftStep::SafetyHalted
-            || !ignition_barrier_satisfied(&core, h)
+        if core.bft.step == BftStep::Finalized || core.bft.step == BftStep::SafetyHalted {
+            TickAction::None
+        } else if core.bft.is_awaiting_finality() {
+            // #36 / #37: Never propose or sign `NIL` while awaiting a finalized block!
+            // Instead retry `0x65 WANT_PROPOSAL` + `0x74 WANT_BLOCK` every 2 seconds.
+            if core.round_started_at.elapsed() >= PENDING_FINALITY_RETRY_INTERVAL {
+                core.round_started_at = Instant::now();
+                TickAction::PendingFinalityRetry(
+                    core.bft.retry_pending_finality_request().map(Box::new),
+                )
+            } else {
+                TickAction::None
+            }
+        } else if !node.auto_produce_blocks
+            || h > node.max_auto_height.load(Ordering::Acquire)
+            || !check_ignition_barrier_and_reset_clock(&mut core, h)
         {
-            (false, false, r)
+            TickAction::None
         } else {
-            let ready_for_height =
-                core.last_block_committed_at.elapsed() >= node.block_interval || r > 0;
+            let (ready_for_height, timed_out) = evaluate_round_clock(
+                r,
+                Instant::now(),
+                core.last_block_committed_at,
+                core.round_started_at,
+                node.block_interval,
+                node.round_timeout,
+            );
             let is_prop = core.bft.proposer_for_round_opt(r) == Some(node.node_id);
             let not_yet = !core.proposed_rounds.contains(&(h, r));
-            // SPEC-01 §3.2: exponential round timeout backoff `base * 1.5^r` (capped at 60s)
-            // so heavy 3-4 MiB proposals across 40 Mbps / 1000ms WAN always reach GST liveness!
-            let r_exp = r.min(8) as i32;
-            let mult = 1.5_f64.powi(r_exp);
-            let cur_timeout =
-                Duration::from_secs_f64((node.round_timeout.as_secs_f64() * mult).min(60.0));
-            let timed_out = ready_for_height && core.round_started_at.elapsed() >= cur_timeout;
-            (ready_for_height && is_prop && not_yet, timed_out, r)
+            if ready_for_height && is_prop && not_yet {
+                TickAction::Propose
+            } else if timed_out {
+                TickAction::Timeout(r)
+            } else {
+                TickAction::None
+            }
         }
     };
 
-    if should_propose {
-        let acts = try_propose_current_round(node);
-        if !acts.is_empty() {
-            dispatch_bft_actions(node.clone(), acts).await;
-        }
-    } else if should_timeout {
-        let acts = {
-            let mut core = node.core.lock().unwrap();
-            if core.bft.round == cur_round
-                && core.bft.step != BftStep::Finalized
-                && core.bft.step != BftStep::SafetyHalted
-            {
-                core.round_started_at = Instant::now();
-                let NodeCore { bft, wal, .. } = &mut *core;
-                let res = bft.on_round_timeout(cur_round, &node.auth_keypair, wal);
-                handle_bft_wal_result(bft, res)
-            } else {
-                Vec::new()
+    match action {
+        TickAction::None => {}
+        TickAction::PendingFinalityRetry(retry_act) => {
+            if let Some(act) = retry_act {
+                dispatch_bft_actions(node.clone(), vec![*act]).await;
             }
-        };
-        if !acts.is_empty() {
-            dispatch_bft_actions(node.clone(), acts).await;
+            // Fallback to `0x74 WANT_BLOCK` tail sync in case peers already committed `h` and moved to `h + 1` (`#37`).
+            node.sync_recheck_needed.store(true, Ordering::Release);
+            spawn_lagging_block_sync_if_idle(node.clone());
+        }
+        TickAction::Propose => {
+            let acts = try_propose_current_round(node);
+            if !acts.is_empty() {
+                dispatch_bft_actions(node.clone(), acts).await;
+            }
+        }
+        TickAction::Timeout(cur_round) => {
+            let (acts, relay_targets, relay_proposer, relay_votes) = {
+                let mut core = node.core.lock().unwrap();
+                if core.bft.round == cur_round
+                    && core.bft.step != BftStep::Finalized
+                    && core.bft.step != BftStep::SafetyHalted
+                    && !core.bft.is_awaiting_finality()
+                {
+                    let prev_r = core.bft.round;
+                    core.round_started_at = Instant::now();
+                    let NodeCore { bft, wal, .. } = &mut *core;
+                    let res = bft.on_round_timeout(cur_round, &node.auth_keypair, wal);
+                    let acts = handle_bft_wal_result(bft, res);
+                    if core.bft.round > prev_r {
+                        let prop_hint = core.bft.proposer_for_round_opt(core.bft.round);
+                        let (targets, votes) =
+                            collect_prior_round_prevotes_for_relay(&core.bft, node.node_id, &acts);
+                        (acts, targets, prop_hint, votes)
+                    } else {
+                        (acts, Vec::new(), None, Vec::new())
+                    }
+                } else {
+                    (Vec::new(), Vec::new(), None, Vec::new())
+                }
+            };
+            if !acts.is_empty() {
+                dispatch_bft_actions(node.clone(), acts).await;
+            }
+            if !relay_votes.is_empty() {
+                spawn_relay_prevotes_to_connected_witnesses(
+                    node.clone(),
+                    relay_targets,
+                    relay_proposer,
+                    relay_votes,
+                );
+            }
         }
     }
 }
@@ -268,9 +682,9 @@ pub(super) async fn handle_block_propose(
     // R2A-10 + F-05 + R2A-01: Enforce 100% ignition barrier, wall-clock future-timestamp guard,
     // and cryptographic header/signature/quota precheck BEFORE triggering any `0x70` pulls!
     let precheck_status: Result<(), StreamStatus> = {
-        let core = node.core.lock().unwrap();
+        let mut core = node.core.lock().unwrap();
         let h = core.bft.cfg.height;
-        if !ignition_barrier_satisfied(&core, h) {
+        if !check_ignition_barrier_and_reset_clock(&mut core, h) {
             Err(StreamStatus::BusyOrFull)
         } else {
             let now_utc = SystemTime::now()
@@ -333,14 +747,15 @@ pub(super) async fn handle_bft_vote(
     let _ = write_status(&mut send, StreamStatus::Ok).await;
     let _ = send.finish();
 
-    let acts = {
+    let (acts, relay_targets, relay_proposer, relay_votes) = {
         let mut core = node.core.lock().unwrap();
         let h = core.bft.cfg.height;
         // R2A-10: Ignore inbound `0x62`/`0x63` votes until the 100% ignition barrier is satisfied!
-        if vote.block_height != h || !ignition_barrier_satisfied(&core, h) {
-            Vec::new()
+        if vote.block_height != h || !check_ignition_barrier_and_reset_clock(&mut core, h) {
+            (Vec::new(), Vec::new(), None, Vec::new())
         } else {
             let prev_r = core.bft.round;
+            let was_awaiting = core.bft.is_awaiting_finality();
             let NodeCore { bft, wal, .. } = &mut *core;
             let res = if is_precommit {
                 bft.on_precommit(vote, &node.auth_keypair, wal)
@@ -350,12 +765,28 @@ pub(super) async fn handle_bft_vote(
             let a = handle_bft_wal_result(bft, res);
             if core.bft.round > prev_r {
                 core.round_started_at = Instant::now();
+                let prop_hint = core.bft.proposer_for_round_opt(core.bft.round);
+                let (targets, votes) =
+                    collect_prior_round_prevotes_for_relay(&core.bft, node.node_id, &a);
+                (a, targets, prop_hint, votes)
+            } else {
+                if !was_awaiting && core.bft.is_awaiting_finality() {
+                    core.round_started_at = Instant::now();
+                }
+                (a, Vec::new(), None, Vec::new())
             }
-            a
         }
     };
     if !acts.is_empty() {
-        dispatch_bft_actions(node, acts).await;
+        dispatch_bft_actions(node.clone(), acts).await;
+    }
+    if !relay_votes.is_empty() {
+        spawn_relay_prevotes_to_connected_witnesses(
+            node,
+            relay_targets,
+            relay_proposer,
+            relay_votes,
+        );
     }
 }
 
@@ -467,7 +898,10 @@ pub(super) async fn handle_double_sign_report(
 
 fn try_propose_current_round(node: &NodeInner) -> Vec<BftAction> {
     let mut core = node.core.lock().unwrap();
-    if core.bft.step == BftStep::Finalized || core.bft.step == BftStep::SafetyHalted {
+    if core.bft.step == BftStep::Finalized
+        || core.bft.step == BftStep::SafetyHalted
+        || core.bft.is_awaiting_finality()
+    {
         return Vec::new();
     }
     let h = core.bft.cfg.height;
@@ -1307,7 +1741,7 @@ fn try_propose_current_round(node: &NodeInner) -> Vec<BftAction> {
 fn verify_and_handle_propose(node: &NodeInner, prop: BlockPropose) -> Vec<BftAction> {
     let mut core = node.core.lock().unwrap();
     let h = core.bft.cfg.height;
-    if prop.block_height != h || !ignition_barrier_satisfied(&core, h) {
+    if prop.block_height != h || !check_ignition_barrier_and_reset_clock(&mut core, h) {
         return Vec::new();
     }
     // R2A-01: Enforce `SPEC-01 §4.2` witness future-timestamp guard for fresh proposals before voting!
@@ -1621,8 +2055,23 @@ pub(super) fn dispatch_bft_actions(
                         announce_and_seed_s2d(node.clone(), block).await;
                     }
                 }
-                BftAction::SafetyHalt(_reason) => {
-                    // Halt this height cleanly (BftEngine is already in SafetyHalted)
+                BftAction::SafetyHalt(reason) => {
+                    let (h, logged_reason) = {
+                        let mut core = node.core.lock().unwrap();
+                        let h = core.bft.cfg.height;
+                        let existing = core.bft.safety_halt_reason().map(str::to_string);
+                        match existing {
+                            Some(detail) if !detail.is_empty() => {
+                                core.bft.set_safety_halt(detail.clone());
+                                (h, detail)
+                            }
+                            _ => {
+                                core.bft.set_safety_halt(reason);
+                                (h, reason.to_string())
+                            }
+                        }
+                    };
+                    eprintln!("[CRITICAL][SAFETY_HALT] height={h} reason={logged_reason}");
                 }
             }
         }
@@ -1667,6 +2116,19 @@ pub(super) fn finalize_and_commit_block(node: &NodeInner, block: &Block) -> bool
             }
         })
     };
+    if let Some(BftAction::SafetyHalt(reason)) = acts
+        .iter()
+        .find(|a| matches!(a, BftAction::SafetyHalt(_)))
+    {
+        let logged_reason = core
+            .bft
+            .safety_halt_reason()
+            .unwrap_or(reason)
+            .to_string();
+        core.bft.set_safety_halt(logged_reason.clone());
+        eprintln!("[CRITICAL][SAFETY_HALT] height={h} reason={logged_reason}");
+        return false;
+    }
     if !matches!(acts.as_slice(), [BftAction::FinalizeBlock(_)]) {
         return false;
     }
@@ -1719,19 +2181,20 @@ fn commit_precomputed_block(
     res: &BlockApplyResult,
 ) -> bool {
     let h = block.header.block_height;
-    // F-04 / F-14 / P3D-20: Commit SQLite atomically FIRST; once committed, treat WAL truncation
-    // failure as a logged warning and ALWAYS advance BftEngine to `h + 1` and prune mempools!
-    if core
-        .store
-        .commit_block_atomic(block, block_recs, res)
-        .is_err()
-    {
-        core.bft.reset_uncommitted_finalization();
-        return false;
-    }
-    if let Err(e) = core.wal.truncate_committed_through(h) {
-        eprintln!("WARN: post-commit WAL truncate failed at height {h}: {e}");
-    }
+    // F-04 / F-14 / #16: Split SQLite atomic commit from post-commit WAL cleanup so once SQLite
+    // commits (`Ok(outcome)`), we ALWAYS advance memory caches and BftEngine height; if WAL
+    // truncation failed, log critically and transition the new height's BftEngine to SafetyHalted!
+    let commit_res = {
+        let NodeCore { store, wal, .. } = &mut *core;
+        store.commit_block_then_clean_wal(wal, block, block_recs, res)
+    };
+    let outcome = match commit_res {
+        Ok(outcome) => outcome,
+        Err(_) => {
+            core.bft.reset_uncommitted_finalization();
+            return false;
+        }
+    };
 
     core.queued_bodies.remove(&h);
     // Remove included & expired entries across all bounded mempools!
@@ -2049,13 +2512,338 @@ fn commit_precomputed_block(
     }
     prune_expired_rpc_tracked(core, &node.event_tx);
 
-    // Advance BftEngine to height `h + 1`
-    let next_cfg = make_bft_config_for_height(&core.store, h + 1);
-    core.bft = BftEngine::new(node.node_id, next_cfg, &core.wal);
+    // Advance BftEngine to height `h + 1` (with `#21` authorized recovery WAL rotation if needed)
+    rebuild_bft_engine_for_height(node, core, h + 1);
+    if let Some(wal_err) = outcome.wal_cleanup_err {
+        eprintln!(
+            "[CRITICAL][WAL_CLEANUP] SQLite committed h={} but WAL truncate failed: {wal_err}",
+            outcome.committed_height
+        );
+        core.bft.set_safety_halt(format!(
+            "post-commit WAL truncation failed at h={}: {wal_err}",
+            outcome.committed_height
+        ));
+    }
     core.last_block_committed_at = Instant::now();
     core.round_started_at = Instant::now();
     node.metrics
         .blocks_committed
         .fetch_add(1, Ordering::Relaxed);
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::time::{Duration, Instant};
+
+    use lemmarium_crypto::{AuthKeypair, AuthSig, BlsSecretKey, SIG_ALG_ED25519};
+    use lemmarium_protocol::executor::{BlockHistoryView, LipRegistry};
+    use lemmarium_protocol::merkle::merkle_root;
+    use lemmarium_protocol::params::{GenesisConfig, GenesisGoalEntry, GenesisSeed, ProtocolParams};
+    use lemmarium_protocol::types::{Network, RecoveryTuple, Vote};
+
+    use crate::bft::{BftAction, BftEngine, BftHeightConfig, BftStep};
+    use crate::storage::SqliteChainStore;
+    use crate::wal::{ConsensusWal, WalContext, WalError};
+
+    use super::{
+        collect_prior_round_prevotes_for_relay, evaluate_round_clock, handle_bft_wal_result,
+        rotate_wal_for_recovery_if_needed,
+    };
+
+    #[test]
+    fn round0_timeout_boundaries_respect_block_interval_and_ignition_reset() {
+        let block_interval = Duration::from_secs(60);
+        let round_timeout = Duration::from_secs(8);
+        let t0 = Instant::now();
+
+        // t = 59s: not yet ready for height, MUST NOT time out
+        assert_eq!(
+            evaluate_round_clock(
+                0,
+                t0 + Duration::from_secs(59),
+                t0,
+                t0,
+                block_interval,
+                round_timeout,
+            ),
+            (false, false)
+        );
+        // t = 60s: height becomes ready for proposal; round-0 clock starts NOW, MUST NOT time out!
+        assert_eq!(
+            evaluate_round_clock(
+                0,
+                t0 + Duration::from_secs(60),
+                t0,
+                t0,
+                block_interval,
+                round_timeout,
+            ),
+            (true, false)
+        );
+        // t = 60s + RTT (300ms): non-proposers receiving proposal across WAN MUST NOT time out!
+        assert_eq!(
+            evaluate_round_clock(
+                0,
+                t0 + Duration::from_millis(60_300),
+                t0,
+                t0,
+                block_interval,
+                round_timeout,
+            ),
+            (true, false)
+        );
+        // t = 67.9s: still inside 8s round-0 timeout window
+        assert_eq!(
+            evaluate_round_clock(
+                0,
+                t0 + Duration::from_millis(67_900),
+                t0,
+                t0,
+                block_interval,
+                round_timeout,
+            ),
+            (true, false)
+        );
+        // t = 68.1s: past 60s + 8s round-0 deadline -> MUST time out
+        assert_eq!(
+            evaluate_round_clock(
+                0,
+                t0 + Duration::from_millis(68_100),
+                t0,
+                t0,
+                block_interval,
+                round_timeout,
+            ),
+            (true, true)
+        );
+
+        // Ignition completed late at t = 90s (resetting `round_started_at = t0 + 90s`):
+        // round 0 MUST receive a full 8s window AFTER ignition completes!
+        let ignition_done = t0 + Duration::from_secs(90);
+        assert_eq!(
+            evaluate_round_clock(
+                0,
+                ignition_done + Duration::from_millis(7_900),
+                t0,
+                ignition_done,
+                block_interval,
+                round_timeout,
+            ),
+            (true, false)
+        );
+        assert_eq!(
+            evaluate_round_clock(
+                0,
+                ignition_done + Duration::from_millis(8_100),
+                t0,
+                ignition_done,
+                block_interval,
+                round_timeout,
+            ),
+            (true, true)
+        );
+
+        // Round 1 (`r > 0`) uses exponential backoff `8s * 1.5 = 12s` directly from `round_started_at`
+        let r1_start = t0 + Duration::from_secs(68);
+        assert_eq!(
+            evaluate_round_clock(
+                1,
+                r1_start + Duration::from_millis(11_900),
+                t0,
+                r1_start,
+                block_interval,
+                round_timeout,
+            ),
+            (true, false)
+        );
+        assert_eq!(
+            evaluate_round_clock(
+                1,
+                r1_start + Duration::from_millis(12_100),
+                t0,
+                r1_start,
+                block_interval,
+                round_timeout,
+            ),
+            (true, true)
+        );
+    }
+
+    #[test]
+    fn prior_round_prevote_relay_filters_and_deduplicates_on_round_advance() {
+        let kps: Vec<AuthKeypair> = (0u8..4)
+            .map(|i| AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x40 + i; 32]).unwrap())
+            .collect();
+        let mut witnesses: Vec<[u8; 32]> = kps
+            .iter()
+            .map(|kp| kp.public_key().derive_node_id())
+            .collect();
+        witnesses.sort_unstable();
+        let mut witness_pubkeys = BTreeMap::new();
+        for kp in &kps {
+            witness_pubkeys.insert(kp.public_key().derive_node_id(), kp.public_key());
+        }
+        let ctx = [0xAA; 32];
+        let cfg = BftHeightConfig {
+            network: Network::Devnet,
+            chain_context_hash: ctx,
+            height: 1,
+            witnesses: witnesses.clone(),
+            witness_pubkeys,
+            quorum: 3,
+            enabled_sig_algs: vec![SIG_ALG_ED25519],
+        };
+        let self_kp = kps
+            .iter()
+            .find(|kp| kp.public_key().derive_node_id() == witnesses[0])
+            .unwrap();
+        let mut wal = ConsensusWal::in_memory();
+        let mut eng = BftEngine::new(witnesses[0], cfg, &wal);
+
+        // Ingest two verified round-0 non-nil prevotes from peers before timing out to round 1
+        let fake_hh = [0x77; 32];
+        for peer_kp in kps.iter().filter(|kp| kp.public_key().derive_node_id() != witnesses[0]).take(2) {
+            let mut v = Vote {
+                block_height: 1,
+                round: 0,
+                header_hash_opt: Some(fake_hh),
+                witness_id: peer_kp.public_key().derive_node_id(),
+                sig: AuthSig {
+                    alg_id: SIG_ALG_ED25519,
+                    sig_bytes: Vec::new(),
+                },
+            };
+            let dig = v.prevote_digest(Network::Devnet, &ctx);
+            v.sig = peer_kp.sign_deterministic(&dig).unwrap();
+            let _ = eng.on_prevote(v, self_kp, &mut wal).unwrap();
+        }
+
+        let acts = eng.on_round_timeout(0, self_kp, &mut wal).unwrap();
+        assert_eq!(eng.round, 1);
+
+        let (targets, relay_votes) =
+            collect_prior_round_prevotes_for_relay(&eng, witnesses[0], &acts);
+        assert_eq!(targets.len(), 3);
+        assert!(!targets.contains(&witnesses[0]));
+        assert_eq!(relay_votes.len(), 2, "must relay peer round-0 prevotes while deduplicating our own broadcast NIL prevote");
+        assert!(relay_votes.iter().all(|v| v.round == 0 && v.header_hash_opt == Some(fake_hh)));
+        assert!(acts.iter().any(|a| matches!(a, BftAction::BroadcastPrevote(v) if v.witness_id == witnesses[0])));
+    }
+
+    #[test]
+    fn recovery_wal_rotation_only_rotates_on_registered_transition_height() {
+        let kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x51; 32]).unwrap();
+        let bls = BlsSecretKey::keygen_ietf(&[0x52; 32], b"bft-driver-rot").unwrap();
+        let nid = kp.public_key().derive_node_id();
+        let mut params = ProtocolParams::devnet_v1();
+        params.allow_single_node_bootstrap = true;
+
+        let g_entry = GenesisGoalEntry {
+            goal_id: "g0".into(),
+            title: "Goal 0".into(),
+            foundation: "mathlib-v4.36.0".into(),
+            deps_lock: BTreeMap::new(),
+            escrow_lemma: 1_000_000_000,
+            statement_raw_bytes: b"def Goal0 : Prop := True\n".to_vec(),
+        };
+        let enc = lemmarium_protocol::cbor::CanonicalCbor::encode_canonical(&g_entry);
+        let groot = merkle_root(&[(b"g0".as_slice(), enc.as_slice())]);
+        let genesis = GenesisConfig {
+            version: 1,
+            network: Network::Devnet,
+            genesis_seed: [0x11; 32],
+            initial_foundation: "mathlib-v4.36.0".into(),
+            mathlib_manifest_sha256: [0x33; 32],
+            genesis_seeds: vec![GenesisSeed {
+                auth_pubkey: kp.public_key(),
+                seed_pubkey: bls.public_key(),
+                reward_wallet: [0x44; 32],
+                is_archive: true,
+            }],
+            genesis_goals_merkle_root: groot,
+        };
+        let genesis_hash = genesis.genesis_hash();
+        let mut store =
+            SqliteChainStore::open_in_memory(&genesis, &[g_entry], params, LipRegistry::new())
+                .unwrap();
+
+        let old_ctx = WalContext {
+            network: Network::Devnet,
+            genesis_hash,
+            chain_context_hash: genesis_hash,
+            node_id: nid,
+        };
+        let mut wal = ConsensusWal::in_memory_bound(old_ctx);
+
+        // No recovery registered -> MUST NOT rotate
+        assert!(
+            !rotate_wal_for_recovery_if_needed(&store, &mut wal, Network::Devnet, genesis_hash, nid, 1)
+                .unwrap()
+        );
+        assert_eq!(wal.context().unwrap().chain_context_hash, genesis_hash);
+
+        // Register a valid recovery at halt_block = 0 -> height 1 is a recovery transition!
+        let halt_meta = store.block_meta(0).unwrap();
+        let rec = RecoveryTuple {
+            version: 1,
+            network: Network::Devnet,
+            prev_chain_hash: genesis_hash,
+            halt_block: 0,
+            halt_block_hash: halt_meta.header_hash,
+            recovery_seeds: vec![GenesisSeed {
+                auth_pubkey: kp.public_key(),
+                seed_pubkey: bls.public_key(),
+                reward_wallet: [0x44; 32],
+                is_archive: true,
+            }],
+        };
+        let expected_new_ctx = rec.recovery_hash();
+        store.register_recovery(rec).unwrap();
+
+        // Non-transition height 2 does not match `halt_block + 1`
+        assert!(
+            !rotate_wal_for_recovery_if_needed(&store, &mut wal, Network::Devnet, genesis_hash, nid, 2)
+                .unwrap()
+        );
+        // Exact recovery transition height 1 rotates WAL context cleanly!
+        assert!(
+            rotate_wal_for_recovery_if_needed(&store, &mut wal, Network::Devnet, genesis_hash, nid, 1)
+                .unwrap()
+        );
+        assert_eq!(wal.context().unwrap().chain_context_hash, expected_new_ctx);
+    }
+
+    #[test]
+    fn handle_bft_wal_result_records_safety_halt_reason_fail_closed() {
+        let kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x61; 32]).unwrap();
+        let nid = kp.public_key().derive_node_id();
+        let mut witness_pubkeys = BTreeMap::new();
+        witness_pubkeys.insert(nid, kp.public_key());
+        let cfg = BftHeightConfig {
+            network: Network::Devnet,
+            chain_context_hash: [0xBB; 32],
+            height: 7,
+            witnesses: vec![nid],
+            witness_pubkeys,
+            quorum: 1,
+            enabled_sig_algs: vec![SIG_ALG_ED25519],
+        };
+        let wal = ConsensusWal::in_memory();
+        let mut eng = BftEngine::new(nid, cfg, &wal);
+        assert_ne!(eng.step, BftStep::SafetyHalted);
+        assert!(eng.safety_halt_reason().is_none());
+
+        let acts = handle_bft_wal_result(&mut eng, Err(WalError::Io("disk full".into())));
+        assert_eq!(acts, vec![BftAction::SafetyHalt("consensus WAL failure")]);
+        assert_eq!(eng.step, BftStep::SafetyHalted);
+        let reason = eng
+            .safety_halt_reason()
+            .expect("safety_halt_reason MUST be recorded on WAL failure");
+        assert!(
+            reason.contains("disk full"),
+            "expected concrete WAL error in reason, got: {reason}"
+        );
+    }
 }

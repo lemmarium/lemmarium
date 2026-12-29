@@ -14,7 +14,7 @@ use iroh::EndpointId;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh_gossip::{Event, GossipReceiver};
-use lemmarium_crypto::{AuthPubKey, NodeId};
+use lemmarium_crypto::{AuthPubKey, Hash32, NodeId};
 use lemmarium_protocol::cbor::CanonicalCbor;
 use lemmarium_protocol::executor::BlockHistoryView;
 use lemmarium_protocol::state_leaves::{
@@ -711,7 +711,7 @@ async fn handle_wire_stream(
         }
         TAG_GENESIS_READY => {
             drop(byte_guard);
-            committee_disputes::handle_genesis_ready_stream(&node, &val, send).await;
+            bft_driver::handle_genesis_ready(node, peer_node_id, &val, send).await;
         }
         TAG_WANT_PROPOSAL => {
             drop(byte_guard);
@@ -985,28 +985,62 @@ async fn admit_peer_connection(
     })
 }
 
-/// F-22: Replay current-round WAL prevote/precommit votes to a reconnecting witness peer at
-/// the current BFT height so partitions/restarts recover quorum without waiting for timeout.
+/// Maximum verified prevotes relayed per peer connect/reconnect (`#38`).
+const MAX_RELAY_PREVOTES_ON_RECONNECT: usize = 32;
+
+/// F-22 / #08 / #38: On authenticated `0x40` connect/reconnect:
+/// 1. If we are an ignition/recovery seed (with our own `0x60` or persisted ignition) and
+///    `peer_nid` is also a seed for that context, send our signed `0x60 GENESIS_READY` (`#08`).
+/// 2. If `peer_nid` is a witness for the current BFT height, replay current-round WAL
+///    prevote/precommit votes (`F-22`) plus up to 32 prioritized verified `PREVOTE`s across
+///    current and prior rounds (`#38`) so partitions/restarts recover `PrevoteQC` and quorum.
 fn replay_wal_votes_to_peer(node: Arc<NodeInner>, peer_nid: NodeId, conn: Connection) {
-    let votes: Vec<(u8, lemmarium_protocol::types::Vote)> = {
+    let (genesis_ready_opt, votes) = {
         let core = node.core.lock().unwrap();
-        if !core.bft.cfg.witnesses.contains(&peer_nid) {
-            return;
-        }
-        core.bft
-            .replay_wal_votes_for_current_round(&core.wal)
-            .into_iter()
-            .filter_map(|act| match act {
-                BftAction::BroadcastPrevote(v) => Some((TAG_BLOCK_PREVOTE, v)),
-                BftAction::BroadcastPrecommit(v) => Some((TAG_BLOCK_PRECOMMIT, v)),
-                _ => None,
-            })
-            .collect()
+        let gr_opt = bft_driver::local_genesis_ready_for_peer(&node, &core, peer_nid);
+        let votes = if core.bft.cfg.witnesses.contains(&peer_nid) {
+            let mut out: Vec<(u8, lemmarium_protocol::types::Vote)> = core
+                .bft
+                .replay_wal_votes_for_current_round(&core.wal)
+                .into_iter()
+                .filter_map(|act| match act {
+                    BftAction::BroadcastPrevote(v) => Some((TAG_BLOCK_PREVOTE, v)),
+                    BftAction::BroadcastPrecommit(v) => Some((TAG_BLOCK_PRECOMMIT, v)),
+                    _ => None,
+                })
+                .collect();
+            let mut seen_prevotes: BTreeSet<(u32, Option<Hash32>, NodeId)> = out
+                .iter()
+                .filter(|(tag, _)| *tag == TAG_BLOCK_PREVOTE)
+                .map(|(_, v)| (v.round, v.header_hash_opt, v.witness_id))
+                .collect();
+            for v in core
+                .bft
+                .verified_prevotes_for_relay(MAX_RELAY_PREVOTES_ON_RECONNECT)
+            {
+                if seen_prevotes.insert((v.round, v.header_hash_opt, v.witness_id)) {
+                    out.push((TAG_BLOCK_PREVOTE, v));
+                }
+            }
+            out
+        } else {
+            Vec::new()
+        };
+        (gr_opt, votes)
     };
-    if votes.is_empty() {
+    if genesis_ready_opt.is_none() && votes.is_empty() {
         return;
     }
     tokio::spawn(async move {
+        if let Some(msg) = genesis_ready_opt {
+            let _ = send_one_way_typed_timeout(
+                &conn,
+                TAG_GENESIS_READY,
+                &msg,
+                Duration::from_secs(3),
+            )
+            .await;
+        }
         for (tag, v) in votes {
             let _ = send_one_way_typed_timeout(&conn, tag, &v, Duration::from_secs(3)).await;
         }

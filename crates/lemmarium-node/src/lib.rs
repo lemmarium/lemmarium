@@ -15,6 +15,7 @@ pub mod archive;
 pub mod bft;
 pub mod bundles;
 pub mod committee;
+pub mod dir_lock;
 pub mod p2p;
 pub mod rpc;
 pub mod snapshot;

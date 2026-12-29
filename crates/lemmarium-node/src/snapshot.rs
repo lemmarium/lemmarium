@@ -305,12 +305,37 @@ pub fn import_checkpoint_snapshot(
 
 /// Strictly verify and atomically import a checkpoint snapshot into `store`, also seeding any
 /// verified `active_case_evidence` blobs into `archive_store` when provided (`R2D-08`).
+///
+/// Enforces monotonic height against `store.latest_height()` (`min_floor_height = 0`).
 pub fn import_checkpoint_snapshot_with_archive(
     store: &mut SqliteChainStore,
     archive_store: Option<&mut ArchiveDaStore>,
     manifest: &StateSnapshotManifest,
     expected_manifest_sha256: &Hash32,
     chunks: &[Vec<u8>],
+) -> Result<(), StorageError> {
+    import_checkpoint_snapshot_with_floor(
+        store,
+        archive_store,
+        manifest,
+        expected_manifest_sha256,
+        chunks,
+        0,
+    )
+}
+
+/// Strictly verify and atomically import a checkpoint snapshot into `store` with an explicit
+/// monotonic floor `min_floor_height` (enforcing `manifest.height >= store.latest_height().max(min_floor_height)`),
+/// preserving local full block/auxiliary state as an idempotent no-op at equal matching height,
+/// rejecting conflicting hashes at equal height, and seeding any verified `active_case_evidence`
+/// blobs into `archive_store` when provided (`SPEC-03 §4.1`, `R2D-08`).
+pub fn import_checkpoint_snapshot_with_floor(
+    store: &mut SqliteChainStore,
+    archive_store: Option<&mut ArchiveDaStore>,
+    manifest: &StateSnapshotManifest,
+    expected_manifest_sha256: &Hash32,
+    chunks: &[Vec<u8>],
+    min_floor_height: u64,
 ) -> Result<(), StorageError> {
     let payload = verify_snapshot_payload(
         manifest,
@@ -325,7 +350,7 @@ pub fn import_checkpoint_snapshot_with_archive(
     )
     .map_err(|e| StorageError::Protocol(format!("snapshot verification failed: {e}")))?;
 
-    store.import_verified_snapshot(manifest, &payload)?;
+    store.import_verified_snapshot_with_floor(manifest, &payload, min_floor_height)?;
 
     if let Some(arch) = archive_store {
         seed_verified_case_evidence(
@@ -946,5 +971,179 @@ mod tests {
             archive.read_archived_blob(&role5_tx_cid, 0).unwrap(),
             Some(role5_raw)
         );
+    }
+
+    #[test]
+    fn snapshot_import_enforces_monotonic_floor_equal_height_idempotency_and_hash_conflict() {
+        use crate::snapshot::import_checkpoint_snapshot_with_floor;
+        use crate::storage::StorageError;
+
+        let kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x91; 32]).unwrap();
+        let bls = BlsSecretKey::keygen_ietf(&[0x92; 32], b"snap-audit15").unwrap();
+        let sender_kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x93; 32]).unwrap();
+        let sender_wallet = sender_kp.public_key().derive_wallet_id();
+
+        let mut params = ProtocolParams::devnet_v1();
+        params.allow_single_node_bootstrap = true;
+        params.lease_expiry_blocks = 200;
+        params.archive_audit_interval_blocks = 100;
+        let lips = LipRegistry::new();
+
+        let g_entry = GenesisGoalEntry {
+            goal_id: "g-audit15-0".into(),
+            title: "Audit 15 Goal 0".into(),
+            foundation: "mathlib-v4.36.0".into(),
+            deps_lock: BTreeMap::new(),
+            escrow_lemma: 1_000_000_000,
+            statement_raw_bytes: b"def Audit15Goal : Prop := True\n".to_vec(),
+        };
+        let enc = g_entry.encode_canonical();
+        let groot = merkle_root(&[(b"g-audit15-0".as_slice(), enc.as_slice())]);
+        let genesis = GenesisConfig {
+            version: 1,
+            network: Network::Devnet,
+            genesis_seed: [0x45; 32],
+            initial_foundation: "mathlib-v4.36.0".into(),
+            mathlib_manifest_sha256: [0x46; 32],
+            genesis_seeds: vec![GenesisSeed {
+                auth_pubkey: kp.public_key(),
+                seed_pubkey: bls.public_key(),
+                reward_wallet: [0x47; 32],
+                is_archive: true,
+            }],
+            genesis_goals_merkle_root: groot,
+        };
+
+        let mut src = SqliteChainStore::open_in_memory(
+            &genesis,
+            std::slice::from_ref(&g_entry),
+            params.clone(),
+            lips.clone(),
+        )
+        .unwrap();
+
+        // Advance `src` to height 3 and export snapshot at H_cp = 3
+        for _ in 1..=3 {
+            produce_single_node_block(&mut src, &kp, &bls, &lips, BlockBody::default());
+        }
+        let (man3, chunks3) = export_checkpoint_snapshot(&src, None, 65_536).unwrap();
+        let msha3 = man3.manifest_sha256();
+
+        // Advance `src` to height 5 with an airdrop tx in block 5 so full `body_cbor`, `tx_index`,
+        // and `block_state_deltas` are committed locally at height 5!
+        produce_single_node_block(&mut src, &kp, &bls, &lips, BlockBody::default());
+        let mut airdrop_tx = TxHeader {
+            version: 1,
+            network: Network::Devnet,
+            chain_context_hash: src.genesis_hash(),
+            sender: sender_wallet,
+            sender_pubkey_opt: Some(sender_kp.public_key()),
+            seq_num: 1,
+            block_ref: 4,
+            payload_head: TxPayloadHead::DevnetAirdrop {
+                recipient: sender_wallet,
+            },
+            sig: AuthSig {
+                alg_id: SIG_ALG_ED25519,
+                sig_bytes: Vec::new(),
+            },
+        };
+        let airdrop_cid = airdrop_tx.tx_cid();
+        airdrop_tx.sig = sender_kp.sign_deterministic(&airdrop_cid).unwrap();
+        let mut b5_body = BlockBody::default();
+        b5_body.ledger_txs.push(airdrop_tx);
+        produce_single_node_block(&mut src, &kp, &bls, &lips, b5_body);
+        assert_eq!(src.latest_height(), 5);
+        assert!(src.get_block(5).unwrap().is_some());
+        assert_eq!(
+            src.get_tx_index(&airdrop_cid).unwrap(),
+            Some((5, TAG_TX_DEVNET_AIRDROP))
+        );
+        assert!(!src.get_block_state_deltas(5).unwrap().is_empty());
+
+        let (man5, chunks5) = export_checkpoint_snapshot(&src, None, 65_536).unwrap();
+        let msha5 = man5.manifest_sha256();
+
+        // 1. Height downgrade against committed `h_db = 5` MUST be rejected!
+        let err_down = import_checkpoint_snapshot(&mut src, &man3, &msha3, &chunks3).unwrap_err();
+        assert!(
+            matches!(&err_down, StorageError::Protocol(msg) if msg.contains("downgrade")),
+            "expected downgrade rejection, got {err_down:?}"
+        );
+        assert_eq!(src.latest_height(), 5);
+        assert!(src.get_block(5).unwrap().is_some());
+
+        // 2. Height downgrade against explicit `min_floor_height` MUST be rejected even when `h_db = 0`!
+        let mut dst = SqliteChainStore::open_in_memory(
+            &genesis,
+            std::slice::from_ref(&g_entry),
+            params.clone(),
+            lips.clone(),
+        )
+        .unwrap();
+        let err_floor =
+            import_checkpoint_snapshot_with_floor(&mut dst, None, &man3, &msha3, &chunks3, 4)
+                .unwrap_err();
+        assert!(
+            matches!(&err_floor, StorageError::Protocol(msg) if msg.contains("downgrade")),
+            "expected floor downgrade rejection, got {err_floor:?}"
+        );
+        assert_eq!(dst.latest_height(), 0);
+        // Snapshot at height 5 >= floor 4 succeeds!
+        import_checkpoint_snapshot_with_floor(&mut dst, None, &man5, &msha5, &chunks5, 4).unwrap();
+        assert_eq!(dst.latest_height(), 5);
+
+        // 3. Equal-height idempotent no-op: re-importing matching height-5 snapshot onto `src`
+        //    MUST succeed AND preserve full `body_cbor`, `tx_index`, and `block_state_deltas`!
+        import_checkpoint_snapshot(&mut src, &man5, &msha5, &chunks5).unwrap();
+        assert_eq!(src.latest_height(), 5);
+        assert!(
+            src.get_block(5).unwrap().is_some(),
+            "equal-height idempotent import MUST NOT wipe full block body_cbor!"
+        );
+        assert_eq!(
+            src.get_tx_index(&airdrop_cid).unwrap(),
+            Some((5, TAG_TX_DEVNET_AIRDROP)),
+            "equal-height idempotent import MUST NOT wipe tx_index!"
+        );
+        assert!(
+            !src.get_block_state_deltas(5).unwrap().is_empty(),
+            "equal-height idempotent import MUST NOT wipe block_state_deltas!"
+        );
+
+        // 4. Equal-height snapshot when explicit `min_floor_height > h_db` MUST still be rejected!
+        let err_eq_below_floor =
+            import_checkpoint_snapshot_with_floor(&mut src, None, &man5, &msha5, &chunks5, 6)
+                .unwrap_err();
+        assert!(
+            matches!(&err_eq_below_floor, StorageError::Protocol(msg) if msg.contains("downgrade")),
+            "expected downgrade rejection when min_floor_height > h_db, got {err_eq_below_floor:?}"
+        );
+
+        // 5. Conflicting header hash at equal committed height 5 MUST be strictly rejected!
+        //    Build an alternate valid chain `alt` from the same genesis with an empty block 5
+        //    (different body & state roots -> different valid `block_header_hash` at height 5!).
+        let mut alt = SqliteChainStore::open_in_memory(
+            &genesis,
+            &[g_entry],
+            params,
+            lips.clone(),
+        )
+        .unwrap();
+        for _ in 1..=5 {
+            produce_single_node_block(&mut alt, &kp, &bls, &lips, BlockBody::default());
+        }
+        let (man5_alt, chunks5_alt) = export_checkpoint_snapshot(&alt, None, 65_536).unwrap();
+        let msha5_alt = man5_alt.manifest_sha256();
+        assert_ne!(man5_alt.block_header_hash, man5.block_header_hash);
+
+        let err_conflict =
+            import_checkpoint_snapshot(&mut src, &man5_alt, &msha5_alt, &chunks5_alt).unwrap_err();
+        assert!(
+            matches!(&err_conflict, StorageError::Protocol(msg) if msg.contains("conflicting snapshot header hash")),
+            "expected conflicting header hash error, got {err_conflict:?}"
+        );
+        assert_eq!(src.block_meta(5).unwrap().header_hash, man5.block_header_hash);
+        assert!(src.get_block(5).unwrap().is_some());
     }
 }
