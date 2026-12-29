@@ -24,17 +24,24 @@ impl SqliteChainStore {
         if height == 0 {
             return Ok(None);
         }
-        let row: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = self
+        type BlockRow = (Vec<u8>, Option<Vec<u8>>, Vec<u8>, i64);
+        let row: Option<BlockRow> = self
             .conn
             .query_row(
-                "SELECT header_cbor, body_cbor, finality_cert_cbor FROM blocks WHERE height = ?1",
+                "SELECT header_cbor, body_cbor, finality_cert_cbor, has_body FROM blocks WHERE height = ?1",
                 params![height as i64],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        let Some((h_raw, b_raw, fc_raw)) = row else {
+        let Some((h_raw, b_raw_opt, fc_raw, has_body)) = row else {
             return Ok(None);
         };
+        let Some(b_raw) = b_raw_opt else {
+            return Ok(None);
+        };
+        if has_body == 0 || h_raw.is_empty() || b_raw.is_empty() || fc_raw.is_empty() {
+            return Ok(None);
+        }
         let header = BlockHeader::decode_canonical(&h_raw)
             .map_err(|e| StorageError::Protocol(e.to_string()))?;
         let body = BlockBody::decode_canonical(&b_raw)
@@ -217,6 +224,23 @@ impl SqliteChainStore {
         let raw = decode_wire_zstd(&z, 65_536)
             .map_err(|e| StorageError::Protocol(format!("stub zstd decode failed: {e}")))?;
         Ok(Some(raw))
+    }
+
+    /// Fetch persisted `transitive_axioms` for an active stub `tx_cid` (reads optional
+    /// `transitive_axioms_json` stored in `active_stubs`, serving as fallback when `tx_records` is pruned).
+    pub fn get_active_stub_axioms(&self, tx_cid: &Hash32) -> Option<Vec<String>> {
+        let json: String = self
+            .conn
+            .query_row(
+                "SELECT transitive_axioms_json FROM active_stubs WHERE tx_cid = ?1",
+                params![tx_cid.as_slice()],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .flatten()?;
+        serde_json::from_str::<Vec<String>>(&json).ok()
     }
 
     /// Return all active un-superseded `(tx_cid, stub_lean_utf8_bytes)` strictly ascending by `tx_cid`

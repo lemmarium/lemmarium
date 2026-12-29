@@ -16,16 +16,15 @@ use core::fmt;
 
 use lemmarium_crypto::{Hash32, NodeId, sha256, verify_auth_sig};
 
-use crate::cbor::{CanonicalCbor, CborError, CborValue, decode_strict_cbor};
-use crate::consensus::production_bft_quorum;
-use crate::executor::{LipRegistry, select_witnesses};
+use crate::cbor::{CanonicalCbor, CborError, CborValue, decode_strict_cbor, encode_cbor};
+use crate::executor::{LipRegistry, bft_quorum_for_roster, select_witnesses};
 use crate::merkle::JmtTree;
 use crate::params::ProtocolParams;
 use crate::state_leaves::{
     GoalLeaf, LipStateLeaf, PREFIX_GOAL, PREFIX_LIP_STATE, PREFIX_ROSTER_NODE, RosterNodeLeaf,
 };
 use crate::types::{
-    ArchivableItem, BlockHeader, FinalityCert, Network, RecoveryTuple, Vote,
+    ArchivableItem, BlockHeader, FinalityCert, MAX_BLOB_RAW_BYTES, Network, RecoveryTuple, Vote,
 };
 
 pub const SNAPSHOT_VERSION_V1: u8 = 1;
@@ -589,26 +588,109 @@ fn params_from_roster_tree(
     base_params: &ProtocolParams,
     lips: &LipRegistry,
     tree0_leaves: &[(Vec<u8>, Vec<u8>)],
-) -> ProtocolParams {
+    block_height: u64,
+    network: Network,
+) -> Result<ProtocolParams, SnapshotError> {
     let mut p = base_params.clone();
+    let mut active_lips: Vec<u32> = Vec::new();
+    let mut locked_lips: Vec<(u32, u64)> = Vec::new();
     for (k, v) in tree0_leaves {
-        if k.len() == 5
-            && k[0] == PREFIX_LIP_STATE
-            && let Ok(cv) = decode_strict_cbor(v)
-            && let Ok(lip) = LipStateLeaf::from_cbor(&cv)
-            && lip.status == LipStateLeaf::STATUS_ACTIVE
-        {
+        if k.len() == 5 && k[0] == PREFIX_LIP_STATE {
+            let cv = decode_strict_cbor(v)?;
+            let lip = LipStateLeaf::from_cbor(&cv)?;
             let lid = u32::from_be_bytes(k[1..5].try_into().unwrap());
-            if let Some(ov) = lips.known.get(&lid) {
+            match lip.status {
+                LipStateLeaf::STATUS_ACTIVE => active_lips.push(lid),
+                LipStateLeaf::STATUS_LOCKED_IN => locked_lips.push((lid, lip.activate_at_epoch)),
+                _ => {
+                    return Err(SnapshotError::LookbackWindowInvalid(
+                        "invalid 0x04 LIP status in snapshot roster",
+                    ));
+                }
+            }
+        }
+    }
+    active_lips.sort_unstable();
+    for lid in active_lips {
+        let ov = lips.known.get(&lid).ok_or(SnapshotError::LookbackWindowInvalid(
+            "unknown STATUS_ACTIVE LIP in snapshot roster (fail-closed upgrade required)",
+        ))?;
+        ov.apply_to(&mut p);
+    }
+    if block_height > 0 && p.blocks_per_epoch > 0 && block_height.is_multiple_of(p.blocks_per_epoch)
+    {
+        let epoch_h = block_height / p.blocks_per_epoch;
+        locked_lips.sort_by_key(|(id, _)| *id);
+        for (lid, act_epoch) in locked_lips {
+            if act_epoch == epoch_h {
+                let ov = lips.known.get(&lid).ok_or(SnapshotError::LookbackWindowInvalid(
+                    "unknown activating STATUS_LOCKED_IN LIP in snapshot roster",
+                ))?;
                 ov.apply_to(&mut p);
             }
         }
     }
-    p
+    p.validate_invariants(network)
+        .map_err(SnapshotError::LookbackWindowInvalid)?;
+    Ok(p)
+}
+
+fn project_recovery_roster_for_snapshot(
+    recovery: &RecoveryTuple,
+    prev_roster: &BTreeMap<NodeId, RosterNodeLeaf>,
+    params: &ProtocolParams,
+) -> Result<BTreeMap<NodeId, RosterNodeLeaf>, SnapshotError> {
+    if recovery.recovery_seeds.len() < 4 {
+        return Err(SnapshotError::LookbackWindowInvalid(
+            "recovery_bundle entry has < 4 seeds",
+        ));
+    }
+    let mut prev_nid: Option<NodeId> = None;
+    let mut seen_seed_pks = BTreeSet::new();
+    let mut view = BTreeMap::new();
+    for s in &recovery.recovery_seeds {
+        let nid = s.node_id();
+        if let Some(p) = prev_nid
+            && p >= nid
+        {
+            return Err(SnapshotError::LookbackWindowInvalid(
+                "recovery_seeds not strictly ascending by node_id",
+            ));
+        }
+        prev_nid = Some(nid);
+        if !seen_seed_pks.insert(s.seed_pubkey.clone()) {
+            return Err(SnapshotError::LookbackWindowInvalid(
+                "duplicate seed_pubkey in recovery_bundle",
+            ));
+        }
+        let joined_block = prev_roster
+            .get(&nid)
+            .map(|old| old.joined_block)
+            .unwrap_or(recovery.halt_block);
+        view.insert(
+            nid,
+            RosterNodeLeaf {
+                auth_pubkey: s.auth_pubkey.clone(),
+                seed_pubkey: s.seed_pubkey.clone(),
+                reward_wallet: s.reward_wallet,
+                is_archive: s.is_archive,
+                joined_block,
+                lease_until_block: recovery
+                    .halt_block
+                    .saturating_add(params.lease_expiry_blocks),
+                kernel_stack: String::from("lean-cpp-4.36.0"),
+                supported_foundations_sorted: Vec::new(),
+                supported_features_sorted: Vec::new(),
+                leave_deferred: false,
+            },
+        );
+    }
+    Ok(view)
 }
 
 /// Strictly verify a downloaded checkpoint snapshot against an operator-trusted
-/// `(expected_manifest_sha256, genesis_hash, genesis_seed)` anchor (`SPEC-03 §4.1`).
+/// `(expected_manifest_sha256, genesis_hash, genesis_seed, expected_genesis_roster_root)` anchor
+/// (`SPEC-03 §4.1`).
 ///
 /// Any 1-bit mismatch in the manifest, chunks, 4 JMT state roots, contiguous lookback block chain,
 /// `FinalityCert` Q(W) signatures, historical roster roots, or open-goal statements immediately
@@ -620,6 +702,7 @@ pub fn verify_snapshot_payload(
     expected_network: Network,
     expected_genesis_hash: &Hash32,
     genesis_seed: &Hash32,
+    expected_genesis_roster_root: &Hash32,
     chunks: &[Vec<u8>],
     base_params: &ProtocolParams,
     lips: &LipRegistry,
@@ -664,8 +747,27 @@ pub fn verify_snapshot_payload(
             if manifest.height != 0
                 || genesis_hash != expected_genesis_hash
                 || genesis_state_hash != &manifest.block_header_hash
+                || &manifest.state_roots[0] != expected_genesis_roster_root
             {
                 return Err(SnapshotError::AnchorMismatch("genesis anchor mismatch"));
+            }
+            let expected_gsh = sha256(&encode_cbor(&CborValue::Array(vec![
+                CborValue::text("LMR_GENESIS_STATE_V1"),
+                CborValue::hash32(expected_genesis_hash),
+                CborValue::hash32(&manifest.state_roots[0]),
+                CborValue::hash32(&manifest.state_roots[1]),
+                CborValue::hash32(&manifest.state_roots[2]),
+                CborValue::hash32(&manifest.state_roots[3]),
+            ])));
+            if genesis_state_hash != &expected_gsh {
+                return Err(SnapshotError::AnchorMismatch(
+                    "genesis_state_hash does not match recomputed State[0] roots",
+                ));
+            }
+            if !payload.certified_lookback_window.headers_sorted.is_empty() {
+                return Err(SnapshotError::LookbackWindowInvalid(
+                    "headers_sorted must be empty for H_cp == 0",
+                ));
             }
             &[]
         }
@@ -703,11 +805,29 @@ pub fn verify_snapshot_payload(
                     "last lookback header does not match anchor_header",
                 ));
             }
+            // Lookback completeness: at least `H_cp - 1..=H_cp` when `H_cp >= 2`, and `[1]` when `H_cp == 1`
+            if manifest.height == 1 {
+                if payload.certified_lookback_window.headers_sorted.len() != 1
+                    || payload.certified_lookback_window.headers_sorted[0]
+                        .0
+                        .block_height
+                        != 1
+                {
+                    return Err(SnapshotError::LookbackWindowInvalid(
+                        "H_cp == 1 requires headers_sorted == [1]",
+                    ));
+                }
+            } else if payload.certified_lookback_window.headers_sorted.len() < 2 {
+                return Err(SnapshotError::LookbackWindowInvalid(
+                    "H_cp >= 2 requires headers_sorted to cover at least H_cp - 1..=H_cp",
+                ));
+            }
             recovery_bundle.as_slice()
         }
     };
 
-    // 6. Verify `certified_lookback_window` contiguous hash chain, roster roots, and FinalityCert Q(W)
+    // 6. Verify `certified_lookback_window` contiguous hash chain, recovery_bundle linkage,
+    //    anchored roster roots, and FinalityCert Q(W)
     let roster_leaves_by_h: BTreeMap<u64, &Vec<RawKvLeaf>> = payload
         .certified_lookback_window
         .rosters_sorted
@@ -720,6 +840,18 @@ pub fn verify_snapshot_payload(
         .iter()
         .map(|pair| (pair.0.block_height, pair))
         .collect();
+
+    // Validate every header's genesis_hash & height range
+    for (hdr, _) in &payload.certified_lookback_window.headers_sorted {
+        if &hdr.genesis_hash != expected_genesis_hash
+            || hdr.block_height == 0
+            || hdr.block_height > manifest.height
+        {
+            return Err(SnapshotError::LookbackWindowInvalid(
+                "lookback header has invalid genesis_hash or height",
+            ));
+        }
+    }
 
     // Verify contiguous block heights and `prev_block_hash` back-links
     for w in payload.certified_lookback_window.headers_sorted.windows(2) {
@@ -737,37 +869,123 @@ pub fn verify_snapshot_payload(
         }
     }
 
-    // Verify every roster snapshot root against its corresponding `BlockHeader.roster_merkle_root`
+    // Verify `recovery_bundle` strict ascending halt_block, network, and chain-context linkage
+    let mut expected_prev_chain = *expected_genesis_hash;
+    let mut prev_halt: Option<u64> = None;
+    for rec in recoveries {
+        if rec.version != 1 || rec.network != expected_network {
+            return Err(SnapshotError::LookbackWindowInvalid(
+                "recovery_bundle version or network mismatch",
+            ));
+        }
+        if rec.halt_block >= manifest.height {
+            return Err(SnapshotError::LookbackWindowInvalid(
+                "recovery_bundle halt_block >= H_cp",
+            ));
+        }
+        if let Some(ph) = prev_halt
+            && ph >= rec.halt_block
+        {
+            return Err(SnapshotError::LookbackWindowInvalid(
+                "recovery_bundle halt_block not strictly ascending",
+            ));
+        }
+        prev_halt = Some(rec.halt_block);
+        if rec.prev_chain_hash != expected_prev_chain {
+            return Err(SnapshotError::LookbackWindowInvalid(
+                "recovery_bundle prev_chain_hash linkage broken",
+            ));
+        }
+        if let Some((halt_hdr, _)) = headers_by_h.get(&rec.halt_block)
+            && rec.halt_block_hash != halt_hdr.header_hash()
+        {
+            return Err(SnapshotError::LookbackWindowInvalid(
+                "recovery_bundle halt_block_hash mismatch with lookback header",
+            ));
+        }
+        if rec.halt_block == 0
+            && let Some((h1_hdr, _)) = headers_by_h.get(&1)
+            && rec.halt_block_hash != h1_hdr.prev_block_hash
+        {
+            return Err(SnapshotError::LookbackWindowInvalid(
+                "recovery_bundle halt_block=0 hash mismatch with Block 1 prev_block_hash",
+            ));
+        }
+        expected_prev_chain = rec.recovery_hash();
+    }
+
+    // Require `rosters_sorted` to contain `H_cp` matching `state_trees[0]`, and reject ANY
+    // unanchored out-of-window `(h, leaves)` entry!
+    let Some(cp_roster_leaves) = roster_leaves_by_h.get(&manifest.height) else {
+        return Err(SnapshotError::LookbackWindowInvalid(
+            "rosters_sorted missing H_cp roster snapshot",
+        ));
+    };
+    if *cp_roster_leaves != &payload.state_trees.trees[0] {
+        return Err(SnapshotError::RosterRootMismatch {
+            height: manifest.height,
+        });
+    }
     for (&h, leaves) in &roster_leaves_by_h {
         let mut jmt = JmtTree::new();
         for (k, v) in *leaves {
             jmt.insert_raw(k, v);
         }
-        if let Some((hdr, _)) = headers_by_h.get(&h)
-            && jmt.root() != hdr.roster_merkle_root
-        {
-            return Err(SnapshotError::RosterRootMismatch { height: h });
+        let root = jmt.root();
+        if h == manifest.height {
+            if root != manifest.state_roots[0] {
+                return Err(SnapshotError::RosterRootMismatch { height: h });
+            }
+        } else if let Some((hdr, _)) = headers_by_h.get(&h) {
+            if root != hdr.roster_merkle_root {
+                return Err(SnapshotError::RosterRootMismatch { height: h });
+            }
+        } else if h == 0 {
+            if &root != expected_genesis_roster_root {
+                return Err(SnapshotError::RosterRootMismatch { height: 0 });
+            }
+        } else {
+            return Err(SnapshotError::LookbackWindowInvalid(
+                "unanchored roster snapshot outside verified header chain",
+            ));
         }
     }
 
-    // Verify FinalityCert Q(W) witness signatures for every header whose `h - 1` roster & seed are present
+    // Verify FinalityCert Q(W) witness signatures for every header whose `h - 1` seed is known,
+    // requiring `h - 1` roster to be present and FAIL-CLOSED if `H_cp` is not verified!
+    let mut verified_anchor_fc = false;
     for (hdr, fc) in &payload.certified_lookback_window.headers_sorted {
         let h = hdr.block_height;
+        if hdr.orig_round > fc.round {
+            return Err(SnapshotError::FinalityCertInvalid { height: h });
+        }
+        for w in fc.precommits.windows(2) {
+            if w[0].0 >= w[1].0 {
+                return Err(SnapshotError::FinalityCertInvalid { height: h });
+            }
+        }
         let prev_seed = if h == 1 {
             Some(*genesis_seed)
         } else {
             headers_by_h.get(&(h - 1)).map(|(ph, _)| ph.next_block_seed)
         };
-        if let (Some(prev_leaves), Some(seed)) = (roster_leaves_by_h.get(&(h - 1)), prev_seed) {
-            let roster_prev = parse_roster_nodes(prev_leaves)?;
-            let params_h = params_from_roster_tree(base_params, lips, prev_leaves);
-            let witnesses = select_witnesses(&roster_prev, &seed, h, &params_h);
-            let quorum = if manifest.network.is_production() {
-                production_bft_quorum(witnesses.len())
-                    .ok_or(SnapshotError::FinalityCertInvalid { height: h })?
+        if let Some(seed) = prev_seed {
+            let prev_leaves = roster_leaves_by_h.get(&(h - 1)).ok_or(
+                SnapshotError::LookbackWindowInvalid("missing h - 1 roster for verified header"),
+            )?;
+            let roster_prev_raw = parse_roster_nodes(prev_leaves)?;
+            let params_h =
+                params_from_roster_tree(base_params, lips, prev_leaves, h, manifest.network)?;
+            let effective_roster_prev = if let Some(rec) =
+                recoveries.iter().find(|r| r.halt_block.saturating_add(1) == h)
+            {
+                project_recovery_roster_for_snapshot(rec, &roster_prev_raw, &params_h)?
             } else {
-                (2 * witnesses.len()) / 3 + 1
+                roster_prev_raw
             };
+            let witnesses = select_witnesses(&effective_roster_prev, &seed, h, &params_h);
+            let quorum = bft_quorum_for_roster(manifest.network, &params_h, witnesses.len())
+                .ok_or(SnapshotError::FinalityCertInvalid { height: h })?;
             let hh = hdr.header_hash();
             let ctx = active_chain_hash_at(expected_genesis_hash, recoveries, h);
             let mut valid_signers = BTreeSet::new();
@@ -775,7 +993,7 @@ pub fn verify_snapshot_payload(
                 if !witnesses.contains(nid) {
                     return Err(SnapshotError::FinalityCertInvalid { height: h });
                 }
-                let Some(leaf) = roster_prev.get(nid) else {
+                let Some(leaf) = effective_roster_prev.get(nid) else {
                     return Err(SnapshotError::FinalityCertInvalid { height: h });
                 };
                 let vote = Vote {
@@ -795,24 +1013,38 @@ pub fn verify_snapshot_payload(
             if valid_signers.len() < quorum {
                 return Err(SnapshotError::FinalityCertInvalid { height: h });
             }
+            if h == manifest.height {
+                verified_anchor_fc = true;
+            }
         }
     }
+    if manifest.height >= 1 && !verified_anchor_fc {
+        return Err(SnapshotError::FinalityCertInvalid {
+            height: manifest.height,
+        });
+    }
 
-    // 7. Verify `active_auxiliary_payloads.open_goal_statements` match `0x21.statement_cid`
-    let mut goal_cids: BTreeMap<Vec<u8>, Hash32> = BTreeMap::new();
+    // 7. Verify `active_auxiliary_payloads.open_goal_statements` covers EVERY
+    //    `OPEN | REOPENED | PENDING_SUPERSEDE` goal in Tree 2 and matches `0x21.statement_cid`
+    let mut open_goal_cids: BTreeMap<Vec<u8>, Hash32> = BTreeMap::new();
     for (k, v) in &payload.state_trees.trees[2] {
-        if !k.is_empty()
-            && k[0] == PREFIX_GOAL
-            && let Ok(cv) = decode_strict_cbor(v)
-            && let Ok(gl) = GoalLeaf::from_cbor(&cv)
-        {
-            goal_cids.insert(k[1..].to_vec(), gl.statement_cid);
+        if k.len() > 1 && k[0] == PREFIX_GOAL {
+            let cv = decode_strict_cbor(v)?;
+            let gl = GoalLeaf::from_cbor(&cv)?;
+            if matches!(
+                gl.status,
+                GoalLeaf::STATUS_OPEN
+                    | GoalLeaf::STATUS_REOPENED
+                    | GoalLeaf::STATUS_PENDING_SUPERSEDE
+            ) {
+                open_goal_cids.insert(k[1..].to_vec(), gl.statement_cid);
+            }
         }
     }
     for (gid, raw_stmt) in &payload.active_auxiliary_payloads.open_goal_statements {
-        let Some(expected_cid) = goal_cids.get(gid.as_bytes()) else {
+        let Some(expected_cid) = open_goal_cids.get(gid.as_bytes()) else {
             return Err(SnapshotError::AuxiliaryHashMismatch(
-                "open_goal_statement references unknown goal_id",
+                "open_goal_statement references non-open or unknown goal_id",
             ));
         };
         if &sha256(raw_stmt) != expected_cid {
@@ -821,15 +1053,327 @@ pub fn verify_snapshot_payload(
             ));
         }
     }
+    if payload.active_auxiliary_payloads.open_goal_statements.len() != open_goal_cids.len() {
+        return Err(SnapshotError::AuxiliaryHashMismatch(
+            "open_goal_statements missing one or more OPEN/REOPENED/PENDING_SUPERSEDE goals",
+        ));
+    }
 
     // 8. Verify every `archivable_metadata_index` entry has `included_height <= manifest.height`
-    for &(inc_h, _) in &payload.archivable_metadata_index {
-        if inc_h > manifest.height {
+    //    and valid `raw_bytes` (`1..=262_144`)
+    for (inc_h, item) in &payload.archivable_metadata_index {
+        if *inc_h > manifest.height {
             return Err(SnapshotError::LookbackWindowInvalid(
                 "archivable_metadata_index included_height > H_cp",
+            ));
+        }
+        if item.raw_bytes == 0 || item.raw_bytes > MAX_BLOB_RAW_BYTES {
+            return Err(SnapshotError::LookbackWindowInvalid(
+                "archivable_metadata_index item.raw_bytes out of bounds",
             ));
         }
     }
 
     Ok(payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::executor::LipParamOverride;
+    use crate::merkle::merkle_root;
+    use crate::params::{GenesisConfig, GenesisGoalEntry, GenesisSeed};
+    use crate::state_leaves::{MemStateStore, key_lip};
+    use crate::state_view::{StateTreeId, StateView};
+    use lemmarium_crypto::{AuthKeypair, BlsSecretKey, SIG_ALG_ED25519};
+
+    fn make_single_node_genesis(
+        stmt: &[u8],
+    ) -> (
+        AuthKeypair,
+        BlsSecretKey,
+        ProtocolParams,
+        GenesisConfig,
+        MemStateStore,
+        crate::params::GenesisStateRoots,
+    ) {
+        let mut params = ProtocolParams::devnet_v1();
+        params.allow_single_node_bootstrap = true;
+        let kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x41; 32]).unwrap();
+        let bls = BlsSecretKey::keygen_ietf(&[0x42; 32], b"").unwrap();
+        let g_entry = GenesisGoalEntry {
+            goal_id: "g0".into(),
+            title: "Goal 0".into(),
+            foundation: "mathlib-v4.36.0".into(),
+            deps_lock: BTreeMap::new(),
+            escrow_lemma: 1_000_000_000,
+            statement_raw_bytes: stmt.to_vec(),
+        };
+        let enc = g_entry.encode_canonical();
+        let groot = merkle_root(&[(b"g0".as_slice(), enc.as_slice())]);
+        let genesis = GenesisConfig {
+            version: 1,
+            network: Network::Devnet,
+            genesis_seed: [0x11; 32],
+            initial_foundation: "mathlib-v4.36.0".into(),
+            mathlib_manifest_sha256: [0x22; 32],
+            genesis_seeds: vec![GenesisSeed {
+                auth_pubkey: kp.public_key(),
+                seed_pubkey: bls.public_key(),
+                reward_wallet: [0x33; 32],
+                is_archive: true,
+            }],
+            genesis_goals_merkle_root: groot,
+        };
+        let (store, roots0) = MemStateStore::from_genesis(&genesis, &[g_entry], &params).unwrap();
+        (kp, bls, params, genesis, store, roots0)
+    }
+
+    fn sign_header_fc(
+        hdr: &BlockHeader,
+        round: u32,
+        kp: &AuthKeypair,
+        net: Network,
+        ctx: &Hash32,
+    ) -> FinalityCert {
+        let nid = kp.public_key().derive_node_id();
+        let hh = hdr.header_hash();
+        let vote = Vote {
+            block_height: hdr.block_height,
+            round,
+            header_hash_opt: Some(hh),
+            witness_id: nid,
+            sig: kp.sign_deterministic(&[0u8; 32]).unwrap(),
+        };
+        let dig = vote.precommit_digest(net, ctx);
+        let sig = kp.sign_deterministic(&dig).unwrap();
+        FinalityCert {
+            round,
+            precommits: vec![(nid, sig)],
+        }
+    }
+
+    #[test]
+    fn snapshot_verifier_enforces_lookback_completeness_anchor_lip_and_aux_rules() {
+        let stmt = b"def Goal0 : Prop := True\n";
+        let (kp, bls, params, genesis, store, roots0) = make_single_node_genesis(stmt);
+        let gh = genesis.genesis_hash();
+        let nid = kp.public_key().derive_node_id();
+        let trees0: [Vec<RawKvLeaf>; 4] = [
+            store.scan_prefix(StateTreeId::Roster, &[]),
+            store.scan_prefix(StateTreeId::Stubs, &[]),
+            store.scan_prefix(StateTreeId::Goals, &[]),
+            store.scan_prefix(StateTreeId::Gas, &[]),
+        ];
+
+        // 1. Valid H_cp = 0 Genesis snapshot passes, forged genesis_state_hash rejected!
+        let mut payload0 = StateSnapshotPayload {
+            anchor_header: SnapshotAnchorHeader::Genesis {
+                genesis_hash: gh,
+                genesis_state_hash: roots0.genesis_state_hash,
+            },
+            state_trees: SnapshotStateTrees {
+                trees: trees0.clone(),
+            },
+            certified_lookback_window: SnapshotLookbackWindow {
+                headers_sorted: vec![],
+                rosters_sorted: vec![(0, trees0[0].clone())],
+            },
+            active_auxiliary_payloads: SnapshotAuxiliaryPayloads {
+                open_goal_statements: vec![("g0".into(), stmt.to_vec())],
+                active_case_evidence: vec![],
+            },
+            archivable_metadata_index: vec![],
+        };
+        let verify_with = |p: &StateSnapshotPayload,
+                           h: u64,
+                           bhh: Hash32,
+                           roots: [Hash32; 4],
+                           lips: &LipRegistry| {
+            let raw = p.encode_canonical();
+            let (chunks, hashes) = split_snapshot_chunks(&raw, 65_536);
+            let man = StateSnapshotManifest {
+                version: SNAPSHOT_VERSION_V1,
+                network: Network::Devnet,
+                genesis_hash: gh,
+                height: h,
+                block_header_hash: bhh,
+                state_roots: roots,
+                chunk_size_bytes: 65_536,
+                total_payload_bytes: raw.len() as u64,
+                chunk_hashes: hashes,
+            };
+            let msha = man.manifest_sha256();
+            verify_snapshot_payload(
+                &man,
+                &msha,
+                Network::Devnet,
+                &gh,
+                &genesis.genesis_seed,
+                &roots0.roster_merkle_root_0,
+                &chunks,
+                &params,
+                lips,
+            )
+        };
+        let r0_arr = [
+            roots0.roster_merkle_root_0,
+            roots0.stubs_merkle_root_0,
+            roots0.goals_merkle_root_0,
+            roots0.gas_merkle_root_0,
+        ];
+        verify_with(&payload0, 0, roots0.genesis_state_hash, r0_arr, &LipRegistry::new()).unwrap();
+
+        // Missing open_goal_statement MUST fail!
+        let mut missing_stmt = payload0.clone();
+        missing_stmt.active_auxiliary_payloads.open_goal_statements.clear();
+        assert!(matches!(
+            verify_with(&missing_stmt, 0, roots0.genesis_state_hash, r0_arr, &LipRegistry::new()),
+            Err(SnapshotError::AuxiliaryHashMismatch(_))
+        ));
+
+        // Forged genesis_state_hash MUST fail!
+        let forged_gsh = [0xEE; 32];
+        payload0.anchor_header = SnapshotAnchorHeader::Genesis {
+            genesis_hash: gh,
+            genesis_state_hash: forged_gsh,
+        };
+        assert!(matches!(
+            verify_with(&payload0, 0, forged_gsh, r0_arr, &LipRegistry::new()),
+            Err(SnapshotError::AnchorMismatch(_))
+        ));
+
+        // 2. Build valid 2-block chain (H=1, H=2) with same state roots
+        let hdr1 = BlockHeader {
+            genesis_hash: gh,
+            block_height: 1,
+            prev_block_hash: roots0.genesis_state_hash,
+            orig_proposer_id: nid,
+            orig_round: 0,
+            timestamp_utc: 1_700_000_060,
+            body_hash: sha256(b"b1"),
+            proposer_bls_reveal: bls.sign_pop(b"s1"),
+            roster_merkle_root: r0_arr[0],
+            stubs_merkle_root: r0_arr[1],
+            goals_state_merkle_root: r0_arr[2],
+            gas_state_merkle_root: r0_arr[3],
+            next_block_seed: sha256(b"seed1"),
+            next_base_rate: 1_000_000,
+            next_ema_base_rate: 1_000_000,
+            next_transfer_fee_lemma: 2_000_000,
+        };
+        let fc1 = sign_header_fc(&hdr1, 0, &kp, Network::Devnet, &gh);
+        let hdr2 = BlockHeader {
+            genesis_hash: gh,
+            block_height: 2,
+            prev_block_hash: hdr1.header_hash(),
+            orig_proposer_id: nid,
+            orig_round: 1,
+            timestamp_utc: 1_700_000_120,
+            body_hash: sha256(b"b2"),
+            proposer_bls_reveal: bls.sign_pop(b"s2"),
+            roster_merkle_root: r0_arr[0],
+            stubs_merkle_root: r0_arr[1],
+            goals_state_merkle_root: r0_arr[2],
+            gas_state_merkle_root: r0_arr[3],
+            next_block_seed: sha256(b"seed2"),
+            next_base_rate: 1_000_000,
+            next_ema_base_rate: 1_000_000,
+            next_transfer_fee_lemma: 2_000_000,
+        };
+        let fc2 = sign_header_fc(&hdr2, 1, &kp, Network::Devnet, &gh);
+
+        let valid_h2 = StateSnapshotPayload {
+            anchor_header: SnapshotAnchorHeader::Block {
+                header: hdr2.clone(),
+                finality_cert: fc2.clone(),
+                recovery_bundle: vec![],
+            },
+            state_trees: SnapshotStateTrees {
+                trees: trees0.clone(),
+            },
+            certified_lookback_window: SnapshotLookbackWindow {
+                headers_sorted: vec![(hdr1.clone(), fc1.clone()), (hdr2.clone(), fc2.clone())],
+                rosters_sorted: vec![
+                    (0, trees0[0].clone()),
+                    (1, trees0[0].clone()),
+                    (2, trees0[0].clone()),
+                ],
+            },
+            active_auxiliary_payloads: SnapshotAuxiliaryPayloads {
+                open_goal_statements: vec![("g0".into(), stmt.to_vec())],
+                active_case_evidence: vec![],
+            },
+            archivable_metadata_index: vec![],
+        };
+        verify_with(&valid_h2, 2, hdr2.header_hash(), r0_arr, &LipRegistry::new()).unwrap();
+
+        // Incomplete lookback window (only H=2 without H=1) MUST fail!
+        let mut incomplete = valid_h2.clone();
+        incomplete.certified_lookback_window.headers_sorted = vec![(hdr2.clone(), fc2.clone())];
+        assert!(matches!(
+            verify_with(&incomplete, 2, hdr2.header_hash(), r0_arr, &LipRegistry::new()),
+            Err(SnapshotError::LookbackWindowInvalid(_))
+        ));
+
+        // Unanchored out-of-window roster entry at height 99 MUST fail!
+        let mut unanchored = valid_h2.clone();
+        unanchored
+            .certified_lookback_window
+            .rosters_sorted
+            .push((99, trees0[0].clone()));
+        assert!(matches!(
+            verify_with(&unanchored, 2, hdr2.header_hash(), r0_arr, &LipRegistry::new()),
+            Err(SnapshotError::LookbackWindowInvalid(_))
+        ));
+
+        // orig_round > fc.round MUST fail!
+        let bad_fc2 = sign_header_fc(&hdr2, 0, &kp, Network::Devnet, &gh);
+        let mut bad_round = valid_h2.clone();
+        bad_round.anchor_header = SnapshotAnchorHeader::Block {
+            header: hdr2.clone(),
+            finality_cert: bad_fc2.clone(),
+            recovery_bundle: vec![],
+        };
+        bad_round.certified_lookback_window.headers_sorted[1].1 = bad_fc2;
+        assert_eq!(
+            verify_with(&bad_round, 2, hdr2.header_hash(), r0_arr, &LipRegistry::new()),
+            Err(SnapshotError::FinalityCertInvalid { height: 2 })
+        );
+
+        // Zero raw_bytes in archivable_metadata_index MUST fail (P3D-19)!
+        let mut zero_arch = valid_h2.clone();
+        zero_arch.archivable_metadata_index.push((
+            1,
+            ArchivableItem {
+                tx_cid: [1u8; 32],
+                blob_index: 0,
+                content_role: 1,
+                raw_bytes: 0,
+                chunk_root: [2u8; 32],
+            },
+        ));
+        assert!(matches!(
+            verify_with(&zero_arch, 2, hdr2.header_hash(), r0_arr, &LipRegistry::new()),
+            Err(SnapshotError::LookbackWindowInvalid(_))
+        ));
+
+        // Unknown active LIP in tree 0 MUST fail closed!
+        let mut lip_leaves = trees0[0].clone();
+        lip_leaves.push((
+            key_lip(999),
+            LipStateLeaf {
+                status: LipStateLeaf::STATUS_ACTIVE,
+                activate_at_epoch: 0,
+            }
+            .encode_canonical(),
+        ));
+        lip_leaves.sort_by(|a, b| a.0.cmp(&b.0));
+        assert!(params_from_roster_tree(&params, &LipRegistry::new(), &lip_leaves, 2, Network::Devnet).is_err());
+
+        // Known active LIP succeeds!
+        let mut reg = LipRegistry::new();
+        reg.register(999, LipParamOverride::default());
+        assert!(params_from_roster_tree(&params, &reg, &lip_leaves, 2, Network::Devnet).is_ok());
+    }
 }

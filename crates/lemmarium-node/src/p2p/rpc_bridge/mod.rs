@@ -126,6 +126,8 @@ pub struct StubInfoSnapshot {
     pub smt_proof_opt: Option<SmtProof>,
     pub patch_smt_proof_opt: Option<SmtProof>,
     pub da_smt_proof_opt: Option<SmtProof>,
+    pub reject_smt_proof_opt: Option<SmtProof>,
+    pub lock_smt_proof_opt: Option<SmtProof>,
     pub preconfirm_record_opt: Option<TxExecutionRecord>,
 }
 
@@ -278,5 +280,9 @@ impl LiveNodeHandle {
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<NodeEvent> {
         self.inner.event_tx.subscribe()
+    }
+
+    pub fn subscribe_header_events(&self) -> broadcast::Receiver<NodeEvent> {
+        self.inner.header_event_tx.subscribe()
     }
 }

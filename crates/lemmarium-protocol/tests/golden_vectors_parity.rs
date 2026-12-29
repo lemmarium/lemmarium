@@ -28,7 +28,8 @@ use lemmarium_protocol::merkle::{
     jmt_verify_non_existence, merkle_leaf, merkle_root,
 };
 use lemmarium_protocol::params::{
-    GenesisConfig, GenesisGoalEntry, GenesisSeed, ProtocolParams, compute_genesis_state_roots,
+    GenesisConfig, GenesisGoalEntry, GenesisSeed, ProtocolParams,
+    compute_genesis_state_roots_unchecked_keys,
 };
 use lemmarium_protocol::settlement::{
     CompNode, calc_claim_id, calc_close_direct_event_id, calc_close_route_event_id, calc_plan_id,
@@ -252,7 +253,9 @@ fn golden_02_merkle_jmt_and_genesis_state0() {
         genesis_seeds: seeds,
         genesis_goals_merkle_root: g0_root,
     };
-    let state0 = compute_genesis_state_roots(&genesis, &[g0_entry], &ProtocolParams::mainnet_v1()).unwrap();
+    let state0 =
+        compute_genesis_state_roots_unchecked_keys(&genesis, &[g0_entry], &ProtocolParams::mainnet_v1())
+            .unwrap();
     assert_eq!(hex::encode(state0.genesis_hash), c02["genesis_hash"]);
     assert_eq!(hex::encode(state0.genesis_goals_merkle_root), c02["genesis_goals_merkle_root"]);
     assert_eq!(hex::encode(state0.roster_merkle_root_0), c02["roster_merkle_root_0"]);

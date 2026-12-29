@@ -5,30 +5,41 @@
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
-use lemmarium_crypto::{Hash32, NodeId, verify_auth_sig};
+use lemmarium_crypto::{
+    Hash32, NodeId, validate_seed_pubkey, verify_auth_sig, verify_seed_reveal,
+};
 
 use crate::cbor::CanonicalCbor;
+use crate::economics::{
+    calc_min_goal_escrow, calc_required_commit_deposit, calc_transfer_fee_lemma,
+};
+use crate::seal::MAX_SEALED_SECTORS;
 use crate::state_leaves::{
-    CaseLeaf, GasSingletonLeaf, PREFIX_CASE, WorkingState, key_gas_singleton, key_hash32,
+    CaseLeaf, GasSingletonLeaf, GoalLeaf, PREFIX_CASE, PREFIX_GOAL, PREFIX_REVOKED,
+    PREFIX_ROSTER_NODE, PREFIX_UNBOND, WorkingState, key_gas_singleton, key_hash32, key_str,
 };
 use crate::state_view::{BlockError, StateTreeId, StateView};
 use crate::types::{
-    BlockBody, BlockHeader, CommitteeOutcome, DoubleSignReport, NodeControl, NodeControlEnvelope,
-    ProposeEvidence, ReviewCert, ReviewVote, TAG_TX_DEVNET_AIRDROP, TAG_TX_GOAL_COMMIT,
-    TAG_TX_GOAL_SPONSOR, TAG_TX_NODE_BOND, TAG_TX_PROOF_CHALLENGE, TAG_TX_QED_TRANSFER,
-    TxExecutionRecord, TxHeader, TxPayloadHead,
+    BlockBody, BlockHeader, CommitteeOutcome, DOMAIN_BLS_POP_V1, DOMAIN_NODE_REG_V1,
+    DoubleSignReport, NodeControl, NodeControlEnvelope, ProposeEvidence, ReviewCert, ReviewVote,
+    TAG_TX_DEVNET_AIRDROP, TAG_TX_GOAL_COMMIT, TAG_TX_GOAL_SPONSOR, TAG_TX_NODE_BOND,
+    TAG_TX_PROOF_CHALLENGE, TAG_TX_QED_TRANSFER, TxExecutionRecord, TxHeader, TxPayloadHead,
+    sign_digest,
 };
 
 use super::archive_audit::{
     compute_archive_audit_slice, verify_archive_audit_proof, verify_da_receipt,
 };
+use super::compile_tx::validate_compile_tx_structure;
 use super::disputes::{
     validate_and_apply_double_sign, validate_and_apply_filed_dispute,
     validate_and_apply_review_cert,
 };
+use super::goals::load_all_commits;
+use super::selection::resolve_effective_pre_roster;
 use super::{
     BlockHistoryView, load_roster_map, load_unbond_map, select_committee, select_reviewers,
-    verify_and_consume_wallet_tx,
+    validate_kernel_stack, validate_node_capabilities, verify_and_consume_wallet_tx,
 };
 
 /// Verify fresh proposal `ProposeEvidence` (`SPEC-01 §3.3 & §6.1`) — MUST be called on every
@@ -51,26 +62,63 @@ where
     F: Fn(&Hash32) -> Option<Hash32>,
 {
     let h = header.block_height;
+    if h == 0 {
+        return Err(BlockError::ProtocolRule("cannot verify ProposeEvidence at height 0"));
+    }
     let params_h = history.params_at(h);
 
-    // Derive Phase 2 slashed set (double signs in this proposal)
+    // Enforce ProposeEvidence length caps (HIGH-06)
+    if evidence.node_controls.len() > 512
+        || evidence.archive_audits.len() > params_h.max_archive_audits_per_block
+        || evidence.da_receipts.len() > 512
+    {
+        return Err(BlockError::ProtocolRule(
+            "ProposeEvidence list exceeds hard per-block cap",
+        ));
+    }
+
+    // Mirror CRITICAL-01: every dropped_nodes reason MUST be 1 (GRACEFUL_LEAVE) or 2 (LEASE_EXPIRED)
+    for &(_, reason) in &body.dropped_nodes {
+        if !matches!(reason, 1 | 2) {
+            return Err(BlockError::ProtocolRule(
+                "body.dropped_nodes reason must be 1 (GRACEFUL_LEAVE) or 2 (LEASE_EXPIRED)",
+            ));
+        }
+    }
+
+    // Derive full Phase 2 slashed set: BOTH double signs AND verdict=1 review rulings (HIGH-06!)
     let mut slashed_phase2: BTreeSet<NodeId> = BTreeSet::new();
     for ds in &body.double_sign_slashes {
         slashed_phase2.insert(ds.witness_id);
     }
+    for cert in &body.resolved_disputes {
+        if cert.ruling.verdict == 1 {
+            slashed_phase2.extend(cert.ruling.offending_nodes.iter().copied());
+        }
+    }
+
+    let effective_pre_roster = resolve_effective_pre_roster(base_view, history, h, &params_h)?;
 
     // 1. Verify `body.da_confirmed_txs` backed by `>= min(r, M_arch)` distinct valid `0x78` receipts
     if !body.da_confirmed_txs.is_empty() {
-        let gas_prev = base_view
-            .get_leaf(StateTreeId::Gas, &key_gas_singleton())
-            .and_then(|raw| GasSingletonLeaf::decode_canonical(&raw).ok())
-            .ok_or(BlockError::ProtocolRule("missing gas singleton"))?;
-        let valid_archives: BTreeSet<NodeId> = gas_prev
-            .active_archives_sorted
-            .iter()
-            .copied()
-            .filter(|nid| !slashed_phase2.contains(nid))
-            .collect();
+        let valid_archives: BTreeSet<NodeId> = if history.recovery_for_block(h).is_some() {
+            effective_pre_roster
+                .iter()
+                .filter(|(nid, v)| v.is_archive && !slashed_phase2.contains(*nid))
+                .map(|(&nid, _)| nid)
+                .collect()
+        } else {
+            let gas_prev = base_view
+                .get_leaf(StateTreeId::Gas, &key_gas_singleton())
+                .and_then(|raw| GasSingletonLeaf::decode_canonical(&raw).ok())
+                .ok_or(BlockError::ProtocolRule("missing gas singleton"))?;
+            gas_prev
+                .active_archives_sorted
+                .iter()
+                .copied()
+                .filter(|nid| !slashed_phase2.contains(nid))
+                .collect()
+        };
         if valid_archives.is_empty() {
             return Err(BlockError::ProtocolRule(
                 "da_confirmed_txs non-empty while M_arch == 0",
@@ -82,8 +130,10 @@ where
             if !body.da_confirmed_txs.contains(&rcpt.tx_cid) {
                 continue;
             }
-            let exp_mh = manifest_hash_lookup(&rcpt.tx_cid);
-            verify_da_receipt(history, rcpt, h, exp_mh.as_ref(), &valid_archives)?;
+            let exp_mh = manifest_hash_lookup(&rcpt.tx_cid).ok_or(BlockError::ProtocolRule(
+                "da_confirmed_tx missing manifest_hash for 0x78 DaReceipt verification",
+            ))?;
+            verify_da_receipt(base_view, history, rcpt, h, &exp_mh, &valid_archives)?;
             by_tx
                 .entry(rcpt.tx_cid)
                 .or_default()
@@ -128,7 +178,7 @@ where
         let mut verified_hb: BTreeMap<NodeId, &NodeControl> = BTreeMap::new();
         let mut verified_leave: BTreeSet<NodeId> = BTreeSet::new();
         for env in &evidence.node_controls {
-            verify_node_control_envelope(history, env, h)?;
+            verify_node_control_envelope(base_view, history, env, h)?;
             match &env.control {
                 NodeControl::Heartbeat { .. } => {
                     verified_hb.insert(env.node_id, &env.control);
@@ -160,12 +210,9 @@ where
                 ));
             }
         }
-        let roster_prev = history
-            .roster_at(h.saturating_sub(1))
-            .ok_or(BlockError::ProtocolRule("missing prev roster for dropped_nodes check"))?;
         for &(nid, reason) in &body.dropped_nodes {
             if reason == 1 {
-                let already_deferred = roster_prev
+                let already_deferred = effective_pre_roster
                     .get(&nid)
                     .is_some_and(|leaf| leaf.leave_deferred);
                 if !already_deferred && !verified_leave.contains(&nid) {
@@ -218,46 +265,26 @@ pub fn verify_tx_execution_record_for_pool(
         .roster_at(hdr.block_ref)
         .ok_or(BlockError::ProtocolRule("missing block_ref roster"))?;
     let chain_ctx_ref = history.active_chain_hash(hdr.block_ref);
+    if chain_ctx_ref != history.active_chain_hash(h_next) {
+        return Err(BlockError::ProtocolRule(
+            "TxExecutionRecord block_ref crosses social recovery boundary",
+        ));
+    }
     let network = history.network();
 
     // Verify TxHeader wallet signature (without mutating state)
     let mut scratch = WorkingState::new(base_view);
     let _ = verify_and_consume_wallet_tx(
         &mut scratch,
+        history,
         hdr,
-        network,
-        &chain_ctx_ref,
         h_next,
         params_ref.tx_inclusion_window_blocks,
         &params_ref,
     )?;
 
-    let (foundation, cu_declared) = match &hdr.payload_head {
-        TxPayloadHead::ProofSubmit {
-            foundation,
-            compute_units,
-            ..
-        }
-        | TxPayloadHead::ProofPatch {
-            foundation,
-            compute_units,
-            ..
-        }
-        | TxPayloadHead::GoalCreate {
-            foundation,
-            compute_units,
-            ..
-        }
-        | TxPayloadHead::GoalDecompose {
-            foundation,
-            compute_units,
-            ..
-        } => (foundation.as_str(), *compute_units),
-        _ => unreachable!(),
-    };
-    if cu_declared == 0 || cu_declared > params_ref.max_tx_cu {
-        return Err(BlockError::ProtocolRule("compile tx cu_declared out of bounds"));
-    }
+    let (foundation, cu_declared) =
+        validate_compile_tx_structure(hdr, outcome, history, &params_ref)?;
     let expected_vh = outcome.calc_verdict_hash(network, &history.genesis_hash(), foundation);
     if outcome.verdict_hash != expected_vh {
         return Err(BlockError::ProtocolRule("TxExecutionRecord verdict_hash mismatch"));
@@ -312,7 +339,8 @@ pub fn verify_tx_execution_record_for_pool(
     Ok(())
 }
 
-/// Standalone cryptographic admission check for `0x64 LEDGER_TX_FORWARD` (`0x10/0x11/0x21/0x23/0xF0`).
+/// Standalone cryptographic & economic admission check for `0x64 LEDGER_TX_FORWARD`
+/// (`0x02/0x10/0x11/0x21/0x23/0xF0`), enforcing full balance, fee, bond/PoP, and goal preconditions (F-01 / HIGH-06).
 pub fn verify_ledger_tx_header_for_pool(
     base_view: &dyn StateView,
     history: &dyn BlockHistoryView,
@@ -337,21 +365,238 @@ pub fn verify_ledger_tx_header_for_pool(
     if tag == TAG_TX_PROOF_CHALLENGE {
         return verify_proof_challenge_for_pool(base_view, history, tx, h_next);
     }
-    if tag == TAG_TX_DEVNET_AIRDROP && history.network().is_production() {
+    let network = history.network();
+    if tag == TAG_TX_DEVNET_AIRDROP && network.is_production() {
         return Err(BlockError::ProductionDevnetAirdropForbidden);
     }
     let params_h = history.params_at(h_next);
     let chain_ctx = history.active_chain_hash(h_next);
     let mut scratch = WorkingState::new(base_view);
-    let _ = verify_and_consume_wallet_tx(
+    let sender_w = verify_and_consume_wallet_tx(
         &mut scratch,
+        history,
         tx,
-        history.network(),
-        &chain_ctx,
         h_next,
         params_h.tx_inclusion_window_blocks,
         &params_h,
     )?;
+
+    if tag == TAG_TX_DEVNET_AIRDROP {
+        return Ok(());
+    }
+
+    let gas_prev = base_view
+        .get_leaf(StateTreeId::Gas, &key_gas_singleton())
+        .and_then(|raw| GasSingletonLeaf::decode_canonical(&raw).ok())
+        .ok_or(BlockError::ProtocolRule("missing 0x30 gas singleton for pool check"))?;
+    let current_transfer_fee =
+        calc_transfer_fee_lemma(params_h.transfer_base_fee_lemma, gas_prev.transfer_mult_bps);
+    let ema_prev = gas_prev.ema_base_rate;
+
+    match &tx.payload_head {
+        TxPayloadHead::QedTransfer {
+            to_wallet,
+            amount_lemma,
+            max_fee_lemma,
+            ..
+        } => {
+            if *to_wallet == tx.sender || *amount_lemma == 0 {
+                return Err(BlockError::ProtocolRule(
+                    "invalid 0x10 transfer target or zero amount",
+                ));
+            }
+            if *max_fee_lemma < current_transfer_fee {
+                return Err(BlockError::ProtocolRule(
+                    "0x10 max_fee_lemma < current_transfer_fee",
+                ));
+            }
+            let debit = current_transfer_fee
+                .checked_add(*amount_lemma)
+                .ok_or(BlockError::ProtocolRule("0x10 debit overflow"))?;
+            if sender_w.balance < debit {
+                return Err(BlockError::ProtocolRule("insufficient balance for 0x10"));
+            }
+        }
+        TxPayloadHead::NodeBond {
+            node_id,
+            amount_lemma,
+            max_fee_lemma,
+            register_opt,
+        } => {
+            if *max_fee_lemma < current_transfer_fee {
+                return Err(BlockError::ProtocolRule(
+                    "0x11 max_fee_lemma < current_transfer_fee",
+                ));
+            }
+            let debit = current_transfer_fee
+                .checked_add(*amount_lemma)
+                .ok_or(BlockError::ProtocolRule("0x11 debit overflow"))?;
+            if sender_w.balance < debit {
+                return Err(BlockError::ProtocolRule("insufficient balance for 0x11"));
+            }
+            if let Some(spec) = register_opt {
+                if *amount_lemma != params_h.earned_bond_floor_lemma {
+                    return Err(BlockError::ProtocolRule(
+                        "0x11 register amount must equal earned_bond_floor_lemma",
+                    ));
+                }
+                if spec.auth_pubkey.derive_node_id() != *node_id {
+                    return Err(BlockError::ProtocolRule("0x11 auth_pubkey != node_id"));
+                }
+                if scratch
+                    .get_leaf(StateTreeId::Roster, &key_hash32(PREFIX_ROSTER_NODE, node_id))
+                    .is_some()
+                    || scratch
+                        .get_leaf(StateTreeId::Roster, &key_hash32(PREFIX_UNBOND, node_id))
+                        .is_some()
+                    || scratch
+                        .get_leaf(StateTreeId::Roster, &key_hash32(PREFIX_REVOKED, node_id))
+                        .is_some()
+                {
+                    return Err(BlockError::ProtocolRule(
+                        "0x11 register node_id already active/unbonding/revoked",
+                    ));
+                }
+                validate_kernel_stack(&spec.kernel_stack)?;
+                validate_node_capabilities(
+                    &spec.supported_foundations_sorted,
+                    &spec.supported_features_sorted,
+                )?;
+                validate_seed_pubkey(&spec.seed_pubkey, &params_h.enabled_seed_algs)
+                    .map_err(|_| BlockError::ProtocolRule("0x11 invalid seed_pubkey"))?;
+                let existing_roster = load_roster_map(&scratch);
+                if existing_roster
+                    .values()
+                    .any(|r| r.seed_pubkey == spec.seed_pubkey)
+                {
+                    return Err(BlockError::ProtocolRule("0x11 duplicate seed_pubkey"));
+                }
+                let reg_digest = sign_digest(
+                    DOMAIN_NODE_REG_V1,
+                    network,
+                    &chain_ctx,
+                    spec.node_reg_unsigned_body(&tx.sender, node_id),
+                );
+                verify_auth_sig(
+                    &spec.auth_pubkey,
+                    &reg_digest,
+                    &spec.node_sig,
+                    &params_h.enabled_sig_algs,
+                )
+                .map_err(|_| BlockError::InvalidSignature("0x11 LMR_NODE_REG_V1"))?;
+                let pop_digest = sign_digest(
+                    DOMAIN_BLS_POP_V1,
+                    network,
+                    &chain_ctx,
+                    spec.bls_pop_unsigned_body(node_id),
+                );
+                verify_seed_reveal(
+                    &spec.seed_pubkey,
+                    &pop_digest,
+                    &spec.seed_pop_sig,
+                    &params_h.enabled_seed_algs,
+                )
+                .map_err(|_| BlockError::InvalidSignature("0x11 LMR_BLS_POP_V1"))?;
+            } else {
+                if scratch
+                    .get_leaf(StateTreeId::Roster, &key_hash32(PREFIX_ROSTER_NODE, node_id))
+                    .is_none()
+                {
+                    return Err(BlockError::ProtocolRule("0x11 top-up target not active"));
+                }
+                let cur = scratch.get_earned_bond(node_id);
+                let next_bond = cur
+                    .checked_add(*amount_lemma)
+                    .ok_or(BlockError::ProtocolRule("0x11 top-up overflow"))?;
+                if *amount_lemma == 0 || next_bond > params_h.earned_bond_floor_lemma {
+                    return Err(BlockError::ProtocolRule("0x11 top-up out of range"));
+                }
+            }
+        }
+        TxPayloadHead::GoalSponsor {
+            goal_id,
+            amount_lemma,
+            max_fee_lemma,
+        } => {
+            if *max_fee_lemma < current_transfer_fee {
+                return Err(BlockError::ProtocolRule(
+                    "0x21 max_fee_lemma < current_transfer_fee",
+                ));
+            }
+            if *amount_lemma < calc_min_goal_escrow(ema_prev) {
+                return Err(BlockError::ProtocolRule("0x21 sponsor amount below minimum"));
+            }
+            let g = scratch
+                .get_typed::<GoalLeaf>(StateTreeId::Goals, &key_str(PREFIX_GOAL, goal_id))
+                .ok_or(BlockError::ProtocolRule("0x21 target goal missing"))?;
+            if !g.is_open() {
+                return Err(BlockError::ProtocolRule("0x21 target goal not open"));
+            }
+            let debit = current_transfer_fee
+                .checked_add(*amount_lemma)
+                .ok_or(BlockError::ProtocolRule("0x21 debit overflow"))?;
+            if sender_w.balance < debit {
+                return Err(BlockError::ProtocolRule("insufficient balance for 0x21"));
+            }
+        }
+        TxPayloadHead::GoalCommit {
+            goal_id,
+            reopen_epoch,
+            window_blocks,
+            max_deposit_lemma,
+            max_fee_lemma,
+            ..
+        } => {
+            if *max_fee_lemma < current_transfer_fee {
+                return Err(BlockError::ProtocolRule(
+                    "0x23 max_fee_lemma < current_transfer_fee",
+                ));
+            }
+            let g = scratch
+                .get_typed::<GoalLeaf>(StateTreeId::Goals, &key_str(PREFIX_GOAL, goal_id))
+                .ok_or(BlockError::ProtocolRule("0x23 target goal missing"))?;
+            if !g.is_open() || g.reopen_epoch != *reopen_epoch {
+                return Err(BlockError::ProtocolRule(
+                    "0x23 target goal closed or reopen_epoch mismatch",
+                ));
+            }
+            let commits = load_all_commits(&scratch);
+            let mut goal_commit_count = 0usize;
+            for c in commits.values() {
+                if c.goal_id == *goal_id && c.reopen_epoch == *reopen_epoch {
+                    goal_commit_count += 1;
+                    if c.sender == tx.sender {
+                        return Err(BlockError::ProtocolRule(
+                            "duplicate active 0x23 commit by sender on goal",
+                        ));
+                    }
+                }
+            }
+            if goal_commit_count >= 16 {
+                return Err(BlockError::ProtocolRule(
+                    "goal active 0x23 commits full (>= 16)",
+                ));
+            }
+            let (_, _, required_dep) =
+                calc_required_commit_deposit(g.escrow_lemma, ema_prev, *window_blocks, &params_h)
+                    .map_err(|_| BlockError::ProtocolRule("0x23 window_blocks out of range"))?;
+            if *max_deposit_lemma < required_dep {
+                return Err(BlockError::ProtocolRule(
+                    "0x23 max_deposit_lemma < required_dep",
+                ));
+            }
+            let debit = current_transfer_fee
+                .checked_add(required_dep)
+                .ok_or(BlockError::ProtocolRule("0x23 debit overflow"))?;
+            if sender_w.balance < debit {
+                return Err(BlockError::ProtocolRule(
+                    "insufficient balance for 0x23 GOAL_COMMIT",
+                ));
+            }
+        }
+        _ => unreachable!(),
+    }
+
     Ok(())
 }
 
@@ -369,10 +614,14 @@ pub fn verify_proof_challenge_for_pool(
         .block_meta(h_next - 1)
         .ok_or(BlockError::ProtocolRule("0x02 missing prev_meta"))?;
     let mut scratch = WorkingState::new(base_view);
-    let pre_roster = load_roster_map(base_view);
-    let pre_unbonds = load_unbond_map(base_view);
     let params_h = history.params_at(h_next);
-    let chain_ctx = history.active_chain_hash(h_next);
+    let pre_roster = resolve_effective_pre_roster(base_view, history, h_next, &params_h)?;
+    let pre_unbonds = load_unbond_map(base_view);
+    let current_transfer_fee = base_view
+        .get_leaf(StateTreeId::Gas, &key_gas_singleton())
+        .and_then(|raw| GasSingletonLeaf::decode_canonical(&raw).ok())
+        .map(|g| calc_transfer_fee_lemma(params_h.transfer_base_fee_lemma, g.transfer_mult_bps))
+        .unwrap_or(prev_meta.next_transfer_fee_lemma);
     let dummy_proposer = pre_roster
         .keys()
         .next()
@@ -387,11 +636,10 @@ pub fn verify_proof_challenge_for_pool(
     let mut new_arch = Vec::new();
     validate_and_apply_filed_dispute(
         &mut scratch,
+        history,
         tx,
-        history.network(),
-        &chain_ctx,
         h_next,
-        prev_meta.next_transfer_fee_lemma,
+        current_transfer_fee,
         prev_meta.next_ema_base_rate,
         &dummy_proposer,
         &dummy_wallet,
@@ -532,9 +780,9 @@ pub fn verify_double_sign_report_for_pool(
         return Err(BlockError::ProtocolRule("0x66 invalid block_height"));
     }
     let mut scratch = WorkingState::new(base_view);
-    let pre_roster = load_roster_map(base_view);
-    let pre_unbonds = load_unbond_map(base_view);
     let params_h = history.params_at(h_next);
+    let pre_roster = resolve_effective_pre_roster(base_view, history, h_next, &params_h)?;
+    let pre_unbonds = load_unbond_map(base_view);
     let mut burned = 0u64;
     let mut slashed = BTreeSet::new();
     validate_and_apply_double_sign(
@@ -552,6 +800,7 @@ pub fn verify_double_sign_report_for_pool(
 
 /// Standalone cryptographic verification of `0x31 NODE_LEAVE` / `0x32 NODE_HEARTBEAT` (`SPEC-01 §2`).
 pub fn verify_node_control_envelope(
+    base_view: &dyn StateView,
     history: &dyn BlockHistoryView,
     env: &NodeControlEnvelope,
     h_next: u64,
@@ -563,12 +812,17 @@ pub fn verify_node_control_envelope(
     if h_next < env.block_ref.saturating_add(1) || h_next > env.block_ref.saturating_add(2) {
         return Err(BlockError::ProtocolRule("NodeControlEnvelope block_ref out of [h-2, h-1]"));
     }
-    let roster_prev = history
-        .roster_at(h_next - 1)
-        .ok_or(BlockError::ProtocolRule("missing prev roster for NodeControlEnvelope"))?;
+    let ctx = history.active_chain_hash(h_next);
+    if history.active_chain_hash(env.block_ref) != ctx {
+        return Err(BlockError::ProtocolRule(
+            "NodeControlEnvelope block_ref crosses social recovery boundary",
+        ));
+    }
+    let params_h = history.params_at(h_next);
+    let roster_prev = resolve_effective_pre_roster(base_view, history, h_next, &params_h)?;
     let leaf = roster_prev
         .get(&env.node_id)
-        .ok_or(BlockError::ProtocolRule("NodeControlEnvelope signer not in Roster[h-1]"))?;
+        .ok_or(BlockError::ProtocolRule("NodeControlEnvelope signer not in effective pre-roster"))?;
     if let NodeControl::Heartbeat {
         is_archive,
         supported_foundations,
@@ -582,36 +836,14 @@ pub fn verify_node_control_envelope(
             ));
         }
         if let Some(c) = seal_commitment_opt
-            && c.sealed_sectors == 0
+            && (c.sealed_sectors == 0 || c.sealed_sectors > MAX_SEALED_SECTORS)
         {
-            return Err(BlockError::ProtocolRule("0x32 sealed_sectors == 0"));
+            return Err(BlockError::ProtocolRule(
+                "0x32 sealed_sectors out of bounds (1..=2^24)",
+            ));
         }
-        if supported_foundations.is_empty() || supported_foundations.len() > 4 {
-            return Err(BlockError::ProtocolRule("0x32 supported_foundations must be 1..=4"));
-        }
-        for w in supported_foundations.windows(2) {
-            if w[0] >= w[1] {
-                return Err(BlockError::ProtocolRule(
-                    "0x32 supported_foundations not strictly ascending",
-                ));
-            }
-        }
-        if supported_features.len() > 32 {
-            return Err(BlockError::ProtocolRule("0x32 supported_features > 32"));
-        }
-        for (idx, &fid) in supported_features.iter().enumerate() {
-            if fid == 0 {
-                return Err(BlockError::ProtocolRule("0x32 lip_id == 0"));
-            }
-            if idx > 0 && supported_features[idx - 1] >= fid {
-                return Err(BlockError::ProtocolRule(
-                    "0x32 supported_features not strictly ascending",
-                ));
-            }
-        }
+        validate_node_capabilities(supported_foundations, supported_features)?;
     }
-    let params_h = history.params_at(h_next);
-    let ctx = history.active_chain_hash(h_next);
     let digest = env.sign_digest(history.network(), &ctx);
     verify_auth_sig(&leaf.auth_pubkey, &digest, &env.sig, &params_h.enabled_sig_algs)
         .map_err(|_| BlockError::InvalidSignature("0x31/0x32 NodeControlEnvelope sig"))?;

@@ -13,20 +13,27 @@ pub mod error;
 pub mod strict_json;
 mod ws;
 
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use axum::Router;
-use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::body::Body;
+use axum::extract::connect_info::{ConnectInfo, Connected};
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use lemmarium_protocol::cbor::CanonicalCbor;
-use lemmarium_protocol::types::{TxEnvelope, TxHeader};
+use lemmarium_protocol::types::{MAX_BLOB_RAW_BYTES, TxEnvelope, TxHeader};
 use serde_json::{Map, Value, json};
-use tokio::net::TcpListener;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
 use crate::archive::encode_wire_zstd;
@@ -50,14 +57,336 @@ use self::ws::handle_ws_upgrade;
 pub const MAX_SINGLE_RPC_BODY_BYTES: usize = 256 * 1024;
 pub const MAX_BATCH_RPC_BODY_BYTES: usize = 1024 * 1024;
 pub const MAX_BATCH_ITEMS: usize = 20;
+pub const MAX_BATCH_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_WS_TEXT_FRAME_BYTES: usize = 16 * 1024;
 pub const MAX_WS_SUBS_PER_CONN: usize = 32;
 pub const MAX_WS_HEADER_BACKFILL: u64 = 64;
+pub const MAX_JSON_NODES: usize = 8192;
+pub const MAX_JSON_DEPTH: usize = 32;
+pub const MAX_GLOBAL_RPC_CONNS: usize = 256;
+pub const MAX_PER_IP_RPC_CONNS: usize = 16;
+pub const RPC_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+
+const TCP_INITIAL_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const TCP_IDLE_READ_TIMEOUT: Duration = Duration::from_secs(60);
+const RATE_LIMIT_BURST: f64 = 200.0;
+const RATE_LIMIT_REFILL_PER_SEC: f64 = 100.0;
+const MAX_TRACKED_RATE_LIMIT_IPS: usize = 4096;
+
+#[derive(Clone, Copy, Debug)]
+struct TokenBucket {
+    tokens: f64,
+    last_refill: Instant,
+}
+
+#[derive(Clone)]
+pub(crate) struct IpRateLimiter {
+    burst: f64,
+    refill_per_sec: f64,
+    buckets: Arc<StdMutex<HashMap<IpAddr, TokenBucket>>>,
+}
+
+impl IpRateLimiter {
+    fn new(burst: f64, refill_per_sec: f64) -> Self {
+        Self {
+            burst,
+            refill_per_sec,
+            buckets: Arc::new(StdMutex::new(HashMap::new())),
+        }
+    }
+
+    pub(crate) fn allow(&self, ip: IpAddr, cost: usize) -> bool {
+        let cost_f = cost.max(1) as f64;
+        let now = Instant::now();
+        let mut map = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        if !map.contains_key(&ip) && map.len() >= MAX_TRACKED_RATE_LIMIT_IPS {
+            map.retain(|_, b| {
+                now.saturating_duration_since(b.last_refill) < Duration::from_secs(60)
+            });
+            if map.len() >= MAX_TRACKED_RATE_LIMIT_IPS
+                && let Some(oldest_ip) = map
+                    .iter()
+                    .min_by_key(|(_, b)| b.last_refill)
+                    .map(|(k, _)| *k)
+            {
+                map.remove(&oldest_ip);
+            }
+        }
+        let bucket = map.entry(ip).or_insert(TokenBucket {
+            tokens: self.burst,
+            last_refill: now,
+        });
+        let elapsed = now
+            .saturating_duration_since(bucket.last_refill)
+            .as_secs_f64();
+        bucket.tokens = (bucket.tokens + elapsed * self.refill_per_sec).min(self.burst);
+        bucket.last_refill = now;
+        if bucket.tokens >= cost_f {
+            bucket.tokens -= cost_f;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Default)]
+struct ConnTrackerInner {
+    total: usize,
+    per_ip: HashMap<IpAddr, usize>,
+}
+
+#[derive(Clone)]
+struct ConnTracker {
+    max_global: usize,
+    max_per_ip: usize,
+    inner: Arc<StdMutex<ConnTrackerInner>>,
+}
+
+impl ConnTracker {
+    fn new(max_global: usize, max_per_ip: usize) -> Self {
+        Self {
+            max_global,
+            max_per_ip,
+            inner: Arc::new(StdMutex::new(ConnTrackerInner::default())),
+        }
+    }
+
+    fn try_acquire(&self, ip: IpAddr) -> Option<ConnGuard> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.total >= self.max_global {
+            return None;
+        }
+        let per_ip = guard.per_ip.get(&ip).copied().unwrap_or(0);
+        if per_ip >= self.max_per_ip {
+            return None;
+        }
+        guard.total += 1;
+        *guard.per_ip.entry(ip).or_insert(0) += 1;
+        Some(ConnGuard {
+            ip,
+            tracker: self.clone(),
+        })
+    }
+}
+
+struct ConnGuard {
+    ip: IpAddr,
+    tracker: ConnTracker,
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        let mut guard = self.tracker.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.total = guard.total.saturating_sub(1);
+        if let Some(cnt) = guard.per_ip.get_mut(&self.ip) {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                guard.per_ip.remove(&self.ip);
+            }
+        }
+    }
+}
+
+struct GuardedTcpStream {
+    inner: TcpStream,
+    _guard: ConnGuard,
+    read_deadline: Pin<Box<tokio::time::Sleep>>,
+}
+
+impl GuardedTcpStream {
+    fn new(inner: TcpStream, guard: ConnGuard) -> Self {
+        Self {
+            inner,
+            _guard: guard,
+            read_deadline: Box::pin(tokio::time::sleep(TCP_INITIAL_READ_TIMEOUT)),
+        }
+    }
+}
+
+impl AsyncRead for GuardedTcpStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        match Pin::new(&mut self.inner).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) => {
+                if buf.filled().len() > before {
+                    self.read_deadline
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + TCP_IDLE_READ_TIMEOUT);
+                }
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => {
+                if self.read_deadline.as_mut().poll(cx).is_ready() {
+                    Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "RPC TCP read timed out",
+                    )))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+    }
+}
+
+impl AsyncWrite for GuardedTcpStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+struct BoundedTcpListener {
+    listener: TcpListener,
+    tracker: ConnTracker,
+}
+
+impl BoundedTcpListener {
+    fn new(listener: TcpListener, max_global: usize, max_per_ip: usize) -> Self {
+        Self {
+            listener,
+            tracker: ConnTracker::new(max_global, max_per_ip),
+        }
+    }
+}
+
+impl axum::serve::Listener for BoundedTcpListener {
+    type Io = GuardedTcpStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.listener.accept().await {
+                Ok((stream, addr)) => {
+                    if let Some(guard) = self.tracker.try_acquire(addr.ip()) {
+                        let _ = stream.set_nodelay(true);
+                        return (GuardedTcpStream::new(stream, guard), addr);
+                    }
+                    drop(stream);
+                }
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.listener.local_addr()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PeerConnInfo(pub(crate) SocketAddr);
+
+impl Connected<axum::serve::IncomingStream<'_, BoundedTcpListener>> for PeerConnInfo {
+    fn connect_info(target: axum::serve::IncomingStream<'_, BoundedTcpListener>) -> Self {
+        Self(*target.remote_addr())
+    }
+}
+
+/// Fast zero-allocation pre-parse JSON byte, node count & nesting depth limiter (`P3C-05`).
+pub(crate) fn prescreen_json_limits(
+    bytes: &[u8],
+    max_bytes: usize,
+    max_nodes: usize,
+    max_depth: usize,
+) -> Result<(), RpcError> {
+    if bytes.len() > max_bytes {
+        return Err(RpcError::payload_too_large(format!(
+            "JSON payload {} B exceeds {} B limit",
+            bytes.len(),
+            max_bytes
+        )));
+    }
+    let mut in_string = false;
+    let mut escape = false;
+    let mut in_prim = false;
+    let mut depth = 0usize;
+    let mut nodes = 0usize;
+
+    for &b in bytes {
+        if in_string {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => {
+                in_prim = false;
+                in_string = true;
+                nodes += 1;
+                if nodes > max_nodes {
+                    return Err(RpcError::invalid_request(format!(
+                        "JSON node count exceeds {max_nodes} limit"
+                    )));
+                }
+            }
+            b'{' | b'[' => {
+                in_prim = false;
+                depth += 1;
+                if depth > max_depth {
+                    return Err(RpcError::invalid_request(format!(
+                        "JSON nesting depth exceeds {max_depth} limit"
+                    )));
+                }
+                nodes += 1;
+                if nodes > max_nodes {
+                    return Err(RpcError::invalid_request(format!(
+                        "JSON node count exceeds {max_nodes} limit"
+                    )));
+                }
+            }
+            b'}' | b']' => {
+                in_prim = false;
+                depth = depth.saturating_sub(1);
+            }
+            b',' | b':' | b' ' | b'\t' | b'\r' | b'\n' => {
+                in_prim = false;
+            }
+            _ => {
+                if !in_prim {
+                    in_prim = true;
+                    nodes += 1;
+                    if nodes > max_nodes {
+                        return Err(RpcError::invalid_request(format!(
+                            "JSON node count exceeds {max_nodes} limit"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
 
 #[derive(Clone)]
 struct RpcAppState {
     node: LiveNodeHandle,
     next_sub_id: Arc<AtomicU64>,
+    rate_limiter: IpRateLimiter,
 }
 
 /// Handle to a running public HTTP/WS RPC server.
@@ -97,14 +426,12 @@ pub async fn start_public_rpc_server(
     let state = RpcAppState {
         node,
         next_sub_id: Arc::new(AtomicU64::new(1)),
+        rate_limiter: IpRateLimiter::new(RATE_LIMIT_BURST, RATE_LIMIT_REFILL_PER_SEC),
     };
 
     // EXACTLY 4 public routes (`SPEC-05 §2.1`), ZERO admin routes!
     let app = Router::new()
-        .route(
-            "/",
-            post(handle_json_rpc_post).layer(DefaultBodyLimit::max(MAX_BATCH_RPC_BODY_BYTES)),
-        )
+        .route("/", post(handle_json_rpc_post))
         .route("/ws", get(handle_ws_upgrade))
         .route("/health", get(handle_health))
         .route(
@@ -113,13 +440,19 @@ pub async fn start_public_rpc_server(
         )
         .with_state(state);
 
+    let bounded_listener =
+        BoundedTcpListener::new(listener, MAX_GLOBAL_RPC_CONNS, MAX_PER_IP_RPC_CONNS);
+
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let task = tokio::spawn(async move {
-        let _ = axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                let _ = shutdown_rx.await;
-            })
-            .await;
+        let _ = axum::serve(
+            bounded_listener,
+            app.into_make_service_with_connect_info::<PeerConnInfo>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = shutdown_rx.await;
+        })
+        .await;
     });
 
     Ok(RpcServerHandle {
@@ -140,8 +473,16 @@ pub fn is_terminal_tx_status(status: &str) -> bool {
 // Route 1: `GET /health`
 // ---------------------------------------------------------------------------
 
-async fn handle_health(State(state): State<RpcAppState>) -> Response {
-    let st = state.node.status_snapshot().await;
+async fn handle_health(
+    State(state): State<RpcAppState>,
+    ConnectInfo(peer): ConnectInfo<PeerConnInfo>,
+) -> Response {
+    if !state.rate_limiter.allow(peer.0.ip(), 1) {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    let Ok(st) = tokio::time::timeout(RPC_HTTP_TIMEOUT, state.node.status_snapshot()).await else {
+        return StatusCode::GATEWAY_TIMEOUT.into_response();
+    };
     let code = if st.chain_halted {
         StatusCode::SERVICE_UNAVAILABLE
     } else {
@@ -166,8 +507,12 @@ async fn handle_health(State(state): State<RpcAppState>) -> Response {
 
 async fn handle_bundle_chunk(
     State(state): State<RpcAppState>,
+    ConnectInfo(peer): ConnectInfo<PeerConnInfo>,
     Path((kind_str, height_str, index_str)): Path<(String, String, String)>,
 ) -> Response {
+    if !state.rate_limiter.allow(peer.0.ip(), 1) {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
     let Some(kind) = BundleKind::parse(&kind_str) else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -201,16 +546,55 @@ async fn handle_bundle_chunk(
 // Route 3: `POST /` (JSON-RPC 2.0 Single + Batch `1..=20`)
 // ---------------------------------------------------------------------------
 
-async fn handle_json_rpc_post(State(state): State<RpcAppState>, body: Bytes) -> Response {
-    if body.len() > MAX_BATCH_RPC_BODY_BYTES {
-        return (
-            StatusCode::PAYLOAD_TOO_LARGE,
-            [(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))],
-            RpcError::payload_too_large("HTTP body exceeds 1 MiB hard cap")
-                .to_rpc_envelope(Value::Null)
-                .to_string(),
-        )
-            .into_response();
+async fn handle_json_rpc_post(
+    State(state): State<RpcAppState>,
+    ConnectInfo(peer): ConnectInfo<PeerConnInfo>,
+    body: Body,
+) -> Response {
+    let peer_ip = peer.0.ip();
+    if !state.rate_limiter.allow(peer_ip, 1) {
+        return json_ok_response(
+            RpcError::rate_limited("RPC rate limit exceeded").to_rpc_envelope(Value::Null),
+        );
+    }
+
+    let body = match tokio::time::timeout(
+        RPC_HTTP_TIMEOUT,
+        axum::body::to_bytes(body, MAX_BATCH_RPC_BODY_BYTES),
+    )
+    .await
+    {
+        Ok(Ok(b)) => b,
+        Ok(Err(_)) => {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                [(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+                RpcError::payload_too_large("HTTP body exceeds 1 MiB hard cap")
+                    .to_rpc_envelope(Value::Null)
+                    .to_string(),
+            )
+                .into_response();
+        }
+        Err(_) => {
+            return (
+                StatusCode::REQUEST_TIMEOUT,
+                [(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+                RpcError::invalid_request("HTTP request body read timed out")
+                    .to_rpc_envelope(Value::Null)
+                    .to_string(),
+            )
+                .into_response();
+        }
+    };
+
+    // Enforce single (256 KiB) vs batch (1 MiB) byte cap + node/depth caps BEFORE JSON parsing (`P3C-05`)!
+    let first_non_ws = body.iter().copied().find(|b| !b.is_ascii_whitespace());
+    let pre_parse_cap = match first_non_ws {
+        Some(b'[') => MAX_BATCH_RPC_BODY_BYTES,
+        _ => MAX_SINGLE_RPC_BODY_BYTES,
+    };
+    if let Err(err) = prescreen_json_limits(&body, pre_parse_cap, MAX_JSON_NODES, MAX_JSON_DEPTH) {
+        return json_ok_response(err.to_rpc_envelope(Value::Null));
     }
 
     let parsed = match parse_strict_json(&body) {
@@ -220,58 +604,83 @@ async fn handle_json_rpc_post(State(state): State<RpcAppState>, body: Bytes) -> 
         }
     };
 
-    match parsed {
-        Value::Object(req_obj) => {
-            if body.len() > MAX_SINGLE_RPC_BODY_BYTES {
-                let id = extract_valid_id(req_obj.get("id")).unwrap_or(Value::Null);
-                return json_ok_response(
-                    RpcError::payload_too_large("single JSON-RPC request exceeds 256 KiB cap")
-                        .to_rpc_envelope(id),
-                );
+    let fut = async {
+        match parsed {
+            Value::Object(req_obj) => {
+                let resp = dispatch_single_http_rpc(&state.node, req_obj).await;
+                json_ok_response(resp)
             }
-            let resp = dispatch_single_http_rpc(&state.node, req_obj).await;
-            json_ok_response(resp)
-        }
-        Value::Array(items) => {
-            if items.is_empty() || items.len() > MAX_BATCH_ITEMS {
-                return json_ok_response(
-                    RpcError::invalid_request(format!(
-                        "JSON-RPC batch size must be 1..={MAX_BATCH_ITEMS}"
-                    ))
-                    .to_rpc_envelope(Value::Null),
-                );
-            }
-            let mut responses = Vec::with_capacity(items.len());
-            for item in items {
-                match item {
-                    Value::Object(req_obj) => {
-                        let item_len = serde_json::to_vec(&req_obj).map(|v| v.len()).unwrap_or(0);
-                        if item_len > MAX_SINGLE_RPC_BODY_BYTES {
-                            let id = extract_valid_id(req_obj.get("id")).unwrap_or(Value::Null);
-                            responses.push(
+            Value::Array(items) => {
+                if items.is_empty() || items.len() > MAX_BATCH_ITEMS {
+                    return json_ok_response(
+                        RpcError::invalid_request(format!(
+                            "JSON-RPC batch size must be 1..={MAX_BATCH_ITEMS}"
+                        ))
+                        .to_rpc_envelope(Value::Null),
+                    );
+                }
+                if items.len() > 1 && !state.rate_limiter.allow(peer_ip, items.len() - 1) {
+                    return json_ok_response(
+                        RpcError::rate_limited("RPC batch rate limit exceeded")
+                            .to_rpc_envelope(Value::Null),
+                    );
+                }
+                let mut responses = Vec::with_capacity(items.len());
+                let mut total_resp_bytes = 2usize; // "[]"
+                for item in items {
+                    let resp_val = match item {
+                        Value::Object(req_obj) => {
+                            let item_len =
+                                serde_json::to_vec(&req_obj).map(|v| v.len()).unwrap_or(0);
+                            if item_len > MAX_SINGLE_RPC_BODY_BYTES {
+                                let id =
+                                    extract_valid_id(req_obj.get("id")).unwrap_or(Value::Null);
                                 RpcError::payload_too_large(
                                     "batch item exceeds 256 KiB single-request cap",
                                 )
-                                .to_rpc_envelope(id),
-                            );
-                        } else {
-                            responses.push(dispatch_single_http_rpc(&state.node, req_obj).await);
+                                .to_rpc_envelope(id)
+                            } else {
+                                dispatch_single_http_rpc(&state.node, req_obj).await
+                            }
                         }
-                    }
-                    _ => {
-                        responses.push(
-                            RpcError::invalid_request("batch element must be a JSON object")
+                        _ => RpcError::invalid_request("batch element must be a JSON object")
+                            .to_rpc_envelope(Value::Null),
+                    };
+                    let item_bytes = serde_json::to_vec(&resp_val)
+                        .map(|v| v.len())
+                        .unwrap_or(usize::MAX);
+                    total_resp_bytes = total_resp_bytes
+                        .saturating_add(item_bytes)
+                        .saturating_add(1);
+                    if total_resp_bytes > MAX_BATCH_RESPONSE_BYTES {
+                        return json_ok_response(
+                            RpcError::payload_too_large("batch response exceeds 16 MiB hard cap")
                                 .to_rpc_envelope(Value::Null),
                         );
                     }
+                    responses.push(resp_val);
                 }
+                json_ok_response(Value::Array(responses))
             }
-            json_ok_response(Value::Array(responses))
-        }
-        _ => json_ok_response(
-            RpcError::invalid_request("JSON-RPC payload must be an object or non-empty batch array")
+            _ => json_ok_response(
+                RpcError::invalid_request(
+                    "JSON-RPC payload must be an object or non-empty batch array",
+                )
                 .to_rpc_envelope(Value::Null),
-        ),
+            ),
+        }
+    };
+
+    match tokio::time::timeout(RPC_HTTP_TIMEOUT, fut).await {
+        Ok(resp) => resp,
+        Err(_) => (
+            StatusCode::REQUEST_TIMEOUT,
+            [(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+            RpcError::internal_error("RPC request timed out")
+                .to_rpc_envelope(Value::Null)
+                .to_string(),
+        )
+            .into_response(),
     }
 }
 
@@ -416,6 +825,13 @@ fn decode_tx_input(
 ) -> Result<(TxHeader, Vec<Vec<u8>>, bool), RpcError> {
     if let Some(env_val) = params.get("envelope_b64") {
         deny_unknown_keys(params, &["envelope_b64"])?;
+        if let Some(s) = env_val.as_str()
+            && s.len() > 180_000
+        {
+            return Err(RpcError::payload_too_large(
+                "envelope_b64 exceeds 128 KiB hard cap",
+            ));
+        }
         let raw = parse_base64_standard(env_val, "envelope_b64")?;
         if raw.len() > 131_072 {
             return Err(RpcError::payload_too_large(
@@ -445,20 +861,57 @@ fn decode_tx_input(
         let arr = b64_val
             .as_array()
             .ok_or_else(|| RpcError::invalid_params("'blobs_b64' must be an array"))?;
+        if arr.len() > 33 {
+            return Err(RpcError::invalid_params(
+                "'blobs_b64' exceeds maximum 33 blobs",
+            ));
+        }
         let mut out = Vec::with_capacity(arr.len());
+        let mut total_decoded = 0usize;
         for (i, item) in arr.iter().enumerate() {
-            out.push(parse_base64_standard(item, &format!("blobs_b64[{i}]"))?);
+            if let Some(s) = item.as_str()
+                && s.len() > 96_000
+            {
+                return Err(RpcError::payload_too_large(format!(
+                    "blobs_b64[{i}] exceeds per-blob compressed cap"
+                )));
+            }
+            let decoded = parse_base64_standard(item, &format!("blobs_b64[{i}]"))?;
+            total_decoded = total_decoded.saturating_add(decoded.len());
+            if total_decoded > 131_072 {
+                return Err(RpcError::payload_too_large(
+                    "aggregate decoded blobs_b64 exceeds 128 KiB cap",
+                ));
+            }
+            out.push(decoded);
         }
         out
     } else if allow_draft_and_utf8 && let Some(utf8_val) = params.get("blobs_utf8") {
         let arr = utf8_val
             .as_array()
             .ok_or_else(|| RpcError::invalid_params("'blobs_utf8' must be an array"))?;
+        if arr.len() > 33 {
+            return Err(RpcError::invalid_params(
+                "'blobs_utf8' exceeds maximum 33 blobs",
+            ));
+        }
         let mut out = Vec::with_capacity(arr.len());
+        let mut total_raw = 0usize;
         for (i, item) in arr.iter().enumerate() {
-            let s = item
-                .as_str()
-                .ok_or_else(|| RpcError::invalid_params(format!("blobs_utf8[{i}] must be string")))?;
+            let s = item.as_str().ok_or_else(|| {
+                RpcError::invalid_params(format!("blobs_utf8[{i}] must be string"))
+            })?;
+            if s.len() > MAX_BLOB_RAW_BYTES as usize {
+                return Err(RpcError::payload_too_large(format!(
+                    "blobs_utf8[{i}] exceeds 256 KiB raw cap"
+                )));
+            }
+            total_raw = total_raw.saturating_add(s.len());
+            if total_raw > 384 * 1024 {
+                return Err(RpcError::payload_too_large(
+                    "aggregate blobs_utf8 exceeds 384 KiB raw cap",
+                ));
+            }
             let z = encode_wire_zstd(s.as_bytes()).map_err(|e| {
                 RpcError::bad_tx_or_source(format!("blobs_utf8[{i}] zstd encode failed: {e}"))
             })?;
@@ -622,6 +1075,8 @@ fn rpc_get_stub(node: &LiveNodeHandle, params: &Map<String, Value>) -> Result<Va
         "smt_proof_opt": s.smt_proof_opt.as_ref().map(smt_proof_to_json),
         "patch_smt_proof_opt": s.patch_smt_proof_opt.as_ref().map(smt_proof_to_json),
         "da_smt_proof_opt": s.da_smt_proof_opt.as_ref().map(smt_proof_to_json),
+        "reject_smt_proof_opt": s.reject_smt_proof_opt.as_ref().map(smt_proof_to_json),
+        "lock_smt_proof_opt": s.lock_smt_proof_opt.as_ref().map(smt_proof_to_json),
         "preconfirm_record_opt": s.preconfirm_record_opt.as_ref().map(tx_execution_record_to_json),
     }))
 }
@@ -692,17 +1147,18 @@ fn rpc_get_blocks(node: &LiveNodeHandle, params: &Map<String, Value>) -> Result<
     };
 
     let max_count: usize = if detail == BlockDetailMode::Headers {
-        100
+        128
     } else {
         64
     };
     let count = match params.get("count") {
         None | Some(Value::Null) => 1usize,
         Some(v) => {
-            let n = v
+            let raw_n = v
                 .as_u64()
-                .ok_or_else(|| RpcError::invalid_params("field 'count' must be an integer"))?
-                as usize;
+                .ok_or_else(|| RpcError::invalid_params("field 'count' must be an integer"))?;
+            let n = usize::try_from(raw_n)
+                .map_err(|_| RpcError::invalid_params("field 'count' out of range"))?;
             if n == 0 || n > max_count {
                 return Err(RpcError::invalid_params(format!(
                     "count must be 1..={max_count} for detail='{detail_str}'"
@@ -719,7 +1175,13 @@ fn rpc_get_blocks(node: &LiveNodeHandle, params: &Map<String, Value>) -> Result<
 
     let page = node
         .blocks_range(from_height_opt, count, detail)
-        .map_err(RpcError::internal_error)?;
+        .map_err(|e| {
+            if e.contains("exceeds 8 MiB response ceiling") {
+                RpcError::payload_too_large(e)
+            } else {
+                RpcError::internal_error(e)
+            }
+        })?;
     let blocks_json: Vec<Value> = page
         .blocks
         .iter()

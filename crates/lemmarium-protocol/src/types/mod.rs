@@ -13,9 +13,10 @@ pub use self::block::{
 };
 pub use self::tx::{
     CommitteeAttestation, CommitteeOutcome, CommitteeOutcomeCert, ContentBlobRef, ExportedDecl,
-    GoalCloseSpec, NodeRegisterSpec, SubgoalHeadSpec, TxEnvelope, TxExecutionRecord, TxHeader,
-    TxPayloadHead, calc_committee_commit_hash, calc_exported_decls_hash, calc_goal_commit_hash,
-    empty_stub_iface_v3_cbor,
+    GoalCloseSpec, MAX_BLOB_RAW_BYTES, NodeRegisterSpec, SubgoalHeadSpec, TxEnvelope,
+    TxExecutionRecord, TxHeader, TxPayloadHead, calc_committee_commit_hash,
+    calc_exported_decls_hash, calc_goal_commit_hash, empty_stub_iface_v3_cbor, is_valid_lean_ident,
+    is_valid_lean_module_name,
 };
 pub use self::wire::{
     ArchivableItem, ArchiveAuditProof, ArchiveSealCommitment, CommitteeCommit, CommitteePropose,
@@ -348,6 +349,11 @@ pub(super) fn decode_deps_lock(v: &CborValue) -> Result<BTreeMap<String, Hash32>
     let mut map = BTreeMap::new();
     for (k, val) in pairs {
         let ks = k.as_str()?.to_string();
+        if !is_valid_lean_module_name(&ks) {
+            return Err(CborError::ConstraintViolation(
+                "deps_lock key is not a valid Lean module name",
+            ));
+        }
         let h = val.as_hash32()?;
         map.insert(ks, h);
     }

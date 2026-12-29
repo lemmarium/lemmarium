@@ -64,22 +64,18 @@ fn test_stateful_random_chain_120_blocks_exact_conservation_and_parity() {
         .map(|i| SimWallet::from_seed(SIG_ALG_ED25519, 101 + i))
         .collect();
 
-    // Block 1: fund all 6 wallets generously with Devnet airdrops
+    // Block 1: fund all 6 wallets generously with SPEC-01 §1.9 compliant Devnet airdrops
     let ctx = net.active_chain_hash(1);
     let mut b1 = BlockBody::default();
     for w in &wallets {
-        for _ in 0..10 {
-            let tx = faucet.sign_tx(
-                Network::Devnet,
-                ctx,
-                0,
-                None,
-                None,
-                TxPayloadHead::DevnetAirdrop { recipient: w.wallet_id },
-            );
-            faucet.pubkey_cached = true;
-            b1.ledger_txs.push(tx);
-        }
+        b1.ledger_txs.extend(lemmarium_simnet::spec_airdrop_batch(
+            Network::Devnet,
+            ctx,
+            &mut faucet,
+            w.wallet_id,
+            10,
+            0,
+        ));
     }
     net.produce_block_bft(b1, false).unwrap();
 
@@ -149,18 +145,16 @@ fn test_stateful_random_chain_120_blocks_exact_conservation_and_parity() {
             body.ledger_txs.push(tx);
             total_txs_executed += 1;
         } else {
-            // Top up low wallet via 0xF0
+            // Top up low wallet cleanly respecting SPEC-01 §1.9 (<= 1 airdrop per recipient/block)
             let w_id = wallets[from_idx].wallet_id;
-            for _ in 0..5 {
-                body.ledger_txs.push(faucet.sign_tx(
-                    Network::Devnet,
-                    ctx,
-                    ref_h,
-                    None,
-                    None,
-                    TxPayloadHead::DevnetAirdrop { recipient: w_id },
-                ));
-            }
+            body.ledger_txs.extend(lemmarium_simnet::spec_airdrop_batch(
+                Network::Devnet,
+                ctx,
+                &mut faucet,
+                w_id,
+                5,
+                ref_h,
+            ));
         }
 
         // 3. Random compile action (0x01 standalone / goal close / 0x20 goal create / 0x22 decompose / 0x03 patch)
@@ -179,7 +173,7 @@ fn test_stateful_random_chain_120_blocks_exact_conservation_and_parity() {
                         deps.insert(mname.clone(), *dcid);
                     }
                 }
-                let mname = format!("U_f.M{mod_counter}");
+                let mname = format!("Fuzz.M{mod_counter}");
                 let src = format!("public theorem thm_f_{mod_counter} : True := trivial\n");
                 let tx = build_proof_submit_tx(
                     &mut wallets[w_idx],
@@ -329,7 +323,7 @@ fn test_stateful_random_chain_120_blocks_exact_conservation_and_parity() {
                             Network::Devnet,
                             ctx,
                             ref_h,
-                            &format!("U_f.S{mod_counter}"),
+                            &format!("Fuzz.S{mod_counter}"),
                             "mathlib-v4.36.0",
                             1,
                             BTreeMap::new(),

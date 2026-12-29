@@ -110,8 +110,8 @@ impl SqliteChainStore {
             "INSERT INTO blocks (
                 height, header_hash, header_cbor, body_cbor, finality_cert_cbor,
                 timestamp_utc, next_block_seed, next_base_rate, next_ema_base_rate,
-                next_transfer_fee_lemma, active_chain_hash
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                next_transfer_fee_lemma, active_chain_hash, has_body
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1)",
             params![
                 h as i64,
                 header_hash.as_slice(),
@@ -216,9 +216,18 @@ impl SqliteChainStore {
                                     && leaf.active_patch_cid_opt.is_none()
                             });
                         if is_active_now {
+                            let axioms_json =
+                                serde_json::to_string(&rec.outcome_cert.outcome.transitive_axioms)
+                                    .map_err(|e| {
+                                        StorageError::Protocol(format!(
+                                            "failed to serialize transitive_axioms: {e}"
+                                        ))
+                                    })?;
                             tx.execute(
-                                "INSERT OR REPLACE INTO active_stubs (tx_cid, stub_lean_zstd) VALUES (?1, ?2)",
-                                params![tx_cid.as_slice(), stub_zstd.as_slice()],
+                                "INSERT OR REPLACE INTO active_stubs (
+                                    tx_cid, stub_lean_zstd, transitive_axioms_json
+                                 ) VALUES (?1, ?2, ?3)",
+                                params![tx_cid.as_slice(), stub_zstd.as_slice(), axioms_json],
                             )?;
                         }
                     }
@@ -348,7 +357,14 @@ impl SqliteChainStore {
             }
         }
 
-        // 2. Replace `blocks` (> 0) with verified `certified_lookback_window.headers_sorted`
+        // 1b. Clear ALL stale per-tx / per-block auxiliary tables from any prior local history (`P3D-18`)
+        tx.execute("DELETE FROM tx_records", [])?;
+        tx.execute("DELETE FROM block_state_deltas", [])?;
+        tx.execute("DELETE FROM active_stubs", [])?;
+        tx.execute("DELETE FROM tx_index", [])?;
+
+        // 2. Replace `blocks` (> 0) with verified header-only `certified_lookback_window.headers_sorted`
+        //    (`has_body = 0`, empty `body_cbor` so `get_block(h)` returns `Ok(None)` cleanly!)
         tx.execute("DELETE FROM blocks WHERE height > 0", [])?;
         for (hdr, fc) in &payload.certified_lookback_window.headers_sorted {
             let hh = hdr.header_hash();
@@ -364,8 +380,8 @@ impl SqliteChainStore {
                 "INSERT OR REPLACE INTO blocks (
                     height, header_hash, header_cbor, body_cbor, finality_cert_cbor,
                     timestamp_utc, next_block_seed, next_base_rate, next_ema_base_rate,
-                    next_transfer_fee_lemma, active_chain_hash
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    next_transfer_fee_lemma, active_chain_hash, has_body
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0)",
                 params![
                     hdr.block_height as i64,
                     hh.as_slice(),

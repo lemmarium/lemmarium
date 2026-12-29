@@ -6,6 +6,7 @@
 mod catalog;
 mod commands;
 mod rpc_client;
+mod verify_helpers;
 mod wallet;
 
 use std::path::PathBuf;
@@ -57,6 +58,12 @@ pub(crate) enum Commands {
         to: Option<String>,
         #[arg(long)]
         wait: bool,
+        /// Optional pinned network (`devnet` only for airdrop)
+        #[arg(long)]
+        network: Option<String>,
+        /// Optional pinned 64-hex `genesis_hash`
+        #[arg(long)]
+        genesis_hash: Option<String>,
     },
     /// Sign offline & submit `0x10 QED_TRANSFER`
     Transfer {
@@ -70,10 +77,19 @@ pub(crate) enum Commands {
         amount: u64,
         #[arg(long)]
         max_fee: Option<u64>,
+        /// Safety ceiling on signed transfer fee in whole QED (default: 5 QED)
+        #[arg(long)]
+        max_fee_qed: Option<u64>,
         #[arg(long)]
         memo: Option<u64>,
         #[arg(long)]
         wait: bool,
+        /// Optional pinned network (`mainnet|testnet|devnet`)
+        #[arg(long)]
+        network: Option<String>,
+        /// Optional pinned 64-hex `genesis_hash`
+        #[arg(long)]
+        genesis_hash: Option<String>,
     },
     /// Canonicalize Lean source, sign offline, and preflight or submit `0x01 PROOF_SUBMIT`
     SubmitProof {
@@ -91,6 +107,9 @@ pub(crate) enum Commands {
         cu: u16,
         #[arg(long, default_value_t = 0)]
         tip: u64,
+        /// Safety ceiling on estimated compile fee + tip in whole QED (default: 5 QED)
+        #[arg(long)]
+        max_fee_qed: Option<u64>,
         /// Repeatable upstream module dependency lock: `--dep <MOD_NAME>=<TX_CID_HEX>`
         #[arg(long = "dep")]
         deps: Vec<String>,
@@ -104,6 +123,12 @@ pub(crate) enum Commands {
         preflight_only: bool,
         #[arg(long)]
         wait: bool,
+        /// Optional pinned network (`mainnet|testnet|devnet`)
+        #[arg(long)]
+        network: Option<String>,
+        /// Optional pinned 64-hex `genesis_hash`
+        #[arg(long)]
+        genesis_hash: Option<String>,
     },
     /// Query `lmr_getTx`
     Tx {
@@ -117,7 +142,7 @@ pub(crate) enum Commands {
         rpc: String,
         goal_id: String,
     },
-    /// Query `lmr_getSource`
+    /// Query `lmr_getSource` (verifying `SHA256` & `chunk_root` before writing `--out`)
     Source {
         #[arg(long, default_value = "http://127.0.0.1:8545")]
         rpc: String,
@@ -125,6 +150,9 @@ pub(crate) enum Commands {
         blob_index: u16,
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Optional expected 64-hex `SHA256(raw)` content CID to verify against
+        #[arg(long)]
+        expected_cid: Option<String>,
     },
     /// Query `lmr_getStub` with optional full `SPEC-05 §5` 256-bit JMT light-client verification
     Stub {
@@ -144,6 +172,15 @@ pub(crate) enum Commands {
         no_stub: bool,
         #[arg(long)]
         no_proof: bool,
+        /// Optional pinned network (`mainnet|testnet|devnet`)
+        #[arg(long)]
+        network: Option<String>,
+        /// Optional pinned 64-hex `genesis_hash`
+        #[arg(long)]
+        genesis_hash: Option<String>,
+        /// Optional local synced catalog directory for trusted header / roster anchoring
+        #[arg(long)]
+        catalog: Option<PathBuf>,
     },
     /// Run `SPEC-05 §4.3` Zero-Trust Local Catalog Sync (`goals + stubs` bundles -> `results` catch-up -> optional WS watch)
     SyncCatalog {
@@ -153,6 +190,12 @@ pub(crate) enum Commands {
         out: PathBuf,
         #[arg(long)]
         watch: bool,
+        /// Optional pinned network (`mainnet|testnet|devnet`)
+        #[arg(long)]
+        network: Option<String>,
+        /// Optional pinned 64-hex `genesis_hash`
+        #[arg(long)]
+        genesis_hash: Option<String>,
     },
     /// Talk to physically isolated `127.0.0.1` Admin RPC using `webui.token`
     Admin {

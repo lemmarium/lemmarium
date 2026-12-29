@@ -120,8 +120,7 @@ pub(crate) struct Cli {
     // Sync & Rolling Checkpoint Bundles (`SPEC-03 §3` & `SPEC-05 §2.1, §4.2`)
     // -----------------------------------------------------------------------
     /// Initial synchronization strategy (`full` genesis replay vs `checkpoint` snapshot anchor;
-    /// note: `checkpoint` currently validates & records `--trusted-checkpoint` while automated
-    /// remote snapshot download is pending — use `LiveP2pNode::import_snapshot` for direct import)
+    /// note: `checkpoint` fails closed until automated remote snapshot download is wired in Phase 4)
     #[arg(long, value_enum, default_value_t = SyncModeArg::Full)]
     pub(crate) sync_mode: SyncModeArg,
 
@@ -168,9 +167,10 @@ pub(crate) struct Cli {
     #[arg(long)]
     pub(crate) devnet_single_node: bool,
 
-    /// Proof verification backend (`mock`, `sandbox` [real Lean 4.36.0], `shadow-nanoda`, `shadow`)
-    #[arg(long, value_enum, default_value_t = VerifierBackendArg::Mock)]
-    pub(crate) verifier: VerifierBackendArg,
+    /// Proof verification backend (`mock` [devnet only], `sandbox` [real Lean 4.36.0],
+    /// `shadow-nanoda`, `shadow`; defaults to `sandbox` on `mainnet`/`testnet`, `mock` on `devnet`)
+    #[arg(long, value_enum)]
+    pub(crate) verifier: Option<VerifierBackendArg>,
 
     /// Path to `lemmarium-harness` repository (contains `verifier/cli.py`, used when `--verifier != mock`)
     #[arg(long)]
@@ -181,12 +181,14 @@ pub(crate) struct Cli {
     pub(crate) python_bin: String,
 
     /// Enable Linux `bwrap --unshare-all --die-with-parent` sandbox isolation inside Lean verifier
-    #[arg(long)]
-    pub(crate) use_bwrap: bool,
+    /// (defaults to `true` on Linux for `mainnet`/`testnet`, `false` on `devnet`)
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub(crate) use_bwrap: Option<bool>,
 
     /// Enable Linux `systemd-run` cgroup v2 (`MemoryMax=8G`, `TasksMax=48`) isolation inside Lean verifier
-    #[arg(long)]
-    pub(crate) use_cgroup: bool,
+    /// (defaults to `true` on Linux for `mainnet`/`testnet`, `false` on `devnet`)
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub(crate) use_cgroup: Option<bool>,
 
     /// Override `export_profile` in `--devnet-single-node` (`0` = PROP_ONLY, `1` = SLIM_ROUTE_C)
     #[arg(long)]
@@ -241,6 +243,31 @@ impl Cli {
         self.archive || self.storage_mode == StorageModeArg::Archive
     }
 
+    pub(crate) fn effective_verifier(&self) -> VerifierBackendArg {
+        self.verifier.unwrap_or_else(|| {
+            let network: Network = self.network.into();
+            if network.is_production() {
+                VerifierBackendArg::Sandbox
+            } else {
+                VerifierBackendArg::Mock
+            }
+        })
+    }
+
+    pub(crate) fn effective_use_bwrap(&self) -> bool {
+        self.use_bwrap.unwrap_or_else(|| {
+            let network: Network = self.network.into();
+            cfg!(target_os = "linux") && network.is_production()
+        })
+    }
+
+    pub(crate) fn effective_use_cgroup(&self) -> bool {
+        self.use_cgroup.unwrap_or_else(|| {
+            let network: Network = self.network.into();
+            cfg!(target_os = "linux") && network.is_production()
+        })
+    }
+
     pub(crate) fn effective_bundle_config(&self) -> BundleConfig {
         BundleConfig {
             serve_snapshots: self.serve_snapshots,
@@ -285,7 +312,14 @@ fn resolve_harness_dir(cli_opt: Option<&Path>) -> PathBuf {
 }
 
 pub(crate) fn build_verifier_from_cli(cli: &Cli) -> Result<Arc<dyn ProofVerifier>, String> {
-    let backend = match cli.verifier {
+    let network: Network = cli.network.into();
+    let effective = cli.effective_verifier();
+    if effective == VerifierBackendArg::Mock && network.is_production() {
+        return Err(format!(
+            "SECURITY VIOLATION: --verifier mock is strictly forbidden on {network:?} (use sandbox | shadow-nanoda | shadow)"
+        ));
+    }
+    let backend = match effective {
         VerifierBackendArg::Mock => return Ok(Arc::new(MockVerifier::new())),
         VerifierBackendArg::Sandbox => HarnessBackend::Sandbox,
         VerifierBackendArg::ShadowNanoda => HarnessBackend::ShadowNanoda,
@@ -294,8 +328,11 @@ pub(crate) fn build_verifier_from_cli(cli: &Cli) -> Result<Arc<dyn ProofVerifier
     let harness_dir = resolve_harness_dir(cli.harness_dir.as_deref());
     let mut cfg = HarnessIpcConfig::new(backend, harness_dir);
     cfg.python_bin = cli.python_bin.clone();
-    cfg.use_bwrap = cli.use_bwrap;
-    cfg.use_cgroup = cli.use_cgroup;
+    cfg.use_bwrap = cli.effective_use_bwrap();
+    cfg.use_cgroup = cli.effective_use_cgroup();
+    // Enforce fail-closed production sandbox & cgroup isolation guard (`P3C-08`, `P3D-07`)
+    cfg.validate_for_network(network)
+        .map_err(|e| e.to_string())?;
     let ipc = HarnessIpcVerifier::new(cfg)?;
     Ok(Arc::new(ipc))
 }
@@ -332,9 +369,16 @@ pub(crate) fn validate_early_cli(cli: &Cli) -> Result<ValidatedCliArgs, String> 
         Some(raw) => Some(parse_trusted_checkpoint(raw)?),
         None => None,
     };
-    if cli.sync_mode == SyncModeArg::Checkpoint && trusted_cp.is_none() {
+    if cli.sync_mode == SyncModeArg::Checkpoint {
+        if trusted_cp.is_none() {
+            return Err(
+                "--sync-mode checkpoint requires --trusted-checkpoint <height>:<manifest_sha256_hex>"
+                    .into(),
+            );
+        }
         return Err(
-            "--sync-mode checkpoint requires --trusted-checkpoint <height>:<manifest_sha256_hex>"
+            "--sync-mode checkpoint remote snapshot download wiring is pending Phase 4; \
+             refusing to silently fall back to full sync (use --sync-mode full or LiveP2pNode::import_snapshot)"
                 .into(),
         );
     }
@@ -344,4 +388,82 @@ pub(crate) fn validate_early_cli(cli: &Cli) -> Result<ValidatedCliArgs, String> 
         trusted_checkpoint: trusted_cp,
         verifier,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn production_networks_reject_mock_verifier_and_default_to_sandbox() {
+        for net in ["mainnet", "testnet"] {
+            let cli_mock =
+                Cli::try_parse_from(["lemmarium-node", "--network", net, "--verifier", "mock"])
+                    .unwrap();
+            let err = validate_early_cli(&cli_mock).err().expect("mock must fail");
+            assert!(
+                err.contains("SECURITY VIOLATION") && err.contains("mock"),
+                "unexpected error for {net}: {err}"
+            );
+
+            let cli_default = Cli::try_parse_from(["lemmarium-node", "--network", net]).unwrap();
+            assert_eq!(cli_default.effective_verifier(), VerifierBackendArg::Sandbox);
+            #[cfg(target_os = "linux")]
+            {
+                assert!(cli_default.effective_use_bwrap());
+                assert!(cli_default.effective_use_cgroup());
+            }
+
+            let cli_no_bwrap = Cli::try_parse_from([
+                "lemmarium-node",
+                "--network",
+                net,
+                "--verifier",
+                "sandbox",
+                "--use-bwrap=false",
+            ])
+            .unwrap();
+            assert!(!cli_no_bwrap.effective_use_bwrap());
+            let err_bwrap = build_verifier_from_cli(&cli_no_bwrap)
+                .err()
+                .expect("disabling bwrap on production must fail closed");
+            assert!(err_bwrap.contains("SECURITY VIOLATION"));
+
+            let cli_no_cgroup = Cli::try_parse_from([
+                "lemmarium-node",
+                "--network",
+                net,
+                "--verifier",
+                "sandbox",
+                "--use-cgroup=false",
+            ])
+            .unwrap();
+            assert!(!cli_no_cgroup.effective_use_cgroup());
+            let err_cg = build_verifier_from_cli(&cli_no_cgroup)
+                .err()
+                .expect("disabling cgroup on production must fail closed");
+            assert!(err_cg.contains("SECURITY VIOLATION"));
+        }
+    }
+
+    #[test]
+    fn devnet_defaults_to_mock_and_checkpoint_sync_mode_fails_closed() {
+        let cli_dev = Cli::try_parse_from(["lemmarium-node", "--network", "devnet"]).unwrap();
+        assert_eq!(cli_dev.effective_verifier(), VerifierBackendArg::Mock);
+        assert!(validate_early_cli(&cli_dev).is_ok());
+
+        let cp_anchor = format!("10:{}", "ab".repeat(32));
+        let cli_cp = Cli::try_parse_from([
+            "lemmarium-node",
+            "--sync-mode",
+            "checkpoint",
+            "--trusted-checkpoint",
+            &cp_anchor,
+        ])
+        .unwrap();
+        let err = validate_early_cli(&cli_cp)
+            .err()
+            .expect("--sync-mode checkpoint must fail closed");
+        assert!(err.contains("Phase 4"), "unexpected error: {err}");
+    }
 }

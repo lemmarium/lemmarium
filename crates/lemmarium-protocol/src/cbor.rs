@@ -17,6 +17,12 @@ use lemmarium_crypto::Hash32;
 /// Hard maximum CBOR nesting depth for all wire & state objects (`SPEC-01 §0.2`).
 pub const MAX_CBOR_DEPTH: usize = 16;
 
+/// Global maximum decoded CBOR items per `decode_strict_cbor` invocation (anti-DoS heap cap).
+pub const MAX_CBOR_ITEMS: usize = 1_048_576;
+
+/// Hard cap on initial `Vec::with_capacity` pre-allocation when decoding arrays/maps.
+const MAX_CBOR_PREALLOC: usize = 4_096;
+
 /// Canonical CBOR value restricted to the Lemmarium wire profile.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CborValue {
@@ -156,6 +162,7 @@ pub enum CborError {
     NonCanonicalIntegerWidth,
     InvalidUtf8,
     NestingDepthExceeded(usize),
+    ItemBudgetExceeded(usize),
     DuplicateOrUnsortedMapKey,
     TrailingBytes(usize),
     TypeMismatch(&'static str),
@@ -176,6 +183,7 @@ impl fmt::Display for CborError {
             Self::NonCanonicalIntegerWidth => write!(f, "non-canonical CBOR integer width"),
             Self::InvalidUtf8 => write!(f, "invalid UTF-8 in CBOR text string"),
             Self::NestingDepthExceeded(max) => write!(f, "CBOR nesting depth exceeds {max}"),
+            Self::ItemBudgetExceeded(max) => write!(f, "CBOR decoded item budget exceeds {max}"),
             Self::DuplicateOrUnsortedMapKey => {
                 write!(f, "duplicate or non-RFC-8949-sorted CBOR map key")
             }
@@ -269,17 +277,25 @@ fn encode_into(v: &CborValue, out: &mut Vec<u8>) -> Result<(), CborError> {
     Ok(())
 }
 
-/// Strictly decode RFC 8949 §4.2.1 Canonical CBOR under the Lemmarium wire profile (`max_depth = 16`).
+/// Strictly decode RFC 8949 §4.2.1 Canonical CBOR under the Lemmarium wire profile
+/// (`max_depth = 16`, `max_items = 1_048_576`).
 pub fn decode_strict_cbor(buf: &[u8]) -> Result<CborValue, CborError> {
-    decode_strict_cbor_with_max_depth(buf, MAX_CBOR_DEPTH)
+    decode_strict_cbor_with_limits(buf, MAX_CBOR_DEPTH, MAX_CBOR_ITEMS)
 }
 
-/// Strictly decode Canonical CBOR with an explicit nesting depth ceiling.
-fn decode_strict_cbor_with_max_depth(
+/// Strictly decode Canonical CBOR with explicit nesting depth and decoded-item ceilings.
+pub fn decode_strict_cbor_with_limits(
     buf: &[u8],
     max_depth: usize,
+    max_items: usize,
 ) -> Result<CborValue, CborError> {
-    let mut cursor = Decoder { buf, pos: 0, max_depth };
+    let mut cursor = Decoder {
+        buf,
+        pos: 0,
+        max_depth,
+        max_items,
+        items_decoded: 0,
+    };
     let val = cursor.read(0)?;
     if cursor.pos != buf.len() {
         return Err(CborError::TrailingBytes(buf.len() - cursor.pos));
@@ -291,6 +307,8 @@ struct Decoder<'a> {
     buf: &'a [u8],
     pos: usize,
     max_depth: usize,
+    max_items: usize,
+    items_decoded: usize,
 }
 
 impl<'a> Decoder<'a> {
@@ -305,6 +323,13 @@ impl<'a> Decoder<'a> {
     }
 
     fn read(&mut self, depth: usize) -> Result<CborValue, CborError> {
+        self.items_decoded = self
+            .items_decoded
+            .checked_add(1)
+            .ok_or(CborError::ItemBudgetExceeded(self.max_items))?;
+        if self.items_decoded > self.max_items {
+            return Err(CborError::ItemBudgetExceeded(self.max_items));
+        }
         let start = self.pos;
         let tag = self.take(1)?[0];
         match tag {
@@ -360,11 +385,14 @@ impl<'a> Decoder<'a> {
                     return Err(CborError::NestingDepthExceeded(self.max_depth));
                 }
                 let count = usize::try_from(val).map_err(|_| CborError::UnexpectedEof)?;
-                // Anti-DoS: each CBOR item consumes >= 1 byte
+                // Anti-DoS: each CBOR item consumes >= 1 byte and 1 item budget slot
                 if count > self.buf.len() - self.pos {
                     return Err(CborError::UnexpectedEof);
                 }
-                let mut items = Vec::with_capacity(count);
+                if count > self.max_items - self.items_decoded {
+                    return Err(CborError::ItemBudgetExceeded(self.max_items));
+                }
+                let mut items = Vec::with_capacity(count.min(MAX_CBOR_PREALLOC));
                 for _ in 0..count {
                     items.push(self.read(depth + 1)?);
                 }
@@ -375,11 +403,14 @@ impl<'a> Decoder<'a> {
                     return Err(CborError::NestingDepthExceeded(self.max_depth));
                 }
                 let count = usize::try_from(val).map_err(|_| CborError::UnexpectedEof)?;
-                // Anti-DoS: each map entry consumes >= 2 bytes
+                // Anti-DoS: each map entry consumes >= 2 bytes and 2 item budget slots
                 if count.saturating_mul(2) > self.buf.len() - self.pos {
                     return Err(CborError::UnexpectedEof);
                 }
-                let mut pairs = Vec::with_capacity(count);
+                if count.saturating_mul(2) > self.max_items - self.items_decoded {
+                    return Err(CborError::ItemBudgetExceeded(self.max_items));
+                }
+                let mut pairs = Vec::with_capacity(count.min(MAX_CBOR_PREALLOC));
                 let mut prev_key_bytes: Option<&'a [u8]> = None;
                 for _ in 0..count {
                     let k_start = self.pos;
@@ -482,5 +513,18 @@ mod tests {
             decode_strict_cbor(&depth17),
             Err(CborError::NestingDepthExceeded(16))
         );
+    }
+
+    #[test]
+    fn rejects_item_budget_exceeded_without_oom() {
+        // Array of 200 zeros with custom budget 100 -> rejected immediately
+        let mut buf = vec![0x98u8, 200u8];
+        buf.extend(core::iter::repeat_n(0x00u8, 200));
+        assert_eq!(
+            decode_strict_cbor_with_limits(&buf, MAX_CBOR_DEPTH, 100),
+            Err(CborError::ItemBudgetExceeded(100))
+        );
+        // Exact budget 201 (1 array + 200 items) succeeds
+        decode_strict_cbor_with_limits(&buf, MAX_CBOR_DEPTH, 201).unwrap();
     }
 }

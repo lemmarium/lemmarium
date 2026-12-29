@@ -33,6 +33,8 @@ pub enum PatchDagError {
     TargetNotProofSubmit,
     TargetAlreadyHealthy,
     PatchIntroducesCycle,
+    UnknownDependency,
+    UnhealthyDependency,
     AxiomLaunderingDetected,
     PatchAlreadyExists,
 }
@@ -187,10 +189,26 @@ impl<ID: Clone + Ord> PatchDag<ID> {
             return Err(PatchDagError::TargetAlreadyHealthy);
         }
 
-        // Acyclicity guard: no patch dependency may be `target_root_id` or reach `target_root_id`
+        // Acyclicity guard: no patch dependency may be `target_root_id`, `patch_id` itself, or reach `target_root_id`
         for dep in &patch_deps {
-            if dep == target_root_id || self.reaches(dep, target_root_id) {
+            if dep == target_root_id || dep == &patch_id || self.reaches(dep, target_root_id) {
                 return Err(PatchDagError::PatchIntroducesCycle);
+            }
+        }
+
+        // Every patch dependency must exist in the DAG, be a `0x01 PROOF_SUBMIT` root, and be currently healthy
+        for dep in &patch_deps {
+            let dep_node = self
+                .nodes
+                .get(dep)
+                .ok_or(PatchDagError::UnknownDependency)?;
+            if dep_node.tx_kind != TAG_TX_PROOF_SUBMIT
+                || !matches!(
+                    self.eval_status(dep),
+                    Some(StubStatus::Confirmed | StubStatus::Healed)
+                )
+            {
+                return Err(PatchDagError::UnhealthyDependency);
             }
         }
 
@@ -235,5 +253,61 @@ impl<ID: Clone + Ord> PatchDag<ID> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn apply_patch_0x03_rejects_self_loop_missing_and_unhealthy_deps() {
+        let allowed: BTreeSet<u32> = [1, 2, 3].into_iter().collect();
+        let mut dag = PatchDag::<u32>::default();
+        dag.insert_node(StubDagNode {
+            id: 1,
+            tx_kind: TAG_TX_PROOF_SUBMIT,
+            used_dep_cids: vec![],
+            direct_axioms: vec![1],
+            orig_revoked: true,
+            active_patch_opt: None,
+        });
+        dag.insert_node(StubDagNode {
+            id: 2,
+            tx_kind: TAG_TX_PROOF_SUBMIT,
+            used_dep_cids: vec![],
+            direct_axioms: vec![1],
+            orig_revoked: true,
+            active_patch_opt: None,
+        });
+        dag.insert_node(StubDagNode {
+            id: 3,
+            tx_kind: TAG_TX_PROOF_PATCH,
+            used_dep_cids: vec![],
+            direct_axioms: vec![1],
+            orig_revoked: false,
+            active_patch_opt: None,
+        });
+        // Self-loop on patch_id
+        assert_eq!(
+            dag.apply_patch_0x03(&1, 100, vec![100], vec![1], &allowed),
+            Err(PatchDagError::PatchIntroducesCycle)
+        );
+        // Unknown dep
+        assert_eq!(
+            dag.apply_patch_0x03(&1, 100, vec![999], vec![1], &allowed),
+            Err(PatchDagError::UnknownDependency)
+        );
+        // Unhealthy (revoked) dep
+        assert_eq!(
+            dag.apply_patch_0x03(&1, 100, vec![2], vec![1], &allowed),
+            Err(PatchDagError::UnhealthyDependency)
+        );
+        // Non-0x01 dep (directly referencing a 0x03 patch)
+        assert_eq!(
+            dag.apply_patch_0x03(&1, 100, vec![3], vec![1], &allowed),
+            Err(PatchDagError::UnhealthyDependency)
+        );
     }
 }

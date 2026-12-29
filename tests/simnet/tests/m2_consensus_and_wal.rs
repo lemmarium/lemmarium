@@ -51,20 +51,7 @@ fn airdrop_batch(
     block_ref: u64,
 ) -> Vec<lemmarium_protocol::types::TxHeader> {
     let ctx = net.active_chain_hash(block_ref + 1);
-    let mut out = Vec::with_capacity(count);
-    for _ in 0..count {
-        let tx = faucet.sign_tx(
-            net.network,
-            ctx,
-            block_ref,
-            None,
-            None,
-            TxPayloadHead::DevnetAirdrop { recipient },
-        );
-        faucet.pubkey_cached = true;
-        out.push(tx);
-    }
-    out
+    lemmarium_simnet::spec_airdrop_batch(net.network, ctx, faucet, recipient, count, block_ref)
 }
 
 /// Regression `C-1`: Post-lock leave request CANNOT mutate locked block's archive rewards or 4 JMT roots;
@@ -295,7 +282,7 @@ fn test_t1_phase2_revocation_invalidates_same_block_dependent_pass() {
         Network::Devnet,
         ctx,
         1,
-        "U_a.ModA",
+        "SimA.ModA",
         "mathlib-v4.36.0",
         5,
         BTreeMap::new(),
@@ -333,14 +320,14 @@ fn test_t1_phase2_revocation_invalidates_same_block_dependent_pass() {
 
     // Certify B (depends on A) and C (independent) BEFORE Block 4 resolves the dispute!
     let mut deps_b = BTreeMap::new();
-    deps_b.insert("U_a.ModA".into(), cid_a);
+    deps_b.insert("SimA.ModA".into(), cid_a);
     let src_b = "public theorem thm_B : True := trivial\n";
     let tx_b = build_proof_submit_tx(
         &mut w_b,
         Network::Devnet,
         ctx,
         3,
-        "U_b.ModB",
+        "SimB.ModB",
         "mathlib-v4.36.0",
         5,
         deps_b,
@@ -356,7 +343,7 @@ fn test_t1_phase2_revocation_invalidates_same_block_dependent_pass() {
         Network::Devnet,
         ctx,
         3,
-        "U_c.ModC",
+        "SimC.ModC",
         "mathlib-v4.36.0",
         5,
         BTreeMap::new(),
@@ -543,7 +530,7 @@ fn test_t3_phase5a_payout_usable_in_same_block_phase5b_commit() {
         Network::Devnet,
         ctx,
         1,
-        "U_p.SolveG1",
+        "SimP.SolveG1",
         "mathlib-v4.36.0",
         1,
         BTreeMap::new(),
@@ -604,7 +591,7 @@ fn test_t4_committee_expansion_3_to_5_and_single_attempt_cert() {
         Network::Devnet,
         ctx,
         1,
-        "U_exp.Ok",
+        "SimExp.Ok",
         "mathlib-v4.36.0",
         2,
         BTreeMap::new(),

@@ -115,10 +115,6 @@ impl ArchiveDaStore {
             return Ok((0, self.seal_commitment()));
         }
         let start_sector = self.sealed_sector_count();
-        if total_completed_sectors <= start_sector {
-            return Ok((0, self.seal_commitment()));
-        }
-
         let mut sealed_now = 0u64;
         let sector_chunks_u64 = seal_sector_chunks as u64;
         let sector_raw_len = (seal_sector_chunks as usize) * 4096;
@@ -200,11 +196,12 @@ impl ArchiveDaStore {
             sealed_now += 1;
         }
 
-        if sealed_now > 0 {
-            let new_sealed_count = start_sector + sealed_now;
+        let new_sealed_count = start_sector + sealed_now;
+        if new_sealed_count > 0 && (sealed_now > 0 || self.has_tail_blobs()) {
             let sealed_chunk_frontier = new_sealed_count * sector_chunks_u64;
             self.compact_tail_after_sealing(sealed_chunk_frontier, &lookup_span)?;
         }
+        self.needs_tail_compaction_check = false;
 
         Ok((sealed_now, self.seal_commitment()))
     }
@@ -434,14 +431,19 @@ impl ArchiveDaStore {
             updated_tail_offsets.push((tx_cid, bi, new_off, comp_len));
         }
 
-        // Atomically replace `tail.zst` (`tail.zst.tmp` + fsync + rename) BEFORE committing the
-        // SQLite transition: sealed packs are already fsynced, and the compacted `tail.zst` is
-        // durable before SQLite updates offsets/storage_kind.
+        // Crash-safe generation-numbered tail compaction (`P3D-11`):
+        // 1. Write & fsync compacted bytes to a NEW generation file `tail_<gen+1:06>.zst`
+        //    leaving the active `tail_<gen:06>.zst` completely untouched on disk!
+        // 2. Atomically commit `archive_blobs` transitions + `archive_meta('tail_gen', gen+1)`.
+        // 3. ONLY AFTER `tx.commit()?` succeeds, advance `self.tail_gen` and best-effort remove
+        //    the superseded `tail_<gen:06>.zst`.
+        let next_gen = self
+            .tail_gen
+            .checked_add(1)
+            .ok_or(ArchiveError::IntegrityMismatch("tail_gen overflow"))?;
         if let Some(dir) = &self.archive_dir {
-            let final_path = Self::tail_path(dir);
-            crate::wal::atomic_write_file(&final_path, &new_tail_buf)?;
-        } else {
-            self.mem_tail = new_tail_buf;
+            let next_path = Self::tail_path_for_gen(dir, next_gen);
+            crate::wal::atomic_write_file(&next_path, &new_tail_buf)?;
         }
 
         let tx = self
@@ -467,7 +469,20 @@ impl ArchiveDaStore {
                 params![new_off as i64, comp_len as i64, tx_cid.as_slice(), bi as i64],
             )?;
         }
+        tx.execute(
+            "INSERT OR REPLACE INTO archive_meta (k, v) VALUES ('tail_gen', ?1)",
+            params![next_gen.to_be_bytes().as_slice()],
+        )?;
         tx.commit()?;
+
+        let old_gen = self.tail_gen;
+        self.tail_gen = next_gen;
+        if let Some(dir) = &self.archive_dir {
+            let old_path = Self::tail_path_for_gen(dir, old_gen);
+            let _ = std::fs::remove_file(old_path);
+        } else {
+            self.mem_tail = new_tail_buf;
+        }
         Ok(())
     }
 
@@ -822,6 +837,227 @@ mod tests {
         );
 
         drop(store);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn crash_safe_tail_generations_startup_recovery_and_unpromoted_compaction() {
+        use std::io::Write;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "lemmarium_archive_p3d11_unit_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let arch_dir = tmp.join("archive");
+
+        let kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x53; 32]).unwrap();
+        let nid = kp.public_key().derive_node_id();
+        let mut store = ArchiveDaStore::open(&tmp, true, DEFAULT_HOT_CACHE_MAX_BYTES).unwrap();
+        assert_eq!(store.tail_gen(), 0);
+
+        let raw_a = vec![0x41u8; 9_500]; // 3 chunks
+        let raw_b = vec![0x42u8; 18_000]; // 5 chunks (crosses Sector 0 -> Sector 1)
+        let item_a = ArchivableItem {
+            tx_cid: sha256(b"p3d11-a"),
+            blob_index: 0,
+            content_role: 1,
+            raw_bytes: raw_a.len() as u32,
+            chunk_root: chunk_root(&raw_a).unwrap(),
+        };
+        let item_b = ArchivableItem {
+            tx_cid: sha256(b"p3d11-b"),
+            blob_index: 0,
+            content_role: 1,
+            raw_bytes: raw_b.len() as u32,
+            chunk_root: chunk_root(&raw_b).unwrap(),
+        };
+        store.store_verified_archivable_blob(&item_a, &raw_a).unwrap();
+        store.store_verified_archivable_blob(&item_b, &raw_b).unwrap();
+        assert!(arch_dir.join("tail_000000.zst").exists());
+
+        let lookup_chunk = |gc: u64| -> Option<(ArchivableItem, u32)> {
+            if gc < 3 {
+                Some((item_a.clone(), gc as u32))
+            } else if gc < 8 {
+                Some((item_b.clone(), (gc - 3) as u32))
+            } else {
+                None
+            }
+        };
+        let lookup_span = |cid: &Hash32, bi: u16| -> Option<(u64, u64)> {
+            if *cid == item_a.tx_cid && bi == 0 {
+                Some((0, 3))
+            } else if *cid == item_b.tx_cid && bi == 0 {
+                Some((3, 8))
+            } else {
+                None
+            }
+        };
+
+        // Seal Sector 0 -> generation advances 0 -> 1, old tail_000000.zst removed!
+        let (n1, _) = store
+            .seal_available_sectors(nid, 4, 4, 1, lookup_chunk, lookup_span)
+            .unwrap();
+        assert_eq!(n1, 1);
+        assert_eq!(store.tail_gen(), 1);
+        assert!(!arch_dir.join("tail_000000.zst").exists());
+        assert!(arch_dir.join("tail_000001.zst").exists());
+
+        // Simulate mid-crash artifacts before restart:
+        // (1) Uncommitted next-gen tail_000002.zst and leftover .tmp file
+        // (2) Orphan partial sector bytes appended to pack_000000.sealed
+        // (3) Empty/uncommitted orphan pack_000005.sealed
+        // (4) Orphan partial bytes appended to active tail_000001.zst
+        let committed_pack0_len = fs::metadata(arch_dir.join("pack_000000.sealed"))
+            .unwrap()
+            .len();
+        let committed_tail1_len = fs::metadata(arch_dir.join("tail_000001.zst"))
+            .unwrap()
+            .len();
+        drop(store);
+
+        fs::write(arch_dir.join("tail_000002.zst"), b"uncommitted-next-gen").unwrap();
+        fs::write(arch_dir.join("tail_000002.zst.tmp"), b"partial-tmp").unwrap();
+        fs::write(arch_dir.join("pack_000005.sealed"), b"orphan-uncommitted-pack").unwrap();
+        {
+            let mut f = fs::OpenOptions::new()
+                .append(true)
+                .open(arch_dir.join("pack_000000.sealed"))
+                .unwrap();
+            f.write_all(&[0xEE; 1234]).unwrap();
+        }
+        {
+            let mut f = fs::OpenOptions::new()
+                .append(true)
+                .open(arch_dir.join("tail_000001.zst"))
+                .unwrap();
+            f.write_all(&[0xDD; 777]).unwrap();
+        }
+
+        // Reopen -> deterministic startup recovery MUST clean all crash debris!
+        let mut reopened = ArchiveDaStore::open(&tmp, true, DEFAULT_HOT_CACHE_MAX_BYTES).unwrap();
+        assert_eq!(reopened.tail_gen(), 1);
+        assert!(!arch_dir.join("tail_000002.zst").exists());
+        assert!(!arch_dir.join("tail_000002.zst.tmp").exists());
+        assert!(!arch_dir.join("pack_000005.sealed").exists());
+        assert_eq!(
+            fs::metadata(arch_dir.join("pack_000000.sealed"))
+                .unwrap()
+                .len(),
+            committed_pack0_len
+        );
+        assert_eq!(
+            fs::metadata(arch_dir.join("tail_000001.zst"))
+                .unwrap()
+                .len(),
+            committed_tail1_len
+        );
+        assert_eq!(
+            reopened
+                .read_archived_blob(&item_a.tx_cid, 0)
+                .unwrap()
+                .unwrap(),
+            raw_a
+        );
+        assert_eq!(
+            reopened
+                .read_archived_blob(&item_b.tx_cid, 0)
+                .unwrap()
+                .unwrap(),
+            raw_b
+        );
+
+        // Simulate crash AFTER sealing Sector 1 BEFORE promoting item_b:
+        // Seal Sector 1 first, then revert item_b in SQLite back to storage_kind = 0 in tail_000002.zst
+        // and verify `seal_available_sectors(..., total_completed_sectors = 2)` with `sealed_now == 0`
+        // STILL compacts & promotes item_b!
+        let (n2, _) = reopened
+            .seal_available_sectors(nid, 4, 4, 2, lookup_chunk, lookup_span)
+            .unwrap();
+        assert_eq!(n2, 1);
+        assert_eq!(reopened.tail_gen(), 2);
+        assert_eq!(reopened.tail_zst_bytes(), 0);
+        // Re-insert an unpromoted tail row inside already-sealed frontier [0..8)
+        let raw_c = [0x43u8; 4096]; // 1 chunk
+        let item_c = ArchivableItem {
+            tx_cid: sha256(b"p3d11-c"),
+            blob_index: 0,
+            content_role: 1,
+            raw_bytes: raw_c.len() as u32,
+            chunk_root: chunk_root(&raw_c).unwrap(),
+        };
+        reopened
+            .store_verified_archivable_blob(&item_c, &raw_c)
+            .unwrap();
+        assert!(reopened.tail_zst_bytes() > 0);
+        let lookup_span_with_c = |cid: &Hash32, bi: u16| -> Option<(u64, u64)> {
+            if *cid == item_c.tx_cid && bi == 0 {
+                Some((0, 1)) // inside already-sealed frontier 8!
+            } else {
+                lookup_span(cid, bi)
+            }
+        };
+        let (n3, _) = reopened
+            .seal_available_sectors(nid, 4, 4, 2, lookup_chunk, lookup_span_with_c)
+            .unwrap();
+        assert_eq!(n3, 0, "no new sectors sealed");
+        assert_eq!(
+            reopened.tail_zst_bytes(),
+            0,
+            "unpromoted tail row covered by already-sealed sectors MUST still be compacted when sealed_now == 0!"
+        );
+        assert_eq!(reopened.tail_gen(), 3);
+
+        drop(reopened);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn legacy_tail_zst_migrates_to_tail_000000_on_open() {
+        let tmp = std::env::temp_dir().join(format!(
+            "lemmarium_archive_legacy_tail_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let arch_dir = tmp.join("archive");
+        fs::create_dir_all(&arch_dir).unwrap();
+
+        let raw = b"theorem legacy_tail_ok : True := trivial\n";
+        let item = ArchivableItem {
+            tx_cid: sha256(b"legacy-tx"),
+            blob_index: 0,
+            content_role: 1,
+            raw_bytes: raw.len() as u32,
+            chunk_root: chunk_root(raw).unwrap(),
+        };
+        let mut store = ArchiveDaStore::open(&tmp, true, DEFAULT_HOT_CACHE_MAX_BYTES).unwrap();
+        store.store_verified_archivable_blob(&item, raw).unwrap();
+        drop(store);
+
+        // Move `tail_000000.zst` back to legacy `tail.zst` and delete `archive_meta` row to emulate pre-P3D-11 DB
+        fs::rename(arch_dir.join("tail_000000.zst"), arch_dir.join("tail.zst")).unwrap();
+        let conn = rusqlite::Connection::open(arch_dir.join("archive_index.sqlite")).unwrap();
+        conn.execute("DELETE FROM archive_meta", []).unwrap();
+        drop(conn);
+
+        let reopened = ArchiveDaStore::open(&tmp, true, DEFAULT_HOT_CACHE_MAX_BYTES).unwrap();
+        assert_eq!(reopened.tail_gen(), 0);
+        assert!(!arch_dir.join("tail.zst").exists());
+        assert!(arch_dir.join("tail_000000.zst").exists());
+        assert_eq!(
+            reopened
+                .read_archived_blob(&item.tx_cid, 0)
+                .unwrap()
+                .unwrap(),
+            raw
+        );
+        drop(reopened);
         let _ = fs::remove_dir_all(&tmp);
     }
 }

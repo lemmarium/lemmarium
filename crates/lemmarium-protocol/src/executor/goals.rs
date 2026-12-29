@@ -27,9 +27,11 @@ use crate::state_leaves::{
     key_hash32, key_str, parse_unmatured_reward_key,
 };
 use crate::state_view::{BlockError, StateTreeId, StateView};
-use crate::types::{CommitteeOutcome, Lemma, Network, TxHeader, TxPayloadHead};
+use crate::types::{CommitteeOutcome, Lemma, TxHeader, TxPayloadHead};
 
-use super::{load_hash32_leaves, route_direct_ledger_fee, verify_and_consume_wallet_tx};
+use super::{
+    BlockHistoryView, load_hash32_leaves, route_direct_ledger_fee, verify_and_consume_wallet_tx,
+};
 
 // ---------------------------------------------------------------------------
 // 0x11 Effective Dependency DAG & Fixed-Point Taint/Healing (`C03 / H-3`)
@@ -593,19 +595,22 @@ pub(crate) fn apply_upheld_revocation_to_goals(
     }
 
     // 2. Check all unpaid plans affected by `all_bad_stubs` (or whose winning core became bad)
+    // Capture immutable pre-mutation `goals_pre` & `routes_pre` BEFORE Step 2 so reopening a
+    // child subgoal never hides its parent's winning subtree in Steps 2 & 3 (CRITICAL-04)!
     let stubs = load_all_stubs(state);
-    let goals_snap = load_all_goals(state);
+    let goals_pre = load_all_goals(state);
+    let routes_pre = load_all_routes(state);
     let plans_snap = load_all_plans(state);
     let mut handled_goals = BTreeSet::new();
 
     for (plan_id, plan) in plans_snap {
-        let Some(mut g) = goals_snap.get(&plan.goal_id).cloned() else {
+        let Some(mut g) = goals_pre.get(&plan.goal_id).cloned() else {
             continue;
         };
         let win_roots = collect_winning_active_roots_at_payout(
             &plan.goal_id,
-            &goals_snap,
-            &load_all_routes(state),
+            &goals_pre,
+            &routes_pre,
             &stubs,
         );
         let mut check_seeds = plan.core_tx_cids_sorted.clone();
@@ -621,6 +626,7 @@ pub(crate) fn apply_upheld_revocation_to_goals(
             let orig_winning_route = g.winning_route_opt;
             g.winning_route_opt = None;
             g.closed_by_tx_opt = None;
+            g.blocking_case_ids_sorted.clear();
             g.deferred_direct_closes_sorted.clear();
             g.status = if g.reopen_epoch == 0 {
                 GoalLeaf::STATUS_OPEN
@@ -641,6 +647,7 @@ pub(crate) fn apply_upheld_revocation_to_goals(
                     } else {
                         GoalLeaf::STATUS_REOPENED
                     };
+                    sg.blocking_case_ids_sorted.clear();
                     sg.deferred_direct_closes_sorted.clear();
                     state.put_typed(StateTreeId::Goals, key_str(PREFIX_GOAL, sg_id), &sg);
                 }
@@ -653,29 +660,32 @@ pub(crate) fn apply_upheld_revocation_to_goals(
     }
 
     // 3. Check already-paid closed goals (no 0x25 plan) whose closing tx or winning subtree is compromised -> REOPEN!
-    let cur_goals = load_all_goals(state);
-    let cur_routes = load_all_routes(state);
     let active_plan_goals: BTreeSet<String> = load_all_plans(state)
         .values()
         .map(|p| p.goal_id.clone())
         .collect();
 
-    for (gid, mut g) in cur_goals {
-        if handled_goals.contains(&gid) || active_plan_goals.contains(&gid) || !g.is_closed() {
+    for (gid, g_orig) in &goals_pre {
+        if handled_goals.contains(gid) || active_plan_goals.contains(gid) || !g_orig.is_closed() {
             continue;
         }
-        let win_roots = collect_winning_active_roots_at_payout(&gid, &load_all_goals(state), &cur_routes, &stubs);
+        let win_roots =
+            collect_winning_active_roots_at_payout(gid, &goals_pre, &routes_pre, &stubs);
         let closure = effective_deps_closure(&stubs, &win_roots);
         let compromised = closure.iter().any(|c| all_bad_stubs.contains(c))
-            || g.closed_by_tx_opt.is_some_and(|c| all_bad_stubs.contains(&c));
+            || g_orig
+                .closed_by_tx_opt
+                .is_some_and(|c| all_bad_stubs.contains(&c));
         if compromised {
+            let mut g = g_orig.clone();
             let orig_win_route = g.winning_route_opt;
             g.status = GoalLeaf::STATUS_REOPENED;
             g.reopen_epoch = g.reopen_epoch.saturating_add(1);
             g.winning_route_opt = None;
             g.closed_by_tx_opt = None;
+            g.blocking_case_ids_sorted.clear();
             g.deferred_direct_closes_sorted.clear();
-            state.put_typed(StateTreeId::Goals, key_str(PREFIX_GOAL, &gid), &g);
+            state.put_typed(StateTreeId::Goals, key_str(PREFIX_GOAL, gid), &g);
 
             // Clear old-epoch commits for this goal
             let mut single = BTreeSet::new();
@@ -857,24 +867,26 @@ fn distribute_winner_only(
     goals: &BTreeMap<String, GoalLeaf>,
     routes: &BTreeMap<Hash32, RouteLeaf>,
     stubs: &BTreeMap<Hash32, StubLeaf>,
-) {
+) -> Result<(), BlockError> {
     if slice == 0 {
-        return;
+        return Ok(());
     }
-    let Some(g) = goals.get(goal_id) else {
-        return;
-    };
+    let g = goals.get(goal_id).ok_or(BlockError::ProtocolRule(
+        "distribute_winner_only target goal missing",
+    ))?;
     if let Some(root_cid) = g.closed_by_tx_opt {
-        if let Some(s) = stubs.get(&root_cid) {
-            let mut w = state.get_wallet(&s.sender);
-            w.balance = w.balance.saturating_add(slice);
-            state.put_wallet(&s.sender, &w);
-        }
-        return;
+        let s = stubs.get(&root_cid).ok_or(BlockError::ProtocolRule(
+            "distribute_winner_only closing stub missing",
+        ))?;
+        let mut w = state.get_wallet(&s.sender);
+        w.balance = w.balance.saturating_add(slice);
+        state.put_wallet(&s.sender, &w);
+        return Ok(());
     }
-    if let Some(rid) = g.winning_route_opt
-        && let Some(r) = routes.get(&rid)
-    {
+    if let Some(rid) = g.winning_route_opt {
+        let r = routes.get(&rid).ok_or(BlockError::ProtocolRule(
+            "distribute_winner_only winning route missing",
+        ))?;
         let mut weights = Vec::with_capacity(1 + r.subgoals.len());
         weights.push(r.bridge_weight_bps);
         for &(_, w) in &r.subgoals {
@@ -888,10 +900,14 @@ fn distribute_winner_only(
         }
         for ((sg_id, _), &sub_slice) in r.subgoals.iter().zip(shares.iter().skip(1)) {
             if sub_slice > 0 {
-                distribute_winner_only(state, sg_id, sub_slice, goals, routes, stubs);
+                distribute_winner_only(state, sg_id, sub_slice, goals, routes, stubs)?;
             }
         }
+        return Ok(());
     }
+    Err(BlockError::ProtocolRule(
+        "distribute_winner_only hit unclosed goal leaf with non-zero slice",
+    ))
 }
 
 /// Full Phase 5a: 5a-1 expired commit forfeiture, 5a-2 bottom-up fixed-point closure,
@@ -1140,7 +1156,14 @@ pub(crate) fn execute_phase5a(
                 cross_route_mode2(total_pool, &root_comp_children);
 
             for (comp_gid, comp_slice) in comp_payouts {
-                distribute_winner_only(state, &comp_gid, comp_slice, &view_goals, &view_routes, &stubs);
+                distribute_winner_only(
+                    state,
+                    &comp_gid,
+                    comp_slice,
+                    &view_goals,
+                    &view_routes,
+                    &stubs,
+                )?;
             }
             distribute_winner_only(
                 state,
@@ -1149,7 +1172,7 @@ pub(crate) fn execute_phase5a(
                 &view_goals,
                 &view_routes,
                 &stubs,
-            );
+            )?;
         }
     }
 
@@ -1209,10 +1232,9 @@ pub(crate) fn execute_phase5a(
 pub(crate) fn execute_phase5b_goal_commit(
     state: &mut WorkingState<'_>,
     base_view: &dyn StateView,
+    history: &dyn BlockHistoryView,
     hdr: &TxHeader,
     block_ledger_index: u32,
-    network: Network,
-    chain_ctx: &Hash32,
     h: u64,
     current_transfer_fee: Lemma,
     ema_prev: Lemma,
@@ -1277,9 +1299,8 @@ pub(crate) fn execute_phase5b_goal_commit(
     // Verify sig & consume 64-slot window, debit fee + deposit from LIVE post-Phase-5a balance (T-3!)
     let mut wallet = verify_and_consume_wallet_tx(
         state,
+        history,
         hdr,
-        network,
-        chain_ctx,
         h,
         params_h.tx_inclusion_window_blocks,
         params_h,

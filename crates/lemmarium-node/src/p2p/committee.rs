@@ -7,7 +7,7 @@
 //! - First-seen-immutable certificate sealing once `>= required_votes` identical `outcome_hash` reveals arrive
 //! - Bounded active session cap (`MAX_ACTIVE_COMMITTEE_SESSIONS`) + height-window pruning.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use lemmarium_crypto::{Hash32, NodeId, sha256};
 use lemmarium_protocol::types::{
@@ -21,6 +21,8 @@ use crate::archive::encode_wire_zstd;
 pub const MAX_ACTIVE_COMMITTEE_SESSIONS: usize = 1024;
 /// Maximum buffered early `0x51 COMMITTEE_COMMIT` entries arriving before `0x50`.
 pub const MAX_EARLY_COMMIT_SESSIONS: usize = 512;
+/// Maximum recently-sealed `tx_cid`s remembered in FIFO order (`F-18`: never `.clear()` wipe!).
+pub const MAX_SEALED_TXS: usize = 8192;
 
 #[derive(Clone, Debug)]
 pub struct CommitteeSession {
@@ -163,8 +165,10 @@ pub struct CommitteeManager {
     sessions: BTreeMap<(Hash32, u8), CommitteeSession>,
     /// Bounded buffer for `0x51 COMMITTEE_COMMIT` messages that race ahead of `0x50`.
     early_commits: BTreeMap<(Hash32, u8), BTreeMap<NodeId, CommitteeCommit>>,
-    /// Tracks which `tx_cid`s already sealed a certificate (first-seen-immutable!).
+    early_commit_order: VecDeque<(Hash32, u8)>,
+    /// Tracks which `tx_cid`s already sealed a certificate (first-seen-immutable, FIFO bounded).
     sealed_txs: BTreeSet<Hash32>,
+    sealed_order: VecDeque<Hash32>,
 }
 
 impl CommitteeManager {
@@ -177,9 +181,19 @@ impl CommitteeManager {
     }
 
     pub fn mark_tx_sealed(&mut self, tx_cid: Hash32) {
-        self.sealed_txs.insert(tx_cid);
+        if self.sealed_txs.insert(tx_cid) {
+            self.sealed_order.push_back(tx_cid);
+            while self.sealed_txs.len() > MAX_SEALED_TXS {
+                if let Some(oldest) = self.sealed_order.pop_front() {
+                    self.sealed_txs.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
         self.sessions.retain(|(cid, _), _| cid != &tx_cid);
         self.early_commits.retain(|(cid, _), _| cid != &tx_cid);
+        self.early_commit_order.retain(|(cid, _)| cid != &tx_cid);
     }
 
     pub fn buffer_early_commit(&mut self, commit: CommitteeCommit) -> bool {
@@ -187,10 +201,15 @@ impl CommitteeManager {
             return false;
         }
         let key = (commit.tx_cid, commit.attempt);
-        if !self.early_commits.contains_key(&key)
-            && self.early_commits.len() >= MAX_EARLY_COMMIT_SESSIONS
-        {
-            return false;
+        if !self.early_commits.contains_key(&key) {
+            while self.early_commits.len() >= MAX_EARLY_COMMIT_SESSIONS {
+                if let Some(oldest) = self.early_commit_order.pop_front() {
+                    self.early_commits.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            self.early_commit_order.push_back(key);
         }
         let entry = self.early_commits.entry(key).or_default();
         if entry.len() >= 16 && !entry.contains_key(&commit.checker_node_id) {
@@ -201,8 +220,10 @@ impl CommitteeManager {
     }
 
     pub fn drain_early_commits(&mut self, tx_cid: &Hash32, attempt: u8) -> Vec<CommitteeCommit> {
+        let key = (*tx_cid, attempt);
+        self.early_commit_order.retain(|k| k != &key);
         self.early_commits
-            .remove(&(*tx_cid, attempt))
+            .remove(&key)
             .map(|m| m.into_values().collect())
             .unwrap_or_default()
     }
@@ -239,11 +260,130 @@ impl CommitteeManager {
         self.sessions.retain(|_, s| {
             !s.sealed && latest_height <= s.block_ref.saturating_add(inclusion_window)
         });
-        if self.early_commits.len() > MAX_EARLY_COMMIT_SESSIONS / 2 {
-            self.early_commits.clear();
+        // F-18: Never wipe `sealed_txs` or `early_commits` wholesale! Trim oldest FIFO entries only.
+        while self.early_commits.len() > MAX_EARLY_COMMIT_SESSIONS / 2 {
+            if let Some(oldest) = self.early_commit_order.pop_front() {
+                self.early_commits.remove(&oldest);
+            } else {
+                break;
+            }
         }
-        if self.sealed_txs.len() > 8192 {
-            self.sealed_txs.clear();
+        while self.sealed_txs.len() > MAX_SEALED_TXS {
+            if let Some(oldest) = self.sealed_order.pop_front() {
+                self.sealed_txs.remove(&oldest);
+            } else {
+                break;
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lemmarium_crypto::{AuthSig, SIG_ALG_ED25519};
+
+    fn dummy_sig() -> AuthSig {
+        AuthSig {
+            alg_id: SIG_ALG_ED25519,
+            sig_bytes: vec![0u8; 64],
+        }
+    }
+
+    #[test]
+    fn committee_sealed_txs_uses_fifo_eviction_not_clear_wipe() {
+        let mut mgr = CommitteeManager::new();
+        for i in 0u32..(MAX_SEALED_TXS as u32 + 5) {
+            mgr.mark_tx_sealed(sha256(&i.to_be_bytes()));
+        }
+        assert_eq!(mgr.sealed_txs.len(), MAX_SEALED_TXS);
+        // Oldest 5 evicted, newest retained
+        for i in 0u32..5 {
+            assert!(!mgr.is_tx_sealed(&sha256(&i.to_be_bytes())));
+        }
+        let newest = sha256(&(MAX_SEALED_TXS as u32 + 4).to_be_bytes());
+        assert!(mgr.is_tx_sealed(&newest));
+
+        // prune_expired MUST preserve recently sealed txs (no wholesale `.clear()`)
+        mgr.prune_expired(100, 10);
+        assert!(mgr.is_tx_sealed(&newest));
+        assert_eq!(mgr.sealed_txs.len(), MAX_SEALED_TXS);
+    }
+
+    #[test]
+    fn committee_early_commits_bounded_fifo_and_anti_freerider_targets() {
+        let mut mgr = CommitteeManager::new();
+        let peer_a = [0x01; 32];
+        let peer_b = [0x02; 32];
+        let peer_c = [0x03; 32];
+
+        for i in 0u32..(MAX_EARLY_COMMIT_SESSIONS as u32 + 3) {
+            let cid = sha256(&i.to_be_bytes());
+            assert!(mgr.buffer_early_commit(CommitteeCommit {
+                tx_cid: cid,
+                attempt: 0,
+                checker_node_id: peer_a,
+                commit_hash: [0xAA; 32],
+                sig: dummy_sig(),
+            }));
+        }
+        assert_eq!(mgr.early_commits.len(), MAX_EARLY_COMMIT_SESSIONS);
+        // Oldest 3 evicted via FIFO
+        assert!(mgr.drain_early_commits(&sha256(&0u32.to_be_bytes()), 0).is_empty());
+        // Newest preserved
+        let last_cid = sha256(&(MAX_EARLY_COMMIT_SESSIONS as u32 + 2).to_be_bytes());
+        assert_eq!(mgr.drain_early_commits(&last_cid, 0).len(), 1);
+
+        // Anti-freerider: take_new_reveal_targets returns ONLY peers that submitted a valid commit
+        let mut sess = CommitteeSession::new(last_cid, 0, 1, vec![peer_a, peer_b, peer_c], 2);
+        sess.local_reveal = Some(CommitteeReveal {
+            tx_cid: last_cid,
+            attempt: 0,
+            checker_node_id: peer_a,
+            outcome: CommitteeOutcome {
+                tx_cid: last_cid,
+                block_ref: 1,
+                verdict_kind: CommitteeOutcome::VERDICT_PASS,
+                reject_kind: 0,
+                verdict_hash: [0x11; 32],
+                stub_cid: None,
+                goal_match: 0,
+                matched_decl: None,
+                used_dep_cids: Vec::new(),
+                transitive_axioms: Vec::new(),
+                exported_decls: Vec::new(),
+            },
+            nonce: [0x22; 32],
+            heartbeats_raw: 100,
+            sig: dummy_sig(),
+        });
+        sess.commits.insert(
+            peer_a,
+            CommitteeCommit {
+                tx_cid: last_cid,
+                attempt: 0,
+                checker_node_id: peer_a,
+                commit_hash: [0x33; 32],
+                sig: dummy_sig(),
+            },
+        );
+        // Below required_votes (2) -> None
+        assert!(sess.take_new_reveal_targets(peer_a).is_none());
+
+        // Peer B commits -> quorum reached -> ONLY peer_b gets reveal (peer_c is freerider!)
+        sess.commits.insert(
+            peer_b,
+            CommitteeCommit {
+                tx_cid: last_cid,
+                attempt: 0,
+                checker_node_id: peer_b,
+                commit_hash: [0x44; 32],
+                sig: dummy_sig(),
+            },
+        );
+        let (_, targets) = sess.take_new_reveal_targets(peer_a).unwrap();
+        assert_eq!(targets, vec![peer_b]);
+        // Second call without new committers returns None
+        assert!(sess.take_new_reveal_targets(peer_a).is_none());
     }
 }

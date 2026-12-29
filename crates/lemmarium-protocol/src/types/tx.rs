@@ -20,6 +20,74 @@ use super::{
     sign_digest,
 };
 
+/// Global hard maximum uncompressed size (`256 KiB`) for any single `ContentBlobRef` (`SPEC-01 §0.5`).
+pub const MAX_BLOB_RAW_BYTES: u32 = 262_144;
+
+/// Validate a canonical ASCII Lean 4 declaration identifier (`1..=256` ASCII bytes, dot-separated
+/// segments matching `[A-Za-z_][A-Za-z0-9_']*`, forbidding whitespace/quotes/newlines/slashes/`..`).
+pub fn is_valid_lean_ident(s: &str) -> bool {
+    if s.is_empty() || s.len() > 256 || !s.is_ascii() {
+        return false;
+    }
+    for seg in s.split('.') {
+        let bytes = seg.as_bytes();
+        if bytes.is_empty() {
+            return false;
+        }
+        if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+            return false;
+        }
+        if !bytes[1..]
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'\'')
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Validate a canonical ASCII Lean 4 module name (`1..=128` ASCII bytes, dot-separated segments
+/// matching `[A-Za-z][A-Za-z0-9_]*`, rejecting reserved root segments).
+pub fn is_valid_lean_module_name(s: &str) -> bool {
+    const RESERVED_ROOTS: &[&str] = &[
+        "Lean",
+        "Lake",
+        "Init",
+        "Std",
+        "Mathlib",
+        "Lemmarium",
+        "LeanExport",
+        "_LmrWrap",
+    ];
+    if s.is_empty() || s.len() > 128 || !s.is_ascii() {
+        return false;
+    }
+    let mut first = true;
+    for seg in s.split('.') {
+        let bytes = seg.as_bytes();
+        if bytes.is_empty() {
+            return false;
+        }
+        if first {
+            if RESERVED_ROOTS.contains(&seg) {
+                return false;
+            }
+            first = false;
+        }
+        if !bytes[0].is_ascii_alphabetic() {
+            return false;
+        }
+        if !bytes[1..]
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// `LMR_GOAL_COMMIT_V1` blind commitment hash (`SPEC-01 §1.8`).
 pub fn calc_goal_commit_hash(
     network: Network,
@@ -86,8 +154,10 @@ impl CanonicalCbor for ContentBlobRef {
             return Err(CborError::InvalidVariant(role as u64));
         }
         let raw_bytes = a[2].as_u32()?;
-        if raw_bytes == 0 {
-            return Err(CborError::ConstraintViolation("ContentBlobRef raw_bytes == 0"));
+        if raw_bytes == 0 || raw_bytes > MAX_BLOB_RAW_BYTES {
+            return Err(CborError::ConstraintViolation(
+                "ContentBlobRef raw_bytes must be 1..=262_144",
+            ));
         }
         Ok(Self {
             role,
@@ -118,10 +188,16 @@ impl CanonicalCbor for GoalCloseSpec {
 
     fn from_cbor(v: &CborValue) -> Result<Self, CborError> {
         let a = v.as_array_exact(4)?;
+        let target_decl = a[2].as_str()?.to_string();
+        if !is_valid_lean_ident(&target_decl) {
+            return Err(CborError::ConstraintViolation(
+                "GoalCloseSpec target_decl is not a valid Lean identifier",
+            ));
+        }
         Ok(Self {
             goal_id: a[0].as_str()?.to_string(),
             reopen_epoch: a[1].as_u32()?,
-            target_decl: a[2].as_str()?.to_string(),
+            target_decl,
             commit_salt_opt: a[3].as_opt(CborValue::as_hash32)?,
         })
     }
@@ -560,8 +636,14 @@ impl CanonicalCbor for TxPayloadHead {
         match tag {
             TAG_TX_PROOF_SUBMIT => {
                 let a = body.as_array_exact(8)?;
+                let module_name = a[0].as_str()?.to_string();
+                if !is_valid_lean_module_name(&module_name) {
+                    return Err(CborError::ConstraintViolation(
+                        "0x01 module_name is not a valid Lean module name",
+                    ));
+                }
                 Ok(Self::ProofSubmit {
-                    module_name: a[0].as_str()?.to_string(),
+                    module_name,
                     foundation: a[1].as_str()?.to_string(),
                     compute_units: a[2].as_u16()?,
                     priority_tip_lemma: a[3].as_u64()?,
@@ -762,15 +844,22 @@ impl CanonicalCbor for TxHeader {
         if version != 1 {
             return Err(CborError::ConstraintViolation("TxHeader version != 1"));
         }
+        let network = Network::try_from(a[1].as_u8()?)?;
+        let payload_head = TxPayloadHead::from_cbor(&a[7])?;
+        if network.is_production() && payload_head.tag() == TAG_TX_DEVNET_AIRDROP {
+            return Err(CborError::ConstraintViolation(
+                "0xF0 DevnetAirdrop forbidden on production network",
+            ));
+        }
         Ok(Self {
             version,
-            network: Network::try_from(a[1].as_u8()?)?,
+            network,
             chain_context_hash: a[2].as_hash32()?,
             sender: a[3].as_hash32()?,
             sender_pubkey_opt: a[4].as_opt(AuthPubKey::from_cbor)?,
             seq_num: a[5].as_u64()?,
             block_ref: a[6].as_u64()?,
-            payload_head: TxPayloadHead::from_cbor(&a[7])?,
+            payload_head,
             sig: AuthSig::from_cbor(&a[8])?,
         })
     }
@@ -823,9 +912,19 @@ impl CanonicalCbor for ExportedDecl {
 
     fn from_cbor(v: &CborValue) -> Result<Self, CborError> {
         let a = v.as_array_exact(3)?;
+        let name = a[0].as_str()?.to_string();
+        if name.is_empty() || name.len() > 128 {
+            return Err(CborError::ConstraintViolation(
+                "ExportedDecl name must be 1..=128 B",
+            ));
+        }
+        let kind = a[1].as_u8()?;
+        if !(1..=5).contains(&kind) {
+            return Err(CborError::InvalidVariant(kind as u64));
+        }
         Ok(Self {
-            name: a[0].as_str()?.to_string(),
-            kind: a[1].as_u8()?,
+            name,
+            kind,
             type_hash: a[2].as_hash32()?,
         })
     }
@@ -922,14 +1021,52 @@ impl CommitteeOutcome {
     }
 
     pub fn validate_invariants(&self) -> Result<(), CborError> {
+        if self.used_dep_cids.len() > 128 {
+            return Err(CborError::ConstraintViolation("used_dep_cids > 128"));
+        }
+        for w in self.used_dep_cids.windows(2) {
+            if w[0] >= w[1] {
+                return Err(CborError::ConstraintViolation(
+                    "used_dep_cids not strictly ascending deduplicated",
+                ));
+            }
+        }
         if self.transitive_axioms.len() > 16 {
             return Err(CborError::ConstraintViolation("transitive_axioms > 16"));
         }
-        if self.transitive_axioms.iter().any(|s| s.len() > 128) {
-            return Err(CborError::ConstraintViolation("axiom name > 128 B"));
+        if self
+            .transitive_axioms
+            .iter()
+            .any(|s| s.is_empty() || s.len() > 128)
+        {
+            return Err(CborError::ConstraintViolation("axiom name must be 1..=128 B"));
+        }
+        for w in self.transitive_axioms.windows(2) {
+            if w[0].as_bytes() >= w[1].as_bytes() {
+                return Err(CborError::ConstraintViolation(
+                    "transitive_axioms not strictly ascending deduplicated",
+                ));
+            }
         }
         if self.exported_decls.len() > 128 {
             return Err(CborError::ConstraintViolation("exported_decls > 128"));
+        }
+        for decl in &self.exported_decls {
+            if decl.name.is_empty() || decl.name.len() > 128 {
+                return Err(CborError::ConstraintViolation(
+                    "exported_decl name must be 1..=128 B",
+                ));
+            }
+            if !(1..=5).contains(&decl.kind) {
+                return Err(CborError::InvalidVariant(decl.kind as u64));
+            }
+        }
+        for w in self.exported_decls.windows(2) {
+            if w[0].name.as_bytes() >= w[1].name.as_bytes() {
+                return Err(CborError::ConstraintViolation(
+                    "exported_decls not strictly ascending deduplicated by name",
+                ));
+            }
         }
         if self.goal_match > 2 {
             return Err(CborError::InvalidVariant(self.goal_match as u64));
@@ -1169,5 +1306,124 @@ impl CanonicalCbor for TxExecutionRecord {
             stub_lean_zstd: a[2].as_opt(|b| Ok(b.as_bytes()?.to_vec()))?,
             goal_statements_zstd,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lemmarium_crypto::SIG_ALG_ED25519;
+
+    #[test]
+    fn lean_ident_and_module_name_validators() {
+        assert!(is_valid_lean_ident("Foo.bar_1'"));
+        assert!(is_valid_lean_ident("_helper"));
+        assert!(!is_valid_lean_ident(""));
+        assert!(!is_valid_lean_ident("A..B"));
+        assert!(!is_valid_lean_ident(".A"));
+        assert!(!is_valid_lean_ident("A."));
+        assert!(!is_valid_lean_ident("1abc"));
+        assert!(!is_valid_lean_ident("Foo bar"));
+        assert!(!is_valid_lean_ident("Foo\nbar"));
+        assert!(!is_valid_lean_ident("Foo\"bar"));
+        assert!(!is_valid_lean_ident("Foo/bar"));
+        assert!(!is_valid_lean_ident(&"a".repeat(257)));
+
+        assert!(is_valid_lean_module_name("MyMod.Sub_1"));
+        assert!(is_valid_lean_module_name("U_0123456789abcdef.Goldbach"));
+        assert!(!is_valid_lean_module_name(""));
+        assert!(!is_valid_lean_module_name("_LmrWrap.Foo"));
+        assert!(!is_valid_lean_module_name("Lean.Core"));
+        assert!(!is_valid_lean_module_name("Lake"));
+        assert!(!is_valid_lean_module_name("Init.Prelude"));
+        assert!(!is_valid_lean_module_name("Std.Data"));
+        assert!(!is_valid_lean_module_name("Mathlib.Data.Nat"));
+        assert!(!is_valid_lean_module_name("Lemmarium.Stub"));
+        assert!(!is_valid_lean_module_name("LeanExport.Foo"));
+        assert!(!is_valid_lean_module_name("A..B"));
+        assert!(!is_valid_lean_module_name("Mod'Quote"));
+        assert!(!is_valid_lean_module_name(&"A".repeat(129)));
+    }
+
+    #[test]
+    fn content_blob_ref_cap_and_production_airdrop_decode_rejected() {
+        let big = ContentBlobRef {
+            role: 5,
+            cid: [1u8; 32],
+            raw_bytes: u32::MAX,
+            chunk_root: [2u8; 32],
+        };
+        assert!(ContentBlobRef::decode_canonical(&big.encode_canonical()).is_err());
+        let over = ContentBlobRef {
+            role: 1,
+            cid: [1u8; 32],
+            raw_bytes: MAX_BLOB_RAW_BYTES + 1,
+            chunk_root: [2u8; 32],
+        };
+        assert!(ContentBlobRef::decode_canonical(&over.encode_canonical()).is_err());
+        let ok = ContentBlobRef {
+            role: 5,
+            cid: [1u8; 32],
+            raw_bytes: MAX_BLOB_RAW_BYTES,
+            chunk_root: [2u8; 32],
+        };
+        assert_eq!(ContentBlobRef::decode_canonical(&ok.encode_canonical()).unwrap(), ok);
+
+        // Production network 0xF0 DevnetAirdrop rejected at TxHeader::from_cbor
+        let prod_airdrop = TxHeader {
+            version: 1,
+            network: Network::Mainnet,
+            chain_context_hash: [0u8; 32],
+            sender: [1u8; 32],
+            sender_pubkey_opt: None,
+            seq_num: 1,
+            block_ref: 0,
+            payload_head: TxPayloadHead::DevnetAirdrop { recipient: [2u8; 32] },
+            sig: AuthSig {
+                alg_id: SIG_ALG_ED25519,
+                sig_bytes: vec![0u8; 64],
+            },
+        };
+        assert!(TxHeader::decode_canonical(&prod_airdrop.encode_canonical()).is_err());
+        let mut dev_airdrop = prod_airdrop;
+        dev_airdrop.network = Network::Devnet;
+        assert!(TxHeader::decode_canonical(&dev_airdrop.encode_canonical()).is_ok());
+    }
+
+    #[test]
+    fn committee_outcome_enforces_strict_ordering_and_decl_bounds() {
+        let base = CommitteeOutcome {
+            tx_cid: [1u8; 32],
+            block_ref: 1,
+            verdict_kind: CommitteeOutcome::VERDICT_PASS,
+            reject_kind: 0,
+            verdict_hash: [2u8; 32],
+            stub_cid: Some([3u8; 32]),
+            goal_match: 0,
+            matched_decl: None,
+            used_dep_cids: vec![[1u8; 32], [2u8; 32]],
+            transitive_axioms: vec!["Classical.choice".into(), "propext".into()],
+            exported_decls: vec![
+                ExportedDecl { name: "A.one".into(), kind: 1, type_hash: [4u8; 32] },
+                ExportedDecl { name: "B.two".into(), kind: 2, type_hash: [5u8; 32] },
+            ],
+        };
+        assert!(base.validate_invariants().is_ok());
+
+        let mut dup_dep = base.clone();
+        dup_dep.used_dep_cids = vec![[2u8; 32], [2u8; 32]];
+        assert!(dup_dep.validate_invariants().is_err());
+
+        let mut unsort_ax = base.clone();
+        unsort_ax.transitive_axioms = vec!["propext".into(), "Classical.choice".into()];
+        assert!(unsort_ax.validate_invariants().is_err());
+
+        let mut unsort_decl = base.clone();
+        unsort_decl.exported_decls.reverse();
+        assert!(unsort_decl.validate_invariants().is_err());
+
+        let mut bad_kind = base;
+        bad_kind.exported_decls[0].kind = 6;
+        assert!(bad_kind.validate_invariants().is_err());
     }
 }

@@ -20,14 +20,40 @@ pub const WAL_STEP_PRECOMMIT: u8 = 2;
 /// Hard ceiling on a single WAL frame payload (`16 MiB`, plenty for 8 MiB `0x61` + QC).
 pub const MAX_WAL_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
-/// Windows-safe atomic file replacement: writes `<path>.tmp`, flushes via `File::sync_all`,
-/// removes any existing destination on Windows (where `fs::rename` fails over an existing file),
-/// and renames `<path>.tmp` into `path`.
-pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+#[inline]
+fn atomic_tmp_path(path: &Path) -> PathBuf {
     let mut tmp_os = path.as_os_str().to_os_string();
     tmp_os.push(".tmp");
-    let tmp = PathBuf::from(tmp_os);
+    PathBuf::from(tmp_os)
+}
+
+#[inline]
+fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
     {
+        if let Some(parent) = path.parent() {
+            let dir = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            let d = File::open(dir)?;
+            d.sync_all()?;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+/// Windows- and POSIX-safe atomic file replacement: writes `<path>.tmp`, flushes via
+/// `File::sync_all`, replaces `path` cleanly (retrying transient Windows sharing locks without
+/// swallowing errors), and `fsync`s the parent directory on POSIX.
+pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = atomic_tmp_path(path);
+    let write_res = (|| -> std::io::Result<()> {
         let mut f = OpenOptions::new()
             .create(true)
             .write(true)
@@ -35,12 +61,46 @@ pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
             .open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
+
     #[cfg(windows)]
-    if path.exists() {
-        let _ = fs::remove_file(path);
+    {
+        if fs::rename(&tmp, path).is_ok() {
+            return Ok(());
+        }
+        let mut last_err = None;
+        for attempt in 0..5u32 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            match fs::remove_file(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    last_err = Some(e);
+                    continue;
+                }
+            }
+            match fs::rename(&tmp, path) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    last_err = Some(e);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| std::io::Error::other("atomic rename failed")))
     }
-    fs::rename(&tmp, path)
+    #[cfg(not(windows))]
+    {
+        fs::rename(&tmp, path)?;
+        sync_parent_dir(path)?;
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -192,11 +252,12 @@ impl ConsensusWal {
             votes: BTreeMap::new(),
             locks: BTreeMap::new(),
         };
-        // Crash recovery for Windows atomic rename window: if main file was removed before rename,
-        // promote `.wal.tmp` seamlessly!
-        let tmp = path.with_extension("wal.tmp");
+        // Crash recovery for atomic rename window: if main file was removed before rename,
+        // promote exact `<path>.tmp` (matching `atomic_write_file`) seamlessly!
+        let tmp = atomic_tmp_path(&path);
         if !path.exists() && tmp.exists() {
             fs::rename(&tmp, &path).map_err(|e| WalError::Io(e.to_string()))?;
+            sync_parent_dir(&path).map_err(|e| WalError::Io(e.to_string()))?;
         }
         if path.exists() {
             let mut raw = Vec::new();
@@ -236,16 +297,60 @@ impl ConsensusWal {
                     .map_err(|e| WalError::CorruptWal(e.to_string()))?;
                 match rec {
                     WalRecord::Vote(v) => {
+                        if !matches!(v.step, WAL_STEP_PREVOTE | WAL_STEP_PRECOMMIT) {
+                            return Err(WalError::CorruptWal(format!(
+                                "invalid WAL vote step {}",
+                                v.step
+                            )));
+                        }
+                        let decoded_vote = Vote::decode_canonical(&v.vote_cbor)
+                            .map_err(|e| WalError::CorruptWal(format!("corrupt WAL vote CBOR: {e}")))?;
+                        if decoded_vote.block_height != v.height
+                            || decoded_vote.round != v.round
+                            || decoded_vote.header_hash_opt != v.voted_hash_opt
+                        {
+                            return Err(WalError::CorruptWal(
+                                "WAL vote metadata mismatches embedded Vote CBOR".into(),
+                            ));
+                        }
                         if v.height <= db_committed_height {
+                            had_stale_or_partial = true;
+                        } else if let Some(existing) = wal.votes.get(&(v.height, v.round, v.step)) {
+                            if existing.voted_hash_opt != v.voted_hash_opt {
+                                return Err(WalError::CorruptWal(
+                                    "conflicting WAL votes for same (height, round, step)".into(),
+                                ));
+                            }
                             had_stale_or_partial = true;
                         } else {
                             wal.votes.insert((v.height, v.round, v.step), v);
                         }
                     }
                     WalRecord::Lock(l) => {
+                        if l.locked_qc.locked_round != l.locked_round
+                            || l.locked_qc.header_hash != l.locked_hash
+                        {
+                            return Err(WalError::CorruptWal(
+                                "WAL lock metadata mismatches embedded PrevoteQc".into(),
+                            ));
+                        }
                         if l.height <= db_committed_height {
                             had_stale_or_partial = true;
                         } else {
+                            if let Some(existing) = wal.locks.get(&l.height) {
+                                if l.locked_round < existing.locked_round {
+                                    return Err(WalError::CorruptWal(
+                                        "non-monotonic WAL lock round downgrade on replay".into(),
+                                    ));
+                                }
+                                if l.locked_round == existing.locked_round
+                                    && l.locked_hash != existing.locked_hash
+                                {
+                                    return Err(WalError::CorruptWal(
+                                        "conflicting WAL lock hash at equal round on replay".into(),
+                                    ));
+                                }
+                            }
                             wal.locks.insert(l.height, l);
                         }
                     }
@@ -292,6 +397,9 @@ impl ConsensusWal {
     where
         F: FnOnce() -> Vote,
     {
+        if !matches!(step, WAL_STEP_PREVOTE | WAL_STEP_PRECOMMIT) {
+            return Err(WalError::CorruptWal(format!("invalid WAL step {step}")));
+        }
         if let Some(existing) = self.votes.get(&(height, round, step)) {
             if existing.voted_hash_opt == voted_hash_opt {
                 return Vote::decode_canonical(&existing.vote_cbor)
@@ -361,11 +469,25 @@ impl ConsensusWal {
     }
 
     /// Step 2 of `SPEC-03 §3.2`: idempotently purge all WAL records with `height <= committed_height`.
-    /// MUST ONLY be called AFTER SQLite `BEGIN IMMEDIATE ... COMMIT` succeeds!
+    /// Persists the filtered snapshot atomically FIRST; mutates in-memory state ONLY after durable
+    /// disk replacement succeeds (`F-04`).
     pub fn truncate_committed_through(&mut self, committed_height: u64) -> Result<(), WalError> {
-        self.votes.retain(|(h, _, _), _| *h > committed_height);
-        self.locks.retain(|h, _| *h > committed_height);
-        self.rewrite_full_atomic()
+        let next_votes: BTreeMap<(u64, u32, u8), WalVoteEntry> = self
+            .votes
+            .iter()
+            .filter(|((h, _, _), _)| *h > committed_height)
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
+        let next_locks: BTreeMap<u64, WalLockEntry> = self
+            .locks
+            .iter()
+            .filter(|(h, _)| **h > committed_height)
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
+        Self::write_snapshot_atomic(self.path.as_deref(), &next_votes, &next_locks)?;
+        self.votes = next_votes;
+        self.locks = next_locks;
+        Ok(())
     }
 
     fn write_framed_record(w: &mut impl Write, rec: &WalRecord) -> Result<(), WalError> {
@@ -387,27 +509,206 @@ impl ConsensusWal {
         let Some(path) = &self.path else {
             return Ok(());
         };
+        let mut frame = Vec::new();
+        Self::write_framed_record(&mut frame, rec)?;
+
+        let existed = path.exists();
         let mut f = OpenOptions::new()
             .create(true)
             .append(true)
             .open(path)
             .map_err(|e| WalError::Io(e.to_string()))?;
-        Self::write_framed_record(&mut f, rec)?;
-        f.sync_all().map_err(|e| WalError::Io(e.to_string()))?;
+        let orig_len = f.metadata().map_err(|e| WalError::Io(e.to_string()))?.len();
+        if let Err(e) = f.write_all(&frame).and_then(|()| f.sync_all()) {
+            let _ = f.set_len(orig_len);
+            let _ = f.sync_all();
+            return Err(WalError::Io(e.to_string()));
+        }
+        if !existed {
+            sync_parent_dir(path).map_err(|e| WalError::Io(e.to_string()))?;
+        }
         Ok(())
     }
 
-    fn rewrite_full_atomic(&self) -> Result<(), WalError> {
-        let Some(path) = &self.path else {
+    fn write_snapshot_atomic(
+        path_opt: Option<&Path>,
+        votes: &BTreeMap<(u64, u32, u8), WalVoteEntry>,
+        locks: &BTreeMap<u64, WalLockEntry>,
+    ) -> Result<(), WalError> {
+        let Some(path) = path_opt else {
             return Ok(());
         };
         let mut buf = Vec::new();
-        for l in self.locks.values() {
+        for l in locks.values() {
             Self::write_framed_record(&mut buf, &WalRecord::Lock(l.clone()))?;
         }
-        for v in self.votes.values() {
+        for v in votes.values() {
             Self::write_framed_record(&mut buf, &WalRecord::Vote(v.clone()))?;
         }
         atomic_write_file(path, &buf).map_err(|e| WalError::Io(e.to_string()))
+    }
+
+    fn rewrite_full_atomic(&self) -> Result<(), WalError> {
+        Self::write_snapshot_atomic(self.path.as_deref(), &self.votes, &self.locks)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lemmarium_crypto::{AuthKeypair, SIG_ALG_ED25519};
+
+    fn make_vote(kp: &AuthKeypair, h: u64, r: u32, hh: Option<Hash32>) -> Vote {
+        let nid = kp.public_key().derive_node_id();
+        Vote {
+            block_height: h,
+            round: r,
+            header_hash_opt: hh,
+            witness_id: nid,
+            sig: kp.sign_deterministic(&[r as u8; 32]).unwrap(),
+        }
+    }
+
+    fn append_raw_record(path: &Path, rec: &WalRecord) {
+        let mut frame = Vec::new();
+        ConsensusWal::write_framed_record(&mut frame, rec).unwrap();
+        let mut f = OpenOptions::new().create(true).append(true).open(path).unwrap();
+        f.write_all(&frame).unwrap();
+        f.sync_all().unwrap();
+    }
+
+    fn unique_tmp_dir(tag: &str) -> PathBuf {
+        let mut rand_b = [0u8; 8];
+        let _ = getrandom::fill(&mut rand_b);
+        let dir = std::env::temp_dir().join(format!("lmr_wal_{tag}_{}", hex::encode(rand_b)));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn wal_replay_rejects_invalid_step_conflicting_votes_and_lock_downgrade() {
+        let dir = unique_tmp_dir("replay_inv");
+        let kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x31; 32]).unwrap();
+        let h1 = sha256(b"h1");
+        let h2 = sha256(b"h2");
+
+        // 1. Invalid step (3) -> CorruptWal
+        let p_step = dir.join("bad_step.wal");
+        let v1 = make_vote(&kp, 2, 0, Some(h1));
+        append_raw_record(
+            &p_step,
+            &WalRecord::Vote(WalVoteEntry {
+                height: 2,
+                round: 0,
+                step: 3,
+                voted_hash_opt: Some(h1),
+                vote_cbor: v1.encode_canonical(),
+            }),
+        );
+        assert!(matches!(
+            ConsensusWal::open_and_recover(&p_step, 1),
+            Err(WalError::CorruptWal(_))
+        ));
+
+        // 2. Conflicting votes for same (h, r, step) -> CorruptWal
+        let p_conf = dir.join("conf_vote.wal");
+        let v2 = make_vote(&kp, 2, 0, Some(h2));
+        append_raw_record(
+            &p_conf,
+            &WalRecord::Vote(WalVoteEntry {
+                height: 2,
+                round: 0,
+                step: WAL_STEP_PREVOTE,
+                voted_hash_opt: Some(h1),
+                vote_cbor: v1.encode_canonical(),
+            }),
+        );
+        append_raw_record(
+            &p_conf,
+            &WalRecord::Vote(WalVoteEntry {
+                height: 2,
+                round: 0,
+                step: WAL_STEP_PREVOTE,
+                voted_hash_opt: Some(h2),
+                vote_cbor: v2.encode_canonical(),
+            }),
+        );
+        assert!(matches!(
+            ConsensusWal::open_and_recover(&p_conf, 1),
+            Err(WalError::CorruptWal(_))
+        ));
+
+        // 3. Lock round downgrade on replay -> CorruptWal
+        let p_lock = dir.join("lock_down.wal");
+        append_raw_record(
+            &p_lock,
+            &WalRecord::Lock(WalLockEntry {
+                height: 2,
+                locked_round: 2,
+                locked_hash: h1,
+                locked_qc: PrevoteQc {
+                    locked_round: 2,
+                    header_hash: h1,
+                    votes: vec![],
+                },
+                locked_propose_cbor: vec![0x80],
+            }),
+        );
+        append_raw_record(
+            &p_lock,
+            &WalRecord::Lock(WalLockEntry {
+                height: 2,
+                locked_round: 1,
+                locked_hash: h2,
+                locked_qc: PrevoteQc {
+                    locked_round: 1,
+                    header_hash: h2,
+                    votes: vec![],
+                },
+                locked_propose_cbor: vec![0x80],
+            }),
+        );
+        assert!(matches!(
+            ConsensusWal::open_and_recover(&p_lock, 1),
+            Err(WalError::CorruptWal(_))
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_tmp_recovery_matches_non_wal_filename_and_truncate_is_atomic() {
+        let dir = unique_tmp_dir("tmp_match");
+        let kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x32; 32]).unwrap();
+        let h1 = sha256(b"h1");
+        let p = dir.join("consensus.dat");
+        let tmp = atomic_tmp_path(&p);
+        let v1 = make_vote(&kp, 3, 0, Some(h1));
+        append_raw_record(
+            &tmp,
+            &WalRecord::Vote(WalVoteEntry {
+                height: 3,
+                round: 0,
+                step: WAL_STEP_PREVOTE,
+                voted_hash_opt: Some(h1),
+                vote_cbor: v1.encode_canonical(),
+            }),
+        );
+        assert!(!p.exists() && tmp.exists());
+        let mut wal = ConsensusWal::open_and_recover(&p, 0).unwrap();
+        assert!(p.exists());
+        assert!(wal.get_vote(3, 0, WAL_STEP_PREVOTE).is_some());
+
+        // Simulate failed truncate rewrite by pointing WAL path to a directory: in-memory state must remain intact!
+        let bad_dir = dir.join("blocked_dir");
+        fs::create_dir_all(&bad_dir).unwrap();
+        wal.path = Some(bad_dir);
+        assert!(wal.truncate_committed_through(3).is_err());
+        assert!(
+            wal.get_vote(3, 0, WAL_STEP_PREVOTE).is_some(),
+            "failed WAL truncate must NOT drop in-memory votes"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

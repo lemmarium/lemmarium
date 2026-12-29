@@ -9,7 +9,9 @@ use iroh::{EndpointAddr, EndpointId, SecretKey, TransportAddr};
 use lemmarium_crypto::{
     AuthKeypair, BlsSecretKey, NodeId, SIG_ALG_ED25519, SIG_ALG_ML_DSA_44,
 };
-use lemmarium_node::admin::write_restricted_file;
+use lemmarium_node::admin::{
+    verify_restricted_file_permissions, write_restricted_file, zeroize_bytes,
+};
 use lemmarium_node::archive::decode_wire_zstd;
 use lemmarium_node::rpc::strict_json::parse_hash32_str;
 use lemmarium_protocol::cbor::{CanonicalCbor, CborValue, decode_strict_cbor};
@@ -32,6 +34,17 @@ pub(crate) struct NodeKeyFile {
     endpoint_id: String,
 }
 
+impl Drop for NodeKeyFile {
+    fn drop(&mut self) {
+        let mut a = std::mem::take(&mut self.auth_seed_hex).into_bytes();
+        let mut b = std::mem::take(&mut self.bls_seed_hex).into_bytes();
+        let mut c = std::mem::take(&mut self.iroh_seed_hex).into_bytes();
+        zeroize_bytes(&mut a);
+        zeroize_bytes(&mut b);
+        zeroize_bytes(&mut c);
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct BootstrapPeerEntry {
     node_id: String,
@@ -44,22 +57,81 @@ pub(crate) fn load_or_create_node_keys(
     alg: KeyAlgArg,
 ) -> Result<(AuthKeypair, BlsSecretKey, SecretKey), String> {
     let key_path = data_dir.join("keys").join("node.key.json");
-    if key_path.exists() {
-        let raw = fs::read_to_string(&key_path)
+    if fs::symlink_metadata(&key_path).is_ok() {
+        verify_restricted_file_permissions(&key_path)?;
+        let mut raw_bytes = fs::read(&key_path)
             .map_err(|e| format!("failed to read {}: {e}", key_path.display()))?;
-        let kf: NodeKeyFile = serde_json::from_str(&raw)
-            .map_err(|e| format!("invalid {}: {e}", key_path.display()))?;
-        let auth_seed = parse_hash32_str(kf.auth_seed_hex.trim(), "auth_seed_hex")?;
-        let bls_seed = parse_hash32_str(kf.bls_seed_hex.trim(), "bls_seed_hex")?;
-        let iroh_seed = parse_hash32_str(kf.iroh_seed_hex.trim(), "iroh_seed_hex")?;
-        let auth = AuthKeypair::from_seed(kf.alg_id, &auth_seed).map_err(|e| e.to_string())?;
-        let bls = BlsSecretKey::keygen_ietf(&bls_seed, b"lemmarium-node-bls")
-            .map_err(|e| e.to_string())?;
+        let kf_res: Result<NodeKeyFile, String> = serde_json::from_slice(&raw_bytes)
+            .map_err(|e| format!("invalid {}: {e}", key_path.display()));
+        zeroize_bytes(&mut raw_bytes);
+        let kf = kf_res?;
+
+        if kf.version != 1 {
+            return Err(format!(
+                "unsupported {} version {} (expected 1)",
+                key_path.display(),
+                kf.version
+            ));
+        }
+        let expected_alg = match kf.alg_id {
+            SIG_ALG_ML_DSA_44 => "mldsa44",
+            SIG_ALG_ED25519 => "ed25519",
+            other => {
+                return Err(format!(
+                    "corrupted {}: unsupported alg_id {other}",
+                    key_path.display()
+                ));
+            }
+        };
+        if kf.alg != expected_alg {
+            return Err(format!(
+                "corrupted {}: alg '{}' does not match alg_id {}",
+                key_path.display(),
+                kf.alg,
+                kf.alg_id
+            ));
+        }
+
+        let mut auth_seed = parse_hash32_str(kf.auth_seed_hex.trim(), "auth_seed_hex")?;
+        let mut bls_seed = match parse_hash32_str(kf.bls_seed_hex.trim(), "bls_seed_hex") {
+            Ok(s) => s,
+            Err(e) => {
+                zeroize_bytes(&mut auth_seed);
+                return Err(e);
+            }
+        };
+        let mut iroh_seed = match parse_hash32_str(kf.iroh_seed_hex.trim(), "iroh_seed_hex") {
+            Ok(s) => s,
+            Err(e) => {
+                zeroize_bytes(&mut auth_seed);
+                zeroize_bytes(&mut bls_seed);
+                return Err(e);
+            }
+        };
+
+        let auth_res = AuthKeypair::from_seed(kf.alg_id, &auth_seed).map_err(|e| e.to_string());
+        let bls_res = BlsSecretKey::keygen_ietf(&bls_seed, b"lemmarium-node-bls")
+            .map_err(|e| e.to_string());
         let iroh_sk = SecretKey::from_bytes(&iroh_seed);
+
+        zeroize_bytes(&mut auth_seed);
+        zeroize_bytes(&mut bls_seed);
+        zeroize_bytes(&mut iroh_seed);
+
+        let auth = auth_res?;
+        let bls = bls_res?;
+
         let derived_nid = hex::encode(auth.public_key().derive_node_id());
         if derived_nid != kf.node_id {
             return Err(format!(
                 "corrupted {}: node_id mismatch",
+                key_path.display()
+            ));
+        }
+        let derived_endpoint_id = iroh_sk.public().to_string();
+        if derived_endpoint_id != kf.endpoint_id {
+            return Err(format!(
+                "corrupted {}: endpoint_id mismatch",
                 key_path.display()
             ));
         }
@@ -73,27 +145,46 @@ pub(crate) fn load_or_create_node_keys(
     let mut auth_seed = [0u8; 32];
     let mut bls_seed = [0u8; 32];
     let mut iroh_seed = [0u8; 32];
-    getrandom::fill(&mut auth_seed).map_err(|e| format!("OS CSPRNG failed: {e}"))?;
-    getrandom::fill(&mut bls_seed).map_err(|e| format!("OS CSPRNG failed: {e}"))?;
-    getrandom::fill(&mut iroh_seed).map_err(|e| format!("OS CSPRNG failed: {e}"))?;
+    if let Err(e) = getrandom::fill(&mut auth_seed)
+        .and_then(|()| getrandom::fill(&mut bls_seed))
+        .and_then(|()| getrandom::fill(&mut iroh_seed))
+    {
+        zeroize_bytes(&mut auth_seed);
+        zeroize_bytes(&mut bls_seed);
+        zeroize_bytes(&mut iroh_seed);
+        return Err(format!("OS CSPRNG failed: {e}"));
+    }
 
-    let auth = AuthKeypair::from_seed(alg_id, &auth_seed).map_err(|e| e.to_string())?;
-    let bls =
-        BlsSecretKey::keygen_ietf(&bls_seed, b"lemmarium-node-bls").map_err(|e| e.to_string())?;
+    let auth_res = AuthKeypair::from_seed(alg_id, &auth_seed).map_err(|e| e.to_string());
+    let bls_res =
+        BlsSecretKey::keygen_ietf(&bls_seed, b"lemmarium-node-bls").map_err(|e| e.to_string());
     let iroh_sk = SecretKey::from_bytes(&iroh_seed);
 
-    let kf = NodeKeyFile {
-        version: 1,
-        alg: alg_name.to_string(),
-        alg_id,
-        auth_seed_hex: hex::encode(auth_seed),
-        bls_seed_hex: hex::encode(bls_seed),
-        iroh_seed_hex: hex::encode(iroh_seed),
-        node_id: hex::encode(auth.public_key().derive_node_id()),
-        endpoint_id: iroh_sk.public().to_string(),
+    let kf_res = match (auth_res, bls_res) {
+        (Ok(auth), Ok(bls)) => {
+            let kf = NodeKeyFile {
+                version: 1,
+                alg: alg_name.to_string(),
+                alg_id,
+                auth_seed_hex: hex::encode(auth_seed),
+                bls_seed_hex: hex::encode(bls_seed),
+                iroh_seed_hex: hex::encode(iroh_seed),
+                node_id: hex::encode(auth.public_key().derive_node_id()),
+                endpoint_id: iroh_sk.public().to_string(),
+            };
+            Ok((auth, bls, kf))
+        }
+        (Err(e), _) | (_, Err(e)) => Err(e),
     };
-    let json = serde_json::to_vec_pretty(&kf).map_err(|e| e.to_string())?;
-    write_restricted_file(&key_path, &json)?;
+    zeroize_bytes(&mut auth_seed);
+    zeroize_bytes(&mut bls_seed);
+    zeroize_bytes(&mut iroh_seed);
+
+    let (auth, bls, kf) = kf_res?;
+    let mut json = serde_json::to_vec_pretty(&kf).map_err(|e| e.to_string())?;
+    let write_res = write_restricted_file(&key_path, &json);
+    zeroize_bytes(&mut json);
+    write_res?;
     Ok((auth, bls, iroh_sk))
 }
 

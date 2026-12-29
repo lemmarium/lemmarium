@@ -9,7 +9,7 @@ use core::fmt;
 
 use lemmarium_crypto::{
     AuthPubKey, DEFAULT_ENABLED_SEED_ALGS, DEFAULT_ENABLED_SIG_ALGS, Hash32, NodeId, SeedPubKey,
-    WalletId, sha256,
+    WalletId, sha256, validate_seed_pubkey,
 };
 
 use crate::LEMMA_PER_QED;
@@ -191,6 +191,63 @@ impl ProtocolParams {
             self.blocks_per_epoch
         }
     }
+
+    /// Validate protocol parameter safety invariants (`SPEC-01 §5.1`, Phase 1 LIP activation).
+    pub fn validate_invariants(&self, network: Network) -> Result<(), &'static str> {
+        if self.blocks_per_epoch == 0 {
+            return Err("blocks_per_epoch must be >= 1");
+        }
+        if self.tx_inclusion_window_blocks < 1 {
+            return Err("tx_inclusion_window_blocks must be >= 1");
+        }
+        if self.reward_bucket_blocks < 1 || self.reward_bucket_blocks > self.blocks_per_epoch {
+            return Err("reward_bucket_blocks must be in 1..=blocks_per_epoch");
+        }
+        if !(1_000..=10_000).contains(&self.earned_bond_ratio_bps) {
+            return Err("earned_bond_ratio_bps must be in 1_000..=10_000");
+        }
+        if !(1..=1_024).contains(&self.archive_da_reward_sample_k) {
+            return Err("archive_da_reward_sample_k must be in 1..=1_024");
+        }
+        if !(500..=10_000).contains(&self.wall_clock_slack_bps) {
+            return Err("wall_clock_slack_bps must be in 500..=10_000");
+        }
+        if self.review_quorum < 1 || self.review_panel_size < self.review_quorum {
+            return Err("review_panel_size must be >= review_quorum >= 1");
+        }
+        if self.committee_quorum_k < 1 || self.committee_size_m < self.committee_quorum_k {
+            return Err("committee_size_m must be >= committee_quorum_k >= 1");
+        }
+        if self.archive_audit_interval_blocks == 0 {
+            return Err("archive_audit_interval_blocks must be >= 1");
+        }
+        if self.max_archive_audits_per_block == 0 {
+            return Err("max_archive_audits_per_block must be >= 1");
+        }
+        if self.da_required_copies == 0 {
+            return Err("da_required_copies must be >= 1");
+        }
+        if self.panel_timeout_blocks == 0 {
+            return Err("panel_timeout_blocks must be >= 1");
+        }
+        if self.export_profile > EXPORT_PROFILE_SLIM_ROUTE_C {
+            return Err("invalid export_profile");
+        }
+        if network.is_production() {
+            if self.earned_bond_floor_lemma < MIN_EARNED_BOND_FLOOR_LEMMA {
+                return Err("earned_bond_floor_lemma below 25 QED production floor");
+            }
+            if self.committee_quorum_k < 2 {
+                return Err("production committee_quorum_k must be >= 2");
+            }
+            if self.steady_witness_count < 4 {
+                return Err("production steady_witness_count must be >= 4");
+            }
+        } else if self.steady_witness_count == 0 {
+            return Err("steady_witness_count must be >= 1");
+        }
+        Ok(())
+    }
 }
 
 /// 4-slot Genesis Seed (`[auth_pubkey, seed_pubkey, reward_wallet, is_archive]`).
@@ -343,9 +400,12 @@ pub struct GenesisStateRoots {
 pub enum GenesisError {
     SeedsNotSortedOrDuplicate,
     DuplicateSeedPubKey,
+    InvalidAuthPubKey,
+    InvalidSeedPubKey,
     GoalsNotSortedOrDuplicate,
     GoalsRootMismatch,
     InsufficientProductionSeeds,
+    SupplyOverflow,
 }
 
 impl fmt::Display for GenesisError {
@@ -356,21 +416,54 @@ impl fmt::Display for GenesisError {
 
 impl core::error::Error for GenesisError {}
 
-/// Deterministically build `State[0]` 256-bit JMT state roots and `genesis_state_hash`.
+/// Deterministically build `State[0]` 256-bit JMT state roots and `genesis_state_hash`,
+/// strictly validating every genesis seed's auth/BLS public keys and checked supply addition.
 pub fn compute_genesis_state_roots(
     genesis: &GenesisConfig,
     goals: &[GenesisGoalEntry],
     params: &ProtocolParams,
 ) -> Result<GenesisStateRoots, GenesisError> {
+    compute_genesis_state_roots_inner(genesis, goals, params, true)
+}
+
+/// Schema-only variant skipping BLS G1 curve subgroup verification (ONLY for synthetic locked
+/// golden CBOR/JMT test vectors that use placeholder 48-byte seed keys).
+#[doc(hidden)]
+pub fn compute_genesis_state_roots_unchecked_keys(
+    genesis: &GenesisConfig,
+    goals: &[GenesisGoalEntry],
+    params: &ProtocolParams,
+) -> Result<GenesisStateRoots, GenesisError> {
+    compute_genesis_state_roots_inner(genesis, goals, params, false)
+}
+
+fn compute_genesis_state_roots_inner(
+    genesis: &GenesisConfig,
+    goals: &[GenesisGoalEntry],
+    params: &ProtocolParams,
+    validate_keys: bool,
+) -> Result<GenesisStateRoots, GenesisError> {
     if genesis.network.is_production() && genesis.genesis_seeds.len() < params.min_genesis_nodes {
         return Err(GenesisError::InsufficientProductionSeeds);
     }
 
-    // Verify seeds strictly sorted ascending by derived node_id & unique seed_pubkey
+    // Verify seeds strictly sorted ascending by derived node_id, unique seed_pubkey, and valid keys
     let seed_ids: Vec<NodeId> = genesis.genesis_seeds.iter().map(GenesisSeed::node_id).collect();
     for w in seed_ids.windows(2) {
         if w[0] >= w[1] {
             return Err(GenesisError::SeedsNotSortedOrDuplicate);
+        }
+    }
+    for s in &genesis.genesis_seeds {
+        s.auth_pubkey
+            .validate_shape()
+            .map_err(|_| GenesisError::InvalidAuthPubKey)?;
+        if !params.enabled_sig_algs.contains(&s.auth_pubkey.alg_id) {
+            return Err(GenesisError::InvalidAuthPubKey);
+        }
+        if validate_keys {
+            validate_seed_pubkey(&s.seed_pubkey, &params.enabled_seed_algs)
+                .map_err(|_| GenesisError::InvalidSeedPubKey)?;
         }
     }
     for i in 0..genesis.genesis_seeds.len() {
@@ -439,7 +532,9 @@ pub fn compute_genesis_state_roots(
     let mut goals_kv: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(goals.len());
     let mut initial_supply: u64 = 0;
     for g in goals {
-        initial_supply = initial_supply.saturating_add(g.escrow_lemma);
+        initial_supply = initial_supply
+            .checked_add(g.escrow_lemma)
+            .ok_or(GenesisError::SupplyOverflow)?;
         let mut key = Vec::with_capacity(1 + g.goal_id.len());
         key.push(0x21);
         key.extend_from_slice(g.goal_id.as_bytes());
@@ -498,4 +593,120 @@ pub fn compute_genesis_state_roots(
         gas_merkle_root_0,
         genesis_state_hash,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lemmarium_crypto::{AuthKeypair, BlsSecretKey, SIG_ALG_ED25519};
+
+    #[test]
+    fn params_validate_invariants_enforces_production_floors() {
+        let base = ProtocolParams::mainnet_v1();
+        assert!(base.validate_invariants(Network::Mainnet).is_ok());
+        assert!(base.validate_invariants(Network::Devnet).is_ok());
+
+        let mut p = base.clone();
+        p.committee_quorum_k = 1;
+        assert!(p.validate_invariants(Network::Mainnet).is_err());
+
+        let mut p = base.clone();
+        p.steady_witness_count = 3;
+        assert!(p.validate_invariants(Network::Mainnet).is_err());
+
+        let mut p = base.clone();
+        p.earned_bond_ratio_bps = 500;
+        assert!(p.validate_invariants(Network::Mainnet).is_err());
+
+        let mut p = base.clone();
+        p.archive_da_reward_sample_k = 0;
+        assert!(p.validate_invariants(Network::Mainnet).is_err());
+
+        let mut p = base.clone();
+        p.wall_clock_slack_bps = 100;
+        assert!(p.validate_invariants(Network::Mainnet).is_err());
+
+        let mut p = base.clone();
+        p.reward_bucket_blocks = p.blocks_per_epoch + 1;
+        assert!(p.validate_invariants(Network::Mainnet).is_err());
+
+        let mut p = base.clone();
+        p.tx_inclusion_window_blocks = 0;
+        assert!(p.validate_invariants(Network::Mainnet).is_err());
+
+        let mut p = base.clone();
+        p.review_panel_size = 3;
+        p.review_quorum = 4;
+        assert!(p.validate_invariants(Network::Mainnet).is_err());
+
+        let mut p = base.clone();
+        p.committee_size_m = 2;
+        p.committee_quorum_k = 3;
+        assert!(p.validate_invariants(Network::Mainnet).is_err());
+    }
+
+    #[test]
+    fn compute_genesis_rejects_invalid_bls_key_and_supply_overflow() {
+        let params = ProtocolParams::devnet_v1();
+        let kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x11; 32]).unwrap();
+        let bad_seed = GenesisSeed {
+            auth_pubkey: kp.public_key(),
+            seed_pubkey: SeedPubKey::new(1, vec![0xB1; 48]).unwrap(),
+            reward_wallet: [0x22; 32],
+            is_archive: true,
+        };
+        let bad_gen = GenesisConfig {
+            version: 1,
+            network: Network::Devnet,
+            genesis_seed: [0x01; 32],
+            initial_foundation: "mathlib-v4.36.0".into(),
+            mathlib_manifest_sha256: [0x02; 32],
+            genesis_seeds: vec![bad_seed],
+            genesis_goals_merkle_root: merkle_root(&[]),
+        };
+        assert_eq!(
+            compute_genesis_state_roots(&bad_gen, &[], &params),
+            Err(GenesisError::InvalidSeedPubKey)
+        );
+
+        let bls = BlsSecretKey::keygen_ietf(&[0x33; 32], b"").unwrap();
+        let good_seed = GenesisSeed {
+            auth_pubkey: kp.public_key(),
+            seed_pubkey: bls.public_key(),
+            reward_wallet: [0x22; 32],
+            is_archive: true,
+        };
+        let g1 = GenesisGoalEntry {
+            goal_id: "g1".into(),
+            title: "t1".into(),
+            foundation: "mathlib-v4.36.0".into(),
+            deps_lock: BTreeMap::new(),
+            escrow_lemma: u64::MAX,
+            statement_raw_bytes: b"a\n".to_vec(),
+        };
+        let g2 = GenesisGoalEntry {
+            goal_id: "g2".into(),
+            title: "t2".into(),
+            foundation: "mathlib-v4.36.0".into(),
+            deps_lock: BTreeMap::new(),
+            escrow_lemma: 1,
+            statement_raw_bytes: b"b\n".to_vec(),
+        };
+        let e1 = g1.encode_canonical();
+        let e2 = g2.encode_canonical();
+        let groot = merkle_root(&[(b"g1".as_slice(), e1.as_slice()), (b"g2".as_slice(), e2.as_slice())]);
+        let ov_gen = GenesisConfig {
+            version: 1,
+            network: Network::Devnet,
+            genesis_seed: [0x01; 32],
+            initial_foundation: "mathlib-v4.36.0".into(),
+            mathlib_manifest_sha256: [0x02; 32],
+            genesis_seeds: vec![good_seed],
+            genesis_goals_merkle_root: groot,
+        };
+        assert_eq!(
+            compute_genesis_state_roots(&ov_gen, &[g1, g2], &params),
+            Err(GenesisError::SupplyOverflow)
+        );
+    }
 }

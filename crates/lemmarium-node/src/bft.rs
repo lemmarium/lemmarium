@@ -62,6 +62,14 @@ pub struct BftHeightConfig {
     pub enabled_sig_algs: Vec<u8>,
 }
 
+/// Maximum future rounds accepted ahead of `self.round` (`F-12` memory/DoS bound).
+pub const MAX_FUTURE_ROUND_WINDOW: u32 = 16;
+
+/// Votes indexed by `round -> header_hash_opt -> witness_id -> Vote` (`F-11`),
+/// allowing up to 2 distinct votes per `(round, witness_id)` so same-round equivocating
+/// quorums always trigger `SafetyHalt` in addition to emitting `0x66 DOUBLE_SIGN_REPORT`.
+pub type RoundVoteMap = BTreeMap<u32, BTreeMap<Option<Hash32>, BTreeMap<NodeId, Vote>>>;
+
 /// Deterministic Tendermint-Lite BFT state machine for one witness node at a single height.
 pub struct BftEngine {
     pub node_id: NodeId,
@@ -70,9 +78,11 @@ pub struct BftEngine {
     pub step: BftStep,
     pub proposals: BTreeMap<Hash32, BlockPropose>,
     pub proposals_by_round: BTreeMap<u32, Hash32>,
-    pub seen_prevotes: BTreeMap<u32, BTreeMap<NodeId, Vote>>,
-    pub seen_precommits: BTreeMap<u32, BTreeMap<NodeId, Vote>>,
+    pub seen_prevotes: RoundVoteMap,
+    pub seen_precommits: RoundVoteMap,
     pub finalized_hash: Option<Hash32>,
+    prevotes_by_witness: BTreeMap<(u32, NodeId), Vec<Option<Hash32>>>,
+    precommits_by_witness: BTreeMap<(u32, NodeId), Vec<Option<Hash32>>>,
     early_requested_proposals: BTreeSet<(u32, Hash32)>,
     requested_proposals: BTreeSet<(u32, Hash32)>,
     reported_double_signs: BTreeSet<(NodeId, u32, u8)>,
@@ -80,34 +90,86 @@ pub struct BftEngine {
 
 impl BftEngine {
     pub fn new(node_id: NodeId, cfg: BftHeightConfig, wal: &ConsensusWal) -> Self {
-        assert!(!cfg.witnesses.is_empty(), "BftEngine requires non-empty witness set");
-        assert!(cfg.quorum >= 1 && cfg.quorum <= cfg.witnesses.len(), "invalid BFT quorum");
+        let valid_quorum = !cfg.witnesses.is_empty()
+            && cfg.quorum >= 1
+            && cfg.quorum <= cfg.witnesses.len();
         let mut proposals = BTreeMap::new();
         let mut proposals_by_round = BTreeMap::new();
+        let mut seen_prevotes: RoundVoteMap = BTreeMap::new();
+        let mut seen_precommits: RoundVoteMap = BTreeMap::new();
+        let mut prevotes_by_witness: BTreeMap<(u32, NodeId), Vec<Option<Hash32>>> = BTreeMap::new();
+        let mut precommits_by_witness: BTreeMap<(u32, NodeId), Vec<Option<Hash32>>> = BTreeMap::new();
         let mut round = 0u32;
-        if let Some(lock) = wal.get_lock(cfg.height) {
-            if let Ok(prop) = lock.decode_propose() {
-                proposals_by_round.entry(prop.round).or_insert(lock.locked_hash);
-                proposals.insert(lock.locked_hash, prop);
+
+        if valid_quorum {
+            if let Some(lock) = wal.get_lock(cfg.height) {
+                if let Ok(prop) = lock.decode_propose() {
+                    proposals_by_round.entry(prop.round).or_insert(lock.locked_hash);
+                    proposals.insert(lock.locked_hash, prop);
+                }
+                round = lock.locked_round;
             }
-            round = lock.locked_round;
-        }
-        // Resume at highest round where we already signed a vote in WAL
-        for v in wal.signed_votes_for_height(cfg.height) {
-            if v.round > round {
-                round = v.round;
+            // Resume at highest round where we already signed a vote in WAL AND seed our own
+            // WAL votes into `seen_prevotes` / `seen_precommits` (`F-22`).
+            let is_self_witness = cfg.witnesses.contains(&node_id);
+            for v in wal.signed_votes_for_height(cfg.height) {
+                if v.round > round {
+                    round = v.round;
+                }
+                if is_self_witness
+                    && let Ok(vote) = Vote::decode_canonical(&v.vote_cbor)
+                    && vote.block_height == cfg.height
+                    && vote.witness_id == node_id
+                {
+                    if v.step == WAL_STEP_PREVOTE {
+                        let h_opt = vote.header_hash_opt;
+                        seen_prevotes
+                            .entry(vote.round)
+                            .or_default()
+                            .entry(h_opt)
+                            .or_default()
+                            .insert(vote.witness_id, vote);
+                        let list = prevotes_by_witness
+                            .entry((v.round, node_id))
+                            .or_default();
+                        if !list.contains(&h_opt) && list.len() < 2 {
+                            list.push(h_opt);
+                        }
+                    } else if v.step == WAL_STEP_PRECOMMIT {
+                        let h_opt = vote.header_hash_opt;
+                        seen_precommits
+                            .entry(vote.round)
+                            .or_default()
+                            .entry(h_opt)
+                            .or_default()
+                            .insert(vote.witness_id, vote);
+                        let list = precommits_by_witness
+                            .entry((v.round, node_id))
+                            .or_default();
+                        if !list.contains(&h_opt) && list.len() < 2 {
+                            list.push(h_opt);
+                        }
+                    }
+                }
             }
         }
         Self {
             node_id,
             cfg,
             round,
-            step: BftStep::Propose,
+            step: if valid_quorum {
+                BftStep::Propose
+            } else {
+                // F-13: clean halted state instead of panicking on empty or < 4 production roster!
+                BftStep::SafetyHalted
+            },
             proposals,
             proposals_by_round,
-            seen_prevotes: BTreeMap::new(),
-            seen_precommits: BTreeMap::new(),
+            seen_prevotes,
+            seen_precommits,
             finalized_hash: None,
+            prevotes_by_witness,
+            precommits_by_witness,
             early_requested_proposals: BTreeSet::new(),
             requested_proposals: BTreeSet::new(),
             reported_double_signs: BTreeSet::new(),
@@ -118,12 +180,122 @@ impl BftEngine {
         self.cfg.witnesses.contains(&self.node_id)
     }
 
+    pub fn proposer_for_round_opt(&self, round: u32) -> Option<NodeId> {
+        if self.cfg.witnesses.is_empty() {
+            return None;
+        }
+        Some(self.cfg.witnesses[(round as usize) % self.cfg.witnesses.len()])
+    }
+
     pub fn proposer_for_round(&self, round: u32) -> NodeId {
-        self.cfg.witnesses[(round as usize) % self.cfg.witnesses.len()]
+        self.proposer_for_round_opt(round).unwrap_or([0u8; 32])
+    }
+
+    /// Lightweight cryptographic pre-check for `0x61 BLOCK_PROPOSE` / `0x65` responses
+    /// BEFORE triggering `0x70 WANT_TX_RECORD` cold pulls (`F-05`).
+    pub fn precheck_propose_before_pulls(
+        &self,
+        propose: &BlockPropose,
+        max_executed_txs_per_block: usize,
+        max_block_body_bytes: usize,
+    ) -> bool {
+        if self.step == BftStep::Finalized || self.step == BftStep::SafetyHalted {
+            return false;
+        }
+        if propose.block_height != self.cfg.height || propose.header.block_height != self.cfg.height
+        {
+            return false;
+        }
+        if propose.round > self.round.saturating_add(MAX_FUTURE_ROUND_WINDOW) {
+            return false;
+        }
+        if self.proposer_for_round_opt(propose.round) != Some(propose.sender_id) {
+            return false;
+        }
+        if propose.body.executed_tx_refs.len() > max_executed_txs_per_block {
+            return false;
+        }
+        let body_bytes = propose.body.encode_canonical();
+        if body_bytes.len() > max_block_body_bytes {
+            return false;
+        }
+        if propose.header.body_hash != lemmarium_crypto::sha256(&body_bytes) {
+            return false;
+        }
+        let Some(sender_pk) = self.cfg.witness_pubkeys.get(&propose.sender_id) else {
+            return false;
+        };
+        let digest = propose.sign_digest(self.cfg.network, &self.cfg.chain_context_hash);
+        if verify_auth_sig(sender_pk, &digest, &propose.sig, &self.cfg.enabled_sig_algs).is_err() {
+            return false;
+        }
+        let hh = propose.header.header_hash();
+        if let Some(qc) = &propose.locked_qc {
+            if propose.header.orig_round > qc.locked_round
+                || qc.locked_round >= propose.round
+                || qc.header_hash != hh
+            {
+                return false;
+            }
+            if !self.verify_prevote_qc(qc) {
+                return false;
+            }
+        } else if propose.header.orig_round != propose.round {
+            return false;
+        }
+        true
+    }
+
+    /// Lightweight `FinalityCert` + `body_hash` check BEFORE triggering `0x70 WANT_TX_RECORD`
+    /// cold pulls during `0x74/0x75` block sync (`F-05`).
+    pub fn verify_finality_cert_only(&self, block: &Block) -> bool {
+        if self.step == BftStep::SafetyHalted {
+            return false;
+        }
+        if block.header.block_height != self.cfg.height {
+            return false;
+        }
+        if block.header.orig_round > block.finality_cert.round {
+            return false;
+        }
+        if block.header.body_hash != block.body.body_hash() {
+            return false;
+        }
+        if block.finality_cert.precommits.len() < self.cfg.quorum {
+            return false;
+        }
+        let hh = block.header.header_hash();
+        let mut prev_nid: Option<NodeId> = None;
+        for (nid, sig) in &block.finality_cert.precommits {
+            if let Some(p) = prev_nid
+                && p >= *nid
+            {
+                return false;
+            }
+            prev_nid = Some(*nid);
+            let Some(pk) = self.cfg.witness_pubkeys.get(nid) else {
+                return false;
+            };
+            let dummy = Vote {
+                block_height: self.cfg.height,
+                round: block.finality_cert.round,
+                header_hash_opt: Some(hh),
+                witness_id: *nid,
+                sig: sig.clone(),
+            };
+            let digest = dummy.precommit_digest(self.cfg.network, &self.cfg.chain_context_hash);
+            if verify_auth_sig(pk, &digest, sig, &self.cfg.enabled_sig_algs).is_err() {
+                return false;
+            }
+        }
+        true
     }
 
     /// Re-emit any already-signed WAL votes for `self.round` after crash recovery (idempotent!).
     pub fn replay_wal_votes_for_current_round(&self, wal: &ConsensusWal) -> Vec<BftAction> {
+        if self.step == BftStep::SafetyHalted {
+            return Vec::new();
+        }
         let mut actions = Vec::new();
         if let Some(pv) = wal.get_vote(self.cfg.height, self.round, WAL_STEP_PREVOTE)
             && let Ok(vote) = Vote::decode_canonical(&pv.vote_cbor)
@@ -153,7 +325,7 @@ impl BftEngine {
         if self.step == BftStep::Finalized || self.step == BftStep::SafetyHalted {
             return Ok(Vec::new());
         }
-        if self.proposer_for_round(self.round) != self.node_id {
+        if self.proposer_for_round_opt(self.round) != Some(self.node_id) {
             return Ok(Vec::new());
         }
 
@@ -215,7 +387,10 @@ impl BftEngine {
         {
             return Ok(Vec::new());
         }
-        if propose.sender_id != self.proposer_for_round(propose.round) {
+        if propose.round > self.round.saturating_add(MAX_FUTURE_ROUND_WINDOW) {
+            return Ok(Vec::new());
+        }
+        if self.proposer_for_round_opt(propose.round) != Some(propose.sender_id) {
             return Ok(Vec::new());
         }
         if propose.header.body_hash != propose.body.body_hash() {
@@ -241,7 +416,38 @@ impl BftEngine {
             if !self.verify_prevote_qc(qc) {
                 return Ok(Vec::new());
             }
+            // F-11: Detect conflicting PrevoteQC at equal round against our WAL lock or seen prevotes!
+            if let Some(lock) = wal.get_lock(self.cfg.height)
+                && qc.locked_round == lock.locked_round
+                && qc.header_hash != lock.locked_hash
+            {
+                self.step = BftStep::SafetyHalted;
+                return Ok(vec![BftAction::SafetyHalt(
+                    "conflicting PrevoteQC in locked_qc at same round",
+                )]);
+            }
+            if self.has_other_prevote_quorum(qc.locked_round, qc.header_hash) {
+                self.step = BftStep::SafetyHalted;
+                return Ok(vec![BftAction::SafetyHalt(
+                    "conflicting PrevoteQC in locked_qc vs seen prevotes",
+                )]);
+            }
         } else if propose.header.orig_round != propose.round {
+            return Ok(Vec::new());
+        }
+
+        // F-12: Reject a 2nd distinct proposal for an already-populated `proposals_by_round[r]`
+        // unless quorum-backed (e.g. pulled via `0x65 WANT_PROPOSAL`).
+        let quorum_backed = self.has_quorum_backing_for_hash(&hh);
+        if self
+            .proposals_by_round
+            .get(&propose.round)
+            .is_some_and(|&existing| existing != hh)
+            && !quorum_backed
+        {
+            return Ok(Vec::new());
+        }
+        if self.proposals.len() >= 64 && !self.proposals.contains_key(&hh) && !quorum_backed {
             return Ok(Vec::new());
         }
 
@@ -278,6 +484,10 @@ impl BftEngine {
         if vote.block_height != self.cfg.height {
             return Ok(Vec::new());
         }
+        let r = vote.round;
+        if r > self.round.saturating_add(MAX_FUTURE_ROUND_WINDOW) {
+            return Ok(Vec::new());
+        }
         let Some(pk) = self.cfg.witness_pubkeys.get(&vote.witness_id) else {
             return Ok(Vec::new());
         };
@@ -286,25 +496,49 @@ impl BftEngine {
             return Ok(Vec::new());
         }
 
-        let mut actions = Vec::new();
-        let r = vote.round;
-        let existing_prev = self
+        // Exact duplicate `(round, header_hash_opt, witness_id)` -> ignore
+        if self
             .seen_prevotes
             .get(&r)
-            .and_then(|m| m.get(&vote.witness_id))
-            .cloned();
-        if let Some(prev) = existing_prev {
-            if prev.header_hash_opt != vote.header_hash_opt
-                && let Some(ds) = self.make_double_sign_report(WAL_STEP_PREVOTE, &prev, &vote, keypair)
-            {
-                actions.push(BftAction::EmitDoubleSign(ds));
-            }
-            return Ok(actions);
+            .and_then(|by_h| by_h.get(&vote.header_hash_opt))
+            .is_some_and(|by_w| by_w.contains_key(&vote.witness_id))
+        {
+            return Ok(Vec::new());
         }
+
+        let mut actions = Vec::new();
+        // F-11: Allow up to 2 distinct votes per `(round, witness_id)` while emitting `0x66` on the
+        // 2nd distinct vote so same-round conflicting `PrevoteQC`s always trigger `SafetyHalt`!
+        let prior_hashes = self
+            .prevotes_by_witness
+            .get(&(r, vote.witness_id))
+            .cloned()
+            .unwrap_or_default();
+        if prior_hashes.len() >= 2 {
+            return Ok(Vec::new());
+        }
+        if let Some(&first_h) = prior_hashes.first()
+            && let Some(prev) = self
+                .seen_prevotes
+                .get(&r)
+                .and_then(|by_h| by_h.get(&first_h))
+                .and_then(|by_w| by_w.get(&vote.witness_id))
+                .cloned()
+            && let Some(ds) = self.make_double_sign_report(WAL_STEP_PREVOTE, &prev, &vote, keypair)
+        {
+            actions.push(BftAction::EmitDoubleSign(ds));
+        }
+
         self.seen_prevotes
             .entry(r)
             .or_default()
+            .entry(vote.header_hash_opt)
+            .or_default()
             .insert(vote.witness_id, vote.clone());
+        self.prevotes_by_witness
+            .entry((r, vote.witness_id))
+            .or_default()
+            .push(vote.header_hash_opt);
 
         // Check higher-round fast-forward (`>= f + 1 = W - Q(W) + 1` distinct witnesses in `r > self.round`)
         // and immediately replay cached events for the new round.
@@ -349,6 +583,10 @@ impl BftEngine {
         if vote.block_height != self.cfg.height {
             return Ok(Vec::new());
         }
+        let r = vote.round;
+        if r > self.round.saturating_add(MAX_FUTURE_ROUND_WINDOW) {
+            return Ok(Vec::new());
+        }
         let Some(pk) = self.cfg.witness_pubkeys.get(&vote.witness_id) else {
             return Ok(Vec::new());
         };
@@ -357,26 +595,50 @@ impl BftEngine {
             return Ok(Vec::new());
         }
 
-        let mut actions = Vec::new();
-        let r = vote.round;
-        let existing_prev = self
+        // Exact duplicate `(round, header_hash_opt, witness_id)` -> ignore
+        if self
             .seen_precommits
             .get(&r)
-            .and_then(|m| m.get(&vote.witness_id))
-            .cloned();
-        if let Some(prev) = existing_prev {
-            if prev.header_hash_opt != vote.header_hash_opt
-                && let Some(ds) =
-                    self.make_double_sign_report(WAL_STEP_PRECOMMIT, &prev, &vote, keypair)
-            {
-                actions.push(BftAction::EmitDoubleSign(ds));
-            }
-            return Ok(actions);
+            .and_then(|by_h| by_h.get(&vote.header_hash_opt))
+            .is_some_and(|by_w| by_w.contains_key(&vote.witness_id))
+        {
+            return Ok(Vec::new());
         }
+
+        let mut actions = Vec::new();
+        // F-11: Allow up to 2 distinct precommits per `(round, witness_id)` while emitting `0x66`
+        // so same-round conflicting `FinalityCert`s trigger `SafetyHalt`!
+        let prior_hashes = self
+            .precommits_by_witness
+            .get(&(r, vote.witness_id))
+            .cloned()
+            .unwrap_or_default();
+        if prior_hashes.len() >= 2 {
+            return Ok(Vec::new());
+        }
+        if let Some(&first_h) = prior_hashes.first()
+            && let Some(prev) = self
+                .seen_precommits
+                .get(&r)
+                .and_then(|by_h| by_h.get(&first_h))
+                .and_then(|by_w| by_w.get(&vote.witness_id))
+                .cloned()
+            && let Some(ds) =
+                self.make_double_sign_report(WAL_STEP_PRECOMMIT, &prev, &vote, keypair)
+        {
+            actions.push(BftAction::EmitDoubleSign(ds));
+        }
+
         self.seen_precommits
             .entry(r)
             .or_default()
+            .entry(vote.header_hash_opt)
+            .or_default()
             .insert(vote.witness_id, vote.clone());
+        self.precommits_by_witness
+            .entry((r, vote.witness_id))
+            .or_default()
+            .push(vote.header_hash_opt);
 
         // Check higher-round fast-forward (`>= f + 1 = W - Q(W) + 1`) and replay cached events.
         if self.step != BftStep::Finalized
@@ -393,13 +655,15 @@ impl BftEngine {
             let matching: Vec<(NodeId, lemmarium_crypto::AuthSig)> = self
                 .seen_precommits
                 .get(&r)
+                .and_then(|by_h| by_h.get(&Some(hh)))
                 .into_iter()
-                .flat_map(|m| m.values())
-                .filter(|v| v.header_hash_opt == Some(hh))
+                .flat_map(|by_w| by_w.values())
                 .map(|v| (v.witness_id, v.sig.clone()))
                 .collect();
 
             if matching.len() >= self.cfg.quorum {
+                // F-11: Check for conflicting `FinalityCert` against EITHER `self.finalized_hash`
+                // OR another `Some(other_h)` reaching `>= Q(W)` precommits at any round!
                 if let Some(prev_fin) = self.finalized_hash {
                     if prev_fin != hh {
                         self.step = BftStep::SafetyHalted;
@@ -407,6 +671,11 @@ impl BftEngine {
                         return Ok(actions);
                     }
                     // Idempotent duplicate finality cert for same hash
+                    return Ok(actions);
+                }
+                if self.has_other_precommit_quorum(hh) {
+                    self.step = BftStep::SafetyHalted;
+                    actions.push(BftAction::SafetyHalt("conflicting FinalityCert in same height"));
                     return Ok(actions);
                 }
 
@@ -480,7 +749,10 @@ impl BftEngine {
                 actions.append(&mut sub);
             }
         }
-        if self.step != BftStep::Finalized && self.round < u32::MAX {
+        if self.step != BftStep::Finalized
+            && self.step != BftStep::SafetyHalted
+            && self.round < u32::MAX
+        {
             self.round += 1;
             self.step = BftStep::Propose;
             self.replay_cached_round_events(keypair, wal, &mut actions)?;
@@ -498,51 +770,18 @@ impl BftEngine {
     where
         V: FnOnce(&BlockHeader, &BlockBody) -> bool,
     {
-        if self.step == BftStep::SafetyHalted {
-            return Vec::new();
-        }
-        if block.header.block_height != self.cfg.height {
-            return Vec::new();
-        }
-        if block.header.orig_round > block.finality_cert.round {
-            return Vec::new();
-        }
-        if block.header.body_hash != block.body.body_hash() {
-            return Vec::new();
-        }
-        if block.finality_cert.precommits.len() < self.cfg.quorum {
+        if !self.verify_finality_cert_only(&block) {
             return Vec::new();
         }
         let hh = block.header.header_hash();
-        let mut prev_nid: Option<NodeId> = None;
-        for (nid, sig) in &block.finality_cert.precommits {
-            if let Some(p) = prev_nid
-                && p >= *nid
-            {
-                return Vec::new();
-            }
-            prev_nid = Some(*nid);
-            let Some(pk) = self.cfg.witness_pubkeys.get(nid) else {
-                return Vec::new();
-            };
-            let dummy = Vote {
-                block_height: self.cfg.height,
-                round: block.finality_cert.round,
-                header_hash_opt: Some(hh),
-                witness_id: *nid,
-                sig: sig.clone(),
-            };
-            let digest = dummy.precommit_digest(self.cfg.network, &self.cfg.chain_context_hash);
-            if verify_auth_sig(pk, &digest, sig, &self.cfg.enabled_sig_algs).is_err() {
-                return Vec::new();
-            }
-        }
 
         if let Some(prev_fin) = self.finalized_hash {
             if prev_fin != hh {
                 self.step = BftStep::SafetyHalted;
                 return vec![BftAction::SafetyHalt("conflicting FinalityCert at same height")];
             }
+            // Idempotent duplicate finalized block for the same hash: return empty to prevent
+            // `FinalizeBlock` / `0x82` echo storms! (Commit failures use `reset_uncommitted_finalization`.)
             return Vec::new();
         }
 
@@ -552,6 +791,15 @@ impl BftEngine {
         self.finalized_hash = Some(hh);
         self.step = BftStep::Finalized;
         vec![BftAction::FinalizeBlock(block)]
+    }
+
+    /// Roll back an uncommitted `BftStep::Finalized` transition (e.g., if `commit_block_atomic`
+    /// fails transiently after `on_finalized_block` returned `FinalizeBlock`, `F-03`).
+    pub fn reset_uncommitted_finalization(&mut self) {
+        if self.step == BftStep::Finalized {
+            self.finalized_hash = None;
+            self.step = BftStep::Propose;
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -616,10 +864,8 @@ impl BftEngine {
             .seen_prevotes
             .get(&cur_r)
             .into_iter()
-            .flat_map(|m| m.values())
-            .filter_map(|v| v.header_hash_opt)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
+            .flat_map(|by_h| by_h.keys())
+            .filter_map(|&h_opt| h_opt)
             .collect();
         for hh in hashes_in_round {
             self.check_prevote_quorum_at_round(cur_r, hh, keypair, wal, actions)?;
@@ -641,13 +887,50 @@ impl BftEngine {
 
     fn distinct_witnesses_in_round(&self, r: u32) -> usize {
         let mut set = BTreeSet::new();
-        if let Some(m) = self.seen_prevotes.get(&r) {
-            set.extend(m.keys().copied());
+        if let Some(by_h) = self.seen_prevotes.get(&r) {
+            for by_w in by_h.values() {
+                set.extend(by_w.keys().copied());
+            }
         }
-        if let Some(m) = self.seen_precommits.get(&r) {
-            set.extend(m.keys().copied());
+        if let Some(by_h) = self.seen_precommits.get(&r) {
+            for by_w in by_h.values() {
+                set.extend(by_w.keys().copied());
+            }
         }
         set.len()
+    }
+
+    fn has_other_prevote_quorum(&self, r: u32, hh: Hash32) -> bool {
+        self.seen_prevotes.get(&r).is_some_and(|by_h| {
+            by_h.iter()
+                .any(|(&h_opt, by_w)| h_opt.is_some_and(|o| o != hh) && by_w.len() >= self.cfg.quorum)
+        })
+    }
+
+    fn has_other_precommit_quorum(&self, hh: Hash32) -> bool {
+        self.seen_precommits.values().any(|by_h| {
+            by_h.iter()
+                .any(|(&h_opt, by_w)| h_opt.is_some_and(|o| o != hh) && by_w.len() >= self.cfg.quorum)
+        })
+    }
+
+    fn has_quorum_backing_for_hash(&self, hh: &Hash32) -> bool {
+        if self.requested_proposals.iter().any(|(_, h)| h == hh)
+            || self.early_requested_proposals.iter().any(|(_, h)| h == hh)
+        {
+            return true;
+        }
+        let skip = self.round_skip_threshold();
+        if self.seen_prevotes.values().any(|by_h| {
+            by_h.get(&Some(*hh))
+                .is_some_and(|by_w| by_w.len() >= skip)
+        }) {
+            return true;
+        }
+        self.seen_precommits.values().any(|by_h| {
+            by_h.get(&Some(*hh))
+                .is_some_and(|by_w| by_w.len() >= self.cfg.quorum)
+        })
     }
 
     fn verify_prevote_qc(&self, qc: &PrevoteQc) -> bool {
@@ -691,9 +974,9 @@ impl BftEngine {
         let mut votes: Vec<(NodeId, lemmarium_crypto::AuthSig)> = self
             .seen_prevotes
             .get(&r)
+            .and_then(|by_h| by_h.get(&Some(hh)))
             .into_iter()
-            .flat_map(|m| m.values())
-            .filter(|v| v.header_hash_opt == Some(hh))
+            .flat_map(|by_w| by_w.values())
             .map(|v| (v.witness_id, v.sig.clone()))
             .collect();
         if votes.len() < self.cfg.quorum {
@@ -721,21 +1004,7 @@ impl BftEngine {
         votes.sort_by_key(|(nid, _)| *nid);
 
         // Check for conflicting PrevoteQC at the SAME round `r`
-        let other_quorum_exists = self
-            .seen_prevotes
-            .get(&r)
-            .into_iter()
-            .flat_map(|m| m.values())
-            .filter_map(|v| v.header_hash_opt)
-            .filter(|&other_h| other_h != hh)
-            .any(|other_h| {
-                self.seen_prevotes[&r]
-                    .values()
-                    .filter(|v| v.header_hash_opt == Some(other_h))
-                    .count()
-                    >= self.cfg.quorum
-            });
-        if other_quorum_exists {
+        if self.has_other_prevote_quorum(r, hh) {
             self.step = BftStep::SafetyHalted;
             actions.push(BftAction::SafetyHalt("conflicting PrevoteQC in same round"));
             return Ok(());
@@ -807,6 +1076,9 @@ impl BftEngine {
         let rounds: Vec<u32> = self.seen_prevotes.keys().copied().collect();
         for r in rounds {
             self.check_prevote_quorum_at_round(r, hh, keypair, wal, actions)?;
+            if self.step == BftStep::SafetyHalted {
+                return Ok(());
+            }
         }
         // Also check if a FinalityCert was waiting on this proposal
         let pc_rounds: Vec<u32> = self.seen_precommits.keys().copied().collect();
@@ -814,9 +1086,9 @@ impl BftEngine {
             let matching: Vec<(NodeId, lemmarium_crypto::AuthSig)> = self
                 .seen_precommits
                 .get(&r)
+                .and_then(|by_h| by_h.get(&Some(hh)))
                 .into_iter()
-                .flat_map(|m| m.values())
-                .filter(|v| v.header_hash_opt == Some(hh))
+                .flat_map(|by_w| by_w.values())
                 .map(|v| (v.witness_id, v.sig.clone()))
                 .collect();
             if matching.len() >= self.cfg.quorum
@@ -907,5 +1179,322 @@ impl BftEngine {
         let digest = report.whistleblower_digest(self.cfg.network, &self.cfg.chain_context_hash);
         report.whistleblower_sig = keypair.sign_deterministic(&digest).expect("sign");
         Some(report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lemmarium_crypto::{
+        BLS12_381_SIG_LEN, SEED_ALG_BLS12_381, SIG_ALG_ED25519, SeedReveal, sha256,
+    };
+
+    fn make_witness_set(n: usize) -> (Vec<AuthKeypair>, BftHeightConfig) {
+        let mut kps = Vec::with_capacity(n);
+        let mut witnesses = Vec::with_capacity(n);
+        let mut witness_pubkeys = BTreeMap::new();
+        for i in 0..n {
+            let kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[(i as u8) + 1; 32]).unwrap();
+            let pk = kp.public_key();
+            let nid = pk.derive_node_id();
+            witnesses.push(nid);
+            witness_pubkeys.insert(nid, pk);
+            kps.push(kp);
+        }
+        let quorum = (2 * n) / 3 + 1;
+        let cfg = BftHeightConfig {
+            network: Network::Devnet,
+            chain_context_hash: sha256(b"bft-test-ctx"),
+            height: 5,
+            witnesses,
+            witness_pubkeys,
+            quorum,
+            enabled_sig_algs: vec![SIG_ALG_ED25519],
+        };
+        (kps, cfg)
+    }
+
+    fn make_header(cfg: &BftHeightConfig, orig_proposer_id: NodeId, orig_round: u32, ts: u64, body: &BlockBody) -> BlockHeader {
+        BlockHeader {
+            genesis_hash: cfg.chain_context_hash,
+            block_height: cfg.height,
+            prev_block_hash: sha256(b"prev"),
+            orig_proposer_id,
+            orig_round,
+            timestamp_utc: ts,
+            body_hash: body.body_hash(),
+            proposer_bls_reveal: SeedReveal {
+                seed_alg_id: SEED_ALG_BLS12_381,
+                sig_bytes: vec![0u8; BLS12_381_SIG_LEN],
+            },
+            roster_merkle_root: [0u8; 32],
+            stubs_merkle_root: [0u8; 32],
+            goals_state_merkle_root: [0u8; 32],
+            gas_state_merkle_root: [0u8; 32],
+            next_block_seed: sha256(&ts.to_be_bytes()),
+            next_base_rate: 1,
+            next_ema_base_rate: 1,
+            next_transfer_fee_lemma: 1,
+        }
+    }
+
+    fn sign_propose(
+        cfg: &BftHeightConfig,
+        kp: &AuthKeypair,
+        round: u32,
+        header: BlockHeader,
+        body: BlockBody,
+        locked_qc: Option<PrevoteQc>,
+    ) -> BlockPropose {
+        let sender_id = kp.public_key().derive_node_id();
+        let mut p = BlockPropose {
+            block_height: cfg.height,
+            round,
+            sender_id,
+            header,
+            body,
+            locked_qc,
+            evidence: ProposeEvidence::default(),
+            sig: AuthSig {
+                alg_id: kp.alg_id(),
+                sig_bytes: Vec::new(),
+            },
+        };
+        let dig = p.sign_digest(cfg.network, &cfg.chain_context_hash);
+        p.sig = kp.sign_deterministic(&dig).unwrap();
+        p
+    }
+
+    fn sign_vote(
+        cfg: &BftHeightConfig,
+        kp: &AuthKeypair,
+        round: u32,
+        step: u8,
+        hh_opt: Option<Hash32>,
+    ) -> Vote {
+        let witness_id = kp.public_key().derive_node_id();
+        let mut v = Vote {
+            block_height: cfg.height,
+            round,
+            header_hash_opt: hh_opt,
+            witness_id,
+            sig: AuthSig {
+                alg_id: kp.alg_id(),
+                sig_bytes: Vec::new(),
+            },
+        };
+        let dig = if step == WAL_STEP_PREVOTE {
+            v.prevote_digest(cfg.network, &cfg.chain_context_hash)
+        } else {
+            v.precommit_digest(cfg.network, &cfg.chain_context_hash)
+        };
+        v.sig = kp.sign_deterministic(&dig).unwrap();
+        v
+    }
+
+    #[test]
+    fn bft_empty_or_invalid_quorum_enters_safety_halted_without_panic() {
+        let wal = ConsensusWal::in_memory();
+        let cfg = BftHeightConfig {
+            network: Network::Mainnet,
+            chain_context_hash: [0x11; 32],
+            height: 1,
+            witnesses: Vec::new(),
+            witness_pubkeys: BTreeMap::new(),
+            quorum: 0,
+            enabled_sig_algs: vec![SIG_ALG_ED25519],
+        };
+        let eng = BftEngine::new([0x22; 32], cfg, &wal);
+        assert_eq!(eng.step, BftStep::SafetyHalted);
+        assert_eq!(eng.proposer_for_round_opt(0), None);
+    }
+
+    #[test]
+    fn bft_wal_self_votes_seeded_into_seen_maps() {
+        let (kps, cfg) = make_witness_set(4);
+        let my_nid = cfg.witnesses[0];
+        let mut wal = ConsensusWal::in_memory();
+        let h1 = sha256(b"seeded-block");
+        let pv = sign_vote(&cfg, &kps[0], 2, WAL_STEP_PREVOTE, Some(h1));
+        let pc = sign_vote(&cfg, &kps[0], 2, WAL_STEP_PRECOMMIT, Some(h1));
+        wal.record_vote_before_send(cfg.height, 2, WAL_STEP_PREVOTE, Some(h1), || pv)
+            .unwrap();
+        wal.record_vote_before_send(cfg.height, 2, WAL_STEP_PRECOMMIT, Some(h1), || pc)
+            .unwrap();
+
+        let eng = BftEngine::new(my_nid, cfg, &wal);
+        assert_eq!(eng.round, 2);
+        assert!(
+            eng.seen_prevotes
+                .get(&2)
+                .and_then(|m| m.get(&Some(h1)))
+                .is_some_and(|w| w.contains_key(&my_nid))
+        );
+        assert!(
+            eng.seen_precommits
+                .get(&2)
+                .and_then(|m| m.get(&Some(h1)))
+                .is_some_and(|w| w.contains_key(&my_nid))
+        );
+    }
+
+    #[test]
+    fn bft_future_round_window_and_second_proposal_rejected() {
+        let (kps, cfg) = make_witness_set(4);
+        let mut wal = ConsensusWal::in_memory();
+        let mut eng = BftEngine::new(cfg.witnesses[1], cfg.clone(), &wal);
+
+        // Vote beyond +MAX_FUTURE_ROUND_WINDOW is dropped
+        let far_vote = sign_vote(
+            &cfg,
+            &kps[0],
+            MAX_FUTURE_ROUND_WINDOW + 1,
+            WAL_STEP_PREVOTE,
+            None,
+        );
+        let acts = eng.on_prevote(far_vote, &kps[1], &mut wal).unwrap();
+        assert!(acts.is_empty());
+        assert!(!eng.seen_prevotes.contains_key(&(MAX_FUTURE_ROUND_WINDOW + 1)));
+
+        // First proposal in round 0 accepted; second distinct proposal in round 0 rejected without quorum backing
+        let body = BlockBody::default();
+        let hdr1 = make_header(&cfg, cfg.witnesses[0], 0, 100, &body);
+        let hh1 = hdr1.header_hash();
+        let p1 = sign_propose(&cfg, &kps[0], 0, hdr1, body.clone(), None);
+        let acts1 = eng.on_propose(p1, &kps[1], &mut wal, |_, _| true).unwrap();
+        assert!(acts1.iter().any(|a| matches!(a, BftAction::BroadcastPrevote(_))));
+
+        let hdr2 = make_header(&cfg, cfg.witnesses[0], 0, 200, &body);
+        let hh2 = hdr2.header_hash();
+        assert_ne!(hh1, hh2);
+        let p2 = sign_propose(&cfg, &kps[0], 0, hdr2, body, None);
+        let acts2 = eng.on_propose(p2, &kps[1], &mut wal, |_, _| true).unwrap();
+        assert!(acts2.is_empty());
+        assert!(!eng.proposals.contains_key(&hh2));
+    }
+
+    #[test]
+    fn bft_same_round_conflicting_prevote_qc_and_locked_qc_trigger_safety_halt() {
+        let (kps, cfg) = make_witness_set(4);
+        let body = BlockBody::default();
+        let hdr_a = make_header(&cfg, cfg.witnesses[0], 0, 100, &body);
+        let hh_a = hdr_a.header_hash();
+        let hdr_b = make_header(&cfg, cfg.witnesses[0], 0, 200, &body);
+        let hh_b = hdr_b.header_hash();
+
+        // Case 1: same-round conflicting PrevoteQC via equivocating witnesses
+        let mut wal = ConsensusWal::in_memory();
+        let mut eng = BftEngine::new(cfg.witnesses[3], cfg.clone(), &wal);
+        let prop_a = sign_propose(&cfg, &kps[0], 0, hdr_a.clone(), body.clone(), None);
+        eng.on_propose(prop_a, &kps[3], &mut wal, |_, _| true).unwrap();
+        for i in 0..3 {
+            let v = sign_vote(&cfg, &kps[i], 0, WAL_STEP_PREVOTE, Some(hh_a));
+            eng.on_prevote(v, &kps[3], &mut wal).unwrap();
+        }
+        assert_ne!(eng.step, BftStep::SafetyHalted);
+
+        let mut saw_double_sign = false;
+        let mut saw_halt = false;
+        for i in 0..3 {
+            let v = sign_vote(&cfg, &kps[i], 0, WAL_STEP_PREVOTE, Some(hh_b));
+            let acts = eng.on_prevote(v, &kps[3], &mut wal).unwrap();
+            for a in acts {
+                if matches!(a, BftAction::EmitDoubleSign(_)) {
+                    saw_double_sign = true;
+                }
+                if matches!(a, BftAction::SafetyHalt(_)) {
+                    saw_halt = true;
+                }
+            }
+        }
+        assert!(saw_double_sign);
+        assert!(saw_halt);
+        assert_eq!(eng.step, BftStep::SafetyHalted);
+
+        // Case 2: conflicting locked_qc at equal round against WAL lock -> SafetyHalt
+        let mut wal2 = ConsensusWal::in_memory();
+        let mut votes_a: Vec<(NodeId, AuthSig)> = (0..3)
+            .map(|i| {
+                let v = sign_vote(&cfg, &kps[i], 0, WAL_STEP_PREVOTE, Some(hh_a));
+                (v.witness_id, v.sig)
+            })
+            .collect();
+        votes_a.sort_by_key(|(nid, _)| *nid);
+        let qc_a = PrevoteQc {
+            locked_round: 0,
+            header_hash: hh_a,
+            votes: votes_a,
+        };
+        let prop_a0 = sign_propose(&cfg, &kps[0], 0, hdr_a, body.clone(), None);
+        wal2.update_lock_monotonic(cfg.height, 0, hh_a, qc_a, prop_a0.encode_canonical())
+            .unwrap();
+
+        let mut eng2 = BftEngine::new(cfg.witnesses[3], cfg.clone(), &wal2);
+        let mut votes_b: Vec<(NodeId, AuthSig)> = (0..3)
+            .map(|i| {
+                let v = sign_vote(&cfg, &kps[i], 0, WAL_STEP_PREVOTE, Some(hh_b));
+                (v.witness_id, v.sig)
+            })
+            .collect();
+        votes_b.sort_by_key(|(nid, _)| *nid);
+        let qc_b = PrevoteQc {
+            locked_round: 0,
+            header_hash: hh_b,
+            votes: votes_b,
+        };
+        let prop_b1 = sign_propose(&cfg, &kps[1], 1, hdr_b, body, Some(qc_b));
+        let acts = eng2.on_propose(prop_b1, &kps[3], &mut wal2, |_, _| true).unwrap();
+        assert!(acts.iter().any(|a| matches!(a, BftAction::SafetyHalt(_))));
+        assert_eq!(eng2.step, BftStep::SafetyHalted);
+    }
+
+    #[test]
+    fn bft_same_round_conflicting_finality_cert_and_retry_behavior() {
+        let (kps, cfg) = make_witness_set(4);
+        let body = BlockBody::default();
+        let hdr_a = make_header(&cfg, cfg.witnesses[0], 0, 100, &body);
+        let hh_a = hdr_a.header_hash();
+        let hdr_b = make_header(&cfg, cfg.witnesses[0], 0, 200, &body);
+        let hh_b = hdr_b.header_hash();
+
+        let make_block = |hdr: BlockHeader, hh: Hash32| -> Block {
+            let mut precommits: Vec<(NodeId, AuthSig)> = (0..3)
+                .map(|i| {
+                    let v = sign_vote(&cfg, &kps[i], 0, WAL_STEP_PRECOMMIT, Some(hh));
+                    (v.witness_id, v.sig)
+                })
+                .collect();
+            precommits.sort_by_key(|(nid, _)| *nid);
+            Block {
+                header: hdr,
+                body: body.clone(),
+                finality_cert: FinalityCert { round: 0, precommits },
+            }
+        };
+
+        let blk_a = make_block(hdr_a, hh_a);
+        let blk_b = make_block(hdr_b, hh_b);
+        let wal = ConsensusWal::in_memory();
+        let mut eng = BftEngine::new(cfg.witnesses[3], cfg, &wal);
+
+        // Failing verify_block must NOT transition step to Finalized (F-03)
+        assert!(eng.on_finalized_block(blk_a.clone(), |_, _| false).is_empty());
+        assert_eq!(eng.step, BftStep::Propose);
+
+        // Valid finalize transitions to Finalized; duplicate same hash is idempotent (no echo storm),
+        // and `reset_uncommitted_finalization` cleanly allows retry after a transient commit failure (F-03).
+        let first = eng.on_finalized_block(blk_a.clone(), |_, _| true);
+        assert!(matches!(first.as_slice(), [BftAction::FinalizeBlock(_)]));
+        assert_eq!(eng.step, BftStep::Finalized);
+        assert!(eng.on_finalized_block(blk_a.clone(), |_, _| true).is_empty());
+        eng.reset_uncommitted_finalization();
+        assert_eq!(eng.step, BftStep::Propose);
+        let retry = eng.on_finalized_block(blk_a, |_, _| true);
+        assert!(matches!(retry.as_slice(), [BftAction::FinalizeBlock(_)]));
+
+        // Conflicting FinalityCert at same height halts (F-11)
+        let conflict = eng.on_finalized_block(blk_b, |_, _| true);
+        assert!(matches!(conflict.as_slice(), [BftAction::SafetyHalt(_)]));
+        assert_eq!(eng.step, BftStep::SafetyHalted);
     }
 }

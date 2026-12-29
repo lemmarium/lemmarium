@@ -372,7 +372,7 @@ async fn test_m3_da_01_sector_drg_sloth_seal_single_copy_0x72_decode_anti_theft_
             sec,
             dir,
             true,
-            1, // Pause at h = 1 so 1A & 1B commit cleanly into Block 2!
+            0, // Pause at h = 0 until Block 1 funding txs are queued!
             Duration::from_millis(500),
             lookups[i].clone(),
             bootstrap,
@@ -386,29 +386,68 @@ async fn test_m3_da_01_sector_drg_sloth_seal_single_copy_0x72_decode_anti_theft_
     // Limit Hot Witness #2's hot cache to 2048 B so a 9.5 KiB blob is immediately evicted!
     nodes[2].set_hot_cache_max_bytes(2048);
 
-    // Fund prover wallet at Block 1 via 0xF0 Devnet Airdrop
+    // Fund prover wallet with ~12 QED across Blocks 1..2 (SPEC-01 §1.9: max 1 airdrop per recipient/block!)
     let mut faucet = SimWallet::from_seed(SIG_ALG_ED25519, 200);
     let mut prover = SimWallet::from_seed(SIG_ALG_ED25519, 201);
-    for _ in 0..4 {
-        let fund_tx = faucet.sign_tx(
+    let mut tmp_funders = Vec::new();
+    let direct_tx = faucet.sign_tx(
+        Network::Devnet,
+        gh,
+        0,
+        None,
+        Some(true),
+        TxPayloadHead::DevnetAirdrop {
+            recipient: prover.wallet_id,
+        },
+    );
+    for n in &nodes {
+        n.submit_ledger_tx(direct_tx.clone());
+    }
+    for k in 0u64..12 {
+        let tmp = SimWallet::from_seed32(SIG_ALG_ED25519, sha256(&[b"da1-tmp-".as_slice(), &k.to_be_bytes()].concat()));
+        let drop_tx = faucet.sign_tx(
             Network::Devnet,
             gh,
             0,
             None,
-            None,
+            Some(true),
             TxPayloadHead::DevnetAirdrop {
-                recipient: prover.wallet_id,
+                recipient: tmp.wallet_id,
             },
         );
-        faucet.pubkey_cached = true;
         for n in &nodes {
-            n.submit_ledger_tx(fund_tx.clone());
+            n.submit_ledger_tx(drop_tx.clone());
+        }
+        tmp_funders.push(tmp);
+    }
+    for n in &nodes {
+        n.set_max_auto_height(1);
+    }
+    wait_all_height(&nodes, 1, Duration::from_secs(20)).await;
+    for mut tmp in tmp_funders {
+        let xfer = tmp.sign_tx(
+            Network::Devnet,
+            gh,
+            1,
+            None,
+            Some(true),
+            TxPayloadHead::QedTransfer {
+                to_wallet: prover.wallet_id,
+                amount_lemma: 990_000_000,
+                max_fee_lemma: 10_000_000,
+                memo_opt: None,
+            },
+        );
+        for n in &nodes {
+            n.submit_ledger_tx(xfer.clone());
         }
     }
-
-    wait_all_height(&nodes, 1, Duration::from_secs(20)).await;
-    let blk1 = nodes[0].get_block(1).expect("block 1");
-    let ref_seed = blk1.header.next_block_seed;
+    for n in &nodes {
+        n.set_max_auto_height(2);
+    }
+    wait_all_height(&nodes, 2, Duration::from_secs(20)).await;
+    let blk2 = nodes[0].get_block(2).expect("block 2");
+    let ref_seed = blk2.header.next_block_seed;
     let roster_ref = genesis_roster_map(&genesis, &params);
     let auth_copies: Vec<AuthKeypair> = (0..4)
         .map(|i| make_node_secrets(i as u8, salt, i < 2).auth)
@@ -427,11 +466,11 @@ async fn test_m3_da_01_sector_drg_sloth_seal_single_copy_0x72_decode_anti_theft_
         &mut prover,
         &genesis,
         &params,
-        1,
+        2,
         ref_seed,
         &roster_ref,
         &key_map,
-        "Lemmarium.DaAlpha",
+        "SimArchive.DaAlpha",
         &src_a,
     );
     let cid_a = tx_a.tx_cid();
@@ -460,11 +499,11 @@ async fn test_m3_da_01_sector_drg_sloth_seal_single_copy_0x72_decode_anti_theft_
         &mut prover,
         &genesis,
         &params,
-        1,
+        2,
         ref_seed,
         &roster_ref,
         &key_map,
-        "Lemmarium.DaBeta",
+        "SimArchive.DaBeta",
         &src_b,
     );
     let cid_b = tx_b.tx_cid();
@@ -581,7 +620,7 @@ async fn test_m3_da_01_sector_drg_sloth_seal_single_copy_0x72_decode_anti_theft_
         3,
         cid_a,
         "mathlib-v4.36.0",
-        5 * LEMMA_PER_QED,
+        10 * LEMMA_PER_QED,
         50_000_000,
         evidence_raw,
     );
@@ -768,7 +807,7 @@ async fn test_m3_da_02_new_archive_cold_sync_backfill_multi_sector_seal_and_fake
             sec,
             dir,
             true,
-            1, // Pause at h = 1 until 5 historical compiled txs are queued!
+            0, // Pause at h = 0 until Block 1 funding airdrops are queued!
             Duration::from_millis(450),
             lookups[i].clone(),
             bootstrap,
@@ -784,42 +823,67 @@ async fn test_m3_da_02_new_archive_cold_sync_backfill_multi_sector_seal_and_fake
     let mut faucet = SimWallet::from_seed(SIG_ALG_ED25519, 210);
     let mut prover = SimWallet::from_seed(SIG_ALG_ED25519, 211);
     let mut bonder = SimWallet::from_seed(SIG_ALG_ED25519, 212);
-    for _ in 0..10 {
+    // Fund prover (`>= 1 QED`) and bonder (`>= 55 QED` for 2 × 25 QED Archive bonds) cleanly across
+    // Blocks 1..2 respecting SPEC-01 §1.9 (<= 1 `0xF0` airdrop per recipient per block)!
+    for recip in [prover.wallet_id, bonder.wallet_id] {
         let tx = faucet.sign_tx(
             Network::Devnet,
             gh,
             0,
             None,
-            None,
-            TxPayloadHead::DevnetAirdrop {
-                recipient: prover.wallet_id,
-            },
+            Some(true),
+            TxPayloadHead::DevnetAirdrop { recipient: recip },
         );
-        faucet.pubkey_cached = true;
         for n in &nodes {
             n.submit_ledger_tx(tx.clone());
         }
     }
-    // Fund bonder with 55 QED (25 QED bond × 2 new archive nodes: Honest Archive B + Fake-Root Archive D!)
-    for _ in 0..55 {
+    let mut tmp_bonders = Vec::new();
+    for k in 0u64..56 {
+        let tmp = SimWallet::from_seed32(SIG_ALG_ED25519, sha256(&[b"da2-tmp-".as_slice(), &k.to_be_bytes()].concat()));
         let tx = faucet.sign_tx(
             Network::Devnet,
             gh,
             0,
             None,
-            None,
+            Some(true),
             TxPayloadHead::DevnetAirdrop {
-                recipient: bonder.wallet_id,
+                recipient: tmp.wallet_id,
             },
         );
         for n in &nodes {
             n.submit_ledger_tx(tx.clone());
         }
+        tmp_bonders.push(tmp);
     }
-
+    for n in &nodes {
+        n.set_max_auto_height(1);
+    }
     wait_all_height(&nodes, 1, Duration::from_secs(20)).await;
-    let blk1 = nodes[0].get_block(1).expect("block 1");
-    let ref_seed = blk1.header.next_block_seed;
+    for mut tmp in tmp_bonders {
+        let xfer = tmp.sign_tx(
+            Network::Devnet,
+            gh,
+            1,
+            None,
+            Some(true),
+            TxPayloadHead::QedTransfer {
+                to_wallet: bonder.wallet_id,
+                amount_lemma: 990_000_000,
+                max_fee_lemma: 10_000_000,
+                memo_opt: None,
+            },
+        );
+        for n in &nodes {
+            n.submit_ledger_tx(xfer.clone());
+        }
+    }
+    for n in &nodes {
+        n.set_max_auto_height(2);
+    }
+    wait_all_height(&nodes, 2, Duration::from_secs(20)).await;
+    let blk2 = nodes[0].get_block(2).expect("block 2");
+    let ref_seed = blk2.header.next_block_seed;
     let roster_ref = genesis_roster_map(&genesis, &params);
     let auth_copies: Vec<AuthKeypair> = (0..4)
         .map(|i| make_node_secrets(i as u8, salt, i < 2).auth)
@@ -838,11 +902,11 @@ async fn test_m3_da_02_new_archive_cold_sync_backfill_multi_sector_seal_and_fake
             &mut prover,
             &genesis,
             &params,
-            1,
+            2,
             ref_seed,
             &roster_ref,
             &key_map,
-            &format!("Lemmarium.Hist{k}"),
+            &format!("SimArchive.Hist{k}"),
             &src,
         );
         let cid = tx_h.tx_cid();
@@ -1164,7 +1228,7 @@ async fn test_m3_da_03_trusted_checkpoint_snapshot_with_0x07_seal_leaves_and_pos
             blk1.header.next_block_seed,
             &roster_ref,
             &key_map,
-            &format!("Lemmarium.Snap{k}"),
+            &format!("SimArchive.Snap{k}"),
             &src,
         );
         nodes[0].submit_confirmed_tx_record(rec).await.unwrap();
@@ -1196,7 +1260,7 @@ async fn test_m3_da_03_trusted_checkpoint_snapshot_with_0x07_seal_leaves_and_pos
         blk8.header.next_block_seed,
         &roster_ref,
         &key_map,
-        "Lemmarium.SnapGraceH9",
+        "SimArchive.SnapGraceH9",
         &src_grace,
     );
     nodes[0].submit_confirmed_tx_record(rec_g).await.unwrap();

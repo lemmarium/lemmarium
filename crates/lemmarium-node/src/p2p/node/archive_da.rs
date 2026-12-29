@@ -8,30 +8,38 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use iroh::endpoint::{Connection, SendStream};
-use lemmarium_crypto::{Hash32, NodeId, sha256};
+use lemmarium_crypto::{Hash32, NodeId, sha256, verify_auth_sig};
 use lemmarium_protocol::cbor::{CanonicalCbor, CborValue};
+use lemmarium_protocol::consensus::resolve_wallet_pubkey;
 use lemmarium_protocol::executor::{
-    BlockHistoryView, compute_archive_audit_slice, required_sealed_sectors,
-    verify_archive_audit_proof, verify_da_receipt, verify_tx_execution_record_for_pool,
+    BlockHistoryView, compute_archive_audit_slice, required_sealed_sectors, select_committee,
+    verify_archive_audit_proof, verify_da_receipt, verify_proof_challenge_for_pool,
+    verify_tx_execution_record_for_pool,
 };
-use lemmarium_protocol::merkle::chunk_root;
+use lemmarium_protocol::merkle::{CHUNK_SIZE_BYTES, chunk_root};
 use lemmarium_protocol::snapshot::StateSnapshotManifest;
 use lemmarium_protocol::state_leaves::{
-    ArchiveSealLeaf, GasSingletonLeaf, PREFIX_ARCHIVE_SEAL, PREFIX_DA_CONFIRMED, U64Leaf,
-    key_gas_singleton, key_hash32,
+    ArchiveSealLeaf, GasSingletonLeaf, PREFIX_ARCHIVE_SEAL, PREFIX_DA_CONFIRMED, PREFIX_WALLET,
+    U64Leaf, WalletLeaf, key_gas_singleton, key_hash32,
 };
 use lemmarium_protocol::state_view::{StateTreeId, StateView};
 use lemmarium_protocol::types::{
     ArchivableItem, ArchiveAuditProof, ArchiveSealCommitment, BlockBody, CommitteeOutcome,
-    ContentBlobRef, DaPushSource, DaReceipt, SourceResponse, StreamStatus, TAG_ARCHIVE_AUDIT_PROOF,
-    TAG_COMMITTEE_CONFIRM, TAG_COMMITTEE_REJECT, TAG_DA_PUSH_SOURCE, TAG_DA_RECEIPT,
-    TAG_SOURCE_RESPONSE, TAG_TX_RECORD_RESPONSE, TAG_WANT_SOURCE, TAG_WANT_TX_RECORD,
-    TxExecutionRecord, TxPayloadHead, TxRecordResponse, WantSource, WantTxRecord,
+    ContentBlobRef, DaPushSource, DaReceipt, Network, SourceResponse, StreamStatus,
+    TAG_ARCHIVE_AUDIT_PROOF, TAG_COMMITTEE_CONFIRM, TAG_COMMITTEE_REJECT, TAG_DA_PUSH_SOURCE,
+    TAG_DA_RECEIPT, TAG_SOURCE_RESPONSE, TAG_TX_RECORD_RESPONSE, TAG_WANT_SOURCE,
+    TAG_WANT_TX_RECORD, TxExecutionRecord, TxPayloadHead, TxRecordResponse, WantSource,
+    WantTxRecord,
 };
 
-use crate::archive::{DaPushOutcome, SourceLookupOutcome, decode_wire_zstd, sign_da_receipt};
+use crate::archive::{
+    ArchiveDaStore, ArchiveError, DaPushOutcome, SourceLookupOutcome, decode_wire_zstd,
+    sign_da_receipt,
+};
 use crate::bft::BftEngine;
+use crate::p2p::committee::CommitteeManager;
 use crate::p2p::rpc_bridge::NodeEvent;
+use crate::p2p::s2d::S2dAssembler;
 use crate::p2p::wire::{
     read_frame, read_status, read_status_and_frame, write_status, write_status_and_frame,
     write_status_and_frame_timeout, write_typed_frame, write_typed_frame_timeout,
@@ -46,6 +54,9 @@ use super::{LiveP2pNode, NodeCore, NodeInner};
 
 const MAX_PENDING_RECORDS: usize = 4096;
 const MAX_PENDING_DA_RECEIPTS: usize = 4096;
+const MAX_TX_MANIFEST_HASHES: usize = MAX_PENDING_RECORDS * 2;
+const MAX_LOCAL_PROMOTED_RECEIPTS: usize = 1024;
+const MAX_EMITTED_AUDIT_HEIGHTS: usize = 256;
 const MAX_STUB_LEAN_RAW_BYTES: usize = 65_536;
 
 impl LiveP2pNode {
@@ -134,7 +145,8 @@ impl LiveP2pNode {
     }
 
     /// Strictly verify and atomically import a `SPEC-03 §4.1` checkpoint snapshot, advancing
-    /// SQLite, JMT caches, WAL, and `BftEngine` to `H_cp + 1`.
+    /// SQLite, JMT caches, WAL, and `BftEngine` to `H_cp + 1` while clearing ALL stale
+    /// in-memory mempool, BFT, S2d, committee, and RPC state (`P3D-18`).
     pub fn import_snapshot(
         &self,
         manifest: &StateSnapshotManifest,
@@ -145,7 +157,35 @@ impl LiveP2pNode {
         import_checkpoint_snapshot(&mut core.store, manifest, expected_manifest_sha256, chunks)
             .map_err(|e| e.to_string())?;
         let h_cp = core.store.latest_height();
-        let _ = core.wal.truncate_committed_through(h_cp);
+        core.wal
+            .truncate_committed_through(h_cp)
+            .map_err(|e| format!("snapshot WAL truncation failed: {e}"))?;
+
+        // Purge ALL stale in-memory mempool / BFT / S2d / committee / RPC / DA caches (`P3D-18`)
+        core.pending_ledger_txs.clear();
+        core.pending_records.clear();
+        core.records_by_cert.clear();
+        core.tx_manifest_hashes.clear();
+        core.pending_da_receipts.clear();
+        core.local_promoted_receipts.clear();
+        core.pending_archive_audits.clear();
+        core.emitted_audit_heights.clear();
+        core.pending_node_updates.clear();
+        core.pending_node_leaves.clear();
+        core.pending_double_signs.clear();
+        core.pending_disputes.clear();
+        core.pending_review_votes.clear();
+        core.pending_review_certs.clear();
+        core.committee = CommitteeManager::new();
+        core.committee_escalations.clear();
+        core.s2d = S2dAssembler::new(64);
+        core.rpc_tracked.clear();
+        core.rpc_seq_locks.clear();
+        core.proposed_rounds.clear();
+        core.queued_bodies.retain(|&h, _| h > h_cp);
+        core.last_heartbeat_sent_height = 0;
+        core.max_seen_peer_height = core.max_seen_peer_height.max(h_cp);
+
         let next_cfg = make_bft_config_for_height(&core.store, h_cp + 1);
         core.bft = BftEngine::new(self.inner.node_id, next_cfg, &core.wal);
         core.last_block_committed_at = Instant::now();
@@ -389,18 +429,86 @@ pub(super) async fn handle_da_push_0x77(
         push.tx_header.payload_head,
         TxPayloadHead::ProofChallenge { .. }
     );
+
+    // P3D-13: For `0x02 PROOF_CHALLENGE`, strictly validate `block_ref` inclusion window,
+    // `chain_context_hash`, target stub existence, challenger bond balance, and role=5 manifest
+    // bounds BEFORE decompressing blobs, inserting into `challenge_pool`, or signing `0x78`!
+    let checked_challenge_height = if is_challenge {
+        let (latest_h, valid) = {
+            let core = node.core.lock().unwrap();
+            let latest_h = core.store.latest_height();
+            let h_next = latest_h + 1;
+            let params_h = core.store.params_at(h_next);
+            let win = params_h.tx_inclusion_window_blocks;
+            let expected_ctx = core.store.active_chain_hash(h_next);
+            let valid = push.tx_header.block_ref >= latest_h.saturating_sub(win)
+                && push.tx_header.block_ref <= latest_h
+                && push.tx_header.chain_context_hash == expected_ctx
+                && verify_proof_challenge_for_pool(
+                    &core.store,
+                    &core.store,
+                    &push.tx_header,
+                    h_next,
+                )
+                .is_ok();
+            (latest_h, valid)
+        };
+        if !valid {
+            let _ = write_status(&mut send, StreamStatus::InvalidMsg).await;
+            let _ = send.finish();
+            return;
+        }
+        Some(latest_h)
+    } else {
+        None
+    };
+
+    // P3D-12: Run CPU-heavy Zstd decompression, SHA-256, and `chunk_root` Merkle hashing
+    // strictly OUTSIDE the global `node.core` Mutex!
+    let Ok(decoded) = ArchiveDaStore::validate_da_push_blobs(&push) else {
+        let _ = write_status(&mut send, StreamStatus::InvalidMsg).await;
+        let _ = send.finish();
+        return;
+    };
+
     let outcome = {
         let mut core = node.core.lock().unwrap();
-        let h_next = core.store.latest_height() + 1;
+        let latest_h = core.store.latest_height();
+        let h_next = latest_h + 1;
         let ctx = core.store.active_chain_hash(h_next);
-        core.archive.ingest_da_push(
-            &push,
-            node.network,
-            &ctx,
-            node.node_id,
-            &node.auth_keypair,
-            Instant::now(),
-        )
+        let challenge_still_valid = if let Some(prev_h) = checked_challenge_height
+            && prev_h != latest_h
+        {
+            let params_h = core.store.params_at(h_next);
+            let win = params_h.tx_inclusion_window_blocks;
+            push.tx_header.block_ref >= latest_h.saturating_sub(win)
+                && push.tx_header.block_ref <= latest_h
+                && push.tx_header.chain_context_hash == ctx
+                && verify_proof_challenge_for_pool(
+                    &core.store,
+                    &core.store,
+                    &push.tx_header,
+                    h_next,
+                )
+                .is_ok()
+        } else {
+            true
+        };
+        if !challenge_still_valid {
+            Err(ArchiveError::IntegrityMismatch(
+                "0x02 challenge invalidated at new tip",
+            ))
+        } else {
+            core.archive.ingest_prevalidated_da_push(
+                &push.tx_header,
+                decoded,
+                node.network,
+                &ctx,
+                node.node_id,
+                &node.auth_keypair,
+                Instant::now(),
+            )
+        }
     };
     match outcome {
         Ok(DaPushOutcome::SignedReceipt(rcpt)) => {
@@ -567,7 +675,7 @@ pub(super) async fn ingest_committee_record(node: Arc<NodeInner>, record: TxExec
         if core.pending_records.len() >= MAX_PENDING_RECORDS {
             return;
         }
-        core.tx_manifest_hashes.insert(tx_cid, manifest_hash);
+        insert_tx_manifest_hash(&mut core, tx_cid, manifest_hash);
         core.pending_records.insert(tx_cid, record);
         core.committee.mark_tx_sealed(tx_cid);
         let pre_status = if is_pass {
@@ -576,8 +684,8 @@ pub(super) async fn ingest_committee_record(node: Arc<NodeInner>, record: TxExec
             "REJECTED_UNINCLUDED"
         };
         if let Some(tr) = core.rpc_tracked.get_mut(&tx_cid) {
-            // Release wallet concurrency slot `W(w)` immediately once committee seals 0x80/0x81!
-            tr.in_flight_compile = false;
+            // P3C-06: Keep `in_flight_compile = true` until block inclusion / rejection / expiry
+            // (`bft_driver.rs` / `tx_submit.rs`) so wallet concurrency window `W(w)` cannot be bypassed!
             tr.status = pre_status.to_string();
         }
         let _ = node.event_tx.send(NodeEvent::TxStatus {
@@ -601,6 +709,9 @@ pub(super) async fn ingest_committee_record(node: Arc<NodeInner>, record: TxExec
                     node.metrics
                         .da_receipts_signed
                         .fetch_add(1, Ordering::Relaxed);
+                    while core.local_promoted_receipts.len() >= MAX_LOCAL_PROMOTED_RECEIPTS {
+                        core.local_promoted_receipts.pop_first();
+                    }
                     core.local_promoted_receipts.insert(tx_cid, rcpt.clone());
                     Some(rcpt)
                 }
@@ -821,9 +932,14 @@ pub(super) async fn maybe_emit_archive_audit_for_height(node: Arc<NodeInner>, au
         if !slice.contains(&node.node_id) {
             return;
         }
-        core.emitted_audit_heights.insert(audit_height);
+        // P3D-14: Record `emitted_audit_heights` ONLY AFTER `build_local_audit_proof` succeeds
+        // so transient backfill/sealing delays never permanently lock out audit retries!
         match build_local_audit_proof(&node, &core, audit_height) {
             Ok(Some(proof)) => {
+                while core.emitted_audit_heights.len() >= MAX_EMITTED_AUDIT_HEIGHTS {
+                    core.emitted_audit_heights.pop_first();
+                }
+                core.emitted_audit_heights.insert(audit_height);
                 let targets = core.bft.cfg.witnesses.clone();
                 core.pending_archive_audits
                     .entry(audit_height)
@@ -863,21 +979,31 @@ pub(super) async fn maybe_emit_archive_audit_for_height(node: Arc<NodeInner>, au
 pub(super) fn verify_and_store_da_receipt(node: &NodeInner, rcpt: DaReceipt) -> bool {
     let mut core = node.core.lock().unwrap();
     let h_next = core.store.latest_height() + 1;
-    let Some(roster_prev) = core.store.roster_at(h_next - 1) else {
-        return false;
+    let all_archives: BTreeSet<NodeId> = if let Some(rec) = core.store.recovery_for_block(h_next) {
+        rec.recovery_seeds
+            .iter()
+            .filter(|s| s.is_archive)
+            .map(|s| s.node_id())
+            .collect()
+    } else {
+        let Some(roster_prev) = core.store.roster_at(h_next - 1) else {
+            return false;
+        };
+        roster_prev
+            .iter()
+            .filter(|(_, v)| v.is_archive)
+            .map(|(&nid, _)| nid)
+            .collect()
     };
-    let all_archives: BTreeSet<NodeId> = roster_prev
-        .iter()
-        .filter(|(_, v)| v.is_archive)
-        .map(|(&nid, _)| nid)
-        .collect();
-    let exp_mh = lookup_manifest_hash(
+    let Some(exp_mh) = lookup_manifest_hash(
         &core.store,
         &core.pending_records,
         &core.tx_manifest_hashes,
         &rcpt.tx_cid,
-    );
-    if verify_da_receipt(&core.store, &rcpt, h_next, exp_mh.as_ref(), &all_archives).is_err() {
+    ) else {
+        return false;
+    };
+    if verify_da_receipt(&core.store, &core.store, &rcpt, h_next, &exp_mh, &all_archives).is_err() {
         return false;
     }
     if !core.pending_da_receipts.contains_key(&rcpt.tx_cid)
@@ -897,7 +1023,8 @@ pub(super) fn verify_and_store_da_receipt(node: &NodeInner, rcpt: DaReceipt) -> 
 
 fn verify_and_store_archive_audit(node: &NodeInner, proof: ArchiveAuditProof) -> bool {
     let mut core = node.core.lock().unwrap();
-    let h_next = core.store.latest_height() + 1;
+    let latest_h = core.store.latest_height();
+    let h_next = latest_h + 1;
     if proof.block_height == h_next {
         let empty_slashed = BTreeSet::new();
         let slice =
@@ -914,11 +1041,51 @@ fn verify_and_store_archive_audit(node: &NodeInner, proof: ArchiveAuditProof) ->
             .insert(proof.archive_node_id, proof);
         true
     } else if proof.block_height == h_next + 1 {
-        // Slightly ahead archive proof: buffer until `h_next + 1` where proposer re-verifies strictly!
-        core.pending_archive_audits
+        // P3D-14: Authenticate slightly-ahead (`h_next + 1`) audit proofs against active Archive
+        // roster & signature BEFORE buffering, cap to roster size, and never overwrite an
+        // already-verified entry!
+        if proof.chunk_bytes.is_empty() || proof.chunk_bytes.len() > CHUNK_SIZE_BYTES {
+            return false;
+        }
+        let Some(roster) = core.store.roster_at(latest_h) else {
+            return false;
+        };
+        let Some(arch_leaf) = roster.get(&proof.archive_node_id) else {
+            return false;
+        };
+        if !arch_leaf.is_archive {
+            return false;
+        }
+        let params_ahead = core.store.params_at(proof.block_height);
+        if !proof
+            .block_height
+            .is_multiple_of(params_ahead.archive_audit_interval_blocks)
+        {
+            return false;
+        }
+        let ctx_ahead = core.store.active_chain_hash(proof.block_height);
+        let digest = proof.sign_digest(node.network, &ctx_ahead);
+        if verify_auth_sig(
+            &arch_leaf.auth_pubkey,
+            &digest,
+            &proof.sig,
+            &params_ahead.enabled_sig_algs,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let bucket = core
+            .pending_archive_audits
             .entry(proof.block_height)
-            .or_default()
-            .insert(proof.archive_node_id, proof);
+            .or_default();
+        if bucket.contains_key(&proof.archive_node_id) {
+            return true;
+        }
+        if bucket.len() >= roster.len() {
+            return false;
+        }
+        bucket.insert(proof.archive_node_id, proof);
         true
     } else {
         false
@@ -1055,8 +1222,184 @@ pub(super) fn resolve_records_for_body(
     map
 }
 
+/// Bounded insertion into `core.tx_manifest_hashes` (`P3D-13` / `P3D-15`).
+fn insert_tx_manifest_hash(core: &mut NodeCore, tx_cid: Hash32, mh: Hash32) {
+    if core.tx_manifest_hashes.contains_key(&tx_cid) {
+        return;
+    }
+    if core.tx_manifest_hashes.len() >= MAX_TX_MANIFEST_HASHES {
+        let to_evict: Vec<Hash32> = core
+            .tx_manifest_hashes
+            .keys()
+            .copied()
+            .filter(|cid| !core.pending_records.contains_key(cid))
+            .take(MAX_TX_MANIFEST_HASHES / 4)
+            .collect();
+        for cid in to_evict {
+            core.tx_manifest_hashes.remove(&cid);
+        }
+        while core.tx_manifest_hashes.len() >= MAX_TX_MANIFEST_HASHES {
+            core.tx_manifest_hashes.pop_first();
+        }
+    }
+    core.tx_manifest_hashes.insert(tx_cid, mh);
+}
+
+/// Verify cryptographic validity of a `TxExecutionRecord` returned by `0x71 TX_RECORD_RESPONSE`
+/// (`P3D-15` + `F-05`): checks full `verify_tx_execution_record_for_pool` at `h_next`, with a
+/// strict historical fallback anchored at `roster_at(rec.tx_header.block_ref)` for `0x74` sync!
+fn verify_pulled_tx_record(
+    store: &SqliteChainStore,
+    network: Network,
+    rec: &TxExecutionRecord,
+) -> bool {
+    let h_next = store.latest_height() + 1;
+    if verify_tx_execution_record_for_pool(store, store, rec, h_next).is_ok() {
+        return true;
+    }
+    verify_historical_tx_record_crypto(store, network, rec)
+}
+
+fn verify_historical_tx_record_crypto(
+    store: &SqliteChainStore,
+    network: Network,
+    rec: &TxExecutionRecord,
+) -> bool {
+    let hdr = &rec.tx_header;
+    let cert = &rec.outcome_cert;
+    let outcome = &cert.outcome;
+    if hdr.version != 1 || hdr.network != network || !hdr.payload_head.is_compile_tx() {
+        return false;
+    }
+    let tx_cid = hdr.tx_cid();
+    if outcome.tx_cid != tx_cid || outcome.block_ref != hdr.block_ref {
+        return false;
+    }
+    if outcome.validate_invariants().is_err() {
+        return false;
+    }
+    let Some(meta_ref) = store.block_meta(hdr.block_ref) else {
+        return false;
+    };
+    let Some(roster_ref) = store.roster_at(hdr.block_ref) else {
+        return false;
+    };
+    let params_ref = store.params_at(hdr.block_ref);
+    let chain_ctx_ref = store.active_chain_hash(hdr.block_ref);
+    if hdr.chain_context_hash != chain_ctx_ref
+        || hdr.encode_canonical().len() > params_ref.max_tx_header_bytes
+    {
+        return false;
+    }
+
+    // Verify TxHeader wallet signature
+    let wallet_leaf = store
+        .get_leaf(StateTreeId::Gas, &key_hash32(PREFIX_WALLET, &hdr.sender))
+        .and_then(|raw| WalletLeaf::decode_canonical(&raw).ok())
+        .unwrap_or_default();
+    let Ok(wallet_pk) = resolve_wallet_pubkey(
+        &hdr.sender,
+        wallet_leaf.auth_pubkey_opt.as_ref(),
+        hdr.sender_pubkey_opt.as_ref(),
+    ) else {
+        return false;
+    };
+    if verify_auth_sig(&wallet_pk, &tx_cid, &hdr.sig, &params_ref.enabled_sig_algs).is_err() {
+        return false;
+    }
+
+    let (foundation, cu_declared) = match &hdr.payload_head {
+        TxPayloadHead::ProofSubmit {
+            foundation,
+            compute_units,
+            ..
+        }
+        | TxPayloadHead::ProofPatch {
+            foundation,
+            compute_units,
+            ..
+        }
+        | TxPayloadHead::GoalCreate {
+            foundation,
+            compute_units,
+            ..
+        }
+        | TxPayloadHead::GoalDecompose {
+            foundation,
+            compute_units,
+            ..
+        } => (foundation.as_str(), *compute_units),
+        _ => return false,
+    };
+    if cu_declared == 0 || cu_declared > params_ref.max_tx_cu {
+        return false;
+    }
+    let expected_vh = outcome.calc_verdict_hash(network, &store.genesis_hash(), foundation);
+    if outcome.verdict_hash != expected_vh {
+        return false;
+    }
+
+    let Some((valid_pool, required_votes)) = select_committee(
+        &roster_ref,
+        &meta_ref.next_block_seed,
+        hdr.block_ref,
+        &hdr.sender,
+        hdr.seq_num,
+        foundation,
+        cert.attempt,
+        network,
+        &params_ref,
+    ) else {
+        return false;
+    };
+    if cert.attestations.len() < required_votes {
+        return false;
+    }
+    let outcome_hash = outcome.outcome_hash();
+    let max_hb_raw = (cu_declared as u64).saturating_mul(params_ref.heartbeats_raw_per_cu);
+    let mut prev_checker: Option<NodeId> = None;
+    for att in &cert.attestations {
+        if let Some(p) = prev_checker
+            && p >= att.checker_node_id
+        {
+            return false;
+        }
+        prev_checker = Some(att.checker_node_id);
+        if !valid_pool.contains(&att.checker_node_id) {
+            return false;
+        }
+        if outcome.verdict_kind == CommitteeOutcome::VERDICT_PASS && att.heartbeats_raw > max_hb_raw
+        {
+            return false;
+        }
+        let Some(checker_leaf) = roster_ref.get(&att.checker_node_id) else {
+            return false;
+        };
+        let digest = att.reveal_digest(
+            network,
+            &chain_ctx_ref,
+            &tx_cid,
+            cert.attempt,
+            &outcome_hash,
+        );
+        if verify_auth_sig(
+            &checker_leaf.auth_pubkey,
+            &digest,
+            &att.sig,
+            &params_ref.enabled_sig_algs,
+        )
+        .is_err()
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Pull any `TxExecutionRecord`s referenced by `refs` (matching exact `(tx_cid, cert_hash)`!)
-/// via paginated `0x70 WANT_TX_RECORD` / `0x71 TX_RECORD_RESPONSE` (`SPEC-03 §2.4`).
+/// via paginated `0x70 WANT_TX_RECORD` / `0x71 TX_RECORD_RESPONSE` (`SPEC-03 §2.4`),
+/// strictly filtering to requested `(cid, ch)` pairs and verifying every record cryptographically
+/// BEFORE inserting into bounded mempool caches (`P3D-15` + `F-05`).
 pub(super) async fn ensure_missing_tx_records(
     node: Arc<NodeInner>,
     refs: &[(Hash32, Hash32)],
@@ -1089,6 +1432,10 @@ pub(super) async fn ensure_missing_tx_records(
         while cursor < remaining.len() {
             let end = (cursor + 64).min(remaining.len());
             let batch = remaining[cursor..end].to_vec();
+            let requested_set: BTreeSet<(Hash32, Hash32)> = batch
+                .iter()
+                .filter_map(|&(cid, ch_opt)| ch_opt.map(|ch| (cid, ch)))
+                .collect();
             let req = WantTxRecord { refs: batch };
             let Ok(Ok(resp)) = send_want_tx_records(&node, &conn, &req).await else {
                 break;
@@ -1096,17 +1443,57 @@ pub(super) async fn ensure_missing_tx_records(
             if resp.consumed_count == 0 || (resp.consumed_count as usize) > req.refs.len() {
                 break; // anti-zero-progress guard (`SPEC-03 §2.4`)
             }
-            {
+            // Pre-filter to active requested `(cid, ch)` pairs and verify `stub_lean_zstd` hash
+            // OUTSIDE the global `node.core` Mutex!
+            let mut prechecked: Vec<(Hash32, Hash32, TxExecutionRecord)> = Vec::new();
+            for rec in resp.records {
+                let cid = rec.tx_header.tx_cid();
+                let ch = rec.outcome_cert.cert_hash();
+                if !requested_set.contains(&(cid, ch)) {
+                    node.metrics
+                        .invalid_tx_records_rejected
+                        .fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                if rec.outcome_cert.outcome.verdict_kind == CommitteeOutcome::VERDICT_PASS
+                    && let Some(expected_stub_cid) = rec.outcome_cert.outcome.stub_cid
+                {
+                    let stub_ok = rec
+                        .stub_lean_zstd
+                        .as_deref()
+                        .and_then(|z| decode_wire_zstd(z, MAX_STUB_LEAN_RAW_BYTES).ok())
+                        .is_some_and(|raw| sha256(&raw) == expected_stub_cid);
+                    if !stub_ok {
+                        node.metrics
+                            .invalid_tx_records_rejected
+                            .fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                }
+                prechecked.push((cid, ch, rec));
+            }
+            if !prechecked.is_empty() {
                 let mut core = node.core.lock().unwrap();
-                for rec in resp.records {
-                    let cid = rec.tx_header.tx_cid();
-                    let ch = rec.outcome_cert.cert_hash();
+                for (cid, ch, rec) in prechecked {
+                    if has_record_for_cert(&core, &cid, &ch) {
+                        continue;
+                    }
+                    if !verify_pulled_tx_record(&core.store, node.network, &rec) {
+                        node.metrics
+                            .invalid_tx_records_rejected
+                            .fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
                     let mh = rec.tx_header.manifest_hash();
-                    core.tx_manifest_hashes.insert(cid, mh);
+                    insert_tx_manifest_hash(&mut core, cid, mh);
                     if core.records_by_cert.len() < MAX_PENDING_RECORDS * 2 {
                         core.records_by_cert.insert((cid, ch), rec.clone());
                     }
-                    core.pending_records.entry(cid).or_insert(rec);
+                    if !core.pending_records.contains_key(&cid)
+                        && core.pending_records.len() < MAX_PENDING_RECORDS
+                    {
+                        core.pending_records.insert(cid, rec);
+                    }
                 }
             }
             cursor += resp.consumed_count as usize;
@@ -1289,7 +1676,9 @@ pub(in crate::p2p) fn seal_pending_sectors_inner(
     }
     let total_chunks = core.store.archivable_total_chunks(h);
     let completed_sectors = total_chunks / (sector_chunks as u64);
-    if completed_sectors <= core.archive.sealed_sector_count() {
+    if completed_sectors <= core.archive.sealed_sector_count()
+        && !core.archive.needs_tail_compaction_check()
+    {
         return Ok((0, core.archive.seal_commitment()));
     }
     let NodeCore { store, archive, .. } = &mut *core;

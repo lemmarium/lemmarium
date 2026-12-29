@@ -241,7 +241,7 @@ async fn test_m3_harden_01_live_committee_0x50_0x51_0x53_forged_mempool_rejectio
             sec,
             dir,
             true,
-            40,
+            0, // Pause at h = 0 until Block 1 funding airdrop is submitted!
             Duration::from_millis(450),
             ByzantineMode::Honest,
             lookups[i].clone(),
@@ -254,26 +254,29 @@ async fn test_m3_harden_01_live_committee_0x50_0x51_0x53_forged_mempool_rejectio
     connect_full_mesh(&nodes, &lookups).await;
     tokio::time::sleep(Duration::from_millis(250)).await;
 
-    // 1. Fund prover via `submit_tx_envelope` (direct ledger `0xF0` forwarded over `0x64`!)
-    // Keep `sender_pubkey_opt = Some(pk)` until Block 1 commits faucet's pubkey on-chain!
+    // 1. Fund prover (`1 QED`) via `submit_tx_envelope` (direct ledger `0xF0` forwarded over `0x64`!)
     let mut faucet = SimWallet::from_seed(SIG_ALG_ED25519, 101);
     let mut prover = SimWallet::from_seed(SIG_ALG_ED25519, 102);
-    for _ in 0..3 {
-        let fund_hdr = faucet.sign_tx(
-            Network::Devnet,
-            gh,
-            0,
-            None,
-            None,
-            TxPayloadHead::DevnetAirdrop {
-                recipient: prover.wallet_id,
-            },
-        );
-        let fund_env = TxEnvelope {
+    let fund_hdr = faucet.sign_tx(
+        Network::Devnet,
+        gh,
+        0,
+        None,
+        Some(true),
+        TxPayloadHead::DevnetAirdrop {
+            recipient: prover.wallet_id,
+        },
+    );
+    nodes[2]
+        .submit_tx_envelope(TxEnvelope {
             header: fund_hdr,
             blobs: Vec::new(),
-        };
-        nodes[2].submit_tx_envelope(fund_env).await.expect("submit 0xF0");
+        })
+        .await
+        .expect("submit 0xF0");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    for n in &nodes {
+        n.set_max_auto_height(40);
     }
     wait_all_height(&nodes, 1, Duration::from_secs(15)).await;
     faucet.pubkey_cached = true;
@@ -286,7 +289,7 @@ async fn test_m3_harden_01_live_committee_0x50_0x51_0x53_forged_mempool_rejectio
         Network::Devnet,
         gh,
         1,
-        "Lemmarium.LivePass",
+        "SimHardening.LivePass",
         "mathlib-v4.36.0",
         5,
         BTreeMap::new(),
@@ -310,7 +313,7 @@ async fn test_m3_harden_01_live_committee_0x50_0x51_0x53_forged_mempool_rejectio
         Network::Devnet,
         gh,
         1,
-        "Lemmarium.LiveReject",
+        "SimHardening.LiveReject",
         "mathlib-v4.36.0",
         5,
         BTreeMap::new(),
@@ -402,7 +405,7 @@ async fn test_m3_harden_01_live_committee_0x50_0x51_0x53_forged_mempool_rejectio
         Network::Devnet,
         gh,
         1,
-        "Lemmarium.Forged",
+        "SimHardening.Forged",
         "mathlib-v4.36.0",
         5,
         BTreeMap::new(),
@@ -547,7 +550,7 @@ async fn test_m3_harden_01_live_committee_0x50_0x51_0x53_forged_mempool_rejectio
         Network::Devnet,
         gh,
         ref_h_now,
-        "Lemmarium.DaRetry",
+        "SimHardening.DaRetry",
         "mathlib-v4.36.0",
         5,
         BTreeMap::new(),
@@ -736,7 +739,7 @@ async fn test_m3_harden_02_sparse_peer_directory_0x32_heartbeat_0x66_auto_slash_
         Network::Devnet,
         gh,
         funded_h,
-        "Lemmarium.PersistManifest",
+        "SimHardening.PersistManifest",
         "mathlib-v4.36.0",
         5,
         BTreeMap::new(),
@@ -947,7 +950,7 @@ async fn test_m3_harden_03_live_0x02_dispute_0x55_0x56_review_panel_0x60_genesis
             sec,
             dir,
             true,
-            60,
+            0, // Pause at h = 0 until 0x60 GenesisReady + Block 1 funding are submitted!
             Duration::from_millis(450),
             ByzantineMode::Honest,
             lookups[i].clone(),
@@ -981,31 +984,86 @@ async fn test_m3_harden_03_live_0x02_dispute_0x55_0x56_review_panel_0x60_genesis
     let snap0 = nodes[0].metrics_snapshot().await;
     assert!(snap0.genesis_ready_received >= 7);
 
-    // Fund prover (6 QED) and challenger (15 QED >= challenge_min_bond_lemma 10 QED + fees!)
+    // Fund prover (>= 3 QED) and challenger (>= 15 QED >= challenge_min_bond_lemma 10 QED + fees!)
+    // cleanly across Blocks 1..2 respecting SPEC-01 §1.9 (<= 1 airdrop per recipient/block)!
     let mut faucet = SimWallet::from_seed(SIG_ALG_ED25519, 180);
     let mut prover = SimWallet::from_seed(SIG_ALG_ED25519, 181);
     let mut challenger = SimWallet::from_seed(SIG_ALG_ED25519, 182);
-    for (recip, count) in [(prover.wallet_id, 6usize), (challenger.wallet_id, 15usize)] {
-        for _ in 0..count {
-            let hdr = faucet.sign_tx(
-                Network::Devnet,
-                gh,
-                0,
-                None,
-                None,
-                TxPayloadHead::DevnetAirdrop { recipient: recip },
-            );
-            nodes[0]
-                .submit_tx_envelope(TxEnvelope {
-                    header: hdr,
-                    blobs: Vec::new(),
-                })
-                .await
-                .expect("airdrop");
-        }
+    for recip in [prover.wallet_id, challenger.wallet_id] {
+        let hdr = faucet.sign_tx(
+            Network::Devnet,
+            gh,
+            0,
+            None,
+            Some(true),
+            TxPayloadHead::DevnetAirdrop { recipient: recip },
+        );
+        nodes[0]
+            .submit_tx_envelope(TxEnvelope {
+                header: hdr,
+                blobs: Vec::new(),
+            })
+            .await
+            .expect("airdrop");
+    }
+    let mut tmp_chals = Vec::new();
+    for k in 0u64..15 {
+        let tmp = SimWallet::from_seed32(SIG_ALG_ED25519, sha256(&[b"h3-chal-".as_slice(), &k.to_be_bytes()].concat()));
+        let hdr = faucet.sign_tx(
+            Network::Devnet,
+            gh,
+            0,
+            None,
+            Some(true),
+            TxPayloadHead::DevnetAirdrop {
+                recipient: tmp.wallet_id,
+            },
+        );
+        nodes[0]
+            .submit_tx_envelope(TxEnvelope {
+                header: hdr,
+                blobs: Vec::new(),
+            })
+            .await
+            .expect("airdrop tmp");
+        tmp_chals.push(tmp);
+    }
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    for n in &nodes {
+        n.set_max_auto_height(1);
     }
     wait_all_height(&nodes, 1, Duration::from_secs(20)).await;
     faucet.pubkey_cached = true;
+    for mut tmp in tmp_chals {
+        let xfer = tmp.sign_tx(
+            Network::Devnet,
+            gh,
+            1,
+            None,
+            Some(true),
+            TxPayloadHead::QedTransfer {
+                to_wallet: challenger.wallet_id,
+                amount_lemma: 990_000_000,
+                max_fee_lemma: 10_000_000,
+                memo_opt: None,
+            },
+        );
+        nodes[0]
+            .submit_tx_envelope(TxEnvelope {
+                header: xfer,
+                blobs: Vec::new(),
+            })
+            .await
+            .expect("transfer to challenger");
+    }
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    for n in &nodes {
+        n.set_max_auto_height(2);
+    }
+    wait_all_height(&nodes, 2, Duration::from_secs(20)).await;
+    for n in &nodes {
+        n.set_max_auto_height(60);
+    }
 
     // -------------------------------------------------------------------------
     // 3B: Live Committee `attempt = 0 -> 1` (`m = 3 -> 5`) automatic expansion!
@@ -1013,15 +1071,15 @@ async fn test_m3_harden_03_live_0x02_dispute_0x55_0x56_review_panel_0x60_genesis
     //     `attempt = 0` stalls at 1/2 -> auto-escalates to `attempt = 1` (5 checkers, 3 healthy) ->
     //     seals `TxExecutionRecord` and commits `0x11 StubLeaf`!
     // -------------------------------------------------------------------------
-    let blk1 = nodes[0].get_block(1).expect("block 1");
-    let roster_1 = genesis_roster_map(&genesis, &params);
+    let blk2 = nodes[0].get_block(2).expect("block 2");
+    let roster_2 = genesis_roster_map(&genesis, &params);
     let src_exp = "theorem live_attempt_escalation : True := trivial\n";
     let hdr_exp = build_proof_submit_tx(
         &mut prover,
         Network::Devnet,
         gh,
-        1,
-        "Lemmarium.AttemptEscalation",
+        2,
+        "SimHardening.AttemptEscalation",
         "mathlib-v4.36.0",
         5,
         BTreeMap::new(),
@@ -1030,9 +1088,9 @@ async fn test_m3_harden_03_live_0x02_dispute_0x55_0x56_review_panel_0x60_genesis
     );
     let cid_exp = hdr_exp.tx_cid();
     let (pool0, req_k) = select_committee(
-        &roster_1,
-        &blk1.header.next_block_seed,
-        1,
+        &roster_2,
+        &blk2.header.next_block_seed,
+        2,
         &hdr_exp.sender,
         hdr_exp.seq_num,
         "mathlib-v4.36.0",
@@ -1090,22 +1148,21 @@ async fn test_m3_harden_03_live_0x02_dispute_0x55_0x56_review_panel_0x60_genesis
         .expect("stub_exp committed");
     assert!(stub_exp.signers_sorted.len() >= 2);
     let cur_h = nodes[0].latest_height();
-    let evidence_raw = b"-- counterexample witness proving dishonest committee verdict\ntheorem refute_exp : False := sorry\n";
     let chal_hdr = build_challenge_tx(
         &mut challenger,
         Network::Devnet,
         gh,
         cur_h,
-        1, // challenge_kind = 1
+        1, // challenge_kind = 1 (SPEC-01 §1.2: empty content_manifest)
         cid_exp,
         "mathlib-v4.36.0",
         12 * LEMMA_PER_QED, // >= 10 QED min challenge bond
         50_000_000,
-        evidence_raw,
+        b"",
     );
     let chal_env = TxEnvelope {
         header: chal_hdr,
-        blobs: vec![encode_wire_zstd(evidence_raw).unwrap()],
+        blobs: Vec::new(),
     };
     nodes[0]
         .submit_tx_envelope(chal_env)

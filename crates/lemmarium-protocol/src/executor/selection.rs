@@ -6,7 +6,7 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use lemmarium_crypto::{Hash32, NodeId, WalletId};
+use lemmarium_crypto::{Hash32, NodeId, WalletId, validate_seed_pubkey};
 
 use crate::cbor::{CanonicalCbor, CborValue, decode_strict_cbor};
 use crate::consensus::{
@@ -16,6 +16,8 @@ use crate::params::ProtocolParams;
 use crate::state_leaves::{PREFIX_REVOKED, PREFIX_UNBOND, RosterNodeLeaf, UnbondLeaf, key_hash32};
 use crate::state_view::{BlockError, StateTreeId, StateView};
 use crate::types::{DOMAIN_BLS_SEED_V1, Network, RecoveryTuple, sign_digest};
+
+use super::BlockHistoryView;
 
 /// `LMR_BLS_SEED_V1` signing digest for `BlockHeader.proposer_bls_reveal`.
 pub fn bls_seed_reveal_digest(
@@ -250,6 +252,17 @@ pub fn build_recovery_view(
     let mut view = BTreeMap::new();
 
     for s in &recovery.recovery_seeds {
+        s.auth_pubkey
+            .validate_shape()
+            .map_err(|_| BlockError::ProtocolRule("recovery seed invalid auth_pubkey shape"))?;
+        if !params.enabled_sig_algs.contains(&s.auth_pubkey.alg_id) {
+            return Err(BlockError::ProtocolRule(
+                "recovery seed uses disabled sig_alg",
+            ));
+        }
+        validate_seed_pubkey(&s.seed_pubkey, &params.enabled_seed_algs)
+            .map_err(|_| BlockError::ProtocolRule("recovery seed has invalid seed_pubkey"))?;
+
         let nid = s.node_id();
         if let Some(p) = prev_nid
             && p >= nid
@@ -259,7 +272,7 @@ pub fn build_recovery_view(
             ));
         }
         prev_nid = Some(nid);
-        if !seen_seed_pks.insert(s.seed_pubkey.pk_bytes.clone()) {
+        if !seen_seed_pks.insert(s.seed_pubkey.clone()) {
             return Err(BlockError::ProtocolRule("duplicate seed_pubkey in recovery.toml"));
         }
         if base_view
@@ -267,6 +280,14 @@ pub fn build_recovery_view(
             .is_some()
         {
             return Err(BlockError::ProtocolRule("revoked node in recovery_seeds"));
+        }
+        // Strict 0x01 ownership preservation: active node kept in recovery must preserve reward_wallet!
+        if let Some(old) = prev_roster.get(&nid)
+            && old.reward_wallet != s.reward_wallet
+        {
+            return Err(BlockError::ProtocolRule(
+                "recovery seed reward_wallet mismatch with existing 0x01 roster leaf",
+            ));
         }
         // A07 strict 0x02 ownership check: returning seed must preserve exact reward_wallet!
         if let Some(raw_ub) =
@@ -303,4 +324,78 @@ pub fn build_recovery_view(
         );
     }
     Ok(view)
+}
+
+/// Resolve the authoritative pre-block roster for height `h` (`build_recovery_view` when
+/// `history.recovery_for_block(h)` is active, else `history.roster_at(h - 1)`).
+pub(crate) fn resolve_effective_pre_roster(
+    base_view: &dyn StateView,
+    history: &dyn BlockHistoryView,
+    h: u64,
+    params_h: &ProtocolParams,
+) -> Result<BTreeMap<NodeId, RosterNodeLeaf>, BlockError> {
+    if h == 0 {
+        return Err(BlockError::ProtocolRule("cannot resolve pre-roster for height 0"));
+    }
+    let prev_roster = history
+        .roster_at(h - 1)
+        .ok_or(BlockError::ProtocolRule("missing prev roster"))?;
+    if let Some(recovery) = history.recovery_for_block(h) {
+        if recovery.halt_block.saturating_add(1) != h {
+            return Err(BlockError::ProtocolRule("recovery halt_block + 1 != h"));
+        }
+        let prev_meta = history
+            .block_meta(h - 1)
+            .ok_or(BlockError::ProtocolRule("missing prev meta for recovery"))?;
+        if recovery.network != history.network() || recovery.halt_block_hash != prev_meta.header_hash
+        {
+            return Err(BlockError::ProtocolRule(
+                "recovery network or halt_block_hash mismatch",
+            ));
+        }
+        if recovery.prev_chain_hash != history.active_chain_hash(recovery.halt_block) {
+            return Err(BlockError::ProtocolRule("recovery prev_chain_hash mismatch"));
+        }
+        let active_foundations = history.active_foundations_at(recovery.halt_block);
+        build_recovery_view(base_view, recovery, &prev_roster, &active_foundations, params_h)
+    } else {
+        Ok(prev_roster)
+    }
+}
+
+/// Project an already-applied historical social-recovery block's effective pre-roster for `height`
+/// (used when validating historical `0x66 DOUBLE_SIGN_REPORT`s targeting a past recovery height).
+pub(crate) fn project_historical_recovery_roster(
+    recovery: &RecoveryTuple,
+    prev_roster: &BTreeMap<NodeId, RosterNodeLeaf>,
+    active_foundations: &[String],
+    params: &ProtocolParams,
+) -> BTreeMap<NodeId, RosterNodeLeaf> {
+    let mut foundations = active_foundations.to_vec();
+    foundations.sort();
+    foundations.dedup();
+    let mut view = BTreeMap::new();
+    for s in &recovery.recovery_seeds {
+        let nid = s.node_id();
+        let joined_block = prev_roster
+            .get(&nid)
+            .map(|old| old.joined_block)
+            .unwrap_or(recovery.halt_block);
+        view.insert(
+            nid,
+            RosterNodeLeaf {
+                auth_pubkey: s.auth_pubkey.clone(),
+                seed_pubkey: s.seed_pubkey.clone(),
+                reward_wallet: s.reward_wallet,
+                is_archive: s.is_archive,
+                joined_block,
+                lease_until_block: recovery.halt_block.saturating_add(params.lease_expiry_blocks),
+                kernel_stack: "lean-cpp-4.36.0".to_string(),
+                supported_foundations_sorted: foundations.clone(),
+                supported_features_sorted: Vec::new(),
+                leave_deferred: false,
+            },
+        );
+    }
+    view
 }

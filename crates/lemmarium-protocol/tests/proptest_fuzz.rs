@@ -426,7 +426,7 @@ fn compile_fee_tip_u128_overflow_never_wraps_to_tiny_fee() {
         seq_num: 1,
         block_ref: 0,
         payload_head: TxPayloadHead::ProofSubmit {
-            module_name: "U_atk.Wrap".into(),
+            module_name: "Atk.Wrap".into(),
             foundation: "mathlib-v4.36.0".into(),
             compute_units: 2,
             priority_tip_lemma: (1u64 << 63) + 1,

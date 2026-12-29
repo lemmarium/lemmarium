@@ -31,7 +31,9 @@ use lemmarium_protocol::cbor::CanonicalCbor;
 use lemmarium_protocol::executor::LipRegistry;
 use lemmarium_protocol::lean_canon::canonicalize_lean_source;
 use lemmarium_protocol::merkle::merkle_root;
-use lemmarium_protocol::params::{GenesisConfig, GenesisGoalEntry, GenesisSeed, ProtocolParams};
+use lemmarium_protocol::params::{
+    GenesisConfig, GenesisGoalEntry, GenesisSeed, ProtocolParams, compute_genesis_state_roots,
+};
 use lemmarium_protocol::snapshot::verify_snapshot_payload;
 use lemmarium_protocol::types::{Network, TxEnvelope, TxHeader, TxPayloadHead};
 use lemmarium_simnet::{make_blob_ref, temp_test_dir};
@@ -129,11 +131,15 @@ async fn boot_rpc_cluster(
     salt: u8,
 ) -> (
     GenesisConfig,
+    Hash32,
     ProtocolParams,
     Vec<LiveP2pNode>,
     PathBuf,
 ) {
     let (genesis, goals, params, secrets) = make_rpc_genesis(salt);
+    let genesis_roster_root = compute_genesis_state_roots(&genesis, &goals, &params)
+        .expect("genesis state roots")
+        .roster_merkle_root_0;
     let root_dir = temp_test_dir(&format!("m3_rpc_{tag}"));
     let lookup = MemoryLookup::new();
     let mut nodes = Vec::with_capacity(secrets.len());
@@ -188,7 +194,7 @@ async fn boot_rpc_cluster(
         }
     }
 
-    (genesis, params, nodes, root_dir)
+    (genesis, genesis_roster_root, params, nodes, root_dir)
 }
 
 async fn wait_for_height(node: &LiveP2pNode, target: u64, timeout: Duration) {
@@ -276,7 +282,7 @@ async fn run_cli(cli_bin: &Path, args: &[&str]) -> Value {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_m3_rpc_01_public_4_routes_10_methods_strict_json_n07_ws_bundles_admin_and_cli() {
-    let (genesis, params, nodes, root_dir) = boot_rpc_cluster("e2e", 0x51).await;
+    let (genesis, genesis_roster_root, params, nodes, root_dir) = boot_rpc_cluster("e2e", 0x51).await;
     let genesis_hash = genesis.genesis_hash();
 
     // Enable rolling snapshots & catalog bundles on Node 0 (retained 1..=2)
@@ -679,7 +685,9 @@ async fn test_m3_rpc_01_public_4_routes_10_methods_strict_json_n07_ws_bundles_ad
     let cur_h = nodes[0].latest_height();
     let my_prefix = hex::encode(&wallet_kp.wallet_id()[..8]);
     let mod_name = format!("U_{my_prefix}.RpcProof");
-    let proof_src = canonicalize_lean_source("theorem rpc_demo_thm : True := trivial\n").unwrap();
+    let decl_fqn = format!("U_{my_prefix}.rpc_demo_thm");
+    let proof_src =
+        canonicalize_lean_source(&format!("theorem {decl_fqn} : True := trivial\n")).unwrap();
     let proof_zstd = encode_wire_zstd(proof_src.as_bytes()).unwrap();
     let proof_bref = make_blob_ref(1, proof_src.as_bytes());
     let proof_hdr = sign_header(
@@ -758,7 +766,7 @@ async fn test_m3_rpc_01_public_4_routes_10_methods_strict_json_n07_ws_bundles_ad
         &http,
         &rpc_url,
         "lmr_getStub",
-        json!({ "decl_fqn": "rpc_demo_thm", "include_stub": false, "include_proof": false }),
+        json!({ "decl_fqn": decl_fqn, "include_stub": false, "include_proof": false }),
     )
     .await;
     assert_eq!(stub_by_decl["result"]["found"], true);
@@ -797,6 +805,7 @@ async fn test_m3_rpc_01_public_4_routes_10_methods_strict_json_n07_ws_bundles_ad
             smt_proof_opt: Some(&smt_proof),
             patch_smt_proof_opt: None,
             da_smt_proof_opt: Some(&da_proof),
+            reject_smt_proof_opt: None,
             preconfirm_record_opt: None,
         },
         true,
@@ -840,6 +849,7 @@ async fn test_m3_rpc_01_public_4_routes_10_methods_strict_json_n07_ws_bundles_ad
             smt_proof_opt: Some(&m_proof),
             patch_smt_proof_opt: None,
             da_smt_proof_opt: None,
+            reject_smt_proof_opt: None,
             preconfirm_record_opt: None,
         },
         false,
@@ -1051,6 +1061,7 @@ async fn test_m3_rpc_01_public_4_routes_10_methods_strict_json_n07_ws_bundles_ad
         Network::Devnet,
         &genesis_hash,
         &genesis.genesis_seed,
+        &genesis_roster_root,
         &st_chunks,
         &params,
         &LipRegistry::new(),
@@ -1085,6 +1096,7 @@ async fn test_m3_rpc_01_public_4_routes_10_methods_strict_json_n07_ws_bundles_ad
         &g_man,
         Network::Devnet,
         &genesis_hash,
+        g_hdr.block_height,
         &g_hdr.header_hash(),
         &g_hdr.goals_state_merkle_root,
         &g_chunks,
@@ -1120,6 +1132,7 @@ async fn test_m3_rpc_01_public_4_routes_10_methods_strict_json_n07_ws_bundles_ad
         &s_man,
         Network::Devnet,
         &genesis_hash,
+        s_hdr.block_height,
         &s_hdr.header_hash(),
         &s_hdr.stubs_merkle_root,
         &s_chunks,
@@ -1201,13 +1214,14 @@ async fn test_m3_rpc_01_public_4_routes_10_methods_strict_json_n07_ws_bundles_ad
 
     // 7c. `submit-proof --wait` with ML-DSA-44 wallet (omits 1,312 B pubkey automatically!)
     let lean_file = root_dir.join("CliDemo.lean");
+    let pq_pfx = &pq_wallet_hex[..16];
     std::fs::write(
         &lean_file,
-        "-- comment stripped by canonicalizer\ntheorem cli_pq_thm : True := trivial\n",
+        format!("-- comment stripped by canonicalizer\ntheorem U_{pq_pfx}.cli_pq_thm : True := trivial\n"),
     )
     .unwrap();
     let lean_file_str = lean_file.to_string_lossy().to_string();
-    let cli_mod = format!("U_{}.CliDemo", &pq_wallet_hex[..16]);
+    let cli_mod = format!("U_{pq_pfx}.CliDemo");
     let cli_proof = run_cli(
         &cli_bin,
         &[
@@ -1299,7 +1313,7 @@ async fn test_m3_rpc_01_public_4_routes_10_methods_strict_json_n07_ws_bundles_ad
 
 #[tokio::test]
 async fn test_m3_rpc_02_n07_post_window_release_ws_caps_feature_disabled_and_evicted_source() {
-    let (genesis, _params, nodes, root_dir) = boot_rpc_cluster("edge", 0x73).await;
+    let (genesis, _genesis_roster_root, _params, nodes, root_dir) = boot_rpc_cluster("edge", 0x73).await;
     let genesis_hash = genesis.genesis_hash();
 
     wait_for_height(&nodes[0], 2, Duration::from_secs(20)).await;
@@ -1533,7 +1547,9 @@ async fn test_m3_rpc_02_n07_post_window_release_ws_caps_feature_disabled_and_evi
     //    to commit its `ArchivableList` entry, then evict Node 2's bounded hot LRU cache so `lmr_getSource`
     //    deterministically returns `{ source_utf8: null, evicted: true }`!
     let h_p = nodes[0].latest_height();
-    let p_src = canonicalize_lean_source("theorem hot_evict_thm : True := trivial\n").unwrap();
+    let p_src =
+        canonicalize_lean_source(&format!("theorem U_{my_prefix}.hot_evict_thm : True := trivial\n"))
+            .unwrap();
     let p_zstd = encode_wire_zstd(p_src.as_bytes()).unwrap();
     let p_bref = make_blob_ref(1, p_src.as_bytes());
     let p_hdr = sign_header(
@@ -1802,9 +1818,14 @@ async fn test_m3_rpc_03_standalone_lemmarium_node_binary_startup_flags_and_cli_e
     assert_eq!(airdrop["terminal"]["status"], "FINALIZED");
 
     let lean_path = root_dir.join("StandaloneProof.lean");
-    std::fs::write(&lean_path, "theorem standalone_devnet_thm : True := trivial\n").unwrap();
+    let w_pfx = &wallet_hex[..16];
+    std::fs::write(
+        &lean_path,
+        format!("theorem U_{w_pfx}.standalone_devnet_thm : True := trivial\n"),
+    )
+    .unwrap();
     let lean_path_str = lean_path.to_string_lossy().to_string();
-    let mod_name = format!("U_{}.StandaloneProof", &wallet_hex[..16]);
+    let mod_name = format!("U_{w_pfx}.StandaloneProof");
     let proof = run_cli(
         &cli_bin,
         &[

@@ -4,7 +4,7 @@
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
-use lemmarium_crypto::{Hash32, NodeId, WalletId, verify_auth_sig};
+use lemmarium_crypto::{NodeId, WalletId, verify_auth_sig};
 
 use crate::cbor::{CanonicalCbor, decode_strict_cbor};
 use crate::consensus::double_sign_header_lt;
@@ -21,15 +21,16 @@ use crate::state_leaves::{
 };
 use crate::state_view::{BlockError, StateTreeId, StateView};
 use crate::types::{
-    ArchivableItem, DoubleSignReport, Lemma, Network, ReviewCert, TAG_TX_GOAL_DECOMPOSE,
-    TAG_TX_PROOF_PATCH, TAG_TX_PROOF_SUBMIT, TxHeader, TxPayloadHead, calc_case_id,
-    calc_double_sign_fact_hash,
+    ArchivableItem, DoubleSignReport, Lemma, MAX_BLOB_RAW_BYTES, ReviewCert,
+    TAG_TX_GOAL_DECOMPOSE, TAG_TX_PROOF_PATCH, TAG_TX_PROOF_SUBMIT, TxHeader, TxPayloadHead,
+    calc_case_id, calc_double_sign_fact_hash,
 };
 
 use super::goals::{
     apply_upheld_revocation_to_goals, load_all_cases, load_all_stubs, propagate_blocking_case,
     recompute_stub_dag, remove_blocking_case,
 };
+use super::selection::project_historical_recovery_roster;
 use super::{
     BlockHistoryView, credit_node_reward, route_direct_ledger_fee, select_reviewers,
     select_witnesses, verify_and_consume_wallet_tx,
@@ -90,6 +91,11 @@ pub(super) fn validate_and_apply_double_sign(
     if report.block_height == 0 || report.block_height > h {
         return Err(BlockError::ProtocolRule("0x66 block_height out of range"));
     }
+    if report.whistleblower_node_id == report.witness_id {
+        return Err(BlockError::ProtocolRule(
+            "0x66 whistleblower_node_id cannot equal witness_id",
+        ));
+    }
     // Check idempotency key `0x06 || fact_hash`
     let fact_hash = calc_double_sign_fact_hash(
         &report.witness_id,
@@ -116,15 +122,25 @@ pub(super) fn validate_and_apply_double_sign(
         return Err(BlockError::ProtocolRule("0x66 votes not in canonical CBOR order"));
     }
 
-    // Verify witness_id was in `select_witnesses(block_height)`
+    // Verify witness_id was in `select_witnesses(block_height)` (using effective recovery view if applicable!)
     let bh_prev = report.block_height - 1;
-    let hist_roster = history
-        .roster_at(bh_prev)
-        .ok_or(BlockError::ProtocolRule("missing roster for 0x66 block_height - 1"))?;
     let hist_meta = history
         .block_meta(bh_prev)
         .ok_or(BlockError::ProtocolRule("missing meta for 0x66 block_height - 1"))?;
     let hist_params = history.params_at(report.block_height);
+    let hist_roster = if report.block_height == h {
+        pre_roster.clone()
+    } else {
+        let raw_roster = history
+            .roster_at(bh_prev)
+            .ok_or(BlockError::ProtocolRule("missing roster for 0x66 block_height - 1"))?;
+        if let Some(rec) = history.recovery_for_block(report.block_height) {
+            let active_f = history.active_foundations_at(rec.halt_block);
+            project_historical_recovery_roster(rec, &raw_roster, &active_f, &hist_params)
+        } else {
+            raw_roster
+        }
+    };
     let witnesses = select_witnesses(
         &hist_roster,
         &hist_meta.next_block_seed,
@@ -205,9 +221,19 @@ pub(super) fn validate_and_apply_double_sign(
     let (bounty, burn_amt) = calc_slash_split(slashed);
     *burned = burned.saturating_add(burn_amt);
     if bounty > 0 {
-        let mut w = state.get_wallet(&wb_wallet);
-        w.balance = w.balance.saturating_add(bounty);
-        state.put_wallet(&wb_wallet, &w);
+        if state
+            .get_leaf(
+                StateTreeId::Roster,
+                &key_hash32(PREFIX_REVOKED, &report.whistleblower_node_id),
+            )
+            .is_some()
+        {
+            *burned = burned.saturating_add(bounty);
+        } else {
+            let mut w = state.get_wallet(&wb_wallet);
+            w.balance = w.balance.saturating_add(bounty);
+            state.put_wallet(&wb_wallet, &w);
+        }
     }
     Ok(())
 }
@@ -332,6 +358,11 @@ pub(super) fn validate_and_apply_review_cert(
                 }
                 case_leaf.status = CaseLeaf::STATUS_UPHELD_LIE;
             } else {
+                if !ruling.offending_nodes.is_empty() {
+                    return Err(BlockError::ProtocolRule(
+                        "0x56 UPHELD_KERNEL_OR_EXPORT_BUG must have empty offending_nodes",
+                    ));
+                }
                 case_leaf.status = CaseLeaf::STATUS_UPHELD_BUG;
             }
             state.put_typed(StateTreeId::Goals, case_key, &case_leaf);
@@ -384,6 +415,11 @@ pub(super) fn validate_and_apply_review_cert(
         }
         3 => {
             // DISMISSED
+            if !ruling.offending_nodes.is_empty() {
+                return Err(BlockError::ProtocolRule(
+                    "0x56 DISMISSED must have empty offending_nodes",
+                ));
+            }
             case_leaf.status = CaseLeaf::STATUS_DISMISSED;
             state.put_typed(StateTreeId::Goals, case_key, &case_leaf);
             remove_blocking_case(state, &ruling.case_id);
@@ -403,9 +439,8 @@ pub(super) fn validate_and_apply_review_cert(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn validate_and_apply_filed_dispute(
     state: &mut WorkingState<'_>,
+    history: &dyn BlockHistoryView,
     hdr: &TxHeader,
-    network: Network,
-    chain_ctx: &Hash32,
     h: u64,
     current_transfer_fee: Lemma,
     ema_prev: Lemma,
@@ -433,6 +468,52 @@ pub(super) fn validate_and_apply_filed_dispute(
         return Err(BlockError::ProtocolRule("0x02 max_fee_lemma < current_transfer_fee"));
     }
 
+    // Enforce exact SPEC-01 §1.2 content_manifest rules by challenge_kind (CRITICAL-03)
+    match *challenge_kind {
+        1 | 2 => {
+            if !content_manifest.is_empty() {
+                return Err(BlockError::ProtocolRule(
+                    "0x02 challenge_kind 1/2 must have empty content_manifest",
+                ));
+            }
+        }
+        3 | 4 => {
+            if content_manifest.len() != 1 {
+                return Err(BlockError::ProtocolRule(
+                    "0x02 challenge_kind 3/4 requires exactly 1 evidence blob",
+                ));
+            }
+            let b = &content_manifest[0];
+            if b.role != 5 || b.raw_bytes == 0 || b.raw_bytes > MAX_BLOB_RAW_BYTES {
+                return Err(BlockError::ProtocolRule(
+                    "0x02 challenge_kind 3/4 blob must have role=5 and raw_bytes in 1..=262_144",
+                ));
+            }
+        }
+        5 => {
+            if content_manifest.is_empty() || content_manifest.len() > 33 {
+                return Err(BlockError::ProtocolRule(
+                    "0x02 challenge_kind 5 requires 1..=33 evidence blobs",
+                ));
+            }
+            let mut total_raw: u64 = 0;
+            for b in content_manifest {
+                if b.role != 5 || b.raw_bytes == 0 || b.raw_bytes > MAX_BLOB_RAW_BYTES {
+                    return Err(BlockError::ProtocolRule(
+                        "0x02 challenge_kind 5 blob must have role=5 and raw_bytes in 1..=262_144",
+                    ));
+                }
+                total_raw = total_raw.saturating_add(b.raw_bytes as u64);
+            }
+            if total_raw > 384 * 1024 {
+                return Err(BlockError::ProtocolRule(
+                    "0x02 challenge_kind 5 total evidence raw_bytes exceeds 384 KiB",
+                ));
+            }
+        }
+        _ => return Err(BlockError::ProtocolRule("invalid 0x02 challenge_kind")),
+    }
+
     // Ensure at most 1 active pending/in-review case per target_tx_cid & compute monotonic case_nonce
     let existing_cases = load_all_cases(state);
     let mut case_nonce: u32 = 0;
@@ -447,7 +528,7 @@ pub(super) fn validate_and_apply_filed_dispute(
         }
     }
 
-    // Self-contained lookup from S[h-1] (0x11 for kinds 1..=4, 0x15 for kind 5)
+    // Self-contained lookup from S[h-1] (0x11 for kinds 1..=4, 0x15 for kind 5) + foundation validation (CRITICAL-02 / HIGH-08)
     let (target_cu, at_risk_nodes_sorted, is_stub_target) = match *challenge_kind {
         1..=4 => {
             let stub = state
@@ -459,8 +540,25 @@ pub(super) fn validate_and_apply_filed_dispute(
             ) {
                 return Err(BlockError::ProtocolRule("0x02 target tx_kind not challengeable"));
             }
-            if stub.status == StubLeaf::STATUS_REVOKED_UNSOUND {
-                return Err(BlockError::ProtocolRule("0x02 target already REVOKED_UNSOUND"));
+            if stub.status == StubLeaf::STATUS_REVOKED_UNSOUND || stub.orig_revoked {
+                return Err(BlockError::ProtocolRule(
+                    "0x02 target already revoked (cannot re-challenge orig_revoked stub)",
+                ));
+            }
+            if matches!(*challenge_kind, 1 | 2) {
+                if foundation != &stub.foundation {
+                    return Err(BlockError::ProtocolRule(
+                        "0x02 challenge_kind 1/2 foundation must match target stub foundation",
+                    ));
+                }
+            } else if !history
+                .active_foundations_at(h)
+                .iter()
+                .any(|f| f == foundation)
+            {
+                return Err(BlockError::ProtocolRule(
+                    "0x02 challenge_kind 3/4 foundation not active at height h",
+                ));
             }
             (stub.cu_declared, stub.signers_sorted, true)
         }
@@ -476,9 +574,18 @@ pub(super) fn validate_and_apply_filed_dispute(
                     "0x02 kind=5 only valid for reject_kind 1..=5",
                 ));
             }
+            if !history
+                .active_foundations_at(h)
+                .iter()
+                .any(|f| f == foundation)
+            {
+                return Err(BlockError::ProtocolRule(
+                    "0x02 challenge_kind 5 foundation not active at height h",
+                ));
+            }
             (rej.cu_declared, rej.signers_sorted, false)
         }
-        _ => return Err(BlockError::ProtocolRule("invalid 0x02 challenge_kind")),
+        _ => unreachable!(),
     };
 
     let required_bond = calc_required_challenge_bond(target_cu, ema_prev, params_h);
@@ -489,9 +596,8 @@ pub(super) fn validate_and_apply_filed_dispute(
     // Verify sig, consume 64-slot window, debit fee + bond
     let mut wallet = verify_and_consume_wallet_tx(
         state,
+        history,
         hdr,
-        network,
-        chain_ctx,
         h,
         params_h.tx_inclusion_window_blocks,
         params_h,

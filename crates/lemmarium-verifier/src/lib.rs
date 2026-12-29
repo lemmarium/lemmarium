@@ -11,7 +11,10 @@
 
 pub mod harness_ipc;
 
-pub use harness_ipc::{HarnessBackend, HarnessIpcConfig, HarnessIpcVerifier};
+pub use harness_ipc::{
+    HarnessBackend, HarnessIpcConfig, HarnessIpcVerifier, MAX_IPC_PIPE_BYTES,
+    validate_strict_lean_ident, validate_strict_module_name,
+};
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -48,7 +51,10 @@ impl std::error::Error for VerifierInfraError {}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DepStubInput {
     pub module_name: String,
+    /// Root `0x01` transaction CID locked in `deps_lock`.
     pub tx_cid: Hash32,
+    /// Active stub CID (`tx_cid` for unpatched roots, or `active_patch_cid` when patched).
+    pub active_cid: Hash32,
     pub stub_lean_utf8: String,
     pub transitive_axioms: Vec<String>,
 }
@@ -66,6 +72,14 @@ pub struct VerifyRequest {
     pub node_id: NodeId,
     pub dep_stubs: Vec<DepStubInput>,
     pub goal_close_statement_utf8: Option<String>,
+    /// Subgoal statement sources (`blobs[1..=m]`, len `2..=32`) for `0x22 GOAL_DECOMPOSE`.
+    pub subgoal_sources_utf8: Vec<String>,
+    /// Parent goal raw UTF-8 statement for `0x22 GOAL_DECOMPOSE`.
+    pub parent_goal_statement_utf8: Option<String>,
+    /// Target root `tx_cid` for `0x03 PROOF_PATCH`.
+    pub patch_target_tx_cid: Option<Hash32>,
+    /// Target root's `Stub.lean` UTF-8 for `0x03 PROOF_PATCH` interface preservation check.
+    pub root_stub_lean_utf8: Option<String>,
 }
 
 impl VerifyRequest {
@@ -96,6 +110,10 @@ impl VerifyRequest {
             node_id,
             dep_stubs: Vec::new(),
             goal_close_statement_utf8: None,
+            subgoal_sources_utf8: Vec::new(),
+            parent_goal_statement_utf8: None,
+            patch_target_tx_cid: None,
+            root_stub_lean_utf8: None,
         }
     }
 
@@ -106,6 +124,39 @@ impl VerifyRequest {
     ) -> Self {
         self.dep_stubs = dep_stubs;
         self.goal_close_statement_utf8 = goal_close_statement_utf8;
+        self
+    }
+
+    /// Attach `0x22 GOAL_DECOMPOSE` parent statement and subgoal sources (`blobs[1..=m]`).
+    pub fn with_decompose_context(
+        mut self,
+        parent_goal_statement_utf8: Option<String>,
+        subgoal_sources_utf8: Vec<String>,
+    ) -> Self {
+        self.parent_goal_statement_utf8 = parent_goal_statement_utf8;
+        self.subgoal_sources_utf8 = subgoal_sources_utf8;
+        self
+    }
+
+    /// Attach `0x03 PROOF_PATCH` target root CID and root `Stub.lean` UTF-8.
+    pub fn with_patch_context(
+        mut self,
+        patch_target_tx_cid: Hash32,
+        root_stub_lean_utf8: String,
+    ) -> Self {
+        self.patch_target_tx_cid = Some(patch_target_tx_cid);
+        self.root_stub_lean_utf8 = Some(root_stub_lean_utf8);
+        self
+    }
+
+    /// Attach optional `0x03 PROOF_PATCH` target root CID and root `Stub.lean` UTF-8.
+    pub fn with_patch_context_opt(
+        mut self,
+        patch_target_tx_cid: Option<Hash32>,
+        root_stub_lean_utf8: Option<String>,
+    ) -> Self {
+        self.patch_target_tx_cid = patch_target_tx_cid;
+        self.root_stub_lean_utf8 = root_stub_lean_utf8;
         self
     }
 }
@@ -413,6 +464,37 @@ impl ProofVerifier for MockVerifier {
             err_msg = format!("heartbeats_raw {hb_raw} exceeds budget {budget_raw}");
         }
 
+        // Validate optional `0x03 PROOF_PATCH` target consistency when explicitly supplied
+        if let TxPayloadHead::ProofPatch { target_tx_cid, .. } = &req.tx_header.payload_head
+            && let Some(req_target) = req.patch_target_tx_cid
+            && req_target != *target_tx_cid
+        {
+            return Err(VerifierInfraError::InternalExporterError(format!(
+                "patch_target_tx_cid mismatch: request {} != header {}",
+                hex::encode(req_target),
+                hex::encode(target_tx_cid)
+            )));
+        }
+
+        // Enforce `0x22 GOAL_DECOMPOSE` subgoal count bounds (`2..=32`)
+        if verdict_kind == CommitteeOutcome::VERDICT_PASS
+            && let TxPayloadHead::GoalDecompose { subgoals, .. } = &req.tx_header.payload_head
+        {
+            let header_bad = !(2..=32).contains(&subgoals.len());
+            let sources_bad = !req.subgoal_sources_utf8.is_empty()
+                && (!(2..=32).contains(&req.subgoal_sources_utf8.len())
+                    || req.subgoal_sources_utf8.len() != subgoals.len());
+            if header_bad || sources_bad {
+                verdict_kind = CommitteeOutcome::VERDICT_REJECT;
+                reject_kind = CommitteeOutcome::REJECT_SYNTAX_OR_CANONICAL;
+                err_msg = format!(
+                    "GOAL_DECOMPOSE requires 2..=32 subgoals matching subgoal sources (header={}, sources={})",
+                    subgoals.len(),
+                    req.subgoal_sources_utf8.len()
+                );
+            }
+        }
+
         // Enforce export_profile == 0 (PROP_ONLY) rejecting public non-Prop decls unless overridden
         let extracted_decls = extract_public_decls(&req.source_utf8);
         if verdict_kind == CommitteeOutcome::VERDICT_PASS
@@ -529,26 +611,64 @@ impl ProofVerifier for MockVerifier {
                 (CommitteeOutcome::GOAL_MATCH_NONE, None)
             };
 
-            let mut axioms = rule.transitive_axioms.unwrap_or_default();
-            axioms.sort();
-            axioms.dedup();
-            axioms.truncate(16);
+            // Enforce `P3D-04`: `0x01` PASS with `goal_match ∈ {1, 2}` MUST match an exported
+            // theorem (`kind == 1`) in `exported_decls`.
+            let goal_close_invalid = action_tag == TAG_TX_PROOF_SUBMIT
+                && matches!(
+                    goal_match,
+                    CommitteeOutcome::GOAL_MATCH_PROVED | CommitteeOutcome::GOAL_MATCH_REFUTED
+                )
+                && !matched_decl.as_deref().is_some_and(|decl_name| {
+                    let target_ok = goal_close_opt.is_none_or(|gc| gc.target_decl == decl_name);
+                    target_ok
+                        && exported_decls
+                            .iter()
+                            .any(|d| d.name == decl_name && d.kind == 1)
+                });
 
-            let mut out = CommitteeOutcome {
-                tx_cid,
-                block_ref: req.tx_header.block_ref,
-                verdict_kind: CommitteeOutcome::VERDICT_PASS,
-                reject_kind: CommitteeOutcome::REJECT_NONE,
-                verdict_hash: [0u8; 32],
-                stub_cid,
-                goal_match,
-                matched_decl,
-                used_dep_cids,
-                transitive_axioms: axioms,
-                exported_decls,
-            };
-            out.verdict_hash = out.calc_verdict_hash(req.network, &req.genesis_hash, foundation);
-            (out, stub_raw)
+            if goal_close_invalid {
+                err_msg = format!(
+                    "goal_close matched_decl '{matched_decl:?}' not found as exported theorem (kind=1)"
+                );
+                let mut out = CommitteeOutcome {
+                    tx_cid,
+                    block_ref: req.tx_header.block_ref,
+                    verdict_kind: CommitteeOutcome::VERDICT_REJECT,
+                    reject_kind: CommitteeOutcome::REJECT_INVALID_GOAL_OR_BRIDGE,
+                    verdict_hash: [0u8; 32],
+                    stub_cid: None,
+                    goal_match: CommitteeOutcome::GOAL_MATCH_NONE,
+                    matched_decl: None,
+                    used_dep_cids: Vec::new(),
+                    transitive_axioms: Vec::new(),
+                    exported_decls: Vec::new(),
+                };
+                out.verdict_hash =
+                    out.calc_verdict_hash(req.network, &req.genesis_hash, foundation);
+                (out, None)
+            } else {
+                let mut axioms = rule.transitive_axioms.unwrap_or_default();
+                axioms.sort();
+                axioms.dedup();
+                axioms.truncate(16);
+
+                let mut out = CommitteeOutcome {
+                    tx_cid,
+                    block_ref: req.tx_header.block_ref,
+                    verdict_kind: CommitteeOutcome::VERDICT_PASS,
+                    reject_kind: CommitteeOutcome::REJECT_NONE,
+                    verdict_hash: [0u8; 32],
+                    stub_cid,
+                    goal_match,
+                    matched_decl,
+                    used_dep_cids,
+                    transitive_axioms: axioms,
+                    exported_decls,
+                };
+                out.verdict_hash =
+                    out.calc_verdict_hash(req.network, &req.genesis_hash, foundation);
+                (out, stub_raw)
+            }
         };
 
         let mut final_outcome = outcome;
@@ -589,18 +709,13 @@ impl ProofVerifier for MockVerifier {
 mod tests {
     use super::*;
     use lemmarium_crypto::{AuthKeypair, SIG_ALG_ED25519};
-    use lemmarium_protocol::types::ContentBlobRef;
+    use lemmarium_protocol::params::EXPORT_PROFILE_SLIM_ROUTE_C;
+    use lemmarium_protocol::types::{ContentBlobRef, GoalCloseSpec, SubgoalHeadSpec};
 
-    fn dummy_proof_tx(source: &str, cu: u16) -> TxHeader {
+    fn sign_dummy_tx(payload_head: TxPayloadHead) -> TxHeader {
         let kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x11; 32]).unwrap();
         let pk = kp.public_key();
         let sender = pk.derive_wallet_id();
-        let blob = ContentBlobRef {
-            role: 1,
-            cid: sha256(source.as_bytes()),
-            raw_bytes: source.len() as u32,
-            chunk_root: sha256(source.as_bytes()),
-        };
         let mut hdr = TxHeader {
             version: 1,
             network: Network::Devnet,
@@ -609,21 +724,31 @@ mod tests {
             sender_pubkey_opt: Some(pk),
             seq_num: 1,
             block_ref: 0,
-            payload_head: TxPayloadHead::ProofSubmit {
-                module_name: "U_demo.Thm1".into(),
-                foundation: "mathlib-v4.36.0".into(),
-                compute_units: cu,
-                priority_tip_lemma: 0,
-                deps_lock: BTreeMap::new(),
-                tags: vec![],
-                goal_close: None,
-                content_manifest: vec![blob],
-            },
+            payload_head,
             sig: kp.sign_deterministic(&[0u8; 32]).unwrap(),
         };
         let cid = hdr.tx_cid();
         hdr.sig = kp.sign_deterministic(&cid).unwrap();
         hdr
+    }
+
+    fn dummy_proof_tx(source: &str, cu: u16) -> TxHeader {
+        let blob = ContentBlobRef {
+            role: 1,
+            cid: sha256(source.as_bytes()),
+            raw_bytes: source.len() as u32,
+            chunk_root: sha256(source.as_bytes()),
+        };
+        sign_dummy_tx(TxPayloadHead::ProofSubmit {
+            module_name: "U_demo.Thm1".into(),
+            foundation: "mathlib-v4.36.0".into(),
+            compute_units: cu,
+            priority_tip_lemma: 0,
+            deps_lock: BTreeMap::new(),
+            tags: vec![],
+            goal_close: None,
+            content_manifest: vec![blob],
+        })
     }
 
     #[test]
@@ -712,5 +837,277 @@ mod tests {
             r_hb.outcome.reject_kind,
             CommitteeOutcome::REJECT_HEARTBEAT_EXCEEDED
         );
+    }
+
+    #[test]
+    fn mock_verifier_goal_decompose_bounds_and_empty_exports() {
+        let mv = MockVerifier::new();
+        let params = ProtocolParams::devnet_v1();
+        let bridge_src = "public theorem bridge : True := trivial\n";
+        let make_decompose_tx = |count: usize| {
+            let mut manifest = vec![ContentBlobRef {
+                role: 3,
+                cid: sha256(bridge_src.as_bytes()),
+                raw_bytes: bridge_src.len() as u32,
+                chunk_root: sha256(bridge_src.as_bytes()),
+            }];
+            let mut subgoals = Vec::with_capacity(count);
+            for i in 0..count {
+                let sg = format!("def GoalStatement : Prop := True -- {i}\n");
+                manifest.push(ContentBlobRef {
+                    role: 4,
+                    cid: sha256(sg.as_bytes()),
+                    raw_bytes: sg.len() as u32,
+                    chunk_root: sha256(sg.as_bytes()),
+                });
+                subgoals.push(SubgoalHeadSpec {
+                    goal_id: format!("sg-{i}"),
+                    weight_bps: 100,
+                });
+            }
+            sign_dummy_tx(TxPayloadHead::GoalDecompose {
+                parent_goal_id: "g-parent".into(),
+                foundation: "mathlib-v4.36.0".into(),
+                bridge_weight_bps: 1000,
+                subgoals,
+                sincerity_deposit_lemma: 1_000,
+                compute_units: 1,
+                priority_tip_lemma: 0,
+                deps_lock: BTreeMap::new(),
+                content_manifest: manifest,
+            })
+        };
+
+        // Valid 2 subgoals -> PASS with empty exported_decls and stub_cid == None
+        let req_ok = VerifyRequest::from_tx(
+            Network::Devnet,
+            [0x22; 32],
+            make_decompose_tx(2),
+            bridge_src.into(),
+            [0x01; 32],
+            &params,
+        )
+        .with_decompose_context(
+            Some("def GoalStatement : Prop := True\n".into()),
+            vec!["sg0".into(), "sg1".into()],
+        );
+        let res_ok = mv.verify(&req_ok).unwrap();
+        assert_eq!(res_ok.outcome.verdict_kind, CommitteeOutcome::VERDICT_PASS);
+        assert!(res_ok.outcome.exported_decls.is_empty());
+        assert!(res_ok.outcome.stub_cid.is_none());
+        assert!(res_ok.stub_lean_raw.is_none());
+
+        // 1 subgoal -> REJECT(4)
+        let req_one = VerifyRequest::from_tx(
+            Network::Devnet,
+            [0x22; 32],
+            make_decompose_tx(1),
+            bridge_src.into(),
+            [0x01; 32],
+            &params,
+        );
+        let res_one = mv.verify(&req_one).unwrap();
+        assert_eq!(res_one.outcome.verdict_kind, CommitteeOutcome::VERDICT_REJECT);
+        assert_eq!(
+            res_one.outcome.reject_kind,
+            CommitteeOutcome::REJECT_SYNTAX_OR_CANONICAL
+        );
+
+        // 33 subgoals -> REJECT(4)
+        let req_33 = VerifyRequest::from_tx(
+            Network::Devnet,
+            [0x22; 32],
+            make_decompose_tx(33),
+            bridge_src.into(),
+            [0x01; 32],
+            &params,
+        );
+        let res_33 = mv.verify(&req_33).unwrap();
+        assert_eq!(res_33.outcome.verdict_kind, CommitteeOutcome::VERDICT_REJECT);
+        assert_eq!(
+            res_33.outcome.reject_kind,
+            CommitteeOutcome::REJECT_SYNTAX_OR_CANONICAL
+        );
+
+        // 2 header subgoals with mismatched 1 subgoal source -> REJECT(4)
+        let req_mismatch = VerifyRequest::from_tx(
+            Network::Devnet,
+            [0x22; 32],
+            make_decompose_tx(2),
+            bridge_src.into(),
+            [0x01; 32],
+            &params,
+        )
+        .with_decompose_context(Some("parent".into()), vec!["only_one".into()]);
+        let res_mismatch = mv.verify(&req_mismatch).unwrap();
+        assert_eq!(
+            res_mismatch.outcome.verdict_kind,
+            CommitteeOutcome::VERDICT_REJECT
+        );
+        assert_eq!(
+            res_mismatch.outcome.reject_kind,
+            CommitteeOutcome::REJECT_SYNTAX_OR_CANONICAL
+        );
+
+        // 0x20 GOAL_CREATE -> PASS with empty exported_decls and stub_cid == None
+        let gc_src = "def GoalStatement : Prop := True\n";
+        let gc_tx = sign_dummy_tx(TxPayloadHead::GoalCreate {
+            goal_id: "g-1".into(),
+            title: "Goal 1".into(),
+            foundation: "mathlib-v4.36.0".into(),
+            deps_lock: BTreeMap::new(),
+            compute_units: 1,
+            priority_tip_lemma: 0,
+            initial_escrow_lemma: 1_000,
+            content_manifest: vec![ContentBlobRef {
+                role: 2,
+                cid: sha256(gc_src.as_bytes()),
+                raw_bytes: gc_src.len() as u32,
+                chunk_root: sha256(gc_src.as_bytes()),
+            }],
+        });
+        let gc_res = mv
+            .verify(&VerifyRequest::from_tx(
+                Network::Devnet,
+                [0x22; 32],
+                gc_tx,
+                gc_src.into(),
+                [0x01; 32],
+                &params,
+            ))
+            .unwrap();
+        assert_eq!(gc_res.outcome.verdict_kind, CommitteeOutcome::VERDICT_PASS);
+        assert!(gc_res.outcome.exported_decls.is_empty());
+        assert!(gc_res.outcome.stub_cid.is_none());
+    }
+
+    #[test]
+    fn mock_verifier_goal_close_requires_exported_theorem_and_patch_target_check() {
+        let mv = MockVerifier::new();
+        let mut params = ProtocolParams::devnet_v1();
+        params.export_profile = EXPORT_PROFILE_SLIM_ROUTE_C;
+
+        let make_gc_tx = |target_decl: &str, src: &str| {
+            sign_dummy_tx(TxPayloadHead::ProofSubmit {
+                module_name: "U_demo.Close".into(),
+                foundation: "mathlib-v4.36.0".into(),
+                compute_units: 1,
+                priority_tip_lemma: 0,
+                deps_lock: BTreeMap::new(),
+                tags: vec![],
+                goal_close: Some(GoalCloseSpec {
+                    goal_id: "g-1".into(),
+                    reopen_epoch: 0,
+                    target_decl: target_decl.into(),
+                    commit_salt_opt: None,
+                }),
+                content_manifest: vec![ContentBlobRef {
+                    role: 1,
+                    cid: sha256(src.as_bytes()),
+                    raw_bytes: src.len() as u32,
+                    chunk_root: sha256(src.as_bytes()),
+                }],
+            })
+        };
+
+        // Matching exported theorem (kind == 1) -> PASS
+        let ok_src = "public theorem solve_ok : True := trivial\n";
+        let res_ok = mv
+            .verify(&VerifyRequest::from_tx(
+                Network::Devnet,
+                [0x22; 32],
+                make_gc_tx("solve_ok", ok_src),
+                ok_src.into(),
+                [0x01; 32],
+                &params,
+            ))
+            .unwrap();
+        assert_eq!(res_ok.outcome.verdict_kind, CommitteeOutcome::VERDICT_PASS);
+        assert_eq!(res_ok.outcome.goal_match, CommitteeOutcome::GOAL_MATCH_PROVED);
+        assert_eq!(res_ok.outcome.matched_decl.as_deref(), Some("solve_ok"));
+        assert!(res_ok
+            .outcome
+            .exported_decls
+            .iter()
+            .any(|d| d.name == "solve_ok" && d.kind == 1));
+
+        // Missing target_decl -> REJECT(5)
+        let miss_src = "public theorem different_thm : True := trivial\n";
+        let res_miss = mv
+            .verify(&VerifyRequest::from_tx(
+                Network::Devnet,
+                [0x22; 32],
+                make_gc_tx("solve_ok", miss_src),
+                miss_src.into(),
+                [0x01; 32],
+                &params,
+            ))
+            .unwrap();
+        assert_eq!(res_miss.outcome.verdict_kind, CommitteeOutcome::VERDICT_REJECT);
+        assert_eq!(
+            res_miss.outcome.reject_kind,
+            CommitteeOutcome::REJECT_INVALID_GOAL_OR_BRIDGE
+        );
+
+        // Non-theorem target_decl (`def`, kind == 2) -> REJECT(5)
+        let def_src = "public def solve_ok : Nat := 1\n";
+        let res_def = mv
+            .verify(&VerifyRequest::from_tx(
+                Network::Devnet,
+                [0x22; 32],
+                make_gc_tx("solve_ok", def_src),
+                def_src.into(),
+                [0x01; 32],
+                &params,
+            ))
+            .unwrap();
+        assert_eq!(res_def.outcome.verdict_kind, CommitteeOutcome::VERDICT_REJECT);
+        assert_eq!(
+            res_def.outcome.reject_kind,
+            CommitteeOutcome::REJECT_INVALID_GOAL_OR_BRIDGE
+        );
+
+        // 0x03 PROOF_PATCH target mismatch -> VerifierInfraError
+        let root_cid = [0xAA; 32];
+        let patch_src = "public theorem patched_ok : True := trivial\n";
+        let patch_tx = sign_dummy_tx(TxPayloadHead::ProofPatch {
+            target_tx_cid: root_cid,
+            foundation: "mathlib-v4.36.0".into(),
+            compute_units: 1,
+            priority_tip_lemma: 0,
+            deps_lock: BTreeMap::new(),
+            content_manifest: vec![ContentBlobRef {
+                role: 6,
+                cid: sha256(patch_src.as_bytes()),
+                raw_bytes: patch_src.len() as u32,
+                chunk_root: sha256(patch_src.as_bytes()),
+            }],
+        });
+        let req_bad_patch = VerifyRequest::from_tx(
+            Network::Devnet,
+            [0x22; 32],
+            patch_tx.clone(),
+            patch_src.into(),
+            [0x01; 32],
+            &params,
+        )
+        .with_patch_context([0xBB; 32], "axiom patched_ok : True\n".into());
+        assert!(matches!(
+            mv.verify(&req_bad_patch),
+            Err(VerifierInfraError::InternalExporterError(_))
+        ));
+
+        let req_good_patch = VerifyRequest::from_tx(
+            Network::Devnet,
+            [0x22; 32],
+            patch_tx,
+            patch_src.into(),
+            [0x01; 32],
+            &params,
+        )
+        .with_patch_context(root_cid, "axiom patched_ok : True\n".into());
+        let res_patch = mv.verify(&req_good_patch).unwrap();
+        assert_eq!(res_patch.outcome.verdict_kind, CommitteeOutcome::VERDICT_PASS);
+        assert!(res_patch.outcome.stub_cid.is_some());
     }
 }

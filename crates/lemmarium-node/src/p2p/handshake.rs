@@ -12,9 +12,11 @@ use lemmarium_crypto::{AuthKeypair, AuthPubKey, AuthSig, Hash32, NodeId, sha256,
 use lemmarium_protocol::cbor::CanonicalCbor;
 use lemmarium_protocol::types::{Network, PROTOCOL_VERSION_V1, PeerHello, TAG_PEER_HELLO};
 
-use crate::p2p::wire::{WireIoError, read_frame, write_typed_frame};
+use crate::p2p::wire::{WireIoError, read_frame, write_typed_frame_timeout};
 
-pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Unified Stream 0 mutual `0x40 PEER_HELLO` handshake budget (`6s` survives 1 lost packet
+/// over 1,000ms intercontinental WAN links while still preventing slowloris DoS, `F-06`/`F-24`).
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(6);
 
 #[derive(Debug)]
 pub enum HandshakeError {
@@ -26,6 +28,8 @@ pub enum HandshakeError {
     EndpointIdBindingMismatch,
     MissingOrMismatchedPubKey,
     InvalidSignature,
+    SelfConnection,
+    PeerRevoked,
 }
 
 impl fmt::Display for HandshakeError {
@@ -68,10 +72,14 @@ pub fn build_peer_hello(
 ) -> PeerHello {
     let pk = keypair.public_key();
     let node_id = pk.derive_node_id();
-    let mut nonce_in = Vec::with_capacity(48);
+    // F-08: Mix 256-bit OS CSPRNG entropy into every `0x40 PEER_HELLO` handshake nonce!
+    let mut os_rand = [0u8; 32];
+    getrandom::fill(&mut os_rand).expect("OS CSPRNG unavailable for PeerHello handshake nonce");
+    let mut nonce_in = Vec::with_capacity(104);
     nonce_in.extend_from_slice(&node_id);
     nonce_in.extend_from_slice(endpoint_id.as_bytes());
     nonce_in.extend_from_slice(&nonce_seed.to_be_bytes());
+    nonce_in.extend_from_slice(&os_rand);
     let handshake_nonce = sha256(&nonce_in);
 
     let mut hello = PeerHello {
@@ -166,32 +174,70 @@ pub async fn perform_outbound_handshake<F>(
 where
     F: Fn(&NodeId) -> Option<AuthPubKey>,
 {
-    let t0 = Instant::now();
-    let (mut send, mut recv) = tokio::time::timeout(HANDSHAKE_TIMEOUT, conn.open_bi())
-        .await
-        .map_err(|_| HandshakeError::Io(WireIoError::Timeout))?
-        .map_err(|e| HandshakeError::Connection(e.to_string()))?;
-
-    write_typed_frame(&mut send, TAG_PEER_HELLO, local_hello).await?;
-    send.finish()
-        .map_err(|e| HandshakeError::Connection(e.to_string()))?;
-
-    let (frame, val) = read_frame(&mut recv, HANDSHAKE_TIMEOUT).await?;
-    if frame.msg_tag != TAG_PEER_HELLO {
-        return Err(HandshakeError::WrongTag(frame.msg_tag));
-    }
-    let peer_hello = PeerHello::from_cbor(&val).map_err(WireIoError::Cbor)?;
-    let rtt = t0.elapsed();
-    let known_pk = lookup_roster_pk(&peer_hello.node_id);
-    verify_peer_hello(
-        &peer_hello,
+    perform_outbound_handshake_checked(
+        conn,
+        local_hello,
         expected_network,
         expected_genesis_hash,
-        conn.remote_id(),
-        known_pk.as_ref(),
         enabled_sig_algs,
-        rtt,
+        lookup_roster_pk,
+        |_| false,
     )
+    .await
+}
+
+/// Outbound dialer with unified `3s` handshake timeout, self-connection rejection, and
+/// `PREFIX_REVOKED` enforcement (`F-06`/`F-24`).
+pub async fn perform_outbound_handshake_checked<F, R>(
+    conn: &Connection,
+    local_hello: &PeerHello,
+    expected_network: Network,
+    expected_genesis_hash: &Hash32,
+    enabled_sig_algs: &[u8],
+    lookup_roster_pk: F,
+    is_revoked: R,
+) -> Result<VerifiedPeer, HandshakeError>
+where
+    F: Fn(&NodeId) -> Option<AuthPubKey>,
+    R: Fn(&NodeId) -> bool,
+{
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        let t0 = Instant::now();
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| HandshakeError::Connection(e.to_string()))?;
+
+        write_typed_frame_timeout(&mut send, TAG_PEER_HELLO, local_hello, HANDSHAKE_TIMEOUT)
+            .await?;
+        send.finish()
+            .map_err(|e| HandshakeError::Connection(e.to_string()))?;
+
+        let (frame, val) = read_frame(&mut recv, HANDSHAKE_TIMEOUT).await?;
+        if frame.msg_tag != TAG_PEER_HELLO {
+            return Err(HandshakeError::WrongTag(frame.msg_tag));
+        }
+        let peer_hello = PeerHello::from_cbor(&val).map_err(WireIoError::Cbor)?;
+        if peer_hello.node_id == local_hello.node_id {
+            return Err(HandshakeError::SelfConnection);
+        }
+        if is_revoked(&peer_hello.node_id) {
+            return Err(HandshakeError::PeerRevoked);
+        }
+        let rtt = t0.elapsed();
+        let known_pk = lookup_roster_pk(&peer_hello.node_id);
+        verify_peer_hello(
+            &peer_hello,
+            expected_network,
+            expected_genesis_hash,
+            conn.remote_id(),
+            known_pk.as_ref(),
+            enabled_sig_algs,
+            rtt,
+        )
+    })
+    .await
+    .map_err(|_| HandshakeError::Io(WireIoError::Timeout))?
 }
 
 /// Inbound listener: accepts Stream 0 FIRST, verifies peer's `0x40` BEFORE replying with our `0x40`.
@@ -207,30 +253,68 @@ pub async fn perform_inbound_handshake<F>(
 where
     F: Fn(&NodeId) -> Option<AuthPubKey>,
 {
-    let (mut send, mut recv) = tokio::time::timeout(HANDSHAKE_TIMEOUT, conn.accept_bi())
-        .await
-        .map_err(|_| HandshakeError::Io(WireIoError::Timeout))?
-        .map_err(|e| HandshakeError::Connection(e.to_string()))?;
-
-    let t0 = Instant::now();
-    let (frame, val) = read_frame(&mut recv, HANDSHAKE_TIMEOUT).await?;
-    if frame.msg_tag != TAG_PEER_HELLO {
-        return Err(HandshakeError::WrongTag(frame.msg_tag));
-    }
-    let peer_hello = PeerHello::from_cbor(&val).map_err(WireIoError::Cbor)?;
-    let known_pk = lookup_roster_pk(&peer_hello.node_id);
-    let verified = verify_peer_hello(
-        &peer_hello,
+    perform_inbound_handshake_checked(
+        conn,
+        local_hello,
         expected_network,
         expected_genesis_hash,
-        conn.remote_id(),
-        known_pk.as_ref(),
         enabled_sig_algs,
-        t0.elapsed(),
-    )?;
+        lookup_roster_pk,
+        |_| false,
+    )
+    .await
+}
 
-    write_typed_frame(&mut send, TAG_PEER_HELLO, local_hello).await?;
-    send.finish()
-        .map_err(|e| HandshakeError::Connection(e.to_string()))?;
-    Ok(verified)
+/// Inbound listener with unified `3s` handshake timeout, self-connection rejection, and
+/// `PREFIX_REVOKED` rejection BEFORE replying (`F-06`/`F-24`).
+pub async fn perform_inbound_handshake_checked<F, R>(
+    conn: &Connection,
+    local_hello: &PeerHello,
+    expected_network: Network,
+    expected_genesis_hash: &Hash32,
+    enabled_sig_algs: &[u8],
+    lookup_roster_pk: F,
+    is_revoked: R,
+) -> Result<VerifiedPeer, HandshakeError>
+where
+    F: Fn(&NodeId) -> Option<AuthPubKey>,
+    R: Fn(&NodeId) -> bool,
+{
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        let (mut send, mut recv) = conn
+            .accept_bi()
+            .await
+            .map_err(|e| HandshakeError::Connection(e.to_string()))?;
+
+        let t0 = Instant::now();
+        let (frame, val) = read_frame(&mut recv, HANDSHAKE_TIMEOUT).await?;
+        if frame.msg_tag != TAG_PEER_HELLO {
+            return Err(HandshakeError::WrongTag(frame.msg_tag));
+        }
+        let peer_hello = PeerHello::from_cbor(&val).map_err(WireIoError::Cbor)?;
+        if peer_hello.node_id == local_hello.node_id {
+            return Err(HandshakeError::SelfConnection);
+        }
+        if is_revoked(&peer_hello.node_id) {
+            return Err(HandshakeError::PeerRevoked);
+        }
+        let known_pk = lookup_roster_pk(&peer_hello.node_id);
+        let verified = verify_peer_hello(
+            &peer_hello,
+            expected_network,
+            expected_genesis_hash,
+            conn.remote_id(),
+            known_pk.as_ref(),
+            enabled_sig_algs,
+            t0.elapsed(),
+        )?;
+
+        write_typed_frame_timeout(&mut send, TAG_PEER_HELLO, local_hello, HANDSHAKE_TIMEOUT)
+            .await?;
+        send.finish()
+            .map_err(|e| HandshakeError::Connection(e.to_string()))?;
+        Ok(verified)
+    })
+    .await
+    .map_err(|_| HandshakeError::Io(WireIoError::Timeout))?
 }

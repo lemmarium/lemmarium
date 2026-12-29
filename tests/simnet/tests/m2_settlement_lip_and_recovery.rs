@@ -51,20 +51,7 @@ fn airdrop_batch(
     block_ref: u64,
 ) -> Vec<lemmarium_protocol::types::TxHeader> {
     let ctx = net.active_chain_hash(block_ref + 1);
-    let mut out = Vec::with_capacity(count);
-    for _ in 0..count {
-        let tx = faucet.sign_tx(
-            net.network,
-            ctx,
-            block_ref,
-            None,
-            None,
-            TxPayloadHead::DevnetAirdrop { recipient },
-        );
-        faucet.pubkey_cached = true;
-        out.push(tx);
-    }
-    out
+    lemmarium_simnet::spec_airdrop_batch(net.network, ctx, faucet, recipient, count, block_ref)
 }
 
 /// Regression `J-1`: Reopened parent has `escrow == 0`, subgoal `X` has `30 QED` (medium tier);
@@ -140,7 +127,7 @@ fn test_j1_subgoal_only_medium_payout_disburses_with_zero_parent_escrow() {
         Network::Devnet,
         ctx,
         2,
-        "U_j1.SolveX",
+        "SimJ1.SolveX",
         "mathlib-v4.36.0",
         1,
         BTreeMap::new(),
@@ -162,7 +149,7 @@ fn test_j1_subgoal_only_medium_payout_disburses_with_zero_parent_escrow() {
         Network::Devnet,
         ctx,
         2,
-        "U_j1.SolveP1",
+        "SimJ1.SolveP1",
         "mathlib-v4.36.0",
         1,
         BTreeMap::new(),
@@ -249,7 +236,7 @@ fn test_j1_subgoal_only_medium_payout_disburses_with_zero_parent_escrow() {
         Network::Devnet,
         ctx,
         6,
-        "U_j1.SolveP2",
+        "SimJ1.SolveP2",
         "mathlib-v4.36.0",
         1,
         BTreeMap::new(),
@@ -341,7 +328,10 @@ fn test_j2_losing_refuted_route_turns_dead_on_supersede_while_all_proved_stays_a
         "g-j2",
         "mathlib-v4.36.0",
         5_000,
-        vec![("g-j2-Z".into(), 5_000, "def J2Z : Prop := True\n".into())],
+        vec![
+            ("g-j2-Z1".into(), 2_500, "def J2Z1 : Prop := True\n".into()),
+            ("g-j2-Z2".into(), 2_500, "def J2Z2 : Prop := True\n".into()),
+        ],
         5 * LEMMA_PER_QED,
         1,
         BTreeMap::new(),
@@ -364,7 +354,7 @@ fn test_j2_losing_refuted_route_turns_dead_on_supersede_while_all_proved_stays_a
         Network::Devnet,
         ctx,
         2,
-        "U_j2.RefuteX",
+        "SimJ2.RefuteX",
         "mathlib-v4.36.0",
         1,
         BTreeMap::new(),
@@ -379,26 +369,47 @@ fn test_j2_losing_refuted_route_turns_dead_on_supersede_while_all_proved_stays_a
     let cid_ref_x = tx_ref_x.tx_cid();
     let cert_ref_x = net.certify_compile_tx(tx_ref_x, src_refute_x, vec![], &[], 5_000).unwrap();
 
-    let src_z = "public theorem prove_z : True := trivial\n";
-    let tx_z = build_proof_submit_tx(
+    let src_z1 = "public theorem prove_z1 : True := trivial\n";
+    let tx_z1 = build_proof_submit_tx(
         &mut author,
         Network::Devnet,
         ctx,
         2,
-        "U_j2.ProveZ",
+        "SimJ2.ProveZ1",
         "mathlib-v4.36.0",
         1,
         BTreeMap::new(),
         Some(GoalCloseSpec {
-            goal_id: "g-j2-Z".into(),
+            goal_id: "g-j2-Z1".into(),
             reopen_epoch: 0,
-            target_decl: "prove_z".into(),
+            target_decl: "prove_z1".into(),
             commit_salt_opt: None,
         }),
-        src_z,
+        src_z1,
     );
-    let cid_z = tx_z.tx_cid();
-    let cert_z = net.certify_compile_tx(tx_z, src_z, vec![], &[], 5_000).unwrap();
+    let cid_z1 = tx_z1.tx_cid();
+    let cert_z1 = net.certify_compile_tx(tx_z1, src_z1, vec![], &[], 5_000).unwrap();
+
+    let src_z2 = "public theorem prove_z2 : True := trivial\n";
+    let tx_z2 = build_proof_submit_tx(
+        &mut author,
+        Network::Devnet,
+        ctx,
+        2,
+        "SimJ2.ProveZ2",
+        "mathlib-v4.36.0",
+        1,
+        BTreeMap::new(),
+        Some(GoalCloseSpec {
+            goal_id: "g-j2-Z2".into(),
+            reopen_epoch: 0,
+            target_decl: "prove_z2".into(),
+            commit_salt_opt: None,
+        }),
+        src_z2,
+    );
+    let cid_z2 = tx_z2.tx_cid();
+    let cert_z2 = net.certify_compile_tx(tx_z2, src_z2, vec![], &[], 5_000).unwrap();
 
     let src_win = "public theorem direct_win : True := trivial\n";
     let tx_win = build_proof_submit_tx(
@@ -406,7 +417,7 @@ fn test_j2_losing_refuted_route_turns_dead_on_supersede_while_all_proved_stays_a
         Network::Devnet,
         ctx,
         2,
-        "U_j2.DirectWin",
+        "SimJ2.DirectWin",
         "mathlib-v4.36.0",
         1,
         BTreeMap::new(),
@@ -423,7 +434,8 @@ fn test_j2_losing_refuted_route_turns_dead_on_supersede_while_all_proved_stays_a
 
     let mut b3 = BlockBody::default();
     b3.executed_tx_refs.push((cid_ref_x, cert_ref_x.record.outcome_cert.cert_hash()));
-    b3.executed_tx_refs.push((cid_z, cert_z.record.outcome_cert.cert_hash()));
+    b3.executed_tx_refs.push((cid_z1, cert_z1.record.outcome_cert.cert_hash()));
+    b3.executed_tx_refs.push((cid_z2, cert_z2.record.outcome_cert.cert_hash()));
     b3.executed_tx_refs.push((cid_win, cert_win.record.outcome_cert.cert_hash()));
     net.produce_block_bft(b3, false).unwrap();
 
@@ -498,7 +510,7 @@ fn test_j3_j4_reject_accounting_and_false_reject_proof_uphold_vs_dismiss() {
         Network::Devnet,
         ctx,
         1,
-        "U_j3.OverHb",
+        "SimJ3.OverHb",
         "mathlib-v4.36.0",
         5,
         BTreeMap::new(),
@@ -517,7 +529,7 @@ fn test_j3_j4_reject_accounting_and_false_reject_proof_uphold_vs_dismiss() {
         Network::Devnet,
         ctx,
         1,
-        "U_j3.OomKill",
+        "SimJ3.OomKill",
         "mathlib-v4.36.0",
         5,
         BTreeMap::new(),
@@ -535,7 +547,7 @@ fn test_j3_j4_reject_accounting_and_false_reject_proof_uphold_vs_dismiss() {
         Network::Devnet,
         ctx,
         1,
-        "U_j3.FalseRej",
+        "SimJ3.FalseRej",
         "mathlib-v4.36.0",
         1,
         BTreeMap::new(),
@@ -722,7 +734,7 @@ fn test_l1_l2_l3_blind_lip_tally_fail_closed_and_param_height_binding() {
         Network::Devnet,
         ctx,
         6,
-        "U_l3.Solve",
+        "SimL3.Solve",
         "mathlib-v4.36.0",
         1,
         BTreeMap::new(),
@@ -878,7 +890,7 @@ fn test_h1_h2_h3_f2_patch_dag_blocking_symmetry_view_at_payout_and_flagship_gate
     // Block 2: submit base stubs U (healthy), X_dep, Y_dep; also decompose g-flagship into a losing route
     // with `bridge_weight_bps = 0` (`F2`!) and subgoals `sg-X` (5000 bps) & `sg-Y` (5000 bps)!
     let ctx = net.active_chain_hash(2);
-    let tx_u = build_proof_submit_tx(&mut w_u, Network::Devnet, ctx, 1, "U_h.BaseU", "mathlib-v4.36.0", 1, BTreeMap::new(), None, "public theorem thm_u : True := trivial\n");
+    let tx_u = build_proof_submit_tx(&mut w_u, Network::Devnet, ctx, 1, "SimH.BaseU", "mathlib-v4.36.0", 1, BTreeMap::new(), None, "public theorem thm_u : True := trivial\n");
     w_u.pubkey_cached = true;
     let cid_u = tx_u.tx_cid();
     let cert_u = net.certify_compile_tx(tx_u, "public theorem thm_u : True := trivial\n", vec![], &[], 5_000).unwrap();
@@ -912,7 +924,7 @@ fn test_h1_h2_h3_f2_patch_dag_blocking_symmetry_view_at_payout_and_flagship_gate
 
     // Block 3: independently prove `sg-X` (by w_x) and `sg-Y` (by w_y)
     let tx_sgx = build_proof_submit_tx(
-        &mut w_x, Network::Devnet, ctx, 2, "U_h.ProveSgX", "mathlib-v4.36.0", 1, BTreeMap::new(),
+        &mut w_x, Network::Devnet, ctx, 2, "SimH.ProveSgX", "mathlib-v4.36.0", 1, BTreeMap::new(),
         Some(GoalCloseSpec { goal_id: "sg-X".into(), reopen_epoch: 0, target_decl: "prove_sgx".into(), commit_salt_opt: None }),
         "public theorem prove_sgx : True := trivial\n",
     );
@@ -920,7 +932,7 @@ fn test_h1_h2_h3_f2_patch_dag_blocking_symmetry_view_at_payout_and_flagship_gate
     let cert_sgx = net.certify_compile_tx(tx_sgx, "public theorem prove_sgx : True := trivial\n", vec![], &[], 5_000).unwrap();
 
     let tx_sgy = build_proof_submit_tx(
-        &mut w_y, Network::Devnet, ctx, 2, "U_h.ProveSgY", "mathlib-v4.36.0", 1, BTreeMap::new(),
+        &mut w_y, Network::Devnet, ctx, 2, "SimH.ProveSgY", "mathlib-v4.36.0", 1, BTreeMap::new(),
         Some(GoalCloseSpec { goal_id: "sg-Y".into(), reopen_epoch: 0, target_decl: "prove_sgy".into(), commit_salt_opt: None }),
         "public theorem prove_sgy : True := trivial\n",
     );
@@ -936,9 +948,9 @@ fn test_h1_h2_h3_f2_patch_dag_blocking_symmetry_view_at_payout_and_flagship_gate
     // Block 4: w_win directly closes `g-flagship` citing `cid_sgx` (so initially X would get 50% cross-route comp!).
     // DA confirmed in Block 4 -> unlock = 4 + 2 = 6.
     let mut deps_win = BTreeMap::new();
-    deps_win.insert("U_h.ProveSgX".into(), cid_sgx);
+    deps_win.insert("SimH.ProveSgX".into(), cid_sgx);
     let tx_win = build_proof_submit_tx(
-        &mut w_win, Network::Devnet, ctx, 3, "U_h.WinFlag", "mathlib-v4.36.0", 1, deps_win,
+        &mut w_win, Network::Devnet, ctx, 3, "SimH.WinFlag", "mathlib-v4.36.0", 1, deps_win,
         Some(GoalCloseSpec { goal_id: "g-flagship".into(), reopen_epoch: 0, target_decl: "win_flag".into(), commit_salt_opt: None }),
         "public theorem win_flag : True := trivial\n",
     );
@@ -1007,7 +1019,7 @@ fn test_h1_h2_h3_f2_patch_dag_blocking_symmetry_view_at_payout_and_flagship_gate
     // Also test H-1 (`0x03 PROOF_PATCH` healing) & H-3 (`blocking_case_ids` via `0x21.deps_lock`):
     // Create a goal `g-h3` whose `0x21.deps_lock` cites `cid_u`, while its closing proof does NOT cite `cid_u`!
     let mut deps_g = BTreeMap::new();
-    deps_g.insert("U_h.BaseU".into(), cid_u);
+    deps_g.insert("SimH.BaseU".into(), cid_u);
     let tx_gh3 = lemmarium_simnet::build_goal_create_tx(
         &mut w_u, Network::Devnet, ctx, 8, "g-h3", "mathlib-v4.36.0", deps_g, 1, 10 * LEMMA_PER_QED,
         "def GH3 : Prop := True\n",
@@ -1029,7 +1041,7 @@ fn test_h1_h2_h3_f2_patch_dag_blocking_symmetry_view_at_payout_and_flagship_gate
         TxPayloadHead::GoalSponsor { goal_id: "g-h3".into(), amount_lemma: 20 * LEMMA_PER_QED, max_fee_lemma: 10_000_000 },
     );
     let tx_close_h3 = build_proof_submit_tx(
-        &mut w_win, Network::Devnet, ctx, 10, "U_h.CloseH3", "mathlib-v4.36.0", 1, BTreeMap::new(),
+        &mut w_win, Network::Devnet, ctx, 10, "SimH.CloseH3", "mathlib-v4.36.0", 1, BTreeMap::new(),
         Some(GoalCloseSpec { goal_id: "g-h3".into(), reopen_epoch: 0, target_decl: "close_h3".into(), commit_salt_opt: None }),
         "public theorem close_h3 : True := trivial\n",
     );

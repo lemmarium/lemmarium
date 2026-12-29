@@ -3,7 +3,9 @@
 use lemmarium_crypto::Hash32;
 use lemmarium_protocol::bundles::{GoalBundleManifest, StubBundleManifest};
 use lemmarium_protocol::merkle::SmtProof;
-use lemmarium_protocol::snapshot::StateSnapshotManifest;
+use lemmarium_protocol::snapshot::{
+    MAX_SNAPSHOT_CHUNK_BYTES, SNAPSHOT_VERSION_V1, StateSnapshotManifest,
+};
 use lemmarium_protocol::state_leaves::{
     CaseLeaf, CommitLeaf, DirectCloseRef, GasSingletonLeaf, GoalLeaf, PayoutPlanLeaf, RouteLeaf,
     StubLeaf,
@@ -229,6 +231,11 @@ pub fn parse_smt_proof(val: &Value) -> Result<SmtProof, RpcError> {
     let sibs_arr = req_field(obj, "siblings_top_down")?
         .as_array()
         .ok_or_else(|| RpcError::invalid_params("siblings_top_down must be an array"))?;
+    if sibs_arr.len() > 256 {
+        return Err(RpcError::invalid_params(
+            "siblings_top_down exceeds 256-bit JMT max depth",
+        ));
+    }
     let mut siblings_top_down = Vec::with_capacity(sibs_arr.len());
     for s in sibs_arr {
         siblings_top_down.push(parse_hash32_hex(s, "siblings_top_down")?);
@@ -338,6 +345,8 @@ pub fn stub_bundle_manifest_to_json(s: &StubBundleManifest, manifest_sha256: &st
     })
 }
 
+const MAX_MANIFEST_CHUNKS: usize = 65_536;
+
 struct ManifestCommon {
     version: u8,
     network: Network,
@@ -347,14 +356,62 @@ struct ManifestCommon {
     chunk_size_bytes: u32,
     total_payload_bytes: u64,
     chunk_hashes: Vec<Hash32>,
+    claimed_manifest_sha256: Option<Hash32>,
 }
 
-fn parse_manifest_common(obj: &Map<String, Value>) -> Result<ManifestCommon, String> {
+fn parse_manifest_common(
+    obj: &Map<String, Value>,
+    expected_kind: &str,
+) -> Result<ManifestCommon, String> {
     let map_err = |e: RpcError| e.message;
+    let kind = req_str(obj, "kind").map_err(map_err)?;
+    if kind != expected_kind {
+        return Err(format!(
+            "manifest 'kind' mismatch: expected '{expected_kind}', got '{kind}'"
+        ));
+    }
+    let version =
+        parse_u8_int(req_field(obj, "version").map_err(map_err)?, "version").map_err(map_err)?;
+    if version != SNAPSHOT_VERSION_V1 {
+        return Err(format!(
+            "unsupported manifest version {version} (expected {SNAPSHOT_VERSION_V1})"
+        ));
+    }
+    let chunk_size_bytes = parse_u32_int(
+        req_field(obj, "chunk_size_bytes").map_err(map_err)?,
+        "chunk_size_bytes",
+    )
+    .map_err(map_err)?;
+    if chunk_size_bytes == 0 || chunk_size_bytes > MAX_SNAPSHOT_CHUNK_BYTES {
+        return Err(format!(
+            "field 'chunk_size_bytes' must be within 1..={MAX_SNAPSHOT_CHUNK_BYTES}"
+        ));
+    }
+    let total_payload_bytes = parse_u64_dec_str(
+        req_field(obj, "total_payload_bytes").map_err(map_err)?,
+        "total_payload_bytes",
+    )
+    .map_err(map_err)?;
+    if total_payload_bytes == 0 {
+        return Err("field 'total_payload_bytes' must be >= 1".to_string());
+    }
     let hashes_arr = req_field(obj, "chunk_hashes")
         .map_err(map_err)?
         .as_array()
         .ok_or_else(|| "field 'chunk_hashes' must be an array".to_string())?;
+    if hashes_arr.is_empty() || hashes_arr.len() > MAX_MANIFEST_CHUNKS {
+        return Err(format!(
+            "field 'chunk_hashes' length {} outside 1..={MAX_MANIFEST_CHUNKS}",
+            hashes_arr.len()
+        ));
+    }
+    let expected_chunks = total_payload_bytes.div_ceil(chunk_size_bytes as u64);
+    if usize::try_from(expected_chunks).ok() != Some(hashes_arr.len()) {
+        return Err(format!(
+            "field 'chunk_hashes' length {} != expected ceil({total_payload_bytes} / {chunk_size_bytes}) = {expected_chunks}",
+            hashes_arr.len()
+        ));
+    }
     let mut chunk_hashes = Vec::with_capacity(hashes_arr.len());
     for h in hashes_arr {
         let s = h
@@ -362,9 +419,17 @@ fn parse_manifest_common(obj: &Map<String, Value>) -> Result<ManifestCommon, Str
             .ok_or_else(|| "field 'chunk_hashes' entries must be lowercase hex strings".to_string())?;
         chunk_hashes.push(parse_hash32_str(s, "chunk_hashes")?);
     }
+    let claimed_manifest_sha256 = match obj.get("manifest_sha256") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| "field 'manifest_sha256' must be a lowercase hex string".to_string())?;
+            Some(parse_hash32_str(s, "manifest_sha256")?)
+        }
+    };
     Ok(ManifestCommon {
-        version: parse_u8_int(req_field(obj, "version").map_err(map_err)?, "version")
-            .map_err(map_err)?,
+        version,
         network: parse_network(req_field(obj, "network").map_err(map_err)?, "network")
             .map_err(map_err)?,
         genesis_hash: parse_hash32_str(
@@ -377,17 +442,10 @@ fn parse_manifest_common(obj: &Map<String, Value>) -> Result<ManifestCommon, Str
             req_str(obj, "block_header_hash").map_err(map_err)?,
             "block_header_hash",
         )?,
-        chunk_size_bytes: parse_u32_int(
-            req_field(obj, "chunk_size_bytes").map_err(map_err)?,
-            "chunk_size_bytes",
-        )
-        .map_err(map_err)?,
-        total_payload_bytes: parse_u64_dec_str(
-            req_field(obj, "total_payload_bytes").map_err(map_err)?,
-            "total_payload_bytes",
-        )
-        .map_err(map_err)?,
+        chunk_size_bytes,
+        total_payload_bytes,
         chunk_hashes,
+        claimed_manifest_sha256,
     })
 }
 
@@ -396,7 +454,24 @@ pub fn parse_state_snapshot_manifest(v: &Value) -> Result<StateSnapshotManifest,
     let obj = v
         .as_object()
         .ok_or_else(|| "StateSnapshotManifest must be a JSON object".to_string())?;
-    let c = parse_manifest_common(obj)?;
+    deny_unknown_keys(
+        obj,
+        &[
+            "kind",
+            "manifest_sha256",
+            "version",
+            "network",
+            "genesis_hash",
+            "height",
+            "block_header_hash",
+            "state_roots",
+            "chunk_size_bytes",
+            "total_payload_bytes",
+            "chunk_hashes",
+        ],
+    )
+    .map_err(|e| e.message)?;
+    let c = parse_manifest_common(obj, "state")?;
     let roots_arr = req_field(obj, "state_roots")
         .map_err(|e| e.message)?
         .as_array()
@@ -414,7 +489,7 @@ pub fn parse_state_snapshot_manifest(v: &Value) -> Result<StateSnapshotManifest,
             .ok_or_else(|| format!("field 'state_roots[{i}]' must be a lowercase hex string"))?;
         state_roots[i] = parse_hash32_str(s, "state_roots")?;
     }
-    Ok(StateSnapshotManifest {
+    let manifest = StateSnapshotManifest {
         version: c.version,
         network: c.network,
         genesis_hash: c.genesis_hash,
@@ -424,7 +499,13 @@ pub fn parse_state_snapshot_manifest(v: &Value) -> Result<StateSnapshotManifest,
         chunk_size_bytes: c.chunk_size_bytes,
         total_payload_bytes: c.total_payload_bytes,
         chunk_hashes: c.chunk_hashes,
-    })
+    };
+    if let Some(claimed) = c.claimed_manifest_sha256
+        && claimed != manifest.manifest_sha256()
+    {
+        return Err("StateSnapshotManifest manifest_sha256 mismatch".to_string());
+    }
+    Ok(manifest)
 }
 
 /// Parse a `GoalBundleManifest` from the JSON format produced by `goal_bundle_manifest_to_json`.
@@ -432,9 +513,41 @@ pub fn parse_goal_bundle_manifest(v: &Value) -> Result<GoalBundleManifest, Strin
     let obj = v
         .as_object()
         .ok_or_else(|| "GoalBundleManifest must be a JSON object".to_string())?;
-    let c = parse_manifest_common(obj)?;
+    deny_unknown_keys(
+        obj,
+        &[
+            "kind",
+            "manifest_sha256",
+            "version",
+            "network",
+            "genesis_hash",
+            "height",
+            "block_header_hash",
+            "goals_state_merkle_root",
+            "goal_count",
+            "open_goal_count",
+            "chunk_size_bytes",
+            "total_payload_bytes",
+            "chunk_hashes",
+        ],
+    )
+    .map_err(|e| e.message)?;
+    let c = parse_manifest_common(obj, "goals")?;
     let map_err = |e: RpcError| e.message;
-    Ok(GoalBundleManifest {
+    let goal_count = parse_u64_dec_str(
+        req_field(obj, "goal_count").map_err(map_err)?,
+        "goal_count",
+    )
+    .map_err(map_err)?;
+    let open_goal_count = parse_u64_dec_str(
+        req_field(obj, "open_goal_count").map_err(map_err)?,
+        "open_goal_count",
+    )
+    .map_err(map_err)?;
+    if open_goal_count > goal_count {
+        return Err("GoalBundleManifest open_goal_count exceeds goal_count".to_string());
+    }
+    let manifest = GoalBundleManifest {
         version: c.version,
         network: c.network,
         genesis_hash: c.genesis_hash,
@@ -444,20 +557,18 @@ pub fn parse_goal_bundle_manifest(v: &Value) -> Result<GoalBundleManifest, Strin
             req_str(obj, "goals_state_merkle_root").map_err(map_err)?,
             "goals_state_merkle_root",
         )?,
-        goal_count: parse_u64_dec_str(
-            req_field(obj, "goal_count").map_err(map_err)?,
-            "goal_count",
-        )
-        .map_err(map_err)?,
-        open_goal_count: parse_u64_dec_str(
-            req_field(obj, "open_goal_count").map_err(map_err)?,
-            "open_goal_count",
-        )
-        .map_err(map_err)?,
+        goal_count,
+        open_goal_count,
         chunk_size_bytes: c.chunk_size_bytes,
         total_payload_bytes: c.total_payload_bytes,
         chunk_hashes: c.chunk_hashes,
-    })
+    };
+    if let Some(claimed) = c.claimed_manifest_sha256
+        && claimed != manifest.manifest_sha256()
+    {
+        return Err("GoalBundleManifest manifest_sha256 mismatch".to_string());
+    }
+    Ok(manifest)
 }
 
 /// Parse a `StubBundleManifest` from the JSON format produced by `stub_bundle_manifest_to_json`.
@@ -465,9 +576,27 @@ pub fn parse_stub_bundle_manifest(v: &Value) -> Result<StubBundleManifest, Strin
     let obj = v
         .as_object()
         .ok_or_else(|| "StubBundleManifest must be a JSON object".to_string())?;
-    let c = parse_manifest_common(obj)?;
+    deny_unknown_keys(
+        obj,
+        &[
+            "kind",
+            "manifest_sha256",
+            "version",
+            "network",
+            "genesis_hash",
+            "height",
+            "block_header_hash",
+            "stubs_merkle_root",
+            "active_stub_count",
+            "chunk_size_bytes",
+            "total_payload_bytes",
+            "chunk_hashes",
+        ],
+    )
+    .map_err(|e| e.message)?;
+    let c = parse_manifest_common(obj, "stubs")?;
     let map_err = |e: RpcError| e.message;
-    Ok(StubBundleManifest {
+    let manifest = StubBundleManifest {
         version: c.version,
         network: c.network,
         genesis_hash: c.genesis_hash,
@@ -485,5 +614,61 @@ pub fn parse_stub_bundle_manifest(v: &Value) -> Result<StubBundleManifest, Strin
         chunk_size_bytes: c.chunk_size_bytes,
         total_payload_bytes: c.total_payload_bytes,
         chunk_hashes: c.chunk_hashes,
-    })
+    };
+    if let Some(claimed) = c.claimed_manifest_sha256
+        && claimed != manifest.manifest_sha256()
+    {
+        return Err("StubBundleManifest manifest_sha256 mismatch".to_string());
+    }
+    Ok(manifest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_decoders_enforce_strict_schema_version_kind_and_chunk_bounds() {
+        let gm = GoalBundleManifest {
+            version: SNAPSHOT_VERSION_V1,
+            network: Network::Devnet,
+            genesis_hash: [0x11; 32],
+            height: 7,
+            block_header_hash: [0x22; 32],
+            goals_state_merkle_root: [0x33; 32],
+            goal_count: 2,
+            open_goal_count: 1,
+            chunk_size_bytes: 1024,
+            total_payload_bytes: 2000,
+            chunk_hashes: vec![[0x44; 32], [0x55; 32]],
+        };
+        let sha = hex32(&gm.manifest_sha256());
+        let valid_json = goal_bundle_manifest_to_json(&gm, &sha);
+        assert_eq!(parse_goal_bundle_manifest(&valid_json).unwrap(), gm);
+
+        // Unknown key rejected
+        let mut bad_extra = valid_json.clone();
+        bad_extra["extra_field"] = json!(1);
+        assert!(parse_goal_bundle_manifest(&bad_extra).is_err());
+
+        // Wrong kind rejected
+        let mut bad_kind = valid_json.clone();
+        bad_kind["kind"] = json!("stubs");
+        assert!(parse_goal_bundle_manifest(&bad_kind).is_err());
+
+        // Version != 1 rejected
+        let mut bad_ver = valid_json.clone();
+        bad_ver["version"] = json!(2);
+        assert!(parse_goal_bundle_manifest(&bad_ver).is_err());
+
+        // Chunk count mismatch rejected
+        let mut bad_chunks = valid_json.clone();
+        bad_chunks["total_payload_bytes"] = json!("5000");
+        assert!(parse_goal_bundle_manifest(&bad_chunks).is_err());
+
+        // Chunk size out of bounds rejected
+        let mut bad_cs = valid_json.clone();
+        bad_cs["chunk_size_bytes"] = json!(0);
+        assert!(parse_goal_bundle_manifest(&bad_cs).is_err());
+    }
 }

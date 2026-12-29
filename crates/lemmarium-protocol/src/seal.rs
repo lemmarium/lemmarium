@@ -21,6 +21,9 @@ use crate::types::archive_audit_draw_hash;
 /// Number of `32 B` DRG nodes inside each `4 KiB` (`4,096 B`) `chunk_root` slot.
 pub const SEAL_NODES_PER_CHUNK: u32 = 128;
 
+/// Hard maximum sealed sector count (`2^24 = 16,777,216` sectors = `512 TiB`, matching `sector_super_proof <= 24`).
+pub const MAX_SEALED_SECTORS: u64 = 1u64 << 24;
+
 /// Largest 256-bit prime `p = 2^256 - 189 ≡ 3 (mod 4)` in little-endian 64-bit limbs.
 const SLOTH_P: [u64; 4] = [
     0xFFFF_FFFF_FFFF_FF43,
@@ -434,12 +437,13 @@ pub fn compute_replica_super_root_and_proof(
     sector_roots: &[Hash32],
     sector_id: u64,
 ) -> Option<(Hash32, Vec<Hash32>)> {
+    let target_idx = usize::try_from(sector_id).ok()?;
     let leaves: Vec<Hash32> = sector_roots
         .iter()
         .enumerate()
         .map(|(s, r)| super_sector_leaf_hash(s as u64, r))
         .collect();
-    flat_merkle_root_and_proof(&leaves, sector_id as usize)
+    flat_merkle_root_and_proof(&leaves, target_idx)
 }
 
 /// Deterministic `LMR_AUDIT_DRAW_V1` draw for Mode 1 Sealed PoRep (`S_required(h) >= 1`):
@@ -451,12 +455,15 @@ pub fn calc_sealed_audit_draw(
     required_sectors: u64,
     seal_sector_chunks: u32,
 ) -> Option<(u64, u32)> {
-    if required_sectors == 0 || seal_sector_chunks == 0 {
+    if required_sectors == 0 || required_sectors > MAX_SEALED_SECTORS || seal_sector_chunks == 0 {
+        return None;
+    }
+    let sector_nodes = (seal_sector_chunks as u64).checked_mul(SEAL_NODES_PER_CHUNK as u64)?;
+    if sector_nodes == 0 || sector_nodes > u32::MAX as u64 {
         return None;
     }
     let d = archive_audit_draw_hash(prev_block_seed, archive_node_id);
     let sector_id = u64::from_be_bytes(d[0..8].try_into().unwrap()) % required_sectors;
-    let sector_nodes = (seal_sector_chunks as u64) * (SEAL_NODES_PER_CHUNK as u64);
     let node_index = (u64::from_be_bytes(d[8..16].try_into().unwrap()) % sector_nodes) as u32;
     Some((sector_id, node_index))
 }

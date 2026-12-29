@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use lemmarium_crypto::{AuthSig, Hash32};
 use lemmarium_protocol::types::{
     CommitteeAttestation, CommitteeOutcome, CommitteeOutcomeCert, ContentBlobRef, ExportedDecl,
-    GoalCloseSpec, NodeRegisterSpec, SubgoalHeadSpec, TxExecutionRecord, TxHeader, TxPayloadHead,
+    GoalCloseSpec, MAX_BLOB_RAW_BYTES, NodeRegisterSpec, SubgoalHeadSpec, TxExecutionRecord,
+    TxHeader, TxPayloadHead,
 };
 use serde_json::{Value, json};
 
@@ -48,6 +49,11 @@ pub fn parse_content_blob_ref(val: &Value) -> Result<ContentBlobRef, RpcError> {
     if raw_bytes == 0 {
         return Err(RpcError::invalid_params("ContentBlobRef raw_bytes must be >= 1"));
     }
+    if raw_bytes > MAX_BLOB_RAW_BYTES {
+        return Err(RpcError::payload_too_large(format!(
+            "ContentBlobRef raw_bytes {raw_bytes} exceeds {MAX_BLOB_RAW_BYTES} B cap"
+        )));
+    }
     Ok(ContentBlobRef {
         role,
         cid: parse_hash32_hex(req_field(obj, "cid")?, "cid")?,
@@ -60,6 +66,9 @@ fn parse_deps_lock(val: &Value) -> Result<BTreeMap<String, Hash32>, RpcError> {
     let obj = val
         .as_object()
         .ok_or_else(|| RpcError::invalid_params("deps_lock must be an object"))?;
+    if obj.len() > 128 {
+        return Err(RpcError::invalid_params("deps_lock exceeds 128 entries"));
+    }
     let mut map = BTreeMap::new();
     for (k, v) in obj {
         map.insert(k.clone(), parse_hash32_hex(v, k)?);
@@ -67,10 +76,15 @@ fn parse_deps_lock(val: &Value) -> Result<BTreeMap<String, Hash32>, RpcError> {
     Ok(map)
 }
 
-fn parse_string_array(val: &Value, field: &str) -> Result<Vec<String>, RpcError> {
+fn parse_string_array(val: &Value, field: &str, max_len: usize) -> Result<Vec<String>, RpcError> {
     let arr = val
         .as_array()
         .ok_or_else(|| RpcError::invalid_params(format!("'{field}' must be an array")))?;
+    if arr.len() > max_len {
+        return Err(RpcError::invalid_params(format!(
+            "'{field}' exceeds maximum length {max_len}"
+        )));
+    }
     arr.iter()
         .map(|v| {
             v.as_str()
@@ -80,10 +94,15 @@ fn parse_string_array(val: &Value, field: &str) -> Result<Vec<String>, RpcError>
         .collect()
 }
 
-fn parse_u32_array(val: &Value, field: &str) -> Result<Vec<u32>, RpcError> {
+fn parse_u32_array(val: &Value, field: &str, max_len: usize) -> Result<Vec<u32>, RpcError> {
     let arr = val
         .as_array()
         .ok_or_else(|| RpcError::invalid_params(format!("'{field}' must be an array")))?;
+    if arr.len() > max_len {
+        return Err(RpcError::invalid_params(format!(
+            "'{field}' exceeds maximum length {max_len}"
+        )));
+    }
     arr.iter().map(|v| parse_u32_int(v, field)).collect()
 }
 
@@ -91,6 +110,11 @@ fn parse_content_manifest(val: &Value) -> Result<Vec<ContentBlobRef>, RpcError> 
     let arr = val
         .as_array()
         .ok_or_else(|| RpcError::invalid_params("content_manifest must be an array"))?;
+    if arr.len() > 33 {
+        return Err(RpcError::invalid_params(
+            "content_manifest exceeds maximum 33 entries",
+        ));
+    }
     arr.iter().map(parse_content_blob_ref).collect()
 }
 
@@ -317,7 +341,7 @@ pub fn parse_tx_payload_head(val: &Value) -> Result<TxPayloadHead, RpcError> {
                     "priority_tip_lemma",
                 )?,
                 deps_lock: parse_deps_lock(req_field(obj, "deps_lock")?)?,
-                tags: parse_string_array(req_field(obj, "tags")?, "tags")?,
+                tags: parse_string_array(req_field(obj, "tags")?, "tags", 8)?,
                 goal_close,
                 content_manifest: parse_content_manifest(req_field(obj, "content_manifest")?)?,
             })
@@ -435,10 +459,12 @@ pub fn parse_tx_payload_head(val: &Value) -> Result<TxPayloadHead, RpcError> {
                         supported_foundations_sorted: parse_string_array(
                             req_field(r, "supported_foundations_sorted")?,
                             "supported_foundations_sorted",
+                            4,
                         )?,
                         supported_features_sorted: parse_u32_array(
                             req_field(r, "supported_features_sorted")?,
                             "supported_features_sorted",
+                            32,
                         )?,
                         node_sig: parse_auth_sig(req_field(r, "node_sig")?, "node_sig")?,
                     })
@@ -516,15 +542,24 @@ pub fn parse_tx_payload_head(val: &Value) -> Result<TxPayloadHead, RpcError> {
             let subs_arr = req_field(obj, "subgoals")?
                 .as_array()
                 .ok_or_else(|| RpcError::invalid_params("subgoals must be an array"))?;
+            if subs_arr.len() > 32 {
+                return Err(RpcError::invalid_params(
+                    "subgoals exceeds maximum 32 entries",
+                ));
+            }
             let mut subgoals = Vec::with_capacity(subs_arr.len());
             for s in subs_arr {
                 let so = s
                     .as_object()
                     .ok_or_else(|| RpcError::invalid_params("subgoal entry must be an object"))?;
                 deny_unknown_keys(so, &["goal_id", "weight_bps"])?;
+                let weight_bps = parse_u16_int(req_field(so, "weight_bps")?, "weight_bps")?;
+                if weight_bps > 10_000 {
+                    return Err(RpcError::invalid_params("subgoal weight_bps > 10_000"));
+                }
                 subgoals.push(SubgoalHeadSpec {
                     goal_id: req_str(so, "goal_id")?.to_string(),
-                    weight_bps: parse_u16_int(req_field(so, "weight_bps")?, "weight_bps")?,
+                    weight_bps,
                 });
             }
             Ok(TxPayloadHead::GoalDecompose {

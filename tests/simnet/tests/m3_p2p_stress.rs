@@ -811,7 +811,10 @@ async fn test_m3_03_global_4continent_wan_40mbps_lossy_16node_4mib_rs_fec_and_tx
             payload_head: TxPayloadHead::DevnetAirdrop {
                 recipient: sha256(&j.to_be_bytes()),
             },
-            sig: kp.sign_deterministic(&[0u8; 32]).unwrap(),
+            sig: lemmarium_crypto::AuthSig {
+                alg_id: SIG_ALG_ML_DSA_44,
+                sig_bytes: Vec::new(),
+            },
         };
         let cid = hdr.tx_cid();
         hdr.sig = kp.sign_deterministic(&cid).unwrap();
@@ -982,12 +985,16 @@ async fn test_m3_03_global_4continent_wan_40mbps_lossy_16node_4mib_rs_fec_and_tx
         body_len as f64 / (1024.0 * 1024.0)
     );
 
-    wan.shutdown();
+    let mut shut_handles = Vec::new();
     for n in nodes_arc {
         if let Ok(owned) = std::sync::Arc::try_unwrap(n) {
-            owned.shutdown().await;
+            shut_handles.push(tokio::spawn(owned.shutdown()));
         }
     }
+    for sh in shut_handles {
+        let _ = tokio::time::timeout(Duration::from_secs(3), sh).await;
+    }
+    wan.shutdown();
 }
 
 /// Test 4: Hard Split-Brain Network Partition & Heal over Real QUIC BBRv3 (`W = 4, Q = 3`):

@@ -169,29 +169,30 @@ impl LiveNodeHandle {
             StubLookupKey::DeclFqn(fqn) => core.store.resolve_decl_lock(fqn),
         };
 
+        let lock_smt_proof_opt = if include_proof {
+            match &key {
+                StubLookupKey::ModuleName(name) => Some(core.store.prove_leaf(
+                    StateTreeId::Stubs,
+                    &lemmarium_protocol::state_leaves::key_str(
+                        lemmarium_protocol::state_leaves::PREFIX_MODULE_LOCK,
+                        name,
+                    ),
+                )),
+                StubLookupKey::DeclFqn(fqn) => Some(core.store.prove_leaf(
+                    StateTreeId::Stubs,
+                    &lemmarium_protocol::state_leaves::key_str(
+                        lemmarium_protocol::state_leaves::PREFIX_DECL_LOCK,
+                        fqn,
+                    ),
+                )),
+                StubLookupKey::TxCid(_) => None,
+            }
+        } else {
+            None
+        };
+
         let Some(tx_cid) = resolved_cid_opt else {
             // Module / decl lock not present on-chain
-            let smt_proof_opt = if include_proof {
-                match &key {
-                    StubLookupKey::ModuleName(name) => Some(core.store.prove_leaf(
-                        StateTreeId::Stubs,
-                        &lemmarium_protocol::state_leaves::key_str(
-                            lemmarium_protocol::state_leaves::PREFIX_MODULE_LOCK,
-                            name,
-                        ),
-                    )),
-                    StubLookupKey::DeclFqn(fqn) => Some(core.store.prove_leaf(
-                        StateTreeId::Stubs,
-                        &lemmarium_protocol::state_leaves::key_str(
-                            lemmarium_protocol::state_leaves::PREFIX_DECL_LOCK,
-                            fqn,
-                        ),
-                    )),
-                    StubLookupKey::TxCid(_) => None,
-                }
-            } else {
-                None
-            };
             return Ok(StubInfoSnapshot {
                 found: false,
                 tx_cid_opt: None,
@@ -202,9 +203,11 @@ impl LiveNodeHandle {
                 active_patch_cid_opt: None,
                 patch_stub_leaf_opt: None,
                 da_confirmed_block_opt: None,
-                smt_proof_opt,
+                smt_proof_opt: lock_smt_proof_opt.clone(),
                 patch_smt_proof_opt: None,
                 da_smt_proof_opt: None,
+                reject_smt_proof_opt: None,
+                lock_smt_proof_opt,
                 preconfirm_record_opt: None,
             });
         };
@@ -223,10 +226,34 @@ impl LiveNodeHandle {
         };
 
         let Some(orig_leaf) = stub_leaf_opt else {
-            // Not in `0x11` yet: check preconfirmed `0x80` pending_records!
-            if let Some(rec) = core.pending_records.get(&tx_cid)
-                && rec.outcome_cert.outcome.verdict_kind == CommitteeOutcome::VERDICT_PASS
-            {
+            // Not in `0x11` yet: produce `0x15 || tx_cid` proof & check preconfirmed `0x80` records!
+            let rej_key = key_hash32(PREFIX_REJECT, &tx_cid);
+            let reject_smt_proof_opt = if include_proof {
+                Some(core.store.prove_leaf(StateTreeId::Stubs, &rej_key))
+            } else {
+                None
+            };
+            let is_rejected_on_chain = core.store.get_leaf(StateTreeId::Stubs, &rej_key).is_some();
+            let preconfirm_rec_opt = if is_rejected_on_chain {
+                None
+            } else {
+                core.pending_records
+                    .get(&tx_cid)
+                    .filter(|r| {
+                        r.outcome_cert.outcome.verdict_kind == CommitteeOutcome::VERDICT_PASS
+                    })
+                    .or_else(|| {
+                        core.records_by_cert
+                            .iter()
+                            .find(|((cid, _), r)| {
+                                *cid == tx_cid
+                                    && r.outcome_cert.outcome.verdict_kind
+                                        == CommitteeOutcome::VERDICT_PASS
+                            })
+                            .map(|(_, r)| r)
+                    })
+            };
+            if let Some(rec) = preconfirm_rec_opt {
                 let stub_utf8 = if include_stub {
                     rec.stub_lean_zstd
                         .as_deref()
@@ -248,6 +275,8 @@ impl LiveNodeHandle {
                     smt_proof_opt,
                     patch_smt_proof_opt: None,
                     da_smt_proof_opt: None,
+                    reject_smt_proof_opt,
+                    lock_smt_proof_opt,
                     preconfirm_record_opt: Some(rec.clone()),
                 });
             }
@@ -264,6 +293,8 @@ impl LiveNodeHandle {
                 smt_proof_opt,
                 patch_smt_proof_opt: None,
                 da_smt_proof_opt: None,
+                reject_smt_proof_opt,
+                lock_smt_proof_opt,
                 preconfirm_record_opt: None,
             });
         };
@@ -329,6 +360,8 @@ impl LiveNodeHandle {
             smt_proof_opt,
             patch_smt_proof_opt,
             da_smt_proof_opt,
+            reject_smt_proof_opt: None,
+            lock_smt_proof_opt,
             preconfirm_record_opt: None,
         })
     }
@@ -495,8 +528,13 @@ impl LiveNodeHandle {
             }));
         }
 
-        // 4. Check preconfirmed `0x80` / `0x81` in `pending_records`
-        if let Some(rec) = core.pending_records.get(tx_cid) {
+        // 4. Check preconfirmed `0x80` / `0x81` in `pending_records` or `records_by_cert`
+        if let Some(rec) = core.pending_records.get(tx_cid).or_else(|| {
+            core.records_by_cert
+                .iter()
+                .find(|((cid, _), _)| cid == tx_cid)
+                .map(|(_, r)| r)
+        }) {
             let status = if rec.outcome_cert.outcome.verdict_kind == CommitteeOutcome::VERDICT_PASS {
                 "PRECONFIRMED"
             } else {
@@ -559,6 +597,14 @@ impl LiveNodeHandle {
         count: usize,
         detail: BlockDetailMode,
     ) -> Result<BlocksRangeSnapshot, String> {
+        if count == 0 {
+            return Err("count must be >= 1".into());
+        }
+        let effective_count = match detail {
+            BlockDetailMode::Headers => count.min(128),
+            BlockDetailMode::Body => count.min(64),
+            BlockDetailMode::Results | BlockDetailMode::Full => count.min(32),
+        };
         let core = self.inner.core.lock().unwrap();
         let latest = core.store.latest_height();
         let start = match from_height_opt {
@@ -577,7 +623,7 @@ impl LiveNodeHandle {
         let mut blocks = Vec::new();
         let mut cur = start;
 
-        while blocks.len() < count && cur <= latest {
+        while blocks.len() < effective_count && cur <= latest {
             let item = match detail {
                 BlockDetailMode::Headers => {
                     let Some((header, finality_cert)) = core
@@ -587,8 +633,17 @@ impl LiveNodeHandle {
                     else {
                         break;
                     };
-                    let est = header.encode_canonical().len() + finality_cert.encode_canonical().len();
-                    approx_bytes += est;
+                    let est = header
+                        .encode_canonical()
+                        .len()
+                        .saturating_add(finality_cert.encode_canonical().len());
+                    if !blocks.is_empty() && approx_bytes.saturating_add(est) > soft_cap_bytes {
+                        break;
+                    }
+                    if blocks.is_empty() && est > first_block_floor_bytes {
+                        return Err("single block header exceeds 8 MiB response ceiling".into());
+                    }
+                    approx_bytes = approx_bytes.saturating_add(est);
                     BlockPageItem {
                         height: cur,
                         header_hash: header.header_hash(),
@@ -608,16 +663,18 @@ impl LiveNodeHandle {
                     else {
                         break;
                     };
-                    let est = header.encode_canonical().len()
-                        + body.encode_canonical().len()
-                        + finality_cert.encode_canonical().len();
-                    if !blocks.is_empty() && approx_bytes + est > soft_cap_bytes {
+                    let est = header
+                        .encode_canonical()
+                        .len()
+                        .saturating_add(body.encode_canonical().len())
+                        .saturating_add(finality_cert.encode_canonical().len());
+                    if !blocks.is_empty() && approx_bytes.saturating_add(est) > soft_cap_bytes {
                         break;
                     }
                     if blocks.is_empty() && est > first_block_floor_bytes {
                         return Err("single block exceeds 8 MiB response ceiling".into());
                     }
-                    approx_bytes += est;
+                    approx_bytes = approx_bytes.saturating_add(est);
                     BlockPageItem {
                         height: cur,
                         header_hash: header.header_hash(),
@@ -644,20 +701,29 @@ impl LiveNodeHandle {
                         .store
                         .get_block_state_deltas(cur)
                         .map_err(|e| e.to_string())?;
-                    let est: usize = header.encode_canonical().len()
-                        + finality_cert.encode_canonical().len()
-                        + records
-                            .iter()
-                            .map(|r| r.encode_canonical().len())
-                            .sum::<usize>()
-                        + deltas
-                            .iter()
-                            .map(|(_, k, v)| k.len() + v.as_ref().map_or(0, Vec::len))
-                            .sum::<usize>();
-                    if !blocks.is_empty() && approx_bytes + est > soft_cap_bytes {
+                    let est: usize = header
+                        .encode_canonical()
+                        .len()
+                        .saturating_add(finality_cert.encode_canonical().len())
+                        .saturating_add(
+                            records
+                                .iter()
+                                .map(|r| r.encode_canonical().len())
+                                .fold(0usize, usize::saturating_add),
+                        )
+                        .saturating_add(
+                            deltas
+                                .iter()
+                                .map(|(_, k, v)| k.len().saturating_add(v.as_ref().map_or(0, Vec::len)))
+                                .fold(0usize, usize::saturating_add),
+                        );
+                    if !blocks.is_empty() && approx_bytes.saturating_add(est) > soft_cap_bytes {
                         break;
                     }
-                    approx_bytes += est;
+                    if blocks.is_empty() && est > first_block_floor_bytes {
+                        return Err("single block results exceeds 8 MiB response ceiling".into());
+                    }
+                    approx_bytes = approx_bytes.saturating_add(est);
                     BlockPageItem {
                         height: cur,
                         header_hash: header.header_hash(),
@@ -685,24 +751,30 @@ impl LiveNodeHandle {
                         .store
                         .get_block_state_deltas(cur)
                         .map_err(|e| e.to_string())?;
-                    let est: usize = header.encode_canonical().len()
-                        + body.encode_canonical().len()
-                        + finality_cert.encode_canonical().len()
-                        + records
-                            .iter()
-                            .map(|r| r.encode_canonical().len())
-                            .sum::<usize>()
-                        + deltas
-                            .iter()
-                            .map(|(_, k, v)| k.len() + v.as_ref().map_or(0, Vec::len))
-                            .sum::<usize>();
-                    if !blocks.is_empty() && approx_bytes + est > soft_cap_bytes {
+                    let est: usize = header
+                        .encode_canonical()
+                        .len()
+                        .saturating_add(body.encode_canonical().len())
+                        .saturating_add(finality_cert.encode_canonical().len())
+                        .saturating_add(
+                            records
+                                .iter()
+                                .map(|r| r.encode_canonical().len())
+                                .fold(0usize, usize::saturating_add),
+                        )
+                        .saturating_add(
+                            deltas
+                                .iter()
+                                .map(|(_, k, v)| k.len().saturating_add(v.as_ref().map_or(0, Vec::len)))
+                                .fold(0usize, usize::saturating_add),
+                        );
+                    if !blocks.is_empty() && approx_bytes.saturating_add(est) > soft_cap_bytes {
                         break;
                     }
                     if blocks.is_empty() && est > first_block_floor_bytes {
                         return Err("single full block exceeds 8 MiB response ceiling".into());
                     }
-                    approx_bytes += est;
+                    approx_bytes = approx_bytes.saturating_add(est);
                     BlockPageItem {
                         height: cur,
                         header_hash: header.header_hash(),

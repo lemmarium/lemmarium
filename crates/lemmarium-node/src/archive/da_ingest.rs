@@ -15,7 +15,9 @@ use lemmarium_protocol::types::{
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 use super::{
-    ArchiveDaStore, ArchiveError, ChallengeStagedEntry, STORAGE_KIND_TAIL_ZST, StagedTxEntry,
+    ArchiveDaStore, ArchiveError, ChallengeStagedEntry, MAX_CHALLENGE_POOL_BYTES,
+    MAX_CHALLENGE_POOL_ENTRIES, MAX_GOAL_STMT_RAW_BYTES, MAX_RAW_BLOB_BYTES,
+    MAX_TX_TOTAL_RAW_BYTES, MAX_WIRE_ZSTD_BYTES, STORAGE_KIND_TAIL_ZST, StagedTxEntry,
     archivable_chunk_count, decode_wire_zstd, encode_wire_zstd,
 };
 
@@ -72,11 +74,22 @@ impl ArchiveDaStore {
     pub fn discard_staging(&mut self, tx_cid: &Hash32) {
         if let Some(staged) = self.staging.remove(tx_cid) {
             self.staging_bytes = self.staging_bytes.saturating_sub(staged.raw_bytes_total);
+            self.staging_order.retain(|cid| cid != tx_cid);
         }
     }
 
-    /// Validate `0x77 DA_PUSH_SOURCE` manifest completeness, streaming Zstd decompression,
-    /// `SHA256 == cid`, `raw_bytes`, and `chunk_root` (`SPEC-03 §2.1 #1`).
+    /// Explicitly evict a resolved `0x02 PROOF_CHALLENGE` entry from `challenge_pool`.
+    pub fn prune_resolved_challenge(&mut self, tx_cid: &Hash32) {
+        if let Some(removed) = self.challenge_pool.remove(tx_cid) {
+            self.challenge_pool_bytes = self
+                .challenge_pool_bytes
+                .saturating_sub(removed.raw_bytes_total);
+        }
+    }
+
+    /// Validate `0x77 DA_PUSH_SOURCE` manifest completeness, strict per-role & total raw/wire caps,
+    /// streaming single-frame Zstd decompression, `SHA256 == cid`, `raw_bytes`, and `chunk_root`
+    /// (`SPEC-03 §2.1 #1`). Pure CPU/RAM validation — safe to invoke OUTSIDE any global node Mutex!
     pub fn validate_da_push_blobs(
         push: &DaPushSource,
     ) -> Result<Vec<(u16, ContentBlobRef, Vec<u8>)>, ArchiveError> {
@@ -86,6 +99,12 @@ impl ArchiveDaStore {
                 "0x77 tx_header has empty content_manifest",
             ));
         }
+        if manifest.len() > 33 {
+            return Err(ArchiveError::PayloadTooLarge {
+                actual: manifest.len(),
+                max: 33,
+            });
+        }
         if push.blobs.len() != manifest.len() {
             return Err(ArchiveError::IntegrityMismatch(
                 "0x77 blobs len != content_manifest len",
@@ -93,6 +112,7 @@ impl ArchiveDaStore {
         }
         let mut seen = BTreeSet::new();
         let mut decoded = Vec::with_capacity(manifest.len());
+        let mut total_raw = 0usize;
         for (idx, zstd_bytes) in &push.blobs {
             let i = *idx as usize;
             if i >= manifest.len() || !seen.insert(*idx) {
@@ -100,7 +120,35 @@ impl ArchiveDaStore {
                     "0x77 blob_index out of bounds or duplicate",
                 ));
             }
+            if zstd_bytes.len() > MAX_WIRE_ZSTD_BYTES {
+                return Err(ArchiveError::PayloadTooLarge {
+                    actual: zstd_bytes.len(),
+                    max: MAX_WIRE_ZSTD_BYTES,
+                });
+            }
             let blob_ref = &manifest[i];
+            let role_max = match blob_ref.role {
+                1 | 3 | 5 | 6 => MAX_RAW_BLOB_BYTES,
+                2 | 4 => MAX_GOAL_STMT_RAW_BYTES,
+                _ => {
+                    return Err(ArchiveError::IntegrityMismatch(
+                        "0x77 invalid content_role",
+                    ));
+                }
+            };
+            if blob_ref.raw_bytes == 0 || (blob_ref.raw_bytes as usize) > role_max {
+                return Err(ArchiveError::PayloadTooLarge {
+                    actual: blob_ref.raw_bytes as usize,
+                    max: role_max,
+                });
+            }
+            total_raw = total_raw.saturating_add(blob_ref.raw_bytes as usize);
+            if total_raw > MAX_TX_TOTAL_RAW_BYTES {
+                return Err(ArchiveError::PayloadTooLarge {
+                    actual: total_raw,
+                    max: MAX_TX_TOTAL_RAW_BYTES,
+                });
+            }
             let raw = decode_wire_zstd(zstd_bytes, blob_ref.raw_bytes as usize)?;
             if raw.len() != blob_ref.raw_bytes as usize {
                 return Err(ArchiveError::IntegrityMismatch(
@@ -136,34 +184,44 @@ impl ArchiveDaStore {
         now: Instant,
     ) -> Result<DaPushOutcome, ArchiveError> {
         let decoded = Self::validate_da_push_blobs(push)?;
-        let tx_cid = push.tx_header.tx_cid();
+        self.ingest_prevalidated_da_push(
+            &push.tx_header,
+            decoded,
+            network,
+            chain_context_hash,
+            my_node_id,
+            my_keypair,
+            now,
+        )
+    }
+
+    /// Execute the `SPEC-03 §2.1` `0x77 DA_PUSH_SOURCE` state machine on ALREADY-VALIDATED blobs
+    /// produced by `validate_da_push_blobs` (so callers can decompress & hash OUTSIDE any mutex!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest_prevalidated_da_push(
+        &mut self,
+        tx_header: &TxHeader,
+        decoded: Vec<(u16, ContentBlobRef, Vec<u8>)>,
+        network: Network,
+        chain_context_hash: &Hash32,
+        my_node_id: NodeId,
+        my_keypair: &AuthKeypair,
+        now: Instant,
+    ) -> Result<DaPushOutcome, ArchiveError> {
+        let tx_cid = tx_header.tx_cid();
 
         // Branch 1: `0x02 PROOF_CHALLENGE` (`role = 5`) fast evidence staging (`SPEC-03 §2.1 #2`)
-        if matches!(
-            push.tx_header.payload_head,
-            TxPayloadHead::ProofChallenge { .. }
-        ) {
+        if matches!(tx_header.payload_head, TxPayloadHead::ProofChallenge { .. }) {
             if decoded.iter().any(|(_, r, _)| r.role != 5) {
                 return Err(ArchiveError::IntegrityMismatch(
                     "0x02 challenge evidence must have role == 5",
                 ));
             }
-            let mut blob_map = BTreeMap::new();
-            for (idx, r, raw) in decoded {
-                blob_map.insert(idx, (r, raw));
-            }
-            self.challenge_pool.insert(
-                tx_cid,
-                ChallengeStagedEntry {
-                    tx_header: push.tx_header.clone(),
-                    blobs: blob_map,
-                    filed_height: None,
-                },
-            );
+            self.insert_challenge_staged(tx_cid, tx_header.clone(), decoded);
             if self.is_archive {
                 let receipt = sign_da_receipt(
                     tx_cid,
-                    push.tx_header.manifest_hash(),
+                    tx_header.manifest_hash(),
                     my_node_id,
                     my_keypair,
                     network,
@@ -184,12 +242,19 @@ impl ArchiveDaStore {
             return Ok(DaPushOutcome::CachedHotOnly);
         }
 
-        // Archive node: if `0x80` already confirmed, persist atomically to `tail.zst` & sign `0x78`!
-        if self.confirmed_cids.contains(&tx_cid) {
-            self.persist_blobs_to_tail_atomic(tx_cid, &decoded)?;
+        // Archive node: if `0x80` already confirmed (or already persisted), persist atomically to
+        // active `tail_<gen:06>.zst`, prune `confirmed_cids`, & sign `0x78`!
+        let already_archived = decoded
+            .iter()
+            .all(|(idx, _, _)| self.has_archived_blob(&tx_cid, *idx));
+        if already_archived || self.confirmed_cids.contains(&tx_cid) {
+            if !already_archived {
+                self.persist_blobs_to_tail_atomic(tx_cid, &decoded)?;
+            }
+            self.confirmed_cids.remove(&tx_cid);
             let receipt = sign_da_receipt(
                 tx_cid,
-                push.tx_header.manifest_hash(),
+                tx_header.manifest_hash(),
                 my_node_id,
                 my_keypair,
                 network,
@@ -199,13 +264,13 @@ impl ArchiveDaStore {
         }
 
         // Otherwise stage in bounded `32 MiB` / `300 s` LRU pool awaiting out-of-order `0x80`!
-        self.insert_staging(tx_cid, push.tx_header.clone(), decoded, now);
+        self.insert_staging(tx_cid, tx_header.clone(), decoded, now);
         Ok(DaPushOutcome::StagedWaitingConfirm)
     }
 
     /// Called when a valid `0x80 COMMITTEE_CONFIRM` arrives (or a block commits `tx_cid` in `0x11`).
     /// If `tx_cid` was previously staged by an out-of-order `0x77`, atomically promotes it to
-    /// `tail.zst` and returns a signed `0x78 DA_RECEIPT`!
+    /// `tail_<gen:06>.zst` and returns a signed `0x78 DA_RECEIPT`!
     pub fn on_committee_confirm_arrived(
         &mut self,
         tx_cid: Hash32,
@@ -215,16 +280,20 @@ impl ArchiveDaStore {
         my_keypair: &AuthKeypair,
         now: Instant,
     ) -> Result<Option<DaReceipt>, ArchiveError> {
-        self.confirmed_cids.insert(tx_cid);
         self.purge_expired_staging(now);
         if !self.is_archive {
             return Ok(None);
         }
         let Some(staged) = self.staging.remove(&tx_cid) else {
+            if !self.has_archived_blob(&tx_cid, 0) {
+                self.insert_confirmed_cid(tx_cid);
+            }
             return Ok(None);
         };
         self.staging_bytes = self.staging_bytes.saturating_sub(staged.raw_bytes_total);
+        self.staging_order.retain(|cid| cid != &tx_cid);
         self.persist_blobs_to_tail_atomic(tx_cid, &staged.blobs)?;
+        self.confirmed_cids.remove(&tx_cid);
         let receipt = sign_da_receipt(
             tx_cid,
             staged.tx_header.manifest_hash(),
@@ -236,8 +305,9 @@ impl ArchiveDaStore {
         Ok(Some(receipt))
     }
 
-    /// Promote a `0x02` challenge's `role = 5` evidence from staging into `tail.zst` when
-    /// `Block[filed_height]` commits, and prune expired unfiled challenges (`local_head > block_ref + window`).
+    /// Promote a `0x02` challenge's `role = 5` evidence from staging into `tail_<gen:06>.zst` when
+    /// `Block[filed_height]` commits, and prune expired challenges (`local_head > block_ref + window`)
+    /// regardless of `is_archive` (`SPEC-03 §2.1 #2`, `P3D-13`).
     pub fn on_block_committed(
         &mut self,
         height: u64,
@@ -247,28 +317,42 @@ impl ArchiveDaStore {
         for cid in filed_dispute_tx_cids {
             if let Some(entry) = self.challenge_pool.get_mut(cid) {
                 entry.filed_height = Some(height);
+                let blobs: Vec<(u16, ContentBlobRef, Vec<u8>)> = entry
+                    .blobs
+                    .iter()
+                    .map(|(&idx, (r, raw))| (idx, r.clone(), raw.clone()))
+                    .collect();
                 if self.is_archive {
-                    let blobs: Vec<(u16, ContentBlobRef, Vec<u8>)> = entry
-                        .blobs
-                        .iter()
-                        .map(|(&idx, (r, raw))| (idx, r.clone(), raw.clone()))
-                        .collect();
                     self.persist_blobs_to_tail_atomic(*cid, &blobs)?;
+                } else {
+                    for (idx, _, raw) in blobs {
+                        self.insert_hot_cache(*cid, idx, raw);
+                    }
                 }
             }
         }
-        // Height-bounded cleanup (`SPEC-03 §2.1 #2`): prune unfiled challenges strictly past window
+        // Height-bounded cleanup (`SPEC-03 §2.1 #2` / `P3D-13`): drop archive-promoted challenges
+        // immediately AND prune expired challenges regardless of `is_archive`!
+        let is_archive = self.is_archive;
         self.challenge_pool.retain(|_, entry| {
-            if entry.filed_height.is_some() {
-                !self.is_archive // archive already promoted to permanent store; non-archive keeps until resolved
-            } else {
-                height <= entry.tx_header.block_ref.saturating_add(tx_inclusion_window_blocks)
+            if is_archive && entry.filed_height.is_some() {
+                return false;
             }
+            height
+                <= entry
+                    .tx_header
+                    .block_ref
+                    .saturating_add(tx_inclusion_window_blocks)
         });
+        self.challenge_pool_bytes = self
+            .challenge_pool
+            .values()
+            .map(|e| e.raw_bytes_total)
+            .sum();
         Ok(())
     }
 
-    /// Persist a single verified raw blob directly into `tail.zst`
+    /// Persist a single verified raw blob directly into `tail_<gen:06>.zst`
     /// (used by late-joining Archive nodes backfilling `ArchivableList` via `0x72/0x73`).
     pub fn store_verified_archivable_blob(
         &mut self,
@@ -303,6 +387,7 @@ impl ArchiveDaStore {
         let key = (tx_cid, blob_index);
         if let Some(old) = self.hot_cache.remove(&key) {
             self.hot_cache_bytes = self.hot_cache_bytes.saturating_sub(old.len());
+            self.hot_cache_order.retain(|k| k != &key);
         }
         let sz = raw.len();
         self.hot_cache.insert(key, raw);
@@ -323,18 +408,19 @@ impl ArchiveDaStore {
     }
 
     /// Serve `0x72 WANT_SOURCE` enforcing the exact `SPEC-03 §2.1 #2` two-level miss contract:
-    /// - Found locally (in `tail.zst` OR decoded on-the-fly from `pack_*.sealed`!) ->
+    /// - Found locally (in `tail_<gen:06>.zst` OR decoded on-the-fly from `pack_*.sealed`!) ->
     ///   `SourceLookupOutcome::Hit(SourceResponse { blob_zstd: Some(wire_zstd) })`
     /// - Evicted hot node (known in `ArchivableList`) ->
     ///   `SourceLookupOutcome::Evicted(SourceResponse { blob_zstd: None })`
     /// - Unknown index -> `SourceLookupOutcome::NotFound` (`0x01`)
+    /// - Disk / integrity corruption -> propagates `Err(ArchiveError)` (`P3D-16`)!
     pub fn serve_want_source(
         &self,
         tx_cid: &Hash32,
         blob_index: u16,
         known_in_archivable_index: bool,
     ) -> Result<SourceLookupOutcome, ArchiveError> {
-        if let Ok(Some(raw)) = self.read_raw_blob_any_tier(tx_cid, blob_index) {
+        if let Some(raw) = self.read_raw_blob_any_tier(tx_cid, blob_index)? {
             let wire_zstd = encode_wire_zstd(&raw)?;
             return Ok(SourceLookupOutcome::Hit(SourceResponse {
                 tx_cid: *tx_cid,
@@ -352,7 +438,7 @@ impl ArchiveDaStore {
         Ok(SourceLookupOutcome::NotFound)
     }
 
-    /// Read raw blob bytes from permanent Archive store (`tail.zst` or on-the-fly Sloth decode
+    /// Read raw blob bytes from permanent Archive store (`tail_<gen:06>.zst` or on-the-fly Sloth decode
     /// from `pack_*.sealed`), challenge pool, staging, or hot cache.
     pub fn read_raw_blob_any_tier(
         &self,
@@ -378,7 +464,7 @@ impl ArchiveDaStore {
         Ok(None)
     }
 
-    /// Read a single permanent blob either from active `archive/tail.zst` (`storage_kind == 0`)
+    /// Read a single permanent blob either from active `archive/tail_<gen:06>.zst` (`storage_kind == 0`)
     /// or via on-the-fly Sloth-256 decode directly from `archive/pack_<P:06>.sealed` (`storage_kind == 1`),
     /// verifying `raw_len`, `SHA256(raw) == cid`, and `chunk_root(raw) == entry.chunk_root`!
     pub fn read_archived_blob(
@@ -414,6 +500,54 @@ impl ArchiveDaStore {
     // Internal Tail Persistence, Index Lookup & Staging Helpers
     // -----------------------------------------------------------------------
 
+    fn insert_challenge_staged(
+        &mut self,
+        tx_cid: Hash32,
+        tx_header: TxHeader,
+        decoded: Vec<(u16, ContentBlobRef, Vec<u8>)>,
+    ) {
+        if let Some(old) = self.challenge_pool.remove(&tx_cid) {
+            self.challenge_pool_bytes = self
+                .challenge_pool_bytes
+                .saturating_sub(old.raw_bytes_total);
+        }
+        let mut blob_map = BTreeMap::new();
+        let mut raw_bytes_total = 0usize;
+        for (idx, r, raw) in decoded {
+            raw_bytes_total = raw_bytes_total.saturating_add(raw.len());
+            blob_map.insert(idx, (r, raw));
+        }
+        self.challenge_pool.insert(
+            tx_cid,
+            ChallengeStagedEntry {
+                tx_header,
+                blobs: blob_map,
+                raw_bytes_total,
+                filed_height: None,
+            },
+        );
+        self.challenge_pool_bytes = self.challenge_pool_bytes.saturating_add(raw_bytes_total);
+
+        while self.challenge_pool.len() > MAX_CHALLENGE_POOL_ENTRIES
+            || self.challenge_pool_bytes > MAX_CHALLENGE_POOL_BYTES
+        {
+            let Some(evict_cid) = self
+                .challenge_pool
+                .iter()
+                .filter(|(cid, _)| **cid != tx_cid)
+                .min_by_key(|(cid, e)| (e.tx_header.block_ref, **cid))
+                .map(|(&cid, _)| cid)
+            else {
+                break;
+            };
+            if let Some(removed) = self.challenge_pool.remove(&evict_cid) {
+                self.challenge_pool_bytes = self
+                    .challenge_pool_bytes
+                    .saturating_sub(removed.raw_bytes_total);
+            }
+        }
+    }
+
     fn persist_blobs_to_tail_atomic(
         &mut self,
         tx_cid: Hash32,
@@ -431,11 +565,11 @@ impl ArchiveDaStore {
             return Ok(());
         }
 
-        // Append independent Wire Zstd frames to `archive/tail.zst` and fsync BEFORE SQLite commit
+        // Append independent Wire Zstd frames to active `archive/tail_<gen:06>.zst` and fsync BEFORE SQLite commit
         let mut written_meta: Vec<(u16, &ContentBlobRef, u64, u32)> =
             Vec::with_capacity(to_write.len());
         if let Some(dir) = &self.archive_dir {
-            let tail_p = Self::tail_path(dir);
+            let tail_p = Self::tail_path_for_gen(dir, self.tail_gen);
             let mut file = OpenOptions::new().create(true).append(true).open(&tail_p)?;
             for (idx, r, comp) in &to_write {
                 let offset = file.seek(SeekFrom::End(0))?;
@@ -476,6 +610,7 @@ impl ArchiveDaStore {
             )?;
         }
         tx.commit()?;
+        self.needs_tail_compaction_check = true;
         Ok(())
     }
 
@@ -533,6 +668,7 @@ impl ArchiveDaStore {
         self.purge_expired_staging(now);
         if let Some(old) = self.staging.remove(&tx_cid) {
             self.staging_bytes = self.staging_bytes.saturating_sub(old.raw_bytes_total);
+            self.staging_order.retain(|cid| cid != &tx_cid);
         }
         let raw_bytes_total: usize = blobs.iter().map(|(_, _, b)| b.len()).sum();
         self.staging.insert(
@@ -564,10 +700,14 @@ impl ArchiveDaStore {
             .filter(|(_, e)| now.saturating_duration_since(e.staged_at) > ttl)
             .map(|(&cid, _)| cid)
             .collect();
-        for cid in expired {
-            if let Some(removed) = self.staging.remove(&cid) {
-                self.staging_bytes = self.staging_bytes.saturating_sub(removed.raw_bytes_total);
+        if !expired.is_empty() {
+            for cid in expired {
+                if let Some(removed) = self.staging.remove(&cid) {
+                    self.staging_bytes = self.staging_bytes.saturating_sub(removed.raw_bytes_total);
+                }
             }
+            self.staging_order
+                .retain(|cid| self.staging.contains_key(cid));
         }
     }
 }
@@ -595,4 +735,232 @@ pub fn sign_da_receipt(
         .sign_deterministic(&digest)
         .expect("sign da receipt");
     receipt
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::time::Instant;
+
+    use lemmarium_crypto::{AuthKeypair, AuthSig, SIG_ALG_ED25519, sha256};
+    use lemmarium_protocol::merkle::chunk_root;
+    use lemmarium_protocol::types::{
+        ArchivableItem, ContentBlobRef, DaPushSource, Network, TxHeader, TxPayloadHead,
+    };
+
+    use crate::archive::{
+        ArchiveDaStore, ArchiveError, DEFAULT_HOT_CACHE_MAX_BYTES, MAX_CHALLENGE_POOL_ENTRIES,
+        decode_wire_zstd, encode_wire_zstd,
+    };
+
+    fn dummy_challenge_push(block_ref: u64, tag: u64, raw: &[u8]) -> DaPushSource {
+        let z = encode_wire_zstd(raw).unwrap();
+        let bref = ContentBlobRef {
+            role: 5,
+            cid: sha256(raw),
+            raw_bytes: raw.len() as u32,
+            chunk_root: chunk_root(raw).unwrap(),
+        };
+        let hdr = TxHeader {
+            version: 1,
+            network: Network::Devnet,
+            chain_context_hash: [0x11; 32],
+            sender: [0x22; 32],
+            sender_pubkey_opt: None,
+            seq_num: tag,
+            block_ref,
+            payload_head: TxPayloadHead::ProofChallenge {
+                challenge_kind: 3,
+                target_tx_cid: sha256(&tag.to_be_bytes()),
+                foundation: "mathlib-v4.36.0".into(),
+                max_bond_lemma: 1_000_000_000,
+                max_fee_lemma: 10_000_000,
+                content_manifest: vec![bref],
+            },
+            sig: AuthSig {
+                alg_id: SIG_ALG_ED25519,
+                sig_bytes: vec![0u8; 64],
+            },
+        };
+        DaPushSource {
+            tx_header: hdr,
+            blobs: vec![(0, z)],
+        }
+    }
+
+    #[test]
+    fn decode_wire_zstd_enforces_single_frame_exact_eof_and_size_caps() {
+        let a = b"theorem foo : 1 + 1 = 2 := rfl\n";
+        let b = b"theorem bar : True := trivial\n";
+        let za = encode_wire_zstd(a).unwrap();
+        let zb = encode_wire_zstd(b).unwrap();
+
+        // Valid single frame succeeds
+        assert_eq!(decode_wire_zstd(&za, a.len()).unwrap(), a);
+
+        // Concatenated two-frame Zstd stream MUST fail (`P3D-16`)
+        let mut concat = za.clone();
+        concat.extend_from_slice(&zb);
+        assert!(matches!(
+            decode_wire_zstd(&concat, 4096),
+            Err(ArchiveError::Zstd(_))
+        ));
+
+        // Single valid frame with 1 trailing garbage byte MUST fail (`P3D-16`)
+        let mut trailing = za.clone();
+        trailing.push(0xFF);
+        assert!(matches!(
+            decode_wire_zstd(&trailing, 4096),
+            Err(ArchiveError::Zstd(_))
+        ));
+
+        // Oversized payload exceeding `max_raw_bytes` MUST return `PayloadTooLarge`
+        assert!(matches!(
+            decode_wire_zstd(&za, a.len() - 1),
+            Err(ArchiveError::PayloadTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn validate_da_push_blobs_rejects_oversized_role_claims_before_decompression() {
+        let raw = b"def x := 1\n";
+        let z = encode_wire_zstd(raw).unwrap();
+        // Claim a 2 GiB zip-bomb `raw_bytes` on role=1 -> immediately rejected with PayloadTooLarge!
+        let bad_push = DaPushSource {
+            tx_header: TxHeader {
+                version: 1,
+                network: Network::Devnet,
+                chain_context_hash: [0x11; 32],
+                sender: [0x22; 32],
+                sender_pubkey_opt: None,
+                seq_num: 1,
+                block_ref: 0,
+                payload_head: TxPayloadHead::ProofSubmit {
+                    module_name: "U_1122334455667788.ZipBomb".into(),
+                    foundation: "mathlib-v4.36.0".into(),
+                    deps_lock: BTreeMap::new(),
+                    compute_units: 1,
+                    priority_tip_lemma: 0,
+                    tags: vec![],
+                    goal_close: None,
+                    content_manifest: vec![ContentBlobRef {
+                        role: 1,
+                        cid: sha256(raw),
+                        raw_bytes: u32::MAX,
+                        chunk_root: chunk_root(raw).unwrap(),
+                    }],
+                },
+                sig: AuthSig {
+                    alg_id: SIG_ALG_ED25519,
+                    sig_bytes: vec![0u8; 64],
+                },
+            },
+            blobs: vec![(0, z.clone())],
+        };
+        assert!(matches!(
+            ArchiveDaStore::validate_da_push_blobs(&bad_push),
+            Err(ArchiveError::PayloadTooLarge { .. })
+        ));
+
+        // Role=2 (goal statement) strictly capped at 32 KiB (`32_768`)
+        let bad_role2 = DaPushSource {
+            tx_header: TxHeader {
+                version: 1,
+                network: Network::Devnet,
+                chain_context_hash: [0x11; 32],
+                sender: [0x22; 32],
+                sender_pubkey_opt: None,
+                seq_num: 2,
+                block_ref: 0,
+                payload_head: TxPayloadHead::GoalCreate {
+                    goal_id: "g-big".into(),
+                    title: "Big".into(),
+                    foundation: "mathlib-v4.36.0".into(),
+                    deps_lock: BTreeMap::new(),
+                    initial_escrow_lemma: 1_000_000_000,
+                    compute_units: 1,
+                    priority_tip_lemma: 0,
+                    content_manifest: vec![ContentBlobRef {
+                        role: 2,
+                        cid: sha256(raw),
+                        raw_bytes: 32_769,
+                        chunk_root: chunk_root(raw).unwrap(),
+                    }],
+                },
+                sig: AuthSig {
+                    alg_id: SIG_ALG_ED25519,
+                    sig_bytes: vec![0u8; 64],
+                },
+            },
+            blobs: vec![(0, z)],
+        };
+        assert!(matches!(
+            ArchiveDaStore::validate_da_push_blobs(&bad_role2),
+            Err(ArchiveError::PayloadTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn serve_want_source_propagates_corruption_and_challenge_pool_caps_and_prunes() {
+        // 1. Corrupt in-memory tail -> `serve_want_source` MUST return `Err(...)`, NOT `Evicted` (`P3D-16`)!
+        let mut arch = ArchiveDaStore::open_in_memory(true, DEFAULT_HOT_CACHE_MAX_BYTES).unwrap();
+        let raw = [0x55u8; 4096];
+        let item = ArchivableItem {
+            tx_cid: sha256(b"corrupt-me"),
+            blob_index: 0,
+            content_role: 1,
+            raw_bytes: raw.len() as u32,
+            chunk_root: chunk_root(&raw).unwrap(),
+        };
+        arch.store_verified_archivable_blob(&item, &raw).unwrap();
+        // Corrupt the stored tail bytes directly
+        arch.mem_tail[0] ^= 0xFF;
+        assert!(
+            arch.serve_want_source(&item.tx_cid, 0, true).is_err(),
+            "disk/integrity error MUST propagate from serve_want_source instead of returning Evicted!"
+        );
+
+        // 2. Hard cap on `challenge_pool` + non-archive expiry pruning (`P3D-13`)
+        let kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x77; 32]).unwrap();
+        let nid = kp.public_key().derive_node_id();
+        let ctx = [0x11; 32];
+        let mut witness = ArchiveDaStore::open_in_memory(false, 0).unwrap();
+        let ev = b"counterexample evidence bytes";
+        let oldest_push = dummy_challenge_push(1, 0, ev);
+        let oldest_cid = oldest_push.tx_header.tx_cid();
+        witness
+            .ingest_da_push(&oldest_push, Network::Devnet, &ctx, nid, &kp, Instant::now())
+            .unwrap();
+        for i in 1..=(MAX_CHALLENGE_POOL_ENTRIES as u64 + 10) {
+            let p = dummy_challenge_push(10 + i, i, ev);
+            witness
+                .ingest_da_push(&p, Network::Devnet, &ctx, nid, &kp, Instant::now())
+                .unwrap();
+        }
+        assert!(
+            witness.challenge_pool_len() <= MAX_CHALLENGE_POOL_ENTRIES,
+            "challenge_pool MUST enforce MAX_CHALLENGE_POOL_ENTRIES cap"
+        );
+        assert!(
+            witness.read_raw_blob_any_tier(&oldest_cid, 0).unwrap().is_none(),
+            "oldest block_ref challenge must be evicted first on overflow"
+        );
+
+        // Mark one challenge filed on a non-archive node, then advance past `block_ref + window`:
+        // it MUST be pruned regardless of `is_archive == false`!
+        let sample_cid = *witness.challenge_pool.keys().next().unwrap();
+        let sample_ref = witness.challenge_pool[&sample_cid].tx_header.block_ref;
+        witness
+            .on_block_committed(sample_ref + 1, 10, &[sample_cid])
+            .unwrap();
+        witness
+            .on_block_committed(sample_ref + 1000, 10, &[])
+            .unwrap();
+        assert_eq!(
+            witness.challenge_pool_len(),
+            0,
+            "expired challenges MUST be pruned on non-archive nodes too!"
+        );
+        assert_eq!(witness.challenge_pool_bytes(), 0);
+    }
 }

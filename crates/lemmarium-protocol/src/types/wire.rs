@@ -118,8 +118,10 @@ impl CanonicalCbor for ArchiveSealCommitment {
     fn from_cbor(v: &CborValue) -> Result<Self, CborError> {
         let a = v.as_array_exact(2)?;
         let sealed_sectors = a[0].as_u64()?;
-        if sealed_sectors == 0 {
-            return Err(CborError::ConstraintViolation("seal_commitment sealed_sectors == 0"));
+        if sealed_sectors == 0 || sealed_sectors > crate::seal::MAX_SEALED_SECTORS {
+            return Err(CborError::ConstraintViolation(
+                "seal_commitment sealed_sectors must be 1..=2^24",
+            ));
         }
         Ok(Self {
             sealed_sectors,
@@ -517,7 +519,11 @@ impl ReviewRuling {
             DOMAIN_REVIEW_VOTE_V1,
             network,
             chain_context_hash,
-            CborValue::Array(vec![CborValue::hash32(&rh), CborValue::hash32(reviewer_node_id)]),
+            CborValue::Array(vec![
+                CborValue::hash32(&self.case_id),
+                CborValue::hash32(reviewer_node_id),
+                CborValue::hash32(&rh),
+            ]),
         )
     }
 }
@@ -1318,5 +1324,35 @@ impl WireFrame {
         let payload_cbor = raw[5..4 + body_len].to_vec();
         let val = decode_strict_cbor(&payload_cbor).map_err(FrameError::Cbor)?;
         Ok((Self { msg_tag, payload_cbor }, val))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn review_vote_digest_matches_spec01_section_0_4() {
+        let ruling = ReviewRuling {
+            case_id: [0x11; 32],
+            panel_height: 42,
+            panel_epoch: 1,
+            target_tx_cid: [0x22; 32],
+            verdict: 1,
+            offending_nodes: vec![[0x33; 32]],
+        };
+        let reviewer = [0x44; 32];
+        let ctx = [0x55; 32];
+        let expected = sign_digest(
+            DOMAIN_REVIEW_VOTE_V1,
+            Network::Mainnet,
+            &ctx,
+            CborValue::Array(vec![
+                CborValue::hash32(&ruling.case_id),
+                CborValue::hash32(&reviewer),
+                CborValue::hash32(&ruling.ruling_hash()),
+            ]),
+        );
+        assert_eq!(ruling.vote_digest(Network::Mainnet, &ctx, &reviewer), expected);
     }
 }

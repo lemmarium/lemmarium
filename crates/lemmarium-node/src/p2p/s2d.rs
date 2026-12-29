@@ -21,6 +21,8 @@ use lemmarium_protocol::types::{
 };
 
 pub const MAX_SHARD_SETS_PER_BLOCK: usize = 2;
+pub const MAX_PEER_HAVE_PER_BLOCK: usize = 256;
+pub const MAX_GEO_RTT_ENTRIES: usize = 4096;
 pub const MAX_SHARD_UPLOAD_SLOTS: usize = 8;
 pub const MAX_SHARD_UPLOAD_PER_PEER: usize = 1;
 pub const MAX_SHARD_PUSH_CONCURRENCY: usize = 8;
@@ -162,6 +164,11 @@ struct BlockAssembly {
     last_progress: Instant,
     /// Bounded to at most `MAX_SHARD_SETS_PER_BLOCK = 2` distinct witness-signed `shard_set_id`s.
     shard_sets: BTreeMap<Hash32, ShardSetAssembly>,
+    /// Anti-equivocation witness tracker (`F-10`): each witness may endorse at most ONE
+    /// `shard_set_id` for `(height, header_hash)`.
+    signer_to_ssid: BTreeMap<NodeId, Hash32>,
+    /// Permanently blacklisted poisoned `shard_set_id`s that failed RS decode / `body_hash` (`F-10`).
+    blacklisted_ssids: BTreeSet<Hash32>,
     peer_have: BTreeMap<NodeId, u32>,
     completed: Option<(Block, BlockFinalizedAnnounce, Vec<Vec<u8>>)>,
     last_fallback_at: Option<Instant>,
@@ -272,6 +279,8 @@ impl S2dAssembler {
                 have_bitmask: bitmask,
             },
         );
+        let mut signer_to_ssid = BTreeMap::new();
+        signer_to_ssid.insert(announce.announce_signer_id, ssid);
         let now = Instant::now();
         self.blocks.insert(
             key,
@@ -279,6 +288,8 @@ impl S2dAssembler {
                 first_seen: now,
                 last_progress: now,
                 shard_sets,
+                signer_to_ssid,
+                blacklisted_ssids: BTreeSet::new(),
                 peer_have: BTreeMap::new(),
                 completed: Some((block, announce, all_shards)),
                 last_fallback_at: None,
@@ -297,11 +308,31 @@ impl S2dAssembler {
         let hh = ann.header.header_hash();
         let key = (ann.header.block_height, hh);
         let now = Instant::now();
+
+        // F-24: Bound total incomplete entries in `self.blocks` to `max_cached_blocks`.
+        if !self.blocks.contains_key(&key) {
+            let incomplete_cnt = self.blocks.values().filter(|e| e.completed.is_none()).count();
+            if incomplete_cnt >= self.max_cached_blocks
+                && let Some(oldest_key) = self
+                    .blocks
+                    .iter()
+                    .filter(|(_, e)| e.completed.is_none())
+                    .min_by_key(|((h, _), e)| (*h, e.first_seen))
+                    .map(|(k, _)| *k)
+            {
+                self.blocks.remove(&oldest_key);
+                self.inflight_pulls
+                    .retain(|(h, h2, _), _| !(*h == oldest_key.0 && *h2 == oldest_key.1));
+            }
+        }
+
         let early_have = self.pending_peer_have.remove(&key).unwrap_or_default();
         let entry = self.blocks.entry(key).or_insert_with(|| BlockAssembly {
             first_seen: now,
             last_progress: now,
             shard_sets: BTreeMap::new(),
+            signer_to_ssid: BTreeMap::new(),
+            blacklisted_ssids: BTreeSet::new(),
             peer_have: early_have,
             completed: None,
             last_fallback_at: None,
@@ -329,18 +360,48 @@ impl S2dAssembler {
         }
 
         let ssid = ann.shard_set_id();
+        // F-10: Reject permanently blacklisted poisoned shard sets.
+        if entry.blacklisted_ssids.contains(&ssid) {
+            return Err("shard_set_id blacklisted after failed decode");
+        }
+        // F-10: Reject any witness attempting to endorse a second distinct `shard_set_id` for `(h, hh)`.
+        if let Some(&prev_ssid) = entry.signer_to_ssid.get(&ann.announce_signer_id)
+            && prev_ssid != ssid
+        {
+            return Err("witness equivocated across distinct shard_set_id");
+        }
+
         if let Some(existing) = entry.shard_sets.get_mut(&ssid) {
             existing.endorsers.insert(ann.announce_signer_id);
+            entry.signer_to_ssid.insert(ann.announce_signer_id, ssid);
             return Ok(AnnounceOutcome::Registered {
                 shard_set_id: ssid,
                 fec,
             });
         }
         if entry.shard_sets.len() >= MAX_SHARD_SETS_PER_BLOCK {
-            return Ok(AnnounceOutcome::ShardSetCapReached);
+            // F-10: Allow a distinct-witness (especially orig_proposer) set to evict a
+            // single-endorser non-proposer set that has no verified shards yet.
+            let is_proposer = ann.announce_signer_id == ann.header.orig_proposer_id;
+            let victim_ssid = entry
+                .shard_sets
+                .iter()
+                .filter(|(_, ss)| {
+                    ss.endorsers.len() <= 1
+                        && !ss.endorsers.contains(&ss.announce.header.orig_proposer_id)
+                        && (ss.shards.is_empty() || is_proposer)
+                })
+                .min_by_key(|(_, ss)| (ss.shards.len(), ss.endorsers.len()))
+                .map(|(&id, _)| id);
+            if let Some(v_id) = victim_ssid {
+                entry.shard_sets.remove(&v_id);
+            } else {
+                return Ok(AnnounceOutcome::ShardSetCapReached);
+            }
         }
         let mut endorsers = BTreeSet::new();
         endorsers.insert(ann.announce_signer_id);
+        entry.signer_to_ssid.insert(ann.announce_signer_id, ssid);
         entry.shard_sets.insert(
             ssid,
             ShardSetAssembly {
@@ -359,6 +420,7 @@ impl S2dAssembler {
 
     /// Ingest an incoming `0x79 BLOCK_SHARD_PUSH` (after caller verified optional `announce_opt`).
     /// Strictly checks `SHA256(shard_bytes) == shard_hashes[shard_index]` before storing!
+    /// Permanently blacklists & evicts any `shard_set_id` whose RS decode / `body_hash` fails (`F-10`).
     pub fn on_shard_push(
         &mut self,
         from_peer: NodeId,
@@ -369,66 +431,105 @@ impl S2dAssembler {
             return Err(StreamStatus::NotFound);
         };
         if entry.completed.is_some() {
-            if push.shard_index < 32 {
+            if push.shard_index < 32
+                && (entry.peer_have.contains_key(&from_peer)
+                    || entry.peer_have.len() < MAX_PEER_HAVE_PER_BLOCK)
+            {
                 *entry.peer_have.entry(from_peer).or_insert(0) |= 1u32 << push.shard_index;
             }
             return Ok(ShardIngestOutcome::Duplicate);
         }
 
         let actual_hash = sha256(&push.shard_bytes);
-        let mut matched_ssid = None;
-        for (&ssid, ss) in &entry.shard_sets {
-            let idx = push.shard_index as usize;
-            if idx < ss.announce.shard_hashes.len()
-                && ss.announce.shard_hashes[idx] == actual_hash
-                && push.shard_bytes.len() == ss.fec.shard_size
-            {
-                matched_ssid = Some(ssid);
-                break;
-            }
-        }
-        let Some(ssid) = matched_ssid else {
+        let idx = push.shard_index as usize;
+        let matched_ssids: Vec<Hash32> = entry
+            .shard_sets
+            .iter()
+            .filter(|(ssid, ss)| {
+                !entry.blacklisted_ssids.contains(*ssid)
+                    && idx < ss.announce.shard_hashes.len()
+                    && ss.announce.shard_hashes[idx] == actual_hash
+                    && push.shard_bytes.len() == ss.fec.shard_size
+            })
+            .map(|(&ssid, _)| ssid)
+            .collect();
+        if matched_ssids.is_empty() {
             return Err(StreamStatus::InvalidMsg);
-        };
+        }
 
-        if push.shard_index < 32 {
+        if push.shard_index < 32
+            && (entry.peer_have.contains_key(&from_peer)
+                || entry.peer_have.len() < MAX_PEER_HAVE_PER_BLOCK)
+        {
             *entry.peer_have.entry(from_peer).or_insert(0) |= 1u32 << push.shard_index;
         }
-        let ss = entry.shard_sets.get_mut(&ssid).unwrap();
-        if ss.shards.contains_key(&push.shard_index) {
-            return Ok(ShardIngestOutcome::Duplicate);
-        }
-        ss.shards.insert(push.shard_index, push.shard_bytes.clone());
-        ss.have_bitmask |= 1u32 << push.shard_index;
-        let received_count = ss.shards.len();
-        let bitmask = ss.have_bitmask;
-        let fec_k = ss.fec.k;
-        entry.last_progress = Instant::now();
 
-        if received_count >= fec_k {
-            let subset: Vec<(u8, &[u8])> = ss
-                .shards
-                .iter()
-                .take(ss.fec.k)
-                .map(|(&idx, data)| (idx, data.as_slice()))
-                .collect();
-            let body_raw = s2d_rs_decode(ss.announce.body_cbor_len as usize, &subset)
-                .map_err(|_| StreamStatus::InvalidMsg)?;
-            if sha256(&body_raw) != ss.announce.header.body_hash {
-                return Err(StreamStatus::InvalidMsg);
-            }
-            let body =
-                BlockBody::decode_canonical(&body_raw).map_err(|_| StreamStatus::InvalidMsg)?;
-            let (_, all_shards) =
-                s2d_rs_encode(&body_raw).map_err(|_| StreamStatus::InvalidMsg)?;
-            let full_mask = full_shard_bitmask(all_shards.len());
-            let ann = ss.announce.clone();
-            let blk = Block {
-                header: ann.header.clone(),
-                body,
-                finality_cert: ann.finality_cert.clone(),
+        let mut stored_new: Option<(u32, usize)> = None;
+        let mut blacklisted_any = false;
+        let mut reconstructed: Option<(Block, BlockFinalizedAnnounce, Vec<Vec<u8>>, u32)> = None;
+
+        for ssid in matched_ssids {
+            let Some(ss) = entry.shard_sets.get_mut(&ssid) else {
+                continue;
             };
+            if ss.shards.contains_key(&push.shard_index) {
+                continue;
+            }
+            ss.shards.insert(push.shard_index, push.shard_bytes.clone());
+            ss.have_bitmask |= 1u32 << push.shard_index;
+            let received_count = ss.shards.len();
+            let bitmask = ss.have_bitmask;
+            let fec_k = ss.fec.k;
+            entry.last_progress = Instant::now();
+
+            if received_count >= fec_k {
+                type DecodedBlockTuple = (Block, BlockFinalizedAnnounce, Vec<Vec<u8>>, u32);
+                let decode_res = (|| -> Result<DecodedBlockTuple, ()> {
+                    let subset: Vec<(u8, &[u8])> = ss
+                        .shards
+                        .iter()
+                        .take(fec_k)
+                        .map(|(&i, data)| (i, data.as_slice()))
+                        .collect();
+                    let body_raw =
+                        s2d_rs_decode(ss.announce.body_cbor_len as usize, &subset).map_err(|_| ())?;
+                    if sha256(&body_raw) != ss.announce.header.body_hash {
+                        return Err(());
+                    }
+                    let body = BlockBody::decode_canonical(&body_raw).map_err(|_| ())?;
+                    let (_, all_shards) = s2d_rs_encode(&body_raw).map_err(|_| ())?;
+                    let full_mask = full_shard_bitmask(all_shards.len());
+                    let ann = ss.announce.clone();
+                    let blk = Block {
+                        header: ann.header.clone(),
+                        body,
+                        finality_cert: ann.finality_cert.clone(),
+                    };
+                    Ok((blk, ann, all_shards, full_mask))
+                })();
+
+                match decode_res {
+                    Ok(done) => {
+                        reconstructed = Some(done);
+                        break;
+                    }
+                    Err(()) => {
+                        // F-10: Permanently blacklist & remove poisoned shard set so pulls
+                        // immediately switch to the honest shard set!
+                        entry.shard_sets.remove(&ssid);
+                        entry.blacklisted_ssids.insert(ssid);
+                        blacklisted_any = true;
+                    }
+                }
+            } else if stored_new.is_none() {
+                stored_new = Some((bitmask, received_count));
+            }
+        }
+
+        if let Some((blk, ann, all_shards, full_mask)) = reconstructed {
             entry.completed = Some((blk.clone(), ann.clone(), all_shards.clone()));
+            self.inflight_pulls
+                .retain(|(h, hh, _), _| !(*h == key.0 && *hh == key.1));
             self.track_completed(key);
             return Ok(ShardIngestOutcome::Reconstructed {
                 block: Box::new(blk),
@@ -438,15 +539,46 @@ impl S2dAssembler {
             });
         }
 
-        // Caller emits `0x7A(HAVE)` on every `StoredNew` while assembling so peers gain immediate
-        // swarm visibility (tiny ~60 B control frame vs 256 KiB data shard — enables zero-duplicate pulls).
-        self.inflight_pulls
-            .remove(&(push.block_height, push.header_hash, push.shard_index));
-        Ok(ShardIngestOutcome::StoredNew {
-            shard_index: push.shard_index,
-            have_bitmask: bitmask,
-            received_count,
-        })
+        if blacklisted_any {
+            self.inflight_pulls
+                .retain(|(h, hh, _), _| !(*h == key.0 && *hh == key.1));
+        }
+
+        if let Some((bitmask, received_count)) = stored_new {
+            self.inflight_pulls
+                .remove(&(push.block_height, push.header_hash, push.shard_index));
+            return Ok(ShardIngestOutcome::StoredNew {
+                shard_index: push.shard_index,
+                have_bitmask: bitmask,
+                received_count,
+            });
+        }
+
+        if blacklisted_any {
+            return Err(StreamStatus::InvalidMsg);
+        }
+
+        Ok(ShardIngestOutcome::Duplicate)
+    }
+
+    /// Prune incomplete S2d assemblies, pending `HAVE` buffers, and in-flight pulls for heights
+    /// already committed on chain (`<= latest_height`, `F-10`).
+    pub fn prune_committed_through(&mut self, latest_height: u64) {
+        self.blocks
+            .retain(|(h, _), e| *h > latest_height || e.completed.is_some());
+        self.pending_peer_have.retain(|(h, _), _| *h > latest_height);
+        self.inflight_pulls.retain(|(h, _, _), _| *h > latest_height);
+    }
+
+    /// Clear a misbehaving peer's advertised `HAVE` bitmask for `(height, hh)` (`F-17`).
+    pub fn clear_peer_have_for_block(&mut self, peer: &NodeId, height: u64, hh: &Hash32) {
+        let key = (height, *hh);
+        if let Some(entry) = self.blocks.get_mut(&key) {
+            entry.peer_have.remove(peer);
+        }
+        if let Some(pending) = self.pending_peer_have.get_mut(&key) {
+            pending.remove(peer);
+        }
     }
 
     /// Record a peer's `0x7A(mode=1 HAVE)` bitmask advertisement (buffering safely if `0x7A`
@@ -454,7 +586,11 @@ impl S2dAssembler {
     pub fn on_peer_have(&mut self, from_peer: NodeId, height: u64, hh: Hash32, bitmask: u32) {
         let key = (height, hh);
         if let Some(entry) = self.blocks.get_mut(&key) {
-            *entry.peer_have.entry(from_peer).or_insert(0) |= bitmask;
+            if entry.peer_have.contains_key(&from_peer)
+                || entry.peer_have.len() < MAX_PEER_HAVE_PER_BLOCK
+            {
+                *entry.peer_have.entry(from_peer).or_insert(0) |= bitmask;
+            }
         } else {
             if self.pending_peer_have.len() >= self.max_cached_blocks
                 && !self.pending_peer_have.contains_key(&key)
@@ -462,12 +598,10 @@ impl S2dAssembler {
             {
                 self.pending_peer_have.remove(&first_key);
             }
-            *self
-                .pending_peer_have
-                .entry(key)
-                .or_default()
-                .entry(from_peer)
-                .or_insert(0) |= bitmask;
+            let by_peer = self.pending_peer_have.entry(key).or_default();
+            if by_peer.contains_key(&from_peer) || by_peer.len() < MAX_PEER_HAVE_PER_BLOCK {
+                *by_peer.entry(from_peer).or_insert(0) |= bitmask;
+            }
         }
     }
 
@@ -539,6 +673,21 @@ impl S2dAssembler {
                 d
             };
             self.peer_backoff_until.insert(peer, now + actual);
+            if self.peer_backoff_until.len() > MAX_GEO_RTT_ENTRIES {
+                self.peer_backoff_until.retain(|_, until| *until > now);
+                while self.peer_backoff_until.len() > MAX_GEO_RTT_ENTRIES {
+                    if let Some(earliest) = self
+                        .peer_backoff_until
+                        .iter()
+                        .min_by_key(|(_, until)| **until)
+                        .map(|(&p, _)| p)
+                    {
+                        self.peer_backoff_until.remove(&earliest);
+                    } else {
+                        break;
+                    }
+                }
+            }
         }
     }
 
@@ -737,6 +886,17 @@ pub struct GeoRttSelector {
 impl GeoRttSelector {
     pub fn record_rtt(&mut self, peer: NodeId, rtt: Duration) {
         let sample = rtt.as_secs_f64() * 1000.0;
+        if !self.ewma_rtt_ms.contains_key(&peer) && self.ewma_rtt_ms.len() >= MAX_GEO_RTT_ENTRIES {
+            // F-24: Bound EWMA map by evicting the slowest/stalest peer entry.
+            if let Some(slowest) = self
+                .ewma_rtt_ms
+                .iter()
+                .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| a.0.cmp(b.0)))
+                .map(|(&id, _)| id)
+            {
+                self.ewma_rtt_ms.remove(&slowest);
+            }
+        }
         self.ewma_rtt_ms
             .entry(peer)
             .and_modify(|cur| *cur = 0.7 * *cur + 0.3 * sample)
@@ -788,5 +948,155 @@ impl GeoRttSelector {
             }
         }
         selected
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lemmarium_crypto::{
+        BLS12_381_SIG_LEN, SEED_ALG_BLS12_381, SIG_ALG_ED25519, SeedReveal,
+    };
+    use lemmarium_protocol::types::{BlockHeader, FinalityCert};
+
+    fn make_large_block(height: u64, proposer: NodeId) -> Block {
+        // Populate executed_tx_refs so canonical body exceeds MAX_INLINE_BLOCK_BODY_BYTES (2 KiB)
+        let mut body = BlockBody::default();
+        for i in 0u32..100 {
+            let h = sha256(&i.to_be_bytes());
+            body.executed_tx_refs.push((h, h));
+        }
+        let header = BlockHeader {
+            genesis_hash: [0x11; 32],
+            block_height: height,
+            prev_block_hash: [0x22; 32],
+            orig_proposer_id: proposer,
+            orig_round: 0,
+            timestamp_utc: 1_700_000_000 + height,
+            body_hash: body.body_hash(),
+            proposer_bls_reveal: SeedReveal {
+                seed_alg_id: SEED_ALG_BLS12_381,
+                sig_bytes: vec![0u8; BLS12_381_SIG_LEN],
+            },
+            roster_merkle_root: [0u8; 32],
+            stubs_merkle_root: [0u8; 32],
+            goals_state_merkle_root: [0u8; 32],
+            gas_state_merkle_root: [0u8; 32],
+            next_block_seed: [0x33; 32],
+            next_base_rate: 1,
+            next_ema_base_rate: 1,
+            next_transfer_fee_lemma: 1,
+        };
+        Block {
+            header,
+            body,
+            finality_cert: FinalityCert {
+                round: 0,
+                precommits: Vec::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn s2d_rejects_equivocating_witness_blacklists_poisoned_set_and_recovers_honest() {
+        let kp_prop = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x01; 32]).unwrap();
+        let kp_byz = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x02; 32]).unwrap();
+        let prop_id = kp_prop.public_key().derive_node_id();
+        let byz_id = kp_byz.public_key().derive_node_id();
+        let ctx = sha256(b"s2d-ctx");
+
+        let blk = make_large_block(10, prop_id);
+        let hh = blk.header.header_hash();
+        let (honest_ann, honest_shards) =
+            build_announce_and_shards(&blk, prop_id, &kp_prop, Network::Devnet, &ctx).unwrap();
+        assert!(honest_ann.inline_body_opt.is_none());
+        let fec = s2d_fec_params(honest_ann.body_cbor_len as usize).unwrap();
+
+        // Byzantine witness constructs a poisoned shard set of the same body_cbor_len (valid hashes, wrong body_hash!)
+        let bogus_raw = vec![0xAB; honest_ann.body_cbor_len as usize];
+        let (_, bogus_shards) = s2d_rs_encode(&bogus_raw).unwrap();
+        let mut poison_ann = honest_ann.clone();
+        poison_ann.shard_hashes = bogus_shards.iter().map(|s| sha256(s)).collect();
+        poison_ann.announce_signer_id = byz_id;
+
+        let mut asm = S2dAssembler::new(16);
+        // Register poisoned set first
+        assert!(matches!(
+            asm.on_verified_announce(poison_ann.clone(), fec),
+            Ok(AnnounceOutcome::Registered { .. })
+        ));
+        // Same Byzantine witness attempting a 2nd distinct shard_set_id MUST be rejected (F-10)
+        let mut byz_second = honest_ann.clone();
+        byz_second.announce_signer_id = byz_id;
+        assert!(asm.on_verified_announce(byz_second, fec).is_err());
+
+        // Honest proposer registers honest shard set alongside poisoned set
+        assert!(matches!(
+            asm.on_verified_announce(honest_ann, fec),
+            Ok(AnnounceOutcome::Registered { .. })
+        ));
+
+        // Feed k poisoned shards -> RS decode produces bogus_raw != body_hash -> poisoned set blacklisted!
+        for (i, shard) in bogus_shards.iter().enumerate().take(fec.k) {
+            let push = BlockShardPush {
+                block_height: 10,
+                header_hash: hh,
+                shard_index: i as u8,
+                shard_bytes: shard.clone(),
+                announce_opt: None,
+            };
+            let res = asm.on_shard_push(byz_id, &push);
+            if i + 1 < fec.k {
+                assert!(matches!(res, Ok(ShardIngestOutcome::StoredNew { .. })));
+            } else {
+                assert_eq!(res.unwrap_err(), StreamStatus::InvalidMsg);
+            }
+        }
+        // Re-announcing the blacklisted poisoned set is permanently rejected
+        assert!(asm.on_verified_announce(poison_ann, fec).is_err());
+
+        // Now feed k honest shards -> reconstructs cleanly!
+        let mut reconstructed = false;
+        for (i, shard) in honest_shards.iter().enumerate().take(fec.k) {
+            let push = BlockShardPush {
+                block_height: 10,
+                header_hash: hh,
+                shard_index: i as u8,
+                shard_bytes: shard.clone(),
+                announce_opt: None,
+            };
+            if let Ok(ShardIngestOutcome::Reconstructed { block, .. }) =
+                asm.on_shard_push(prop_id, &push)
+            {
+                assert_eq!(block.header.header_hash(), hh);
+                reconstructed = true;
+            }
+        }
+        assert!(reconstructed);
+    }
+
+    #[test]
+    fn s2d_prune_committed_and_clear_peer_have_work() {
+        let kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x03; 32]).unwrap();
+        let pid = kp.public_key().derive_node_id();
+        let peer_bad = [0x99; 32];
+        let ctx = sha256(b"s2d-prune");
+
+        let blk = make_large_block(7, pid);
+        let hh = blk.header.header_hash();
+        let (ann, _) = build_announce_and_shards(&blk, pid, &kp, Network::Devnet, &ctx).unwrap();
+        let fec = s2d_fec_params(ann.body_cbor_len as usize).unwrap();
+
+        let mut asm = S2dAssembler::new(8);
+        asm.on_verified_announce(ann, fec).unwrap();
+        asm.on_peer_have(peer_bad, 7, hh, 0b1111);
+        assert!(asm.peer_already_has(7, &hh, &peer_bad, 0));
+
+        asm.clear_peer_have_for_block(&peer_bad, 7, &hh);
+        assert!(!asm.peer_already_has(7, &hh, &peer_bad, 0));
+        assert!(asm.has_active_inflight());
+
+        asm.prune_committed_through(7);
+        assert!(!asm.has_active_inflight());
     }
 }

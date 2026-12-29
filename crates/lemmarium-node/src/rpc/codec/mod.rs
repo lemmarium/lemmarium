@@ -71,7 +71,10 @@ pub fn parse_network(val: &Value, field: &str) -> Result<Network, RpcError> {
             ))),
         }
     } else if let Some(n) = val.as_u64() {
-        Network::try_from(n as u8)
+        let id = u8::try_from(n).map_err(|_| {
+            RpcError::invalid_params(format!("invalid network id {n} in '{field}'"))
+        })?;
+        Network::try_from(id)
             .map_err(|_| RpcError::invalid_params(format!("invalid network id {n} in '{field}'")))
     } else {
         Err(RpcError::invalid_params(format!(
@@ -144,4 +147,33 @@ fn deps_lock_to_json(deps: &BTreeMap<String, Hash32>) -> Value {
         m.insert(k.clone(), Value::String(hex32(v)));
     }
     Value::Object(m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_network_rejects_u8_truncation_and_invalid_values() {
+        assert_eq!(parse_network(&json!(1), "network").unwrap(), Network::Mainnet);
+        assert_eq!(parse_network(&json!(2), "network").unwrap(), Network::Testnet);
+        assert_eq!(parse_network(&json!(3), "network").unwrap(), Network::Devnet);
+        assert_eq!(
+            parse_network(&json!("mainnet"), "network").unwrap(),
+            Network::Mainnet
+        );
+        assert_eq!(
+            parse_network(&json!("devnet"), "network").unwrap(),
+            Network::Devnet
+        );
+
+        // P3C-11: 257 % 256 == 1 must NOT silently truncate to Network::Mainnet!
+        assert!(parse_network(&json!(257), "network").is_err());
+        assert!(parse_network(&json!(258), "network").is_err());
+        assert!(parse_network(&json!(259), "network").is_err());
+        assert!(parse_network(&json!(0), "network").is_err());
+        assert!(parse_network(&json!(4), "network").is_err());
+        assert!(parse_network(&json!(u64::MAX), "network").is_err());
+        assert!(parse_network(&json!("unknown"), "network").is_err());
+    }
 }

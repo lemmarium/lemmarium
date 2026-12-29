@@ -55,6 +55,10 @@ impl SimWallet {
         let mut s = [0u8; 32];
         s[0] = seed;
         s[31] = alg_id;
+        Self::from_seed32(alg_id, s)
+    }
+
+    pub fn from_seed32(alg_id: u8, s: [u8; 32]) -> Self {
         let keypair = AuthKeypair::from_seed(alg_id, &s).expect("wallet keypair");
         let pubkey = keypair.public_key();
         let wallet_id = pubkey.derive_wallet_id();
@@ -1000,6 +1004,11 @@ pub fn build_challenge_tx(
     max_fee_lemma: Lemma,
     evidence_bytes: &[u8],
 ) -> TxHeader {
+    let content_manifest = if matches!(challenge_kind, 1 | 2) {
+        Vec::new()
+    } else {
+        vec![make_blob_ref(5, evidence_bytes)]
+    };
     wallet.sign_tx(
         network,
         chain_ctx,
@@ -1012,7 +1021,7 @@ pub fn build_challenge_tx(
             foundation: foundation.into(),
             max_bond_lemma,
             max_fee_lemma,
-            content_manifest: vec![make_blob_ref(5, evidence_bytes)],
+            content_manifest,
         },
     )
 }
@@ -1031,6 +1040,76 @@ pub fn hb_update(
         supported_features: features,
         seal_commitment_opt: None,
     }
+}
+
+/// Build a single-block `SPEC-01 §1.9`-compliant funding sequence crediting `recipient` with
+/// `>= count` QED while issuing AT MOST ONE `0xF0 DevnetAirdrop` per `(recipient, block_height)`:
+/// - 1 direct `0xF0 DevnetAirdrop` to `recipient` (`1.000 QED`), plus
+/// - when `count > 1`, `extra` distinct deterministic temp wallets each receiving 1 `0xF0` airdrop
+///   and immediately forwarding `0.950 QED` (`max_fee = 0.050 QED`) via `0x10 QED_TRANSFER` in
+///   the exact same Phase 3 block!
+pub fn spec_airdrop_batch(
+    network: Network,
+    chain_ctx: Hash32,
+    faucet: &mut SimWallet,
+    recipient: WalletId,
+    count: usize,
+    block_ref: u64,
+) -> Vec<TxHeader> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(count * 2 + 2);
+    let direct = faucet.sign_tx(
+        network,
+        chain_ctx,
+        block_ref,
+        None,
+        None,
+        TxPayloadHead::DevnetAirdrop { recipient },
+    );
+    faucet.pubkey_cached = true;
+    out.push(direct);
+    if count == 1 {
+        return out;
+    }
+    // Need `(count - 1) QED` more via 0.95 QED transfers -> `ceil((count - 1) * 100 / 95)` temp wallets
+    let extra = (count - 1).saturating_mul(100).div_ceil(95);
+    for k in 0..extra {
+        let mut seed_in = Vec::with_capacity(48);
+        seed_in.extend_from_slice(b"lmr-tmp-fund-");
+        seed_in.extend_from_slice(&recipient);
+        seed_in.extend_from_slice(&block_ref.to_be_bytes());
+        seed_in.extend_from_slice(&faucet.next_seq.to_be_bytes());
+        seed_in.extend_from_slice(&(k as u64).to_be_bytes());
+        let mut tmp = SimWallet::from_seed32(SIG_ALG_ED25519, sha256(&seed_in));
+        let drop_tx = faucet.sign_tx(
+            network,
+            chain_ctx,
+            block_ref,
+            None,
+            None,
+            TxPayloadHead::DevnetAirdrop {
+                recipient: tmp.wallet_id,
+            },
+        );
+        let xfer_tx = tmp.sign_tx(
+            network,
+            chain_ctx,
+            block_ref,
+            None,
+            Some(true),
+            TxPayloadHead::QedTransfer {
+                to_wallet: recipient,
+                amount_lemma: 950_000_000,
+                max_fee_lemma: 50_000_000,
+                memo_opt: None,
+            },
+        );
+        out.push(drop_tx);
+        out.push(xfer_tx);
+    }
+    out
 }
 
 /// Create a unique temporary directory under `std::env::temp_dir()` for a test run.

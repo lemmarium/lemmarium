@@ -11,9 +11,12 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use iroh::endpoint::{Connection, ConnectionError, PathId, SendStream};
 use lemmarium_crypto::{AuthPubKey, Hash32, NodeId};
-use lemmarium_protocol::cbor::{CanonicalCbor, CborValue};
-use lemmarium_protocol::executor::{BlockHistoryView, apply_block, select_witnesses};
-use lemmarium_protocol::params::GenesisConfig;
+use lemmarium_protocol::cbor::{CanonicalCbor, CborValue, decode_strict_cbor};
+use lemmarium_protocol::executor::{
+    BlockHistoryView, apply_block, bft_quorum_for_roster, select_witnesses,
+};
+use lemmarium_protocol::merkle::merkle_root;
+use lemmarium_protocol::params::{GenesisConfig, GenesisGoalEntry};
 use lemmarium_protocol::types::{
     Block, BlockFinalizedAnnounce, BlockResponse, BlockShardPush, BlockShardSync, StreamStatus,
     TAG_BLOCK_FINALIZED_ANNOUNCE, TAG_BLOCK_RESPONSE, TAG_BLOCK_SHARD_PUSH, TAG_BLOCK_SHARD_SYNC,
@@ -21,7 +24,7 @@ use lemmarium_protocol::types::{
 };
 
 use crate::archive::decode_wire_zstd;
-use crate::bft::{BftAction, BftEngine};
+use crate::bft::BftEngine;
 use crate::p2p::s2d::{
     AnnounceOutcome, MAX_SHARD_UPLOAD_PER_PEER, ShardIngestOutcome, build_announce_and_shards,
     full_shard_bitmask, verify_announce,
@@ -35,8 +38,12 @@ use crate::p2p::wire::{
 use super::archive_da::{
     ensure_missing_tx_records, resolve_records_for_body, spawn_post_commit_archive_tasks,
 };
-use super::bft_driver::{bft_quorum_q, commit_finalized_block, make_bft_config_for_height};
-use super::wire_server::{get_or_connect_peer, send_one_way_typed, send_one_way_typed_timeout};
+use super::bft_driver::{
+    finalize_and_commit_block, make_bft_config_for_height, resolve_effective_pre_roster,
+};
+use super::wire_server::{
+    get_or_connect_peer, is_on_chain_roster_peer, send_one_way_typed, send_one_way_typed_timeout,
+};
 use super::{ByzantineMode, LiveP2pNode, NodeCore, NodeInner};
 
 impl LiveP2pNode {
@@ -68,11 +75,48 @@ impl LiveP2pNode {
                         if parsed_gen.genesis_hash() != self.inner.genesis_hash {
                             return Err("0x75 genesis_cbor hash mismatch".into());
                         }
-                        if let Some(goals_zstd) = resp.genesis_goals_zstd
+                        // F-24: Strictly verify `genesis_goals_zstd` decodes to sorted `GenesisGoalEntry`
+                        // list whose Merkle root matches `parsed_gen.genesis_goals_merkle_root`!
+                        let goals_vec: Vec<GenesisGoalEntry> = if let Some(goals_zstd) =
+                            resp.genesis_goals_zstd
                             && !goals_zstd.is_empty()
                         {
-                            let _ = decode_wire_zstd(&goals_zstd, 1024 * 1024)
+                            let goals_raw = decode_wire_zstd(&goals_zstd, 1024 * 1024)
                                 .map_err(|e| format!("invalid genesis_goals_zstd: {e}"))?;
+                            let cval = decode_strict_cbor(&goals_raw)
+                                .map_err(|e| format!("invalid genesis_goals CBOR: {e}"))?;
+                            let arr = cval
+                                .as_array()
+                                .map_err(|e| format!("genesis_goals not CBOR array: {e}"))?;
+                            let mut parsed_goals = Vec::with_capacity(arr.len());
+                            for item in arr {
+                                parsed_goals.push(
+                                    GenesisGoalEntry::from_cbor(item)
+                                        .map_err(|e| format!("invalid GenesisGoalEntry: {e}"))?,
+                                );
+                            }
+                            parsed_goals
+                        } else {
+                            Vec::new()
+                        };
+                        for w in goals_vec.windows(2) {
+                            if w[0].goal_id.as_bytes() >= w[1].goal_id.as_bytes() {
+                                return Err(
+                                    "0x75 genesis_goals not strictly sorted ascending by goal_id"
+                                        .into(),
+                                );
+                            }
+                        }
+                        let encoded_goals: Vec<(Vec<u8>, Vec<u8>)> = goals_vec
+                            .iter()
+                            .map(|g| (g.goal_id.as_bytes().to_vec(), g.encode_canonical()))
+                            .collect();
+                        let goal_refs: Vec<(&[u8], &[u8])> = encoded_goals
+                            .iter()
+                            .map(|(k, v)| (k.as_slice(), v.as_slice()))
+                            .collect();
+                        if merkle_root(&goal_refs) != parsed_gen.genesis_goals_merkle_root {
+                            return Err("0x75 genesis_goals_merkle_root mismatch".into());
                         }
                         genesis_verified = true;
                         break;
@@ -191,6 +235,7 @@ impl LiveP2pNode {
 
 pub(super) async fn handle_want_block_0x74(
     node: &NodeInner,
+    peer_node_id: NodeId,
     val: &CborValue,
     mut send: SendStream,
 ) {
@@ -199,7 +244,15 @@ pub(super) async fn handle_want_block_0x74(
         let _ = send.finish();
         return;
     };
-    let Ok(_permit) = node.block_sync_sem.clone().try_acquire_owned() else {
+    // F-17: Reserve dedicated `roster_block_sync_sem` permits for on-chain `Roster` peers
+    // so unbonded Sybils can never starve validators/checkers/archives on `0x74`!
+    let is_roster = is_on_chain_roster_peer(node, &peer_node_id);
+    let sync_sem = if is_roster {
+        node.roster_block_sync_sem.clone()
+    } else {
+        node.block_sync_sem.clone()
+    };
+    let Ok(_permit) = sync_sem.try_acquire_owned() else {
         let _ = write_status(&mut send, StreamStatus::BusyOrFull).await;
         let _ = send.finish();
         return;
@@ -217,9 +270,15 @@ pub(super) async fn handle_want_block_0x74(
             .is_ok()
             {
                 let _ = send.finish();
-                // Hold `block_sync_sem` permit until the peer ACTUALLY receives & ACKs the stream
-                // (prevents `noq` send_window bufferbloat pileup across concurrent 0x74 uploads!).
-                let _ = tokio::time::timeout(Duration::from_secs(20), send.stopped()).await;
+                // Hold permit until peer ACKs FIN: `15s` for on-chain Roster peers (prevents `noq`
+                // send_window multi-block bufferbloat pileup on 40 Mbps lossy WAN links!) vs `3s`
+                // for unbonded peers (`F-17` prevents slow-reader slot pinning).
+                let ack_wait = if is_roster {
+                    Duration::from_secs(15)
+                } else {
+                    Duration::from_secs(3)
+                };
+                let _ = tokio::time::timeout(ack_wait, send.stopped()).await;
                 return;
             }
         }
@@ -277,18 +336,45 @@ pub(super) async fn handle_want_shard_0x7a(
             header_hash,
             have_bitmask,
         } => {
-            let trigger_pull = {
+            // F-17: Reject spoofed far-future `HAVE` frames (`height == 0 || height > latest_height + 2`)
+            // and coalesce pull ticks via `s2d_pull_scheduled` CAS!
+            // F-16: Bonded on-chain `Roster` peers advertising `HAVE` within `[latest+1, latest+2]`
+            // may safely advance `max_seen_peer_height` so recovering nodes never stall behind a tip block.
+            let is_roster = is_on_chain_roster_peer(&node, &peer_node_id);
+            let (valid_height, trigger_pull) = {
                 let mut core = node.core.lock().unwrap();
-                core.s2d
-                    .on_peer_have(peer_node_id, block_height, header_hash, have_bitmask);
-                core.s2d.has_active_inflight()
+                let latest = core.store.latest_height();
+                if block_height == 0 || block_height > latest.saturating_add(2) {
+                    (false, false)
+                } else {
+                    if is_roster {
+                        core.max_seen_peer_height = core.max_seen_peer_height.max(block_height);
+                    }
+                    core.s2d
+                        .on_peer_have(peer_node_id, block_height, header_hash, have_bitmask);
+                    (true, core.s2d.has_active_inflight())
+                }
             };
-            let _ = write_status(&mut send, StreamStatus::Ok).await;
+            let _ = write_status(
+                &mut send,
+                if valid_height {
+                    StreamStatus::Ok
+                } else {
+                    StreamStatus::InvalidMsg
+                },
+            )
+            .await;
             let _ = send.finish();
-            if trigger_pull {
+            if trigger_pull
+                && node
+                    .s2d_pull_scheduled
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
                 let node_c = node.clone();
                 tokio::spawn(async move {
-                    run_s2d_pull_and_fallback_tick(node_c).await;
+                    run_s2d_pull_and_fallback_tick(node_c.clone()).await;
+                    node_c.s2d_pull_scheduled.store(false, Ordering::Release);
                 });
             }
         }
@@ -347,6 +433,24 @@ pub(super) async fn handle_want_shard_0x7a(
                 peer: peer_node_id,
             };
 
+            // F-17: Cap unbonded peers to at most 2 of 8 shard upload slots so `>= 6` slots are
+            // always reserved for on-chain `Roster` peers!
+            let _unbonded_permit = if !is_on_chain_roster_peer(&node, &peer_node_id) {
+                match node.unbonded_shard_upload_sem.clone().try_acquire_owned() {
+                    Ok(p) => Some(p),
+                    Err(_) => {
+                        node.metrics
+                            .shard_upload_busy_replies
+                            .fetch_add(1, Ordering::Relaxed);
+                        let _ = write_status(&mut send, StreamStatus::BusyOrFull).await;
+                        let _ = send.finish();
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+
             let Ok(_permit) = node.shard_upload_sem.clone().try_acquire_owned() else {
                 node.metrics
                     .shard_upload_busy_replies
@@ -367,9 +471,8 @@ pub(super) async fn handle_want_shard_0x7a(
                 .is_ok()
             {
                 let _ = send.finish();
-                // Hold `shard_upload_sem` + per-peer guard until the peer ACKs FIN
-                // (capped at 4s so a stalled peer never jams a 40 Mbps upload slot).
-                let _ = tokio::time::timeout(Duration::from_secs(4), send.stopped()).await;
+                // F-17: Hold permits until peer ACKs FIN, capped at `<= 3s`.
+                let _ = tokio::time::timeout(Duration::from_secs(3), send.stopped()).await;
                 return;
             }
             let _ = send.finish();
@@ -384,8 +487,9 @@ pub(super) async fn announce_and_seed_s2d(node: Arc<NodeInner>, block: Block) {
     let (ctx, is_witness_for_h) = {
         let core = node.core.lock().unwrap();
         let ctx = core.store.active_chain_hash(h);
-        let roster = core.store.roster_at(h - 1);
-        let meta = core.store.block_meta(h - 1);
+        // F-13: Use recovery-aware effective pre-roster so recovery-block witnesses seed S2d!
+        let roster = resolve_effective_pre_roster(&core.store, h);
+        let meta = h.checked_sub(1).and_then(|hp| core.store.block_meta(hp));
         let is_w = match (roster, meta) {
             (Some(r), Some(m)) => {
                 let params = core.store.params_at(h);
@@ -517,27 +621,44 @@ pub(super) async fn handle_block_announce_0x82(node: Arc<NodeInner>, bytes: &[u8
         return;
     };
     let h = ann.header.block_height;
-    {
-        let mut core = node.core.lock().unwrap();
-        core.max_seen_peer_height = core.max_seen_peer_height.max(h);
-    }
     let outcome = verify_and_register_announce(&node, ann);
     match outcome {
         Ok(AnnounceOutcome::ReconstructedInline { block, .. }) => {
+            {
+                let mut core = node.core.lock().unwrap();
+                core.max_seen_peer_height = core.max_seen_peer_height.max(h);
+            }
             if !block.body.executed_tx_refs.is_empty() {
                 let peers: Vec<NodeId> = node.peers.read().await.keys().copied().collect();
                 ensure_missing_tx_records(node.clone(), &block.body.executed_tx_refs, peers).await;
             }
+            // F-02 + F-03: Single-pass `on_finalized_block` + `apply_block` + atomic commit!
             let next_h = block.header.block_height + 1;
-            if commit_finalized_block(&node, &block) {
+            if finalize_and_commit_block(&node, &block) {
                 spawn_post_commit_archive_tasks(&node, next_h);
             }
         }
-        Ok(AnnounceOutcome::Registered { .. }) => {}
+        Ok(AnnounceOutcome::Registered { .. }) => {
+            let mut core = node.core.lock().unwrap();
+            core.max_seen_peer_height = core.max_seen_peer_height.max(h);
+        }
         Ok(AnnounceOutcome::AlreadyCompleted | AnnounceOutcome::ShardSetCapReached) => {}
         Err("height_ahead_need_sync") => {
-            // Node is lagging behind `h`: trigger `0x74 WANT_BLOCK` catch-up!
-            run_lagging_block_sync_tick(node).await;
+            // F-16: NEVER bump `max_seen_peer_height` from an unverified future announce,
+            // and coalesce lagging `0x74` catch-up behind `sync_in_flight` + `sync_recheck_needed`
+            // so a future `0x82` arriving mid-sync triggers one follow-up pass once `h` commits!
+            node.sync_recheck_needed.store(true, Ordering::Release);
+            if node
+                .sync_in_flight
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                let node_c = node.clone();
+                tokio::spawn(async move {
+                    run_lagging_block_sync_loop(node_c.clone()).await;
+                    node_c.sync_in_flight.store(false, Ordering::Release);
+                });
+            }
         }
         Err(_) => {
             node.metrics
@@ -559,14 +680,16 @@ fn verify_and_register_announce(
     if h > core.store.latest_height() + 1 {
         return Err("height_ahead_need_sync");
     }
-    let roster = core.store.roster_at(h - 1).ok_or("missing roster")?;
+    // F-13: Resolve effective pre-roster (including `build_recovery_view`) & `bft_quorum_for_roster`!
+    let roster = resolve_effective_pre_roster(&core.store, h).ok_or("missing roster")?;
     let prev_meta = core.store.block_meta(h - 1).ok_or("missing prev meta")?;
     let params = core.store.params_at(h);
     let witnesses = select_witnesses(&roster, &prev_meta.next_block_seed, h, &params);
-    let quorum = bft_quorum_q(witnesses.len());
+    let quorum =
+        bft_quorum_for_roster(node.network, &params, witnesses.len()).ok_or("invalid quorum")?;
     let wit_pks: BTreeMap<NodeId, AuthPubKey> = witnesses
         .iter()
-        .map(|id| (*id, roster[id].auth_pubkey.clone()))
+        .filter_map(|id| roster.get(id).map(|leaf| (*id, leaf.auth_pubkey.clone())))
         .collect();
     let ctx = core.store.active_chain_hash(h);
     let fec = verify_announce(
@@ -700,25 +823,20 @@ async fn post_process_shard_ingest(
                 ensure_missing_tx_records(node.clone(), &block.body.executed_tx_refs, pull_peers)
                     .await;
             }
-            // Commit reconstructed block + inform BftEngine (`on_finalized_block`) + advertise full HAVE
-            // to ALL connected peers (including `from_peer`, which may still be missing other shards!).
-            {
-                let mut core = node.core.lock().unwrap();
-                let _ = core.bft.on_finalized_block((*block).clone(), |_, _| true);
-            }
+            // Immediately advertise `HAVE(full_mask)` concurrently so peers can start pulling
+            // verified shards from `entry.completed` without waiting for our local SQLite commit!
+            let all_peers: Vec<NodeId> = node.peers.read().await.keys().copied().collect();
+            let node_have = node.clone();
+            let bh = push.block_height;
+            let hh = push.header_hash;
+            tokio::spawn(async move {
+                broadcast_have_bitmask(node_have, &all_peers, bh, hh, have_bitmask).await;
+            });
+            // F-02 + F-03: Single-pass `on_finalized_block` + `apply_block` + atomic commit!
             let next_h = block.header.block_height + 1;
-            if commit_finalized_block(&node, &block) {
+            if finalize_and_commit_block(&node, &block) {
                 spawn_post_commit_archive_tasks(&node, next_h);
             }
-            let all_peers: Vec<NodeId> = node.peers.read().await.keys().copied().collect();
-            broadcast_have_bitmask(
-                node,
-                &all_peers,
-                push.block_height,
-                push.header_hash,
-                have_bitmask,
-            )
-            .await;
         }
     }
 }
@@ -786,23 +904,59 @@ pub(super) fn run_s2d_pull_and_fallback_tick(
                 };
                 match send_want_shard(&conn, h, hh, shard_idx).await {
                     Ok(Ok(push)) => {
-                        {
+                        // F-17: Strictly verify response matches requested `(h, hh, shard_idx)`!
+                        let matches_req = push.block_height == h
+                            && push.header_hash == hh
+                            && push.shard_index == shard_idx;
+                        if !matches_req {
+                            node_c
+                                .metrics
+                                .shards_rejected_invalid
+                                .fetch_add(1, Ordering::Relaxed);
                             let mut core = node_c.core.lock().unwrap();
-                            if let Some(rtt) = conn.rtt(PathId::ZERO) {
-                                core.geo.record_rtt(peer, rtt);
-                            }
-                            core.s2d.finish_inflight_pull(h, hh, shard_idx, peer, None);
+                            core.s2d.clear_peer_have_for_block(&peer, h, &hh);
+                            core.s2d.finish_inflight_pull(
+                                h,
+                                hh,
+                                shard_idx,
+                                peer,
+                                Some(Duration::from_secs(4)),
+                            );
+                            return;
                         }
-                        if let Ok(res) = ingest_shard_push_verified(&node_c, peer, &push) {
-                            let need_more = matches!(res, ShardIngestOutcome::StoredNew { .. });
-                            post_process_shard_ingest(node_c.clone(), peer, push, res, false).await;
-                            if need_more {
-                                // Event-driven sliding window refill: immediately pipeline next missing shard
-                                // without waiting for the 100ms polling tick!
-                                let node_next = node_c.clone();
-                                tokio::spawn(Box::pin(async move {
-                                    run_s2d_pull_and_fallback_tick(node_next).await;
-                                }));
+                        match ingest_shard_push_verified(&node_c, peer, &push) {
+                            Ok(res) => {
+                                {
+                                    let mut core = node_c.core.lock().unwrap();
+                                    if let Some(rtt) = conn.rtt(PathId::ZERO) {
+                                        core.geo.record_rtt(peer, rtt);
+                                    }
+                                    core.s2d.finish_inflight_pull(h, hh, shard_idx, peer, None);
+                                }
+                                let need_more = matches!(res, ShardIngestOutcome::StoredNew { .. });
+                                post_process_shard_ingest(node_c.clone(), peer, push, res, false)
+                                    .await;
+                                if need_more {
+                                    let node_next = node_c.clone();
+                                    tokio::spawn(Box::pin(async move {
+                                        run_s2d_pull_and_fallback_tick(node_next).await;
+                                    }));
+                                }
+                            }
+                            Err(_) => {
+                                node_c
+                                    .metrics
+                                    .shards_rejected_invalid
+                                    .fetch_add(1, Ordering::Relaxed);
+                                let mut core = node_c.core.lock().unwrap();
+                                core.s2d.clear_peer_have_for_block(&peer, h, &hh);
+                                core.s2d.finish_inflight_pull(
+                                    h,
+                                    hh,
+                                    shard_idx,
+                                    peer,
+                                    Some(Duration::from_secs(4)),
+                                );
                             }
                         }
                     }
@@ -888,11 +1042,32 @@ pub(super) fn run_s2d_pull_and_fallback_tick(
     })
 }
 
-pub(super) async fn run_lagging_block_sync_tick(node: Arc<NodeInner>) {
+pub(super) async fn run_lagging_block_sync_loop(node: Arc<NodeInner>) {
+    // Bounded follow-up passes: if we committed blocks AND another future `0x82` or `has_more`
+    // arrived mid-sync (`sync_recheck_needed`), immediately pull the next page without stalling.
+    for _ in 0..8 {
+        node.sync_recheck_needed.store(false, Ordering::Release);
+        let outcome = run_lagging_block_sync_tick(node.clone()).await;
+        if outcome != PullBlocksOutcome::Committed {
+            break;
+        }
+        if !node.sync_recheck_needed.load(Ordering::Acquire) {
+            let still_behind = {
+                let core = node.core.lock().unwrap();
+                core.max_seen_peer_height > core.store.latest_height()
+            };
+            if !still_behind {
+                break;
+            }
+        }
+    }
+}
+
+async fn run_lagging_block_sync_tick(node: Arc<NodeInner>) -> PullBlocksOutcome {
     let local_h = {
         let core = node.core.lock().unwrap();
         if core.s2d.has_active_inflight() {
-            return;
+            return PullBlocksOutcome::Idle;
         }
         core.store.latest_height()
     };
@@ -905,9 +1080,9 @@ pub(super) async fn run_lagging_block_sync_tick(node: Arc<NodeInner>) {
             .collect()
     };
     if peers.is_empty() {
-        return;
+        return PullBlocksOutcome::Idle;
     }
-    pull_blocks_via_0x74(node, &peers, local_h + 1, 16).await;
+    pull_blocks_via_0x74(node, &peers, local_h + 1, 16).await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -955,11 +1130,32 @@ async fn pull_blocks_via_0x74(
         let _ = send.finish();
         match read_status_and_frame(&mut recv, TAG_BLOCK_RESPONSE, Duration::from_secs(25)).await {
             Ok(Ok((_, val))) => {
-                if let Ok(resp) = BlockResponse::from_cbor(&val)
-                    && !resp.blocks.is_empty()
-                {
+                if let Ok(resp) = BlockResponse::from_cbor(&val) {
+                    // F-24: Reject zero-progress `has_more && blocks.is_empty()` responses!
+                    if resp.blocks.is_empty() {
+                        continue;
+                    }
                     let mut committed_any = false;
+                    let mut expected_h = from_block;
                     for blk in resp.blocks {
+                        // F-05 + F-24: Verify contiguous height, body_hash, executed_tx_refs quota,
+                        // and `FinalityCert` Q(W) quorum BEFORE triggering any `0x70` pulls!
+                        let pre_ok = {
+                            let core = node.core.lock().unwrap();
+                            let h = blk.header.block_height;
+                            if h != expected_h || h != core.store.latest_height() + 1 {
+                                false
+                            } else {
+                                let params = core.store.params_at(h);
+                                blk.body.executed_tx_refs.len() <= params.max_executed_txs_per_block
+                                    && blk.body.encode_canonical().len()
+                                        <= params.max_block_body_bytes
+                                    && core.bft.verify_finality_cert_only(&blk)
+                            }
+                        };
+                        if !pre_ok {
+                            break;
+                        }
                         if !blk.body.executed_tx_refs.is_empty() {
                             let mut pull_peers = vec![p];
                             for &other in peers {
@@ -974,18 +1170,10 @@ async fn pull_blocks_via_0x74(
                             )
                             .await;
                         }
-                        let fc_ok = {
-                            let mut core = node.core.lock().unwrap();
-                            let h = blk.header.block_height;
-                            if h == core.store.latest_height() + 1 {
-                                let acts = core.bft.on_finalized_block(blk.clone(), |_, _| true);
-                                matches!(acts.as_slice(), [BftAction::FinalizeBlock(_)])
-                            } else {
-                                false
-                            }
-                        };
-                        if fc_ok && commit_finalized_block(&node, &blk) {
+                        // F-02 + F-03: Single-pass `on_finalized_block` + `apply_block` + atomic commit!
+                        if finalize_and_commit_block(&node, &blk) {
                             committed_any = true;
+                            expected_h = expected_h.saturating_add(1);
                             spawn_post_commit_archive_tasks(&node, blk.header.block_height + 1);
                             let completed_have = node
                                 .core
@@ -1003,9 +1191,17 @@ async fn pull_blocks_via_0x74(
                                 )
                                 .await;
                             }
+                        } else {
+                            break;
                         }
                     }
                     if committed_any {
+                        if resp.has_more && is_on_chain_roster_peer(&node, &p) {
+                            let mut core = node.core.lock().unwrap();
+                            let next_hint = core.store.latest_height().saturating_add(1);
+                            core.max_seen_peer_height = core.max_seen_peer_height.max(next_hint);
+                            node.sync_recheck_needed.store(true, Ordering::Release);
+                        }
                         return PullBlocksOutcome::Committed;
                     }
                 }

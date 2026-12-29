@@ -4,7 +4,7 @@
 //!
 //! Strictly `#![no_std] + alloc`, zero async, zero IO, zero RNG, `wasm32-unknown-unknown` clean!
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -21,12 +21,12 @@ use crate::snapshot::{
     decode_kv_list_strict, encode_kv_list, verify_and_assemble_chunks,
 };
 use crate::state_leaves::{
-    GoalLeaf, PREFIX_DA_CONFIRMED, PREFIX_GOAL, PREFIX_STUB, RosterNodeLeaf, StubLeaf, U64Leaf,
-    key_hash32,
+    GoalLeaf, PREFIX_DA_CONFIRMED, PREFIX_GOAL, PREFIX_REJECT, PREFIX_STUB, RosterNodeLeaf,
+    StubLeaf, U64Leaf, key_hash32,
 };
 use crate::types::{
     BlockHeader, CommitteeOutcome, Lemma, Network, TAG_TX_GOAL_CREATE, TAG_TX_GOAL_DECOMPOSE,
-    TAG_TX_PROOF_PATCH, TAG_TX_PROOF_SUBMIT, TxExecutionRecord,
+    TAG_TX_PROOF_PATCH, TAG_TX_PROOF_SUBMIT, TxExecutionRecord, is_valid_lean_module_name,
 };
 
 // ---------------------------------------------------------------------------
@@ -226,10 +226,12 @@ impl CanonicalCbor for GoalBundlePayload {
 ///
 /// Rejects any untrusted mirror that alters 1 lemma of escrow, drops an open goal,
 /// or serves a mismatched statement!
+#[allow(clippy::too_many_arguments)]
 pub fn verify_goal_bundle<FDecomp>(
     manifest: &GoalBundleManifest,
     expected_network: Network,
     expected_genesis_hash: &Hash32,
+    expected_height: u64,
     expected_header_hash: &Hash32,
     expected_goals_root: &Hash32,
     chunks: &[Vec<u8>],
@@ -240,6 +242,7 @@ where
 {
     if manifest.network != expected_network
         || &manifest.genesis_hash != expected_genesis_hash
+        || manifest.height != expected_height
         || &manifest.block_header_hash != expected_header_hash
         || &manifest.goals_state_merkle_root != expected_goals_root
     {
@@ -446,10 +449,12 @@ impl CanonicalCbor for StubBundlePayload {
 ///
 /// Recomputes `JmtTree(tree1_leaves_sorted).root() == stubs_merkle_root` and verifies EVERY
 /// active un-superseded `0x11` stub body matches `SHA256(stub_lean) == 0x11[tx_cid].stub_cid_opt`.
+#[allow(clippy::too_many_arguments)]
 pub fn verify_stub_bundle<FDecomp>(
     manifest: &StubBundleManifest,
     expected_network: Network,
     expected_genesis_hash: &Hash32,
+    expected_height: u64,
     expected_header_hash: &Hash32,
     expected_stubs_root: &Hash32,
     chunks: &[Vec<u8>],
@@ -460,6 +465,7 @@ where
 {
     if manifest.network != expected_network
         || &manifest.genesis_hash != expected_genesis_hash
+        || manifest.height != expected_height
         || &manifest.block_header_hash != expected_header_hash
         || &manifest.stubs_merkle_root != expected_stubs_root
     {
@@ -478,8 +484,11 @@ where
     let raw_cbor = decompress_zstd(&compressed).map_err(BundleError::DecompressionFailed)?;
     let payload = StubBundlePayload::decode_canonical(&raw_cbor)?;
 
+    // Two-pass collection: decode all 0x11 leaves and identify which 0x03 patches are actively
+    // referenced by healthy 0x01 roots (excluding superseded historical 0x03 patches).
     let mut jmt = JmtTree::new();
-    let mut required_stub_cids: BTreeMap<Hash32, Hash32> = BTreeMap::new();
+    let mut stubs: BTreeMap<Hash32, StubLeaf> = BTreeMap::new();
+    let mut referenced_patches: BTreeSet<Hash32> = BTreeSet::new();
     for (k, v) in &payload.tree1_leaves_sorted {
         jmt.insert_raw(k, v);
         if k.len() == 33 && k[0] == PREFIX_STUB {
@@ -487,13 +496,31 @@ where
             cid.copy_from_slice(&k[1..33]);
             let cv = decode_strict_cbor(v)?;
             let leaf = StubLeaf::from_cbor(&cv)?;
-            // Active non-null stub that is not revoked and not superseded by an active patch
-            if matches!(leaf.status, StubLeaf::STATUS_CONFIRMED | StubLeaf::STATUS_HEALED)
-                && leaf.active_patch_cid_opt.is_none()
-                && let Some(scid) = leaf.stub_cid_opt
+            if leaf.tx_kind == TAG_TX_PROOF_SUBMIT
+                && leaf.is_healthy()
+                && let Some(patch_cid) = leaf.active_patch_cid_opt
             {
-                required_stub_cids.insert(cid, scid);
+                referenced_patches.insert(patch_cid);
             }
+            stubs.insert(cid, leaf);
+        }
+    }
+    let mut required_stub_cids: BTreeMap<Hash32, Hash32> = BTreeMap::new();
+    for (cid, leaf) in &stubs {
+        if !leaf.is_healthy() || leaf.active_patch_cid_opt.is_some() {
+            continue;
+        }
+        let Some(scid) = leaf.stub_cid_opt else {
+            continue;
+        };
+        match leaf.tx_kind {
+            TAG_TX_PROOF_SUBMIT => {
+                required_stub_cids.insert(*cid, scid);
+            }
+            TAG_TX_PROOF_PATCH if referenced_patches.contains(cid) => {
+                required_stub_cids.insert(*cid, scid);
+            }
+            _ => {}
         }
     }
     if &jmt.root() != expected_stubs_root {
@@ -655,13 +682,17 @@ pub struct LightStubResponse<'a> {
     pub smt_proof_opt: Option<&'a SmtProof>,
     pub patch_smt_proof_opt: Option<&'a SmtProof>,
     pub da_smt_proof_opt: Option<&'a SmtProof>,
+    /// Mandatory `0x15 || tx_cid` non-existence proof when verifying a `PRECONFIRMED` (`0x80`) stub.
+    pub reject_smt_proof_opt: Option<&'a SmtProof>,
     pub preconfirm_record_opt: Option<&'a TxExecutionRecord>,
 }
 
 /// Optional anchor context required ONLY when verifying a `PRECONFIRMED` (`0x80`) stub.
 pub struct PreconfirmAnchor<'a> {
     pub network: Network,
+    pub genesis_hash: Hash32,
     pub chain_context_hash: Hash32,
+    pub block_ref: u64,
     pub roster_at_ref: &'a BTreeMap<NodeId, RosterNodeLeaf>,
     pub seed_at_ref: Hash32,
     pub params_at_ref: &'a ProtocolParams,
@@ -703,10 +734,18 @@ pub fn verify_light_stub_response(
                         derived: StubStateStatus::Preconfirmed,
                     });
                 }
+                // Must also prove non-existence of `0x15 || tx_cid` (cannot preconfirm an already-rejected tx!)
+                let rej_smt = resp
+                    .reject_smt_proof_opt
+                    .ok_or(LightStubVerifyError::MissingSmtProof)?;
+                let rej_key = key_hash32(PREFIX_REJECT, &resp.tx_cid);
+                if !jmt_verify_non_existence(stubs_root, &rej_key, rej_smt) {
+                    return Err(LightStubVerifyError::InvalidNonExistenceProof);
+                }
                 let anchor = preconfirm_anchor.ok_or(
                     LightStubVerifyError::InvalidPreconfirmCert("missing Roster[H_ref] anchor"),
                 )?;
-                verify_preconfirm_0x80_record(rec, &resp.tx_cid, anchor)?;
+                verify_preconfirm_0x80_record(trusted_header, rec, &resp.tx_cid, anchor)?;
                 if verify_stub_body
                     && let Some(expected_scid) = rec.outcome_cert.outcome.stub_cid
                 {
@@ -751,6 +790,28 @@ pub fn verify_light_stub_response(
                     "0x11 orig stub proof failed",
                 ));
             }
+            if !matches!(
+                orig_leaf.status,
+                StubLeaf::STATUS_CONFIRMED
+                    | StubLeaf::STATUS_TAINTED
+                    | StubLeaf::STATUS_REVOKED_UNSOUND
+                    | StubLeaf::STATUS_HEALED
+            ) {
+                return Err(LightStubVerifyError::InvalidInclusionProof(
+                    "0x11 orig leaf has invalid status discriminant",
+                ));
+            }
+            if !matches!(
+                orig_leaf.tx_kind,
+                TAG_TX_PROOF_SUBMIT
+                    | TAG_TX_PROOF_PATCH
+                    | TAG_TX_GOAL_CREATE
+                    | TAG_TX_GOAL_DECOMPOSE
+            ) {
+                return Err(LightStubVerifyError::InvalidInclusionProof(
+                    "0x11 orig leaf has unknown tx_kind",
+                ));
+            }
             let derived = StubStateStatus::from_stub_leaf(orig_leaf);
             if resp.claimed_status != derived {
                 return Err(LightStubVerifyError::StatusMismatch {
@@ -758,11 +819,26 @@ pub fn verify_light_stub_response(
                     derived,
                 });
             }
+            if derived == StubStateStatus::Revoked && orig_leaf.active_patch_cid_opt.is_some() {
+                return Err(LightStubVerifyError::InvalidPatchLeaf(
+                    "REVOKED leaf cannot carry active_patch_cid_opt",
+                ));
+            }
 
             let mut effective_cid = resp.tx_cid;
 
             // 2. Branch by tx_kind and patch pointer (`SPEC-05 §5`)
             if matches!(derived, StubStateStatus::Finalized | StubStateStatus::Healed) {
+                if (derived == StubStateStatus::Healed) != orig_leaf.active_patch_cid_opt.is_some() {
+                    return Err(LightStubVerifyError::InvalidPatchLeaf(
+                        "active_patch_cid_opt must be Some iff status is HEALED",
+                    ));
+                }
+                if derived == StubStateStatus::Finalized && resp.active_patch_cid_opt.is_some() {
+                    return Err(LightStubVerifyError::InvalidPatchLeaf(
+                        "non-HEALED response carries unexpected active_patch_cid_opt",
+                    ));
+                }
                 match orig_leaf.tx_kind {
                     TAG_TX_GOAL_CREATE | TAG_TX_GOAL_DECOMPOSE => {
                         if orig_leaf.stub_cid_opt.is_some()
@@ -801,12 +877,15 @@ pub fn verify_light_stub_response(
                                     "0x11 patch stub proof failed",
                                 ));
                             }
-                            if patch_leaf.status != StubLeaf::STATUS_CONFIRMED
+                            if patch_leaf.tx_kind != TAG_TX_PROOF_PATCH
+                                || patch_leaf.active_patch_cid_opt.is_some()
+                                || patch_leaf.orig_revoked
+                                || patch_leaf.status != StubLeaf::STATUS_CONFIRMED
                                 || !patch_leaf.taint_reasons_sorted.is_empty()
                                 || patch_leaf.exported_decls_hash != orig_leaf.exported_decls_hash
                             {
                                 return Err(LightStubVerifyError::InvalidPatchLeaf(
-                                    "patch leaf unhealthy or exported_decls_hash mismatch",
+                                    "patch leaf invalid tx_kind, unhealthy, or exported_decls_hash mismatch",
                                 ));
                             }
                             if verify_stub_body {
@@ -833,22 +912,21 @@ pub fn verify_light_stub_response(
                             }
                         }
                     }
-                    _ => {}
+                    _ => unreachable!(),
                 }
             }
 
-            // 3. Optional `0x14 || active_cid` DA confirmation proof verification
+            // 3. Optional `0x14 || active_cid` DA confirmation proof verification (fail-closed!)
             let verified_da = if let Some(da_block) = resp.da_confirmed_block_opt {
-                if let Some(da_proof) = resp.da_smt_proof_opt {
-                    let da_key = key_hash32(PREFIX_DA_CONFIRMED, &effective_cid);
-                    let da_val = U64Leaf(da_block).encode_canonical();
-                    if !jmt_verify_inclusion(stubs_root, &da_key, &da_val, da_proof) {
-                        return Err(LightStubVerifyError::InvalidDaProof);
-                    }
-                    Some(da_block)
-                } else {
-                    None
+                let da_proof = resp
+                    .da_smt_proof_opt
+                    .ok_or(LightStubVerifyError::InvalidDaProof)?;
+                let da_key = key_hash32(PREFIX_DA_CONFIRMED, &effective_cid);
+                let da_val = U64Leaf(da_block).encode_canonical();
+                if !jmt_verify_inclusion(stubs_root, &da_key, &da_val, da_proof) {
+                    return Err(LightStubVerifyError::InvalidDaProof);
                 }
+                Some(da_block)
             } else {
                 None
             };
@@ -865,10 +943,40 @@ pub fn verify_light_stub_response(
 }
 
 fn verify_preconfirm_0x80_record(
+    trusted_header: &BlockHeader,
     rec: &TxExecutionRecord,
     expected_tx_cid: &Hash32,
     anchor: &PreconfirmAnchor<'_>,
 ) -> Result<(), LightStubVerifyError> {
+    if anchor.genesis_hash != trusted_header.genesis_hash {
+        return Err(LightStubVerifyError::InvalidPreconfirmCert(
+            "anchor genesis_hash mismatch with trusted BlockHeader",
+        ));
+    }
+    if rec.tx_header.network != anchor.network
+        || rec.tx_header.chain_context_hash != anchor.chain_context_hash
+    {
+        return Err(LightStubVerifyError::InvalidPreconfirmCert(
+            "tx_header network or chain_context_hash mismatch",
+        ));
+    }
+    if anchor.block_ref != rec.tx_header.block_ref
+        || rec.outcome_cert.outcome.block_ref != rec.tx_header.block_ref
+    {
+        return Err(LightStubVerifyError::InvalidPreconfirmCert(
+            "block_ref mismatch between anchor, tx_header, and outcome",
+        ));
+    }
+    if trusted_header.block_height < anchor.block_ref
+        || trusted_header.block_height
+            > anchor
+                .block_ref
+                .saturating_add(anchor.params_at_ref.tx_inclusion_window_blocks)
+    {
+        return Err(LightStubVerifyError::InvalidPreconfirmCert(
+            "preconfirm tx outside inclusion window at trusted BlockHeader height",
+        ));
+    }
     let cid = rec.tx_header.tx_cid();
     if &cid != expected_tx_cid
         || &rec.outcome_cert.outcome.tx_cid != expected_tx_cid
@@ -878,17 +986,79 @@ fn verify_preconfirm_0x80_record(
             "tx_cid or PASS verdict mismatch",
         ));
     }
-    let foundation = match &rec.tx_header.payload_head {
-        crate::types::TxPayloadHead::ProofSubmit { foundation, .. }
-        | crate::types::TxPayloadHead::ProofPatch { foundation, .. }
-        | crate::types::TxPayloadHead::GoalCreate { foundation, .. }
-        | crate::types::TxPayloadHead::GoalDecompose { foundation, .. } => foundation.as_str(),
+    rec.outcome_cert
+        .outcome
+        .validate_invariants()
+        .map_err(|_| LightStubVerifyError::InvalidPreconfirmCert("invalid outcome invariants"))?;
+    if let Some(ref pk) = rec.tx_header.sender_pubkey_opt {
+        if pk.derive_wallet_id() != rec.tx_header.sender {
+            return Err(LightStubVerifyError::InvalidPreconfirmCert(
+                "tx_header sender_pubkey_opt does not derive sender",
+            ));
+        }
+        verify_auth_sig(
+            pk,
+            &cid,
+            &rec.tx_header.sig,
+            &anchor.params_at_ref.enabled_sig_algs,
+        )
+        .map_err(|_| LightStubVerifyError::InvalidPreconfirmCert("invalid tx_header signature"))?;
+    }
+    let (foundation, cu_declared, expects_stub) = match &rec.tx_header.payload_head {
+        crate::types::TxPayloadHead::ProofSubmit {
+            foundation,
+            compute_units,
+            ..
+        }
+        | crate::types::TxPayloadHead::ProofPatch {
+            foundation,
+            compute_units,
+            ..
+        } => (foundation.as_str(), *compute_units, true),
+        crate::types::TxPayloadHead::GoalCreate {
+            foundation,
+            compute_units,
+            ..
+        }
+        | crate::types::TxPayloadHead::GoalDecompose {
+            foundation,
+            compute_units,
+            ..
+        } => (foundation.as_str(), *compute_units, false),
         _ => {
             return Err(LightStubVerifyError::InvalidPreconfirmCert(
                 "non-compile tx in preconfirm record",
             ));
         }
     };
+    if cu_declared == 0 || cu_declared > anchor.params_at_ref.max_tx_cu {
+        return Err(LightStubVerifyError::InvalidPreconfirmCert(
+            "cu_declared out of bounds",
+        ));
+    }
+    if expects_stub {
+        if rec.outcome_cert.outcome.stub_cid.is_none() {
+            return Err(LightStubVerifyError::InvalidPreconfirmCert(
+                "0x01/0x03 PASS missing stub_cid",
+            ));
+        }
+    } else if rec.outcome_cert.outcome.stub_cid.is_some()
+        || !rec.outcome_cert.outcome.exported_decls.is_empty()
+    {
+        return Err(LightStubVerifyError::InvalidPreconfirmCert(
+            "0x20/0x22 PASS must have null stub_cid and empty exported_decls",
+        ));
+    }
+    let expected_vh = rec.outcome_cert.outcome.calc_verdict_hash(
+        anchor.network,
+        &anchor.genesis_hash,
+        foundation,
+    );
+    if rec.outcome_cert.outcome.verdict_hash != expected_vh {
+        return Err(LightStubVerifyError::InvalidPreconfirmCert(
+            "outcome verdict_hash mismatch",
+        ));
+    }
     let (valid_signers, required_votes) = select_committee(
         anchor.roster_at_ref,
         &anchor.seed_at_ref,
@@ -904,6 +1074,8 @@ fn verify_preconfirm_0x80_record(
         "committee selection unavailable at H_ref",
     ))?;
     let outcome_hash = rec.outcome_cert.outcome.outcome_hash();
+    let max_hb_raw =
+        (cu_declared as u64).saturating_mul(anchor.params_at_ref.heartbeats_raw_per_cu);
     let mut verified_count = 0usize;
     let mut prev_signer: Option<NodeId> = None;
     for att in &rec.outcome_cert.attestations {
@@ -915,6 +1087,11 @@ fn verify_preconfirm_0x80_record(
             ));
         }
         prev_signer = Some(att.checker_node_id);
+        if att.heartbeats_raw > max_hb_raw {
+            return Err(LightStubVerifyError::InvalidPreconfirmCert(
+                "attestation heartbeats_raw exceeds CU budget",
+            ));
+        }
         if !valid_signers.contains(&att.checker_node_id) {
             return Err(LightStubVerifyError::InvalidPreconfirmCert(
                 "attestation signer outside committee",
@@ -993,8 +1170,13 @@ pub fn validate_module_namespace(
         ));
     }
     for reserved in [
-        "Lemmarium.Stub",
-        "Lemmarium.Harness",
+        "Lean",
+        "Lake",
+        "Init",
+        "Std",
+        "Mathlib",
+        "Lemmarium",
+        "LeanExport",
         "_LmrWrap",
         "__LMR_PROOF_ERASED__",
     ] {
@@ -1004,23 +1186,21 @@ pub fn validate_module_namespace(
             )));
         }
     }
-    for seg in module_name.split('.') {
-        if seg.is_empty()
-            || !seg
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '\'')
-        {
-            return Err(PreflightStaticError::BadNamespaceFormat(alloc::format!(
-                "invalid module_name segment '{seg}'"
-            )));
-        }
+    if !is_valid_lean_module_name(module_name) {
+        return Err(PreflightStaticError::BadNamespaceFormat(alloc::format!(
+            "invalid Lean module_name '{module_name}'"
+        )));
     }
-    // Check personal `U_<hex16>.*` namespace ownership (`SPEC-02 §1`, `SPEC-05 §2.3 -32003`)
+    // Check personal `U_<hex16>.*` namespace ownership (`SPEC-01 §1.1`, `SPEC-02 §1`, `SPEC-05 §2.3`)
     let first_seg = module_name.split('.').next().unwrap_or("");
     if let Some(rest) = first_seg.strip_prefix("U_") {
-        if rest.len() != 16 || !rest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        if !module_name.contains('.')
+            || rest.len() != 16
+            || !rest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
             return Err(PreflightStaticError::BadNamespaceFormat(
-                "U_<hex16> prefix must be exactly 16 lowercase hex chars".to_string(),
+                "U_<hex16>.* prefix must have >= 2 segments with 16 lowercase hex chars"
+                    .to_string(),
             ));
         }
         let sender_prefix = hex_encode_lower(&sender[..8]);
@@ -1146,6 +1326,7 @@ mod tests {
                 &g_manifest,
                 Network::Devnet,
                 &hdr.genesis_hash,
+                10,
                 &hdr.header_hash(),
                 &goals_root,
                 &g_chunks,
@@ -1153,6 +1334,21 @@ mod tests {
             ),
             Ok(g_payload)
         );
+
+        // Height mismatch rejected (HIGH-04)!
+        assert!(matches!(
+            verify_goal_bundle(
+                &g_manifest,
+                Network::Devnet,
+                &hdr.genesis_hash,
+                11,
+                &hdr.header_hash(),
+                &goals_root,
+                &g_chunks,
+                |b| Ok(b.to_vec()),
+            ),
+            Err(BundleError::AnchorMismatch(_))
+        ));
 
         // Tamper 1 byte of chunk -> immediate ChunkHashMismatch!
         let mut bad_chunks = g_chunks.clone();
@@ -1162,6 +1358,7 @@ mod tests {
                 &g_manifest,
                 Network::Devnet,
                 &hdr.genesis_hash,
+                10,
                 &hdr.header_hash(),
                 &goals_root,
                 &bad_chunks,
@@ -1169,6 +1366,125 @@ mod tests {
             ),
             Err(BundleError::ChunkHashMismatch(0))
         );
+    }
+
+    #[test]
+    fn stub_bundle_ignores_superseded_patch_and_enforces_height() {
+        let root_cid = sha256(b"root-0x01");
+        let stale_patch_cid = sha256(b"stale-patch-0x03");
+        let active_patch_cid = sha256(b"active-patch-0x03");
+        let active_body = b"theorem active_p : True := trivial\n".to_vec();
+        let stale_body = b"theorem stale_p : True := trivial\n".to_vec();
+        let decls_hash = sha256(b"d");
+
+        let root_leaf = StubLeaf {
+            tx_kind: TAG_TX_PROOF_SUBMIT,
+            status: StubLeaf::STATUS_HEALED,
+            foundation: "mathlib-v4.36.0".into(),
+            stub_cid_opt: Some(sha256(b"orig")),
+            exported_decls_hash: decls_hash,
+            used_dep_cids_sorted: vec![],
+            taint_reasons_sorted: vec![],
+            active_patch_cid_opt: Some(active_patch_cid),
+            orig_revoked: true,
+            sender: [1u8; 32],
+            cu_declared: 1,
+            signers_sorted: vec![[2u8; 32]],
+        };
+        let stale_patch_leaf = StubLeaf {
+            tx_kind: TAG_TX_PROOF_PATCH,
+            status: StubLeaf::STATUS_CONFIRMED,
+            foundation: "mathlib-v4.36.0".into(),
+            stub_cid_opt: Some(sha256(&stale_body)),
+            exported_decls_hash: decls_hash,
+            used_dep_cids_sorted: vec![],
+            taint_reasons_sorted: vec![],
+            active_patch_cid_opt: None,
+            orig_revoked: false,
+            sender: [1u8; 32],
+            cu_declared: 1,
+            signers_sorted: vec![[2u8; 32]],
+        };
+        let active_patch_leaf = StubLeaf {
+            tx_kind: TAG_TX_PROOF_PATCH,
+            status: StubLeaf::STATUS_CONFIRMED,
+            foundation: "mathlib-v4.36.0".into(),
+            stub_cid_opt: Some(sha256(&active_body)),
+            exported_decls_hash: decls_hash,
+            used_dep_cids_sorted: vec![],
+            taint_reasons_sorted: vec![],
+            active_patch_cid_opt: None,
+            orig_revoked: false,
+            sender: [1u8; 32],
+            cu_declared: 1,
+            signers_sorted: vec![[2u8; 32]],
+        };
+
+        let mut leaves = vec![
+            (key_hash32(PREFIX_STUB, &root_cid), root_leaf.encode_canonical()),
+            (
+                key_hash32(PREFIX_STUB, &stale_patch_cid),
+                stale_patch_leaf.encode_canonical(),
+            ),
+            (
+                key_hash32(PREFIX_STUB, &active_patch_cid),
+                active_patch_leaf.encode_canonical(),
+            ),
+        ];
+        leaves.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut jmt = JmtTree::new();
+        for (k, v) in &leaves {
+            jmt.insert_raw(k, v);
+        }
+        let stubs_root = jmt.root();
+        let hdr = dummy_header(20, stubs_root, crate::merkle::empty_tree_root());
+
+        // Only `active_patch_cid` is required; `stale_patch_cid` is superseded and excluded!
+        let payload = StubBundlePayload {
+            tree1_leaves_sorted: leaves,
+            active_stubs_sorted: vec![(active_patch_cid, active_body)],
+        };
+        let raw = payload.encode_canonical();
+        let (chunks, hashes) = split_snapshot_chunks(&raw, 1024);
+        let manifest = StubBundleManifest {
+            version: SNAPSHOT_VERSION_V1,
+            network: Network::Devnet,
+            genesis_hash: hdr.genesis_hash,
+            height: 20,
+            block_header_hash: hdr.header_hash(),
+            stubs_merkle_root: stubs_root,
+            active_stub_count: 1,
+            chunk_size_bytes: 1024,
+            total_payload_bytes: raw.len() as u64,
+            chunk_hashes: hashes,
+        };
+        assert_eq!(
+            verify_stub_bundle(
+                &manifest,
+                Network::Devnet,
+                &hdr.genesis_hash,
+                20,
+                &hdr.header_hash(),
+                &stubs_root,
+                &chunks,
+                |b| Ok(b.to_vec()),
+            ),
+            Ok(payload)
+        );
+        // Wrong expected_height rejected!
+        assert!(matches!(
+            verify_stub_bundle(
+                &manifest,
+                Network::Devnet,
+                &hdr.genesis_hash,
+                21,
+                &hdr.header_hash(),
+                &stubs_root,
+                &chunks,
+                |b| Ok(b.to_vec()),
+            ),
+            Err(BundleError::AnchorMismatch(_))
+        ));
     }
 
     #[test]
@@ -1234,6 +1550,7 @@ mod tests {
                 smt_proof_opt: Some(&orig_proof),
                 patch_smt_proof_opt: Some(&patch_proof),
                 da_smt_proof_opt: Some(&da_proof),
+                reject_smt_proof_opt: None,
                 preconfirm_record_opt: None,
             },
             true,
@@ -1243,6 +1560,30 @@ mod tests {
         assert_eq!(ok.status, StubStateStatus::Healed);
         assert_eq!(ok.effective_cid, patch_cid);
         assert_eq!(ok.da_confirmed_block_opt, Some(12));
+
+        // 1b. Claiming da_confirmed_block_opt without da_smt_proof_opt MUST fail with InvalidDaProof!
+        assert_eq!(
+            verify_light_stub_response(
+                &hdr,
+                &LightStubResponse {
+                    tx_cid: orig_cid,
+                    claimed_status: StubStateStatus::Healed,
+                    stub_leaf_opt: Some(&orig_leaf),
+                    stub_lean_utf8_opt: Some(patch_stub),
+                    active_patch_cid_opt: Some(patch_cid),
+                    patch_stub_leaf_opt: Some(&patch_leaf),
+                    da_confirmed_block_opt: Some(12),
+                    smt_proof_opt: Some(&orig_proof),
+                    patch_smt_proof_opt: Some(&patch_proof),
+                    da_smt_proof_opt: None,
+                    reject_smt_proof_opt: None,
+                    preconfirm_record_opt: None,
+                },
+                true,
+                None,
+            ),
+            Err(LightStubVerifyError::InvalidDaProof)
+        );
 
         // 2. Serving the old unpatched stub body MUST fail with StubHashMismatch!
         assert_eq!(
@@ -1259,6 +1600,7 @@ mod tests {
                     smt_proof_opt: Some(&orig_proof),
                     patch_smt_proof_opt: Some(&patch_proof),
                     da_smt_proof_opt: Some(&da_proof),
+                    reject_smt_proof_opt: None,
                     preconfirm_record_opt: None,
                 },
                 true,
@@ -1282,6 +1624,7 @@ mod tests {
                 smt_proof_opt: Some(&missing_proof),
                 patch_smt_proof_opt: None,
                 da_smt_proof_opt: None,
+                reject_smt_proof_opt: None,
                 preconfirm_record_opt: None,
             },
             false,
@@ -1297,6 +1640,221 @@ mod tests {
         assert!(matches!(
             validate_module_namespace("U_0000000000000000.Steal", &sender),
             Err(PreflightStaticError::ForbiddenNamespace(_))
+        ));
+    }
+
+    #[test]
+    fn light_stub_preconfirm_enforces_reject_proof_window_verdict_and_heartbeats() {
+        use crate::types::{
+            CommitteeAttestation, CommitteeOutcomeCert, ContentBlobRef, TxHeader, TxPayloadHead,
+        };
+        let mut params = ProtocolParams::devnet_v1();
+        params.allow_single_node_bootstrap = true;
+        let checker_kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x11; 32]).unwrap();
+        let checker_nid = checker_kp.public_key().derive_node_id();
+        let sender_kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x22; 32]).unwrap();
+        let sender_wid = sender_kp.wallet_id();
+        let bls = BlsSecretKey::keygen_ietf(&[0x33; 32], b"").unwrap();
+
+        let mut roster = BTreeMap::new();
+        roster.insert(
+            checker_nid,
+            RosterNodeLeaf {
+                auth_pubkey: checker_kp.public_key(),
+                seed_pubkey: bls.public_key(),
+                reward_wallet: [0x99; 32],
+                is_archive: true,
+                joined_block: 0,
+                lease_until_block: 100,
+                kernel_stack: "lean-cpp-4.36.0".into(),
+                supported_foundations_sorted: vec!["mathlib-v4.36.0".into()],
+                supported_features_sorted: vec![],
+                leave_deferred: false,
+            },
+        );
+
+        let genesis_hash = sha256(b"gen");
+        let seed_at_ref = sha256(b"seed10");
+        let stub_body = b"theorem ok : True := trivial\n";
+        let mut tx_hdr = TxHeader {
+            version: 1,
+            network: Network::Devnet,
+            chain_context_hash: genesis_hash,
+            sender: sender_wid,
+            sender_pubkey_opt: Some(sender_kp.public_key()),
+            seq_num: 1,
+            block_ref: 10,
+            payload_head: TxPayloadHead::ProofSubmit {
+                module_name: "Demo.Ok".into(),
+                foundation: "mathlib-v4.36.0".into(),
+                compute_units: 1,
+                priority_tip_lemma: 0,
+                deps_lock: BTreeMap::new(),
+                tags: vec![],
+                goal_close: None,
+                content_manifest: vec![ContentBlobRef {
+                    role: 1,
+                    cid: sha256(b"src"),
+                    raw_bytes: 3,
+                    chunk_root: sha256(b"src"),
+                }],
+            },
+            sig: sender_kp.sign_deterministic(&[0u8; 32]).unwrap(),
+        };
+        let tx_cid = tx_hdr.tx_cid();
+        tx_hdr.sig = sender_kp.sign_deterministic(&tx_cid).unwrap();
+
+        let mk_rec = |hb_raw: u64| -> TxExecutionRecord {
+            let mut outcome = CommitteeOutcome {
+                tx_cid,
+                block_ref: 10,
+                verdict_kind: CommitteeOutcome::VERDICT_PASS,
+                reject_kind: 0,
+                verdict_hash: [0u8; 32],
+                stub_cid: Some(sha256(stub_body)),
+                goal_match: 0,
+                matched_decl: None,
+                used_dep_cids: vec![],
+                transitive_axioms: vec![],
+                exported_decls: vec![],
+            };
+            outcome.verdict_hash =
+                outcome.calc_verdict_hash(Network::Devnet, &genesis_hash, "mathlib-v4.36.0");
+            let oh = outcome.outcome_hash();
+            let mut att = CommitteeAttestation {
+                checker_node_id: checker_nid,
+                nonce: [0x77; 32],
+                heartbeats_raw: hb_raw,
+                sig: checker_kp.sign_deterministic(&[0u8; 32]).unwrap(),
+            };
+            let dig = att.reveal_digest(Network::Devnet, &genesis_hash, &tx_cid, 0, &oh);
+            att.sig = checker_kp.sign_deterministic(&dig).unwrap();
+            TxExecutionRecord {
+                tx_header: tx_hdr.clone(),
+                outcome_cert: CommitteeOutcomeCert {
+                    attempt: 0,
+                    outcome,
+                    attestations: vec![att],
+                },
+                stub_lean_zstd: None,
+                goal_statements_zstd: vec![],
+            }
+        };
+
+        let tree = JmtTree::new();
+        let hdr_ok = dummy_header(12, tree.root(), crate::merkle::empty_tree_root());
+        let stub_ne = tree.prove(&key_hash32(PREFIX_STUB, &tx_cid));
+        let rej_ne = tree.prove(&key_hash32(PREFIX_REJECT, &tx_cid));
+        let anchor = PreconfirmAnchor {
+            network: Network::Devnet,
+            genesis_hash,
+            chain_context_hash: genesis_hash,
+            block_ref: 10,
+            roster_at_ref: &roster,
+            seed_at_ref,
+            params_at_ref: &params,
+        };
+        let rec_ok = mk_rec(params.heartbeats_raw_per_cu);
+
+        // Valid preconfirm with 0x15 non-existence proof passes
+        let ver = verify_light_stub_response(
+            &hdr_ok,
+            &LightStubResponse {
+                tx_cid,
+                claimed_status: StubStateStatus::Preconfirmed,
+                stub_leaf_opt: None,
+                stub_lean_utf8_opt: Some(stub_body),
+                active_patch_cid_opt: None,
+                patch_stub_leaf_opt: None,
+                da_confirmed_block_opt: None,
+                smt_proof_opt: Some(&stub_ne),
+                patch_smt_proof_opt: None,
+                da_smt_proof_opt: None,
+                reject_smt_proof_opt: Some(&rej_ne),
+                preconfirm_record_opt: Some(&rec_ok),
+            },
+            true,
+            Some(&anchor),
+        )
+        .unwrap();
+        assert_eq!(ver.status, StubStateStatus::Preconfirmed);
+
+        // Missing 0x15 non-existence proof MUST fail!
+        assert_eq!(
+            verify_light_stub_response(
+                &hdr_ok,
+                &LightStubResponse {
+                    tx_cid,
+                    claimed_status: StubStateStatus::Preconfirmed,
+                    stub_leaf_opt: None,
+                    stub_lean_utf8_opt: Some(stub_body),
+                    active_patch_cid_opt: None,
+                    patch_stub_leaf_opt: None,
+                    da_confirmed_block_opt: None,
+                    smt_proof_opt: Some(&stub_ne),
+                    patch_smt_proof_opt: None,
+                    da_smt_proof_opt: None,
+                    reject_smt_proof_opt: None,
+                    preconfirm_record_opt: Some(&rec_ok),
+                },
+                true,
+                Some(&anchor),
+            ),
+            Err(LightStubVerifyError::MissingSmtProof)
+        );
+
+        // Expired inclusion window MUST fail!
+        let hdr_expired = dummy_header(
+            10 + params.tx_inclusion_window_blocks + 1,
+            tree.root(),
+            crate::merkle::empty_tree_root(),
+        );
+        assert!(matches!(
+            verify_light_stub_response(
+                &hdr_expired,
+                &LightStubResponse {
+                    tx_cid,
+                    claimed_status: StubStateStatus::Preconfirmed,
+                    stub_leaf_opt: None,
+                    stub_lean_utf8_opt: Some(stub_body),
+                    active_patch_cid_opt: None,
+                    patch_stub_leaf_opt: None,
+                    da_confirmed_block_opt: None,
+                    smt_proof_opt: Some(&stub_ne),
+                    patch_smt_proof_opt: None,
+                    da_smt_proof_opt: None,
+                    reject_smt_proof_opt: Some(&rej_ne),
+                    preconfirm_record_opt: Some(&rec_ok),
+                },
+                true,
+                Some(&anchor),
+            ),
+            Err(LightStubVerifyError::InvalidPreconfirmCert(_))
+        ));
+
+        // Heartbeats exceeding CU budget MUST fail!
+        let rec_over_hb = mk_rec(params.heartbeats_raw_per_cu + 1);
+        assert!(matches!(
+            verify_light_stub_response(
+                &hdr_ok,
+                &LightStubResponse {
+                    tx_cid,
+                    claimed_status: StubStateStatus::Preconfirmed,
+                    stub_leaf_opt: None,
+                    stub_lean_utf8_opt: Some(stub_body),
+                    active_patch_cid_opt: None,
+                    patch_stub_leaf_opt: None,
+                    da_confirmed_block_opt: None,
+                    smt_proof_opt: Some(&stub_ne),
+                    patch_smt_proof_opt: None,
+                    da_smt_proof_opt: None,
+                    reject_smt_proof_opt: Some(&rej_ne),
+                    preconfirm_record_opt: Some(&rec_over_hb),
+                },
+                true,
+                Some(&anchor),
+            ),
+            Err(LightStubVerifyError::InvalidPreconfirmCert(_))
         ));
     }
 }

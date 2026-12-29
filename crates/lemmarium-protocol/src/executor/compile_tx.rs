@@ -2,12 +2,14 @@
 //! per-tx compute fee splitting, stub/patch writes, and end-of-Phase-4 DA confirmations (`SPEC-01 §6.1`).
 
 use alloc::collections::BTreeSet;
-use alloc::string::ToString;
+use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
 use lemmarium_crypto::{Hash32, NodeId, WalletId, verify_auth_sig};
 
+use crate::bundles::validate_module_namespace;
+use crate::cbor::{CborValue, encode_cbor};
 use crate::economics::{
     calc_decompose_sincerity, calc_min_goal_escrow, calc_reject6_split, calc_storage_rate_per_kib,
     distribute_divmod,
@@ -25,9 +27,10 @@ use crate::state_leaves::{
 };
 use crate::state_view::{BlockError, StateTreeId, StateView};
 use crate::types::{
-    ArchivableItem, CommitteeOutcome, Lemma, TAG_TX_GOAL_CREATE, TAG_TX_GOAL_DECOMPOSE,
-    TAG_TX_PROOF_PATCH, TAG_TX_PROOF_SUBMIT, TxExecutionRecord, TxPayloadHead,
-    calc_exported_decls_hash, calc_goal_commit_hash,
+    ArchivableItem, CommitteeOutcome, Lemma, MAX_BLOB_RAW_BYTES, TAG_TX_GOAL_CREATE,
+    TAG_TX_GOAL_DECOMPOSE, TAG_TX_PROOF_PATCH, TAG_TX_PROOF_SUBMIT, TxExecutionRecord, TxHeader,
+    TxPayloadHead, calc_exported_decls_hash, calc_goal_commit_hash, is_valid_lean_ident,
+    is_valid_lean_module_name,
 };
 
 use super::goals::{
@@ -37,6 +40,333 @@ use super::goals::{
 use super::{
     BlockHistoryView, credit_node_reward, select_committee, verify_and_consume_wallet_tx,
 };
+
+/// Standard V1 Lean 4 / Mathlib foundation axiom whitelist (`SPEC-01 §1.3`).
+pub(super) const STANDARD_FOUNDATION_AXIOMS: &[&str] = &[
+    "Classical.choice",
+    "Quot.sound",
+    "propext",
+];
+
+fn axiom_name_to_id(name: &str) -> u32 {
+    match name {
+        "propext" => 1,
+        "Quot.sound" => 2,
+        "Classical.choice" => 3,
+        _ => 0,
+    }
+}
+
+fn sender_personal_u_prefix(sender: &WalletId) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(18);
+    out.push_str("U_");
+    for &b in &sender[..8] {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Stateless structural & consensus precondition validation for compile transactions
+/// (`0x01 / 0x03 / 0x20 / 0x22`), shared by Phase 4 execution and mempool admission (`CRITICAL-05`).
+pub(super) fn validate_compile_tx_structure<'a>(
+    hdr: &'a TxHeader,
+    outcome: &CommitteeOutcome,
+    history: &dyn BlockHistoryView,
+    params_ref: &ProtocolParams,
+) -> Result<(&'a str, u16), BlockError> {
+    let (foundation, cu_declared, deps_lock, content_manifest) = match &hdr.payload_head {
+        TxPayloadHead::ProofSubmit {
+            foundation,
+            compute_units,
+            deps_lock,
+            content_manifest,
+            ..
+        }
+        | TxPayloadHead::ProofPatch {
+            foundation,
+            compute_units,
+            deps_lock,
+            content_manifest,
+            ..
+        }
+        | TxPayloadHead::GoalCreate {
+            foundation,
+            compute_units,
+            deps_lock,
+            content_manifest,
+            ..
+        }
+        | TxPayloadHead::GoalDecompose {
+            foundation,
+            compute_units,
+            deps_lock,
+            content_manifest,
+            ..
+        } => (
+            foundation.as_str(),
+            *compute_units,
+            deps_lock,
+            content_manifest.as_slice(),
+        ),
+        _ => return Err(BlockError::ProtocolRule("non-compile tx payload")),
+    };
+
+    if cu_declared == 0 || cu_declared > params_ref.max_tx_cu {
+        return Err(BlockError::ProtocolRule("compile tx cu_declared out of bounds"));
+    }
+    if !history
+        .active_foundations_at(hdr.block_ref)
+        .iter()
+        .any(|f| f == foundation)
+    {
+        return Err(BlockError::ProtocolRule(
+            "compile tx foundation not active at block_ref",
+        ));
+    }
+    if deps_lock.len() > 128 {
+        return Err(BlockError::ProtocolRule("deps_lock exceeds 128 items"));
+    }
+    if encode_cbor(&CborValue::from_deps_lock(deps_lock)).len() > 8_192 {
+        return Err(BlockError::ProtocolRule("deps_lock CBOR exceeds 8192 bytes"));
+    }
+    if deps_lock.keys().any(|k| !is_valid_lean_module_name(k)) {
+        return Err(BlockError::ProtocolRule(
+            "deps_lock contains invalid Lean module name",
+        ));
+    }
+
+    // Per-action exact payload & content_manifest schema bounds (`SPEC-01 §1.1/1.3/1.5/1.7`)
+    match &hdr.payload_head {
+        TxPayloadHead::ProofSubmit {
+            module_name,
+            tags,
+            goal_close,
+            ..
+        } => {
+            if !is_valid_lean_module_name(module_name) {
+                return Err(BlockError::ProtocolRule("0x01 invalid Lean module_name"));
+            }
+            if tags.len() > 8 || tags.iter().any(|t| t.len() > 32) {
+                return Err(BlockError::ProtocolRule("0x01 tags exceed limits"));
+            }
+            if let Some(gc) = goal_close {
+                if gc.goal_id.is_empty() || gc.goal_id.len() > 256 {
+                    return Err(BlockError::ProtocolRule("0x01 goal_close goal_id out of bounds"));
+                }
+                if !is_valid_lean_ident(&gc.target_decl) {
+                    return Err(BlockError::ProtocolRule(
+                        "0x01 goal_close target_decl invalid Lean ident",
+                    ));
+                }
+            }
+            if content_manifest.len() != 1
+                || content_manifest[0].role != 1
+                || content_manifest[0].raw_bytes == 0
+                || content_manifest[0].raw_bytes > MAX_BLOB_RAW_BYTES
+            {
+                return Err(BlockError::ProtocolRule(
+                    "0x01 content_manifest must be 1 blob with role=1 and raw_bytes in 1..=262_144",
+                ));
+            }
+        }
+        TxPayloadHead::ProofPatch { .. } => {
+            if content_manifest.len() != 1
+                || content_manifest[0].role != 6
+                || content_manifest[0].raw_bytes == 0
+                || content_manifest[0].raw_bytes > MAX_BLOB_RAW_BYTES
+            {
+                return Err(BlockError::ProtocolRule(
+                    "0x03 content_manifest must be 1 blob with role=6 and raw_bytes in 1..=262_144",
+                ));
+            }
+        }
+        TxPayloadHead::GoalCreate { goal_id, title, .. } => {
+            if !(1..=10).contains(&cu_declared) {
+                return Err(BlockError::ProtocolRule("0x20 compute_units must be 1..=10"));
+            }
+            if goal_id.is_empty() || goal_id.len() > 256 {
+                return Err(BlockError::ProtocolRule("0x20 goal_id must be 1..=256 B"));
+            }
+            if title.is_empty() || title.len() > 512 {
+                return Err(BlockError::ProtocolRule("0x20 title must be 1..=512 B"));
+            }
+            if content_manifest.len() != 1
+                || content_manifest[0].role != 2
+                || content_manifest[0].raw_bytes == 0
+                || content_manifest[0].raw_bytes > 32_768
+            {
+                return Err(BlockError::ProtocolRule(
+                    "0x20 content_manifest must be 1 blob with role=2 and raw_bytes in 1..=32_768",
+                ));
+            }
+        }
+        TxPayloadHead::GoalDecompose {
+            parent_goal_id,
+            subgoals,
+            ..
+        } => {
+            if parent_goal_id.is_empty() || parent_goal_id.len() > 256 {
+                return Err(BlockError::ProtocolRule(
+                    "0x22 parent_goal_id must be 1..=256 B",
+                ));
+            }
+            if !(2..=32).contains(&subgoals.len()) {
+                return Err(BlockError::ProtocolRule("0x22 subgoals count must be 2..=32"));
+            }
+            for sg in subgoals {
+                if sg.goal_id.is_empty() || sg.goal_id.len() > 256 || sg.weight_bps > 10_000 {
+                    return Err(BlockError::ProtocolRule("0x22 invalid subgoal spec"));
+                }
+            }
+            if content_manifest.len() != 1 + subgoals.len() {
+                return Err(BlockError::ProtocolRule(
+                    "0x22 content_manifest length must equal 1 + subgoals.len()",
+                ));
+            }
+            let bridge_blob = &content_manifest[0];
+            if bridge_blob.role != 3
+                || bridge_blob.raw_bytes == 0
+                || bridge_blob.raw_bytes > MAX_BLOB_RAW_BYTES
+            {
+                return Err(BlockError::ProtocolRule(
+                    "0x22 blob[0] must have role=3 and raw_bytes in 1..=262_144",
+                ));
+            }
+            let mut sub_raw_sum: u64 = 0;
+            for b in &content_manifest[1..] {
+                if b.role != 4 || b.raw_bytes == 0 || b.raw_bytes > 32_768 {
+                    return Err(BlockError::ProtocolRule(
+                        "0x22 subgoal blob must have role=4 and raw_bytes in 1..=32_768",
+                    ));
+                }
+                sub_raw_sum = sub_raw_sum.saturating_add(b.raw_bytes as u64);
+            }
+            let total_raw = (bridge_blob.raw_bytes as u64).saturating_add(sub_raw_sum);
+            if sub_raw_sum > 128 * 1024 || total_raw > 384 * 1024 {
+                return Err(BlockError::ProtocolRule(
+                    "0x22 content_manifest exceeds subgoal (128 KiB) or total (384 KiB) raw cap",
+                ));
+            }
+        }
+        _ => unreachable!(),
+    }
+
+    // PASS outcome consensus preconditions (`CRITICAL-05`, `P3D-01/02/03/04/10`)
+    if outcome.verdict_kind == CommitteeOutcome::VERDICT_PASS {
+        let locked_cids: BTreeSet<Hash32> = deps_lock.values().copied().collect();
+        for dep_cid in &outcome.used_dep_cids {
+            if !locked_cids.contains(dep_cid) {
+                return Err(BlockError::ProtocolRule(
+                    "PASS outcome used_dep_cids contains CID absent from deps_lock",
+                ));
+            }
+        }
+        for ax in &outcome.transitive_axioms {
+            if !STANDARD_FOUNDATION_AXIOMS.contains(&ax.as_str()) {
+                return Err(BlockError::ProtocolRule(
+                    "PASS outcome contains non-whitelisted transitive axiom",
+                ));
+            }
+        }
+        match &hdr.payload_head {
+            TxPayloadHead::ProofSubmit {
+                module_name,
+                goal_close,
+                ..
+            } => {
+                if outcome.stub_cid.is_none() {
+                    return Err(BlockError::ProtocolRule("0x01 PASS missing stub_cid"));
+                }
+                validate_module_namespace(module_name, &hdr.sender)
+                    .map_err(|_| BlockError::ProtocolRule("0x01 invalid or stolen module namespace"))?;
+                let personal_prefix = sender_personal_u_prefix(&hdr.sender);
+                let is_personal_mod = module_name.starts_with("U_");
+                for decl in &outcome.exported_decls {
+                    if !is_valid_lean_ident(&decl.name) {
+                        return Err(BlockError::ProtocolRule(
+                            "0x01 exported_decl name invalid Lean ident",
+                        ));
+                    }
+                    let root_seg = decl.name.split('.').next().unwrap_or("");
+                    if is_personal_mod {
+                        if root_seg != personal_prefix || !decl.name.contains('.') {
+                            return Err(BlockError::ProtocolRule(
+                                "0x01 personal U_* module exported decl outside sender namespace",
+                            ));
+                        }
+                    } else if root_seg.starts_with("U_") && root_seg != personal_prefix {
+                        return Err(BlockError::ProtocolRule(
+                            "0x01 exported decl steals another wallet's U_* namespace",
+                        ));
+                    }
+                }
+                if let Some(gc) = goal_close {
+                    if outcome.goal_match == CommitteeOutcome::GOAL_MATCH_NONE {
+                        return Err(BlockError::ProtocolRule("goal_close PASS missing goal_match"));
+                    }
+                    if outcome.matched_decl.as_deref() != Some(gc.target_decl.as_str()) {
+                        return Err(BlockError::ProtocolRule(
+                            "goal_close PASS matched_decl != target_decl",
+                        ));
+                    }
+                    if !outcome
+                        .exported_decls
+                        .iter()
+                        .any(|d| d.name == gc.target_decl && d.kind == 1)
+                    {
+                        return Err(BlockError::ProtocolRule(
+                            "goal_close target_decl missing or not theorem (kind=1) in exported_decls",
+                        ));
+                    }
+                } else if outcome.goal_match != CommitteeOutcome::GOAL_MATCH_NONE
+                    || outcome.matched_decl.is_some()
+                {
+                    return Err(BlockError::ProtocolRule(
+                        "0x01 PASS without goal_close must have goal_match == 0",
+                    ));
+                }
+            }
+            TxPayloadHead::ProofPatch { .. } => {
+                if outcome.stub_cid.is_none() {
+                    return Err(BlockError::ProtocolRule("0x03 PASS missing stub_cid"));
+                }
+                if outcome.goal_match != CommitteeOutcome::GOAL_MATCH_NONE
+                    || outcome.matched_decl.is_some()
+                {
+                    return Err(BlockError::ProtocolRule(
+                        "0x03 PASS must have goal_match == 0",
+                    ));
+                }
+                for decl in &outcome.exported_decls {
+                    if !is_valid_lean_ident(&decl.name) {
+                        return Err(BlockError::ProtocolRule(
+                            "0x03 exported_decl name invalid Lean ident",
+                        ));
+                    }
+                }
+            }
+            TxPayloadHead::GoalCreate { .. } | TxPayloadHead::GoalDecompose { .. } => {
+                if outcome.stub_cid.is_some() || !outcome.exported_decls.is_empty() {
+                    return Err(BlockError::ProtocolRule(
+                        "0x20/0x22 PASS must have null stub_cid and empty exported_decls",
+                    ));
+                }
+                if outcome.goal_match != CommitteeOutcome::GOAL_MATCH_NONE
+                    || outcome.matched_decl.is_some()
+                {
+                    return Err(BlockError::ProtocolRule(
+                        "0x20/0x22 PASS must have goal_match == 0",
+                    ));
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    Ok((foundation, cu_declared))
+}
 
 /// Shared Phase 4 PASS / REJECT(1..=5) compute-fee split: 5% to proposer, 95% equal divmod to checkers.
 fn distribute_compile_fee_to_proposer_and_checkers(
@@ -117,6 +447,12 @@ pub(crate) fn execute_phase4_compile_tx(
         .roster_at(hdr.block_ref)
         .ok_or(BlockError::ProtocolRule("missing block_ref historical roster"))?;
     let chain_ctx_ref = history.active_chain_hash(hdr.block_ref);
+    let chain_ctx_h = history.active_chain_hash(h);
+    if chain_ctx_ref != chain_ctx_h {
+        return Err(BlockError::ProtocolRule(
+            "compile tx block_ref crosses social recovery boundary",
+        ));
+    }
     let network = history.network();
 
     // Verify inclusion window against params_ref (L-3!)
@@ -124,52 +460,38 @@ pub(crate) fn execute_phase4_compile_tx(
         return Err(BlockError::ProtocolRule("compile tx outside block_ref inclusion window"));
     }
 
-    // Extract common compile fields
-    let (foundation, cu_declared, priority_tip, deps_lock, content_manifest) = match &hdr.payload_head {
+    // Validate all compile tx structural, foundation, manifest, namespace, axiom & PASS invariants
+    let (foundation, cu_declared) =
+        validate_compile_tx_structure(hdr, outcome, history, &params_ref)?;
+
+    // Extract common compile fields for fee & state execution
+    let (priority_tip, deps_lock, content_manifest) = match &hdr.payload_head {
         TxPayloadHead::ProofSubmit {
-            foundation,
-            compute_units,
             priority_tip_lemma,
             deps_lock,
             content_manifest,
             ..
         }
         | TxPayloadHead::ProofPatch {
-            foundation,
-            compute_units,
             priority_tip_lemma,
             deps_lock,
             content_manifest,
             ..
         }
         | TxPayloadHead::GoalCreate {
-            foundation,
-            compute_units,
             priority_tip_lemma,
             deps_lock,
             content_manifest,
             ..
         }
         | TxPayloadHead::GoalDecompose {
-            foundation,
-            compute_units,
             priority_tip_lemma,
             deps_lock,
             content_manifest,
             ..
-        } => (
-            foundation.as_str(),
-            *compute_units,
-            *priority_tip_lemma,
-            deps_lock,
-            content_manifest.as_slice(),
-        ),
+        } => (*priority_tip_lemma, deps_lock, content_manifest.as_slice()),
         _ => unreachable!(),
     };
-
-    if cu_declared == 0 || cu_declared > params_ref.max_tx_cu {
-        return Err(BlockError::ProtocolRule("compile tx cu_declared out of bounds"));
-    }
 
     // Verify verdict_hash
     let expected_vh = outcome.calc_verdict_hash(network, &history.genesis_hash(), foundation);
@@ -195,6 +517,7 @@ pub(crate) fn execute_phase4_compile_tx(
         return Err(BlockError::ProtocolRule("insufficient committee attestations"));
     }
     let outcome_hash = outcome.outcome_hash();
+    let max_hb_raw = (cu_declared as u64).saturating_mul(params_ref.heartbeats_raw_per_cu);
     let mut prev_checker: Option<NodeId> = None;
     let mut signers_sorted: Vec<NodeId> = Vec::with_capacity(cert.attestations.len());
     let mut signer_wallets: Vec<(NodeId, WalletId)> = Vec::with_capacity(cert.attestations.len());
@@ -210,6 +533,12 @@ pub(crate) fn execute_phase4_compile_tx(
         prev_checker = Some(att.checker_node_id);
         if !valid_pool.contains(&att.checker_node_id) {
             return Err(BlockError::ProtocolRule("attestation signer not in committee pool"));
+        }
+        if outcome.verdict_kind == CommitteeOutcome::VERDICT_PASS && att.heartbeats_raw > max_hb_raw
+        {
+            return Err(BlockError::ProtocolRule(
+                "PASS committee attestation heartbeats_raw exceeds CU budget",
+            ));
         }
         if !params_ref.enabled_sig_algs.contains(&att.sig.alg_id) {
             return Err(BlockError::ProtocolRule("disabled sig alg in attestation"));
@@ -302,16 +631,21 @@ pub(crate) fn execute_phase4_compile_tx(
                 if calc_exported_decls_hash(&outcome.exported_decls) != root_leaf.exported_decls_hash {
                     return Err(BlockError::ProtocolRule("0x03 exported_decls_hash mismatch"));
                 }
-                // Acyclicity guard via PatchDag
+                // Acyclicity & zero-axiom-laundering guard via PatchDag (using real foundation whitelist!)
                 let stubs = load_all_stubs(state);
                 let mut dag = build_patch_dag(&stubs);
-                let empty_allowed = BTreeSet::new();
+                let allowed_axioms: BTreeSet<u32> = [1u32, 2, 3].into_iter().collect();
+                let patch_axiom_ids: Vec<u32> = outcome
+                    .transitive_axioms
+                    .iter()
+                    .map(|ax| axiom_name_to_id(ax))
+                    .collect();
                 dag.apply_patch_0x03(
                     target_tx_cid,
                     actual_tx_cid,
                     outcome.used_dep_cids.clone(),
-                    Vec::new(),
-                    &empty_allowed,
+                    patch_axiom_ids,
+                    &allowed_axioms,
                 )
                 .map_err(|_| BlockError::ProtocolRule("0x03 patch introduces cycle or violates C11"))?;
             }
@@ -351,11 +685,10 @@ pub(crate) fn execute_phase4_compile_tx(
                 if !parent.is_open() {
                     return Err(BlockError::ProtocolRule("0x22 parent goal not open"));
                 }
-                if goal_depth(parent_goal_id, &goals) + 1 >= MAX_GOAL_DEPTH {
+                if goal_depth(parent_goal_id, &goals) >= MAX_GOAL_DEPTH {
                     return Err(BlockError::ProtocolRule("0x22 exceeds MAX_GOAL_DEPTH"));
                 }
-                if subgoals.is_empty()
-                    || subgoals.len() > 31
+                if !(2..=32).contains(&subgoals.len())
                     || content_manifest.len() != subgoals.len() + 1
                 {
                     return Err(BlockError::ProtocolRule("0x22 subgoals/manifest mismatch"));
@@ -389,17 +722,12 @@ pub(crate) fn execute_phase4_compile_tx(
     // 3. Verify wallet signature, consume unified 64-slot sliding window, and debit fees + principal
     let mut wallet = verify_and_consume_wallet_tx(
         state,
+        history,
         hdr,
-        network,
-        &chain_ctx_ref,
         h,
         params_ref.tx_inclusion_window_blocks,
         &params_ref,
     )?;
-
-    if deps_lock.len() > 128 {
-        return Err(BlockError::ProtocolRule("deps_lock exceeds 128 items"));
-    }
 
     let f_base = u64::try_from((cu_declared as u128) * (meta_ref.next_base_rate as u128))
         .map_err(|_| BlockError::ProtocolRule("compile f_base overflow"))?;
@@ -606,7 +934,8 @@ pub(crate) fn execute_phase4_compile_tx(
                     }
                 };
 
-                // Collect any earlier unrevealed commits or earlier revealed commits on this goal
+                // Collect any earlier unrevealed commits or earlier healthy revealed commits on this goal (HIGH-02!)
+                let stubs = load_all_stubs(state);
                 let updated_commits = load_all_commits(state);
                 let mut unrevealed_keys = Vec::new();
                 let mut existing_candidates: Vec<(CandKey, bool)> = vec![(my_key.clone(), true)];
@@ -618,28 +947,35 @@ pub(crate) fn execute_phase4_compile_tx(
                             sub_idx: c.block_ledger_index,
                             id_bytes: ccid.to_vec(),
                         };
-                        if c.revealed_by_opt.is_none() {
-                            unrevealed_keys.push(ck);
-                        } else if ck != my_key {
-                            existing_candidates.push((ck, false));
+                        match &c.revealed_by_opt {
+                            None => unrevealed_keys.push(ck),
+                            Some(rev) => {
+                                if ck != my_key
+                                    && stubs.get(&rev.tx_cid).is_some_and(StubLeaf::is_healthy)
+                                {
+                                    existing_candidates.push((ck, false));
+                                }
+                            }
                         }
                     }
                 }
 
-                // Also check existing deferred direct closes on G
+                // Also check existing healthy deferred direct closes on G (HIGH-02!)
                 let mut g = state
                     .get_typed::<GoalLeaf>(StateTreeId::Goals, &key_str(PREFIX_GOAL, &gc.goal_id))
                     .unwrap();
                 for d in &g.deferred_direct_closes_sorted {
-                    existing_candidates.push((
-                        CandKey {
-                            candidate_block: d.included_block,
-                            sub_order: SUB_ORDER_DIRECT,
-                            sub_idx: d.exec_idx,
-                            id_bytes: d.tx_cid.to_vec(),
-                        },
-                        false,
-                    ));
+                    if stubs.get(&d.tx_cid).is_some_and(StubLeaf::is_healthy) {
+                        existing_candidates.push((
+                            CandKey {
+                                candidate_block: d.included_block,
+                                sub_order: SUB_ORDER_DIRECT,
+                                sub_idx: d.exec_idx,
+                                id_bytes: d.tx_cid.to_vec(),
+                            },
+                            false,
+                        ));
+                    }
                 }
 
                 match pick_winning_candidate(&existing_candidates, &unrevealed_keys) {

@@ -1,7 +1,7 @@
 //! Tendermint-Lite BFT driver: height configuration, candidate block proposal construction,
 //! proposal/vote/double-sign stream handlers, `BftAction` dispatch, and atomic block commit.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -9,26 +9,27 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use iroh::endpoint::SendStream;
-use lemmarium_crypto::{AuthSig, Hash32, NodeId, WalletId, sha256};
+use lemmarium_crypto::{AuthPubKey, AuthSig, Hash32, NodeId, WalletId, sha256};
 use lemmarium_protocol::bundles::StubStateStatus;
 use lemmarium_protocol::cbor::{CanonicalCbor, CborValue};
 use lemmarium_protocol::executor::{
-    BlockHistoryView, apply_block, bls_seed_reveal_digest, build_candidate_block,
+    BlockApplyResult, BlockHistoryView, apply_block, bft_quorum_for_roster,
+    bls_seed_reveal_digest, build_candidate_block, build_recovery_view,
     compute_archive_audit_slice, select_witnesses, verify_archive_audit_proof, verify_da_receipt,
     verify_double_sign_report_for_pool, verify_ledger_tx_header_for_pool,
     verify_node_control_envelope, verify_proof_challenge_for_pool, verify_propose_evidence,
     verify_review_cert_for_pool,
 };
 use lemmarium_protocol::state_leaves::{
-    GasSingletonLeaf, PREFIX_DA_CONFIRMED, PREFIX_REJECT, PREFIX_STUB, StubLeaf, key_gas_singleton,
-    key_hash32,
+    CaseLeaf, GasSingletonLeaf, PREFIX_CASE, PREFIX_DA_CONFIRMED, PREFIX_REJECT, PREFIX_STUB,
+    RosterNodeLeaf, StubLeaf, key_gas_singleton, key_hash32,
 };
 use lemmarium_protocol::state_view::{StateTreeId, StateView};
 use lemmarium_protocol::types::{
     Block, BlockBody, BlockPropose, CommitteeOutcome, DoubleSignReport, ProposeEvidence,
     StreamStatus, TAG_BLOCK_PRECOMMIT, TAG_BLOCK_PREVOTE, TAG_BLOCK_PROPOSE,
-    TAG_DOUBLE_SIGN_REPORT, TAG_TX_GOAL_COMMIT, TAG_WANT_PROPOSAL, TxHeader, TxPayloadHead, Vote,
-    WantProposal,
+    TAG_DOUBLE_SIGN_REPORT, TAG_TX_GOAL_COMMIT, TAG_WANT_PROPOSAL, TxExecutionRecord, TxHeader,
+    TxPayloadHead, Vote, WantProposal,
 };
 use tokio::sync::Semaphore;
 
@@ -38,6 +39,7 @@ use crate::p2p::wire::{
     read_status_and_frame, write_status, write_status_and_frame_timeout, write_typed_frame,
 };
 use crate::storage::SqliteChainStore;
+use crate::wal::WalError;
 
 use super::archive_da::{
     ensure_missing_tx_records, lookup_manifest_hash, resolve_records_for_body,
@@ -48,21 +50,134 @@ use super::wire_server::{get_or_connect_peer, send_one_way_typed, send_one_way_t
 use super::{ByzantineMode, NodeCore, NodeInner};
 
 const MAX_PENDING_DOUBLE_SIGNS: usize = 256;
+const MAX_DROPPED_NODES_PER_BLOCK: usize = 2_048;
+/// SPEC-01 §3.3 fresh `0x61 BLOCK_PROPOSE` byte budget (`8 MiB - 16 KiB` repropose reserve).
+const MAX_FRESH_PROPOSE_FRAME_BYTES: usize = 8_372_224;
+const MAX_TX_MANIFEST_HASHES_CACHE: usize = 8_192;
+const MAX_LOCAL_PROMOTED_RECEIPTS_CACHE: usize = 1_024;
+const MAX_EMITTED_AUDIT_HEIGHTS_CACHE: usize = 256;
 
-#[inline]
-pub(super) fn bft_quorum_q(w: usize) -> usize {
-    (2 * w) / 3 + 1
+/// Fail-closed consensus WAL error handler (`F-04`): NEVER `.unwrap_or_default()` on `WalError`!
+fn handle_bft_wal_result(bft: &mut BftEngine, res: Result<Vec<BftAction>, WalError>) -> Vec<BftAction> {
+    match res {
+        Ok(acts) => acts,
+        Err(e) => {
+            eprintln!("CRITICAL: consensus WAL error at height {} — halting BFT fail-closed: {e}", bft.cfg.height);
+            bft.step = BftStep::SafetyHalted;
+            vec![BftAction::SafetyHalt("consensus WAL failure")]
+        }
+    }
 }
 
+/// Resolve the authoritative pre-block roster for `height` (`F-13`):
+/// uses `build_recovery_view` whenever `store.recovery_for_block(height)` is active,
+/// otherwise `store.roster_at(height - 1)`.
+pub(super) fn resolve_effective_pre_roster(
+    store: &SqliteChainStore,
+    height: u64,
+) -> Option<BTreeMap<NodeId, RosterNodeLeaf>> {
+    if height == 0 {
+        return store.roster_at(0);
+    }
+    let prev_roster = store.roster_at(height - 1)?;
+    if let Some(recovery) = store.recovery_for_block(height) {
+        if recovery.halt_block.saturating_add(1) != height {
+            return None;
+        }
+        let prev_meta = store.block_meta(height - 1)?;
+        if recovery.network != store.network()
+            || recovery.halt_block_hash != prev_meta.header_hash
+            || recovery.prev_chain_hash != store.active_chain_hash(recovery.halt_block)
+        {
+            return None;
+        }
+        let params_h = store.params_at(height);
+        let active_foundations = store.active_foundations_at(recovery.halt_block);
+        build_recovery_view(store, recovery, &prev_roster, &active_foundations, &params_h).ok()
+    } else {
+        Some(prev_roster)
+    }
+}
+
+/// Returns `true` iff `h_next` is an ignition barrier height (`Block #1` or `Block #(halt_block + 1)`).
+pub(super) fn is_ignition_height(store: &SqliteChainStore, h_next: u64) -> bool {
+    h_next == 1 || store.recovery_for_block(h_next).is_some()
+}
+
+/// Resolve valid `0x60 GENESIS_READY` seed pubkeys for `h_next` (`F-23`):
+/// - At a social-recovery height: strictly `recovery.recovery_seeds`.
+/// - At genesis ignition (`h_next == 1`): `Roster[0]`.
+/// - On `Devnet`, permits a brief bootstrap grace window (`h_next <= 6`) against `Roster[0]`
+///   for automated multi-node tests where blocks auto-produce while `0x60` is broadcast.
+/// - On `Mainnet | Testnet`, strictly rejects all non-ignition heights (`None`).
+pub(super) fn ignition_seed_pubkeys(
+    store: &SqliteChainStore,
+    h_next: u64,
+) -> Option<BTreeMap<NodeId, AuthPubKey>> {
+    if let Some(recovery) = store.recovery_for_block(h_next) {
+        let mut map = BTreeMap::new();
+        for s in &recovery.recovery_seeds {
+            map.insert(s.node_id(), s.auth_pubkey.clone());
+        }
+        return Some(map);
+    }
+    if h_next == 1 || (!store.network().is_production() && h_next <= 6) {
+        let r0 = store.roster_at(0)?;
+        return Some(
+            r0.into_iter()
+                .map(|(nid, leaf)| (nid, leaf.auth_pubkey))
+                .collect(),
+        );
+    }
+    None
+}
+
+fn ignition_barrier_satisfied(core: &NodeCore, height: u64) -> bool {
+    if !core.store.network().is_production() || !is_ignition_height(&core.store, height) {
+        return true;
+    }
+    let Some(seeds) = ignition_seed_pubkeys(&core.store, height) else {
+        return false;
+    };
+    let params = core.store.params_at(height);
+    let Some(req_q) = bft_quorum_for_roster(core.store.network(), &params, seeds.len()) else {
+        return false;
+    };
+    let ctx = core.store.active_chain_hash(height);
+    let count = core
+        .genesis_ready_sigs
+        .get(&ctx)
+        .map_or(0, |by_seed| by_seed.keys().filter(|id| seeds.contains_key(*id)).count());
+    count >= req_q
+}
+
+/// Build `BftHeightConfig` for `height` using recovery-aware effective pre-roster and
+/// `bft_quorum_for_roster` (`F-13`). NEVER panics on missing/empty/`< 4` production roster:
+/// returns `quorum = 0` so `BftEngine::new` cleanly enters `BftStep::SafetyHalted`.
 pub(super) fn make_bft_config_for_height(store: &SqliteChainStore, height: u64) -> BftHeightConfig {
-    let roster = store.roster_at(height - 1).expect("roster exists");
-    let prev_meta = store.block_meta(height - 1).expect("prev meta exists");
     let params = store.params_at(height);
+    let halted_cfg = BftHeightConfig {
+        network: store.network(),
+        chain_context_hash: store.active_chain_hash(height),
+        height,
+        witnesses: Vec::new(),
+        witness_pubkeys: BTreeMap::new(),
+        quorum: 0,
+        enabled_sig_algs: params.enabled_sig_algs.clone(),
+    };
+    let Some(roster) = resolve_effective_pre_roster(store, height) else {
+        return halted_cfg;
+    };
+    let Some(prev_meta) = height.checked_sub(1).and_then(|h_prev| store.block_meta(h_prev)) else {
+        return halted_cfg;
+    };
     let witnesses = select_witnesses(&roster, &prev_meta.next_block_seed, height, &params);
-    let quorum = bft_quorum_q(witnesses.len());
+    let Some(quorum) = bft_quorum_for_roster(store.network(), &params, witnesses.len()) else {
+        return halted_cfg;
+    };
     let witness_pubkeys = witnesses
         .iter()
-        .map(|id| (*id, roster[id].auth_pubkey.clone()))
+        .filter_map(|id| roster.get(id).map(|leaf| (*id, leaf.auth_pubkey.clone())))
         .collect();
     BftHeightConfig {
         network: store.network(),
@@ -86,12 +201,13 @@ pub(super) async fn run_bft_auto_produce_tick(node: &Arc<NodeInner>) {
         if h > node.max_auto_height.load(Ordering::Acquire)
             || core.bft.step == BftStep::Finalized
             || core.bft.step == BftStep::SafetyHalted
+            || !ignition_barrier_satisfied(&core, h)
         {
             (false, false, r)
         } else {
             let ready_for_height =
                 core.last_block_committed_at.elapsed() >= node.block_interval || r > 0;
-            let is_prop = core.bft.proposer_for_round(r) == node.node_id;
+            let is_prop = core.bft.proposer_for_round_opt(r) == Some(node.node_id);
             let not_yet = !core.proposed_rounds.contains(&(h, r));
             // SPEC-01 §3.2: exponential round timeout backoff `base * 1.5^r` (capped at 60s)
             // so heavy 3-4 MiB proposals across 40 Mbps / 1000ms WAN always reach GST liveness!
@@ -118,8 +234,8 @@ pub(super) async fn run_bft_auto_produce_tick(node: &Arc<NodeInner>) {
             {
                 core.round_started_at = Instant::now();
                 let NodeCore { bft, wal, .. } = &mut *core;
-                bft.on_round_timeout(cur_round, &node.auth_keypair, wal)
-                    .unwrap_or_default()
+                let res = bft.on_round_timeout(cur_round, &node.auth_keypair, wal);
+                handle_bft_wal_result(bft, res)
             } else {
                 Vec::new()
             }
@@ -141,6 +257,22 @@ pub(super) async fn handle_block_propose(
         let _ = send.finish();
         return;
     };
+    // F-05: Cryptographically verify height, proposer seat, body_hash, LMR_BLOCK_PROPOSE_V1
+    // signature, locked_qc, and executed_tx_refs quota BEFORE triggering any `0x70` pulls!
+    let precheck_ok = {
+        let core = node.core.lock().unwrap();
+        let params = core.store.params_at(core.bft.cfg.height);
+        core.bft.precheck_propose_before_pulls(
+            &prop,
+            params.max_executed_txs_per_block,
+            params.max_block_body_bytes,
+        )
+    };
+    if !precheck_ok {
+        let _ = write_status(&mut send, StreamStatus::InvalidMsg).await;
+        let _ = send.finish();
+        return;
+    }
     let _ = write_status(&mut send, StreamStatus::Ok).await;
     let _ = send.finish();
 
@@ -182,12 +314,12 @@ pub(super) async fn handle_bft_vote(
         } else {
             let prev_r = core.bft.round;
             let NodeCore { bft, wal, .. } = &mut *core;
-            let a = if is_precommit {
+            let res = if is_precommit {
                 bft.on_precommit(vote, &node.auth_keypair, wal)
             } else {
                 bft.on_prevote(vote, &node.auth_keypair, wal)
-            }
-            .unwrap_or_default();
+            };
+            let a = handle_bft_wal_result(bft, res);
             if core.bft.round > prev_r {
                 core.round_started_at = Instant::now();
             }
@@ -253,6 +385,9 @@ pub(super) async fn handle_double_sign_report(
                 node.metrics
                     .double_signs_detected
                     .fetch_add(1, Ordering::Relaxed);
+                if core.double_signs.len() >= MAX_PENDING_DOUBLE_SIGNS {
+                    core.double_signs.remove(0);
+                }
                 core.double_signs.push(ds.clone());
                 core.pending_double_signs.push(ds);
                 true
@@ -283,12 +418,17 @@ pub(super) async fn handle_double_sign_report(
 
 fn try_propose_current_round(node: &NodeInner) -> Vec<BftAction> {
     let mut core = node.core.lock().unwrap();
+    if core.bft.step == BftStep::Finalized || core.bft.step == BftStep::SafetyHalted {
+        return Vec::new();
+    }
     let h = core.bft.cfg.height;
     let r = core.bft.round;
     if !core.proposed_rounds.insert((h, r)) {
         return Vec::new();
     }
-    let prev_meta = core.store.block_meta(h - 1).expect("prev meta");
+    let Some(prev_meta) = h.checked_sub(1).and_then(|hp| core.store.block_meta(hp)) else {
+        return Vec::new();
+    };
     let ctx = core.store.active_chain_hash(h);
     let now_utc = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -303,246 +443,433 @@ fn try_propose_current_round(node: &NodeInner) -> Vec<BftAction> {
     ));
 
     let params_h = core.store.params_at(h);
+    let max_body_bytes = params_h.max_block_body_bytes;
+    let fresh_propose_budget = params_h
+        .max_propose_frame_bytes
+        .saturating_sub(params_h.repropose_reserve_bytes)
+        .min(MAX_FRESH_PROPOSE_FRAME_BYTES);
+    let fits_budgets = |b: &BlockBody, ev: &ProposeEvidence| -> bool {
+        let bl = b.encode_canonical().len();
+        let el = ev.encode_canonical().len();
+        bl <= max_body_bytes && bl.saturating_add(el).saturating_add(4_096) <= fresh_propose_budget
+    };
 
+    let is_recovery = core.store.recovery_for_block(h).is_some();
     let body_was_queued = core.queued_bodies.contains_key(&h);
+    let mut evidence = ProposeEvidence::default();
+    let mut evict_ledger_cids: BTreeSet<Hash32> = BTreeSet::new();
+    let mut evict_dispute_cids: BTreeSet<Hash32> = BTreeSet::new();
+    let mut evict_review_cases: BTreeSet<Hash32> = BTreeSet::new();
+    let mut evict_ds_keys: BTreeSet<(NodeId, u64, u32, u8)> = BTreeSet::new();
+    let mut evict_leave_nodes: BTreeSet<NodeId> = BTreeSet::new();
+    let mut evict_update_nodes: BTreeSet<NodeId> = BTreeSet::new();
+
     let mut body = if let Some(queued) = core.queued_bodies.get(&h).cloned() {
         queued
+    } else if is_recovery {
+        // SPEC-01 §6.2: social-recovery block h = halt_block + 1 must carry empty user payloads!
+        BlockBody::default()
     } else {
-        // Pre-filter `pending_disputes` (`0x02`) & `pending_ledger_txs` sharing `(sender, seq_num)` tracking!
+        let mut b = BlockBody::default();
         let mut seen_sender_seq: BTreeSet<(WalletId, u64)> = BTreeSet::new();
-        let mut resolved = Vec::new();
-        for cert in core.pending_review_certs.values() {
-            if resolved.len() >= params_h.max_disputes_per_block {
-                break;
-            }
-            if verify_review_cert_for_pool(&core.store, &core.store, cert, h).is_ok() {
-                resolved.push(cert.clone());
-            }
-        }
-        resolved.sort_by_key(|c| c.ruling.case_id);
 
-        let mut filed = Vec::new();
-        let mut seen_dispute_targets = BTreeSet::new();
-        for tx in &core.pending_disputes {
-            if filed.len() >= params_h.max_disputes_per_block {
-                break;
-            }
-            if seen_sender_seq.contains(&(tx.sender, tx.seq_num)) {
-                continue;
-            }
-            if let TxPayloadHead::ProofChallenge { target_tx_cid, .. } = &tx.payload_head
-                && !seen_dispute_targets.contains(target_tx_cid)
-                && verify_proof_challenge_for_pool(&core.store, &core.store, tx, h).is_ok()
-            {
-                seen_dispute_targets.insert(*target_tx_cid);
-                seen_sender_seq.insert((tx.sender, tx.seq_num));
-                filed.push(tx.clone());
-            }
-        }
-        filed.sort_by_key(TxHeader::tx_cid);
-
-        let mut front = Vec::new();
-        let mut commits = Vec::new();
-        for tx in &core.pending_ledger_txs {
-            if seen_sender_seq.contains(&(tx.sender, tx.seq_num)) {
-                continue;
-            }
-            if verify_ledger_tx_header_for_pool(&core.store, &core.store, tx, h).is_ok() {
-                seen_sender_seq.insert((tx.sender, tx.seq_num));
-                if tx.payload_head.tag() == TAG_TX_GOAL_COMMIT {
-                    commits.push(tx.clone());
-                } else {
-                    front.push(tx.clone());
-                }
-            }
-        }
-        front.extend(commits);
-        // Pack valid pending `0x66 DOUBLE_SIGN_REPORT` slashes
-        let mut slashes = Vec::new();
+        // 1. Pack verified `0x66 DOUBLE_SIGN_REPORT` slashes (`<= max_disputes_per_block`)
         let mut slash_seen = BTreeSet::new();
         for ds in &core.pending_double_signs {
             let k = (ds.witness_id, ds.block_height, ds.round, ds.step);
-            if slash_seen.insert(k)
-                && verify_double_sign_report_for_pool(&core.store, &core.store, ds, h).is_ok()
-            {
-                slashes.push(ds.clone());
-            }
-        }
-        BlockBody {
-            filed_disputes: filed,
-            resolved_disputes: resolved,
-            double_sign_slashes: slashes,
-            ledger_txs: front,
-            ..Default::default()
-        }
-    };
-
-    // 1. Pack ready confirmed `TxExecutionRecord`s into `body.executed_tx_refs` (strictly ascending, in-window)
-    if body.executed_tx_refs.is_empty() && !core.pending_records.is_empty() {
-        let mut refs: Vec<(Hash32, Hash32)> = Vec::new();
-        for (&tx_cid, rec) in &core.pending_records {
-            let already_stub = core
-                .store
-                .get_leaf(StateTreeId::Stubs, &key_hash32(PREFIX_STUB, &tx_cid))
-                .is_some();
-            let already_rej = core
-                .store
-                .get_leaf(StateTreeId::Stubs, &key_hash32(PREFIX_REJECT, &tx_cid))
-                .is_some();
-            if already_stub || already_rej {
+            if !slash_seen.insert(k) {
                 continue;
             }
-            if rec.tx_header.block_ref >= h
-                || h > rec
-                    .tx_header
-                    .block_ref
-                    .saturating_add(params_h.tx_inclusion_window_blocks)
+            if verify_double_sign_report_for_pool(&core.store, &core.store, ds, h).is_err() {
+                evict_ds_keys.insert(k);
+                continue;
+            }
+            if b.double_sign_slashes.len() >= params_h.max_disputes_per_block {
+                continue;
+            }
+            b.double_sign_slashes.push(ds.clone());
+            if !fits_budgets(&b, &evidence) {
+                b.double_sign_slashes.pop();
+                break;
+            }
+        }
+
+        // 2. Pack verified `0x56 REVIEW_CERT` resolutions (`<= max_disputes_per_block`, sorted by case_id)
+        for (&case_id, cert) in &core.pending_review_certs {
+            if verify_review_cert_for_pool(&core.store, &core.store, cert, h).is_err() {
+                evict_review_cases.insert(case_id);
+                continue;
+            }
+            if b.resolved_disputes.len() >= params_h.max_disputes_per_block {
+                continue;
+            }
+            b.resolved_disputes.push(cert.clone());
+            if !fits_budgets(&b, &evidence) {
+                b.resolved_disputes.pop();
+                break;
+            }
+        }
+        b.resolved_disputes.sort_by_key(|c| c.ruling.case_id);
+
+        // 3. Pack verified `0x02 PROOF_CHALLENGE` disputes (`<= max_disputes_per_block`, sorted by tx_cid)
+        let mut seen_dispute_targets = BTreeSet::new();
+        for tx in &core.pending_disputes {
+            let cid = tx.tx_cid();
+            if verify_proof_challenge_for_pool(&core.store, &core.store, tx, h).is_err() {
+                evict_dispute_cids.insert(cid);
+                continue;
+            }
+            if b.filed_disputes.len() >= params_h.max_disputes_per_block
+                || seen_sender_seq.contains(&(tx.sender, tx.seq_num))
             {
                 continue;
             }
-            refs.push((tx_cid, rec.outcome_cert.cert_hash()));
-        }
-        refs.sort_by_key(|a| a.0);
-        refs.truncate(params_h.max_executed_txs_per_block);
-        body.executed_tx_refs = refs;
-    }
-
-    // 2. Pack ready `da_confirmed_txs` + supporting `evidence.da_receipts` (`SPEC-01 §6.1 / SPEC-03 §2.2`)
-    let mut evidence = ProposeEvidence::default();
-    let mut slashed_phase2: BTreeSet<NodeId> = BTreeSet::new();
-    for ds in &body.double_sign_slashes {
-        slashed_phase2.insert(ds.witness_id);
-    }
-    for cert in &body.resolved_disputes {
-        if cert.ruling.verdict == 1 {
-            slashed_phase2.extend(cert.ruling.offending_nodes.iter().copied());
-        }
-    }
-    if body.da_confirmed_txs.is_empty() && !core.pending_da_receipts.is_empty() {
-        let valid_archives: BTreeSet<NodeId> = core
-            .store
-            .get_leaf(StateTreeId::Gas, &key_gas_singleton())
-            .and_then(|raw| GasSingletonLeaf::decode_canonical(&raw).ok())
-            .map(|g| {
-                g.active_archives_sorted
-                    .into_iter()
-                    .filter(|nid| !slashed_phase2.contains(nid))
-                    .collect()
-            })
-            .unwrap_or_default();
-        if !valid_archives.is_empty() {
-            let req_copies = params_h.da_required_copies.min(valid_archives.len()).max(1);
-            let max_first = params_h.max_da_receipts_per_block / req_copies;
-            let same_block_pass: BTreeSet<Hash32> = body
-                .executed_tx_refs
-                .iter()
-                .filter_map(|(cid, _)| {
-                    core.pending_records.get(cid).and_then(|r| {
-                        (r.outcome_cert.outcome.verdict_kind == CommitteeOutcome::VERDICT_PASS)
-                            .then_some(*cid)
-                    })
-                })
-                .collect();
-            let mut confirmed = Vec::new();
-            let mut supporting = Vec::new();
-            for (&tx_cid, by_arch) in &core.pending_da_receipts {
-                if confirmed.len() >= max_first {
+            if let TxPayloadHead::ProofChallenge { target_tx_cid, .. } = &tx.payload_head
+                && seen_dispute_targets.insert(*target_tx_cid)
+            {
+                b.filed_disputes.push(tx.clone());
+                if fits_budgets(&b, &evidence) {
+                    seen_sender_seq.insert((tx.sender, tx.seq_num));
+                } else {
+                    b.filed_disputes.pop();
+                    seen_dispute_targets.remove(target_tx_cid);
                     break;
                 }
-                let in_stubs = same_block_pass.contains(&tx_cid)
-                    || core
-                        .store
-                        .get_leaf(StateTreeId::Stubs, &key_hash32(PREFIX_STUB, &tx_cid))
-                        .is_some();
-                let already_da = core
-                    .store
-                    .get_leaf(StateTreeId::Stubs, &key_hash32(PREFIX_DA_CONFIRMED, &tx_cid))
-                    .is_some();
-                if !in_stubs || already_da {
+            }
+        }
+        b.filed_disputes.sort_by_key(TxHeader::tx_cid);
+
+        // 4. Pack verified `ledger_txs` (`<= max_ledger_txs_per_block`, `<= max_joins_per_block`,
+        //    at most 1 DevnetAirdrop per recipient per block without evicting future airdrops!)
+        let mut front = Vec::new();
+        let mut commits = Vec::new();
+        let mut join_count = 0usize;
+        let mut seen_join_nodes = BTreeSet::new();
+        let mut seen_join_seeds = BTreeSet::new();
+        let mut seen_airdrop_recips = BTreeSet::new();
+        let mut seen_commit_goals = BTreeSet::new();
+        for tx in &core.pending_ledger_txs {
+            let cid = tx.tx_cid();
+            if verify_ledger_tx_header_for_pool(&core.store, &core.store, tx, h).is_err() {
+                evict_ledger_cids.insert(cid);
+                continue;
+            }
+            if front.len() + commits.len() >= params_h.max_ledger_txs_per_block
+                || seen_sender_seq.contains(&(tx.sender, tx.seq_num))
+            {
+                continue;
+            }
+            match &tx.payload_head {
+                TxPayloadHead::DevnetAirdrop { recipient } => {
+                    if !seen_airdrop_recips.insert(*recipient) {
+                        // Valid for a future block — do NOT evict!
+                        continue;
+                    }
+                }
+                TxPayloadHead::NodeBond {
+                    node_id,
+                    register_opt: Some(spec),
+                    ..
+                } => {
+                    if join_count >= params_h.max_joins_per_block
+                        || seen_join_nodes.contains(node_id)
+                        || seen_join_seeds.contains(&spec.seed_pubkey)
+                    {
+                        continue;
+                    }
+                    join_count += 1;
+                    seen_join_nodes.insert(*node_id);
+                    seen_join_seeds.insert(spec.seed_pubkey.clone());
+                }
+                TxPayloadHead::GoalCommit { goal_id, .. }
+                    if !seen_commit_goals.insert((tx.sender, goal_id.clone())) =>
+                {
                     continue;
                 }
-                let exp_mh = lookup_manifest_hash(
-                    &core.store,
-                    &core.pending_records,
-                    &core.tx_manifest_hashes,
-                    &tx_cid,
-                );
-                let mut valid_rcpts = Vec::new();
-                for (arch_id, rcpt) in by_arch {
-                    if valid_archives.contains(arch_id)
-                        && verify_da_receipt(&core.store, rcpt, h, exp_mh.as_ref(), &valid_archives)
-                            .is_ok()
-                    {
-                        valid_rcpts.push(rcpt.clone());
-                    }
-                }
-                if valid_rcpts.len() >= req_copies {
-                    confirmed.push(tx_cid);
-                    supporting.extend(valid_rcpts.into_iter().take(req_copies));
-                }
+                _ => {}
             }
-            confirmed.sort();
-            body.da_confirmed_txs = confirmed;
-            evidence.da_receipts = supporting;
+            seen_sender_seq.insert((tx.sender, tx.seq_num));
+            if tx.payload_head.tag() == TAG_TX_GOAL_COMMIT {
+                commits.push(tx.clone());
+            } else {
+                front.push(tx.clone());
+            }
         }
+        // Pack into `b.ledger_txs` honoring CBOR byte budget (`front` first, then `commits`)
+        for tx in front.into_iter().chain(commits) {
+            b.ledger_txs.push(tx);
+            if !fits_budgets(&b, &evidence) {
+                b.ledger_txs.pop();
+                break;
+            }
+        }
+        b
+    };
+
+    // Apply mempool evictions of permanently invalid/stale entries discovered above (`F-01`)
+    if !evict_ledger_cids.is_empty() {
+        core.pending_ledger_txs
+            .retain(|tx| !evict_ledger_cids.contains(&tx.tx_cid()));
+    }
+    if !evict_dispute_cids.is_empty() {
+        core.pending_disputes
+            .retain(|tx| !evict_dispute_cids.contains(&tx.tx_cid()));
+    }
+    for cid in evict_review_cases {
+        core.pending_review_certs.remove(&cid);
+    }
+    if !evict_ds_keys.is_empty() {
+        core.pending_double_signs.retain(|ds| {
+            !evict_ds_keys.contains(&(ds.witness_id, ds.block_height, ds.round, ds.step))
+        });
     }
 
-    // 2b. Pack verified `0x32 NODE_HEARTBEAT` & `0x31 NODE_LEAVE` (`NODE_LEAVE > NODE_HEARTBEAT`)
-    if body.dropped_nodes.is_empty() && !core.pending_node_leaves.is_empty() {
-        let mut drops = Vec::new();
-        for (&nid, env) in &core.pending_node_leaves {
-            if !slashed_phase2.contains(&nid)
-                && verify_node_control_envelope(&core.store, env, h).is_ok()
-            {
-                drops.push((nid, 1u8)); // 1 = GRACEFUL_LEAVE
-                evidence.node_controls.push(env.clone());
+    if !is_recovery {
+        // 5. Pack ready confirmed `TxExecutionRecord`s into `body.executed_tx_refs` (strictly ascending, in-window)
+        if body.executed_tx_refs.is_empty() && !core.pending_records.is_empty() {
+            let mut refs: Vec<(Hash32, Hash32)> = Vec::new();
+            for (&tx_cid, rec) in &core.pending_records {
+                let already_stub = core
+                    .store
+                    .get_leaf(StateTreeId::Stubs, &key_hash32(PREFIX_STUB, &tx_cid))
+                    .is_some();
+                let already_rej = core
+                    .store
+                    .get_leaf(StateTreeId::Stubs, &key_hash32(PREFIX_REJECT, &tx_cid))
+                    .is_some();
+                if already_stub || already_rej {
+                    continue;
+                }
+                if rec.tx_header.block_ref >= h
+                    || h > rec
+                        .tx_header
+                        .block_ref
+                        .saturating_add(params_h.tx_inclusion_window_blocks)
+                {
+                    continue;
+                }
+                refs.push((tx_cid, rec.outcome_cert.cert_hash()));
+            }
+            refs.sort_by_key(|a| a.0);
+            refs.truncate(params_h.max_executed_txs_per_block);
+            for item in refs {
+                body.executed_tx_refs.push(item);
+                if !body_was_queued && !fits_budgets(&body, &evidence) {
+                    body.executed_tx_refs.pop();
+                    break;
+                }
             }
         }
-        drops.sort_by_key(|x| x.0);
-        body.dropped_nodes = drops;
-    }
-    if body.node_updates.is_empty() && !core.pending_node_updates.is_empty() {
+
+        // 6. Pack ready `da_confirmed_txs` + supporting `evidence.da_receipts` (`SPEC-01 §6.1 / SPEC-03 §2.2`)
+        let mut slashed_phase2: BTreeSet<NodeId> = BTreeSet::new();
+        for ds in &body.double_sign_slashes {
+            slashed_phase2.insert(ds.witness_id);
+        }
+        for cert in &body.resolved_disputes {
+            if cert.ruling.verdict == 1 {
+                slashed_phase2.extend(cert.ruling.offending_nodes.iter().copied());
+            }
+        }
+        if body.da_confirmed_txs.is_empty() && !core.pending_da_receipts.is_empty() {
+            let valid_archives: BTreeSet<NodeId> = core
+                .store
+                .get_leaf(StateTreeId::Gas, &key_gas_singleton())
+                .and_then(|raw| GasSingletonLeaf::decode_canonical(&raw).ok())
+                .map(|g| {
+                    g.active_archives_sorted
+                        .into_iter()
+                        .filter(|nid| !slashed_phase2.contains(nid))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !valid_archives.is_empty() {
+                let req_copies = params_h.da_required_copies.min(valid_archives.len()).max(1);
+                let max_first = params_h.max_da_receipts_per_block / req_copies;
+                let same_block_pass: BTreeSet<Hash32> = body
+                    .executed_tx_refs
+                    .iter()
+                    .filter_map(|(cid, _)| {
+                        core.pending_records.get(cid).and_then(|r| {
+                            (r.outcome_cert.outcome.verdict_kind == CommitteeOutcome::VERDICT_PASS)
+                                .then_some(*cid)
+                        })
+                    })
+                    .collect();
+                for (&tx_cid, by_arch) in &core.pending_da_receipts {
+                    if body.da_confirmed_txs.len() >= max_first
+                        || evidence.da_receipts.len().saturating_add(req_copies) > 512
+                    {
+                        break;
+                    }
+                    let in_stubs = same_block_pass.contains(&tx_cid)
+                        || core
+                            .store
+                            .get_leaf(StateTreeId::Stubs, &key_hash32(PREFIX_STUB, &tx_cid))
+                            .is_some();
+                    let already_da = core
+                        .store
+                        .get_leaf(StateTreeId::Stubs, &key_hash32(PREFIX_DA_CONFIRMED, &tx_cid))
+                        .is_some();
+                    if !in_stubs || already_da {
+                        continue;
+                    }
+                    let Some(exp_mh) = lookup_manifest_hash(
+                        &core.store,
+                        &core.pending_records,
+                        &core.tx_manifest_hashes,
+                        &tx_cid,
+                    ) else {
+                        continue;
+                    };
+                    let mut valid_rcpts = Vec::new();
+                    for (arch_id, rcpt) in by_arch {
+                        if valid_archives.contains(arch_id)
+                            && verify_da_receipt(
+                                &core.store,
+                                &core.store,
+                                rcpt,
+                                h,
+                                &exp_mh,
+                                &valid_archives,
+                            )
+                            .is_ok()
+                        {
+                            valid_rcpts.push(rcpt.clone());
+                        }
+                    }
+                    if valid_rcpts.len() >= req_copies {
+                        let added: Vec<_> = valid_rcpts.into_iter().take(req_copies).collect();
+                        let prev_ev_len = evidence.da_receipts.len();
+                        body.da_confirmed_txs.push(tx_cid);
+                        evidence.da_receipts.extend(added);
+                        if !body_was_queued && !fits_budgets(&body, &evidence) {
+                            body.da_confirmed_txs.pop();
+                            evidence.da_receipts.truncate(prev_ev_len);
+                            break;
+                        }
+                    }
+                }
+                body.da_confirmed_txs.sort();
+            }
+        }
+
+        // 7. Pack verified `0x31 NODE_LEAVE` + `0x32 NODE_HEARTBEAT` (`NODE_LEAVE > NODE_HEARTBEAT`),
+        //    then validate & pack `reason = 2 (LEASE_EXPIRED)` ONLY for non-renewed expired nodes (`F-01`)!
+        if body.dropped_nodes.is_empty() && !core.pending_node_leaves.is_empty() {
+            for (&nid, env) in &core.pending_node_leaves {
+                if slashed_phase2.contains(&nid) {
+                    continue;
+                }
+                if verify_node_control_envelope(&core.store, &core.store, env, h).is_err() {
+                    evict_leave_nodes.insert(nid);
+                    continue;
+                }
+                if body.dropped_nodes.len() >= MAX_DROPPED_NODES_PER_BLOCK
+                    || evidence.node_controls.len() >= 512
+                {
+                    break;
+                }
+                body.dropped_nodes.push((nid, 1u8)); // 1 = GRACEFUL_LEAVE
+                evidence.node_controls.push(env.clone());
+                if !body_was_queued && !fits_budgets(&body, &evidence) {
+                    body.dropped_nodes.pop();
+                    evidence.node_controls.pop();
+                    break;
+                }
+            }
+        }
         let leaving_ids: BTreeSet<NodeId> = body.dropped_nodes.iter().map(|(id, _)| *id).collect();
-        let mut upds = Vec::new();
-        for (&nid, (env, upd)) in &core.pending_node_updates {
-            if !slashed_phase2.contains(&nid)
-                && !leaving_ids.contains(&nid)
-                && verify_node_control_envelope(&core.store, env, h).is_ok()
-            {
-                upds.push(upd.clone());
+        if body.node_updates.is_empty() && !core.pending_node_updates.is_empty() {
+            for (&nid, (env, upd)) in &core.pending_node_updates {
+                if slashed_phase2.contains(&nid) || leaving_ids.contains(&nid) {
+                    continue;
+                }
+                if verify_node_control_envelope(&core.store, &core.store, env, h).is_err() {
+                    evict_update_nodes.insert(nid);
+                    continue;
+                }
+                if body.node_updates.len() >= params_h.max_node_updates_per_block
+                    || evidence.node_controls.len() >= 512
+                {
+                    break;
+                }
+                body.node_updates.push(upd.clone());
                 evidence.node_controls.push(env.clone());
+                if !body_was_queued && !fits_budgets(&body, &evidence) {
+                    body.node_updates.pop();
+                    evidence.node_controls.pop();
+                    break;
+                }
             }
+            body.node_updates.sort_by_key(|u| u.node_id);
         }
-        upds.sort_by_key(|u| u.node_id);
-        body.node_updates = upds;
-    }
-
-    // 3. SPEC-01 §6.1 Phase 6a: archive audit slice (`h % archive_audit_interval_blocks == 0`)
-    if h.is_multiple_of(params_h.archive_audit_interval_blocks)
-        && body.passed_archive_nodes.is_empty()
-    {
-        let slice = compute_archive_audit_slice(&core.store, &core.store, h, &slashed_phase2);
-        if !slice.is_empty() {
-            if core.store.archivable_list_len(h - 1) == 0 {
-                // Empty `ArchivableList[h-1]`: all archives in `audit_slice` pass by default!
-                body.passed_archive_nodes = slice;
-            } else if let Some(proofs_for_h) = core.pending_archive_audits.get(&h) {
-                let mut passed = Vec::new();
-                let mut audit_ev = Vec::new();
-                for &nid in &slice {
-                    if let Some(proof) = proofs_for_h.get(&nid)
-                        && verify_archive_audit_proof(&core.store, &core.store, proof, h, &slice)
-                            .is_ok()
-                    {
-                        passed.push(nid);
-                        audit_ev.push(proof.clone());
+        // F-01: Emit `reason = 2 (LEASE_EXPIRED)` ONLY AFTER checking `node_updates` renewals
+        // and ONLY when `leaf.lease_until_block < h` — NEVER drop a node with a valid renewal!
+        if !body_was_queued
+            && let Some(pre_roster) = resolve_effective_pre_roster(&core.store, h)
+        {
+            let renewed_ids: BTreeSet<NodeId> =
+                body.node_updates.iter().map(|u| u.node_id).collect();
+            for (&nid, leaf) in &pre_roster {
+                if body.dropped_nodes.len() >= MAX_DROPPED_NODES_PER_BLOCK {
+                    break;
+                }
+                if slashed_phase2.contains(&nid)
+                    || leaving_ids.contains(&nid)
+                    || renewed_ids.contains(&nid)
+                {
+                    continue;
+                }
+                if leaf.lease_until_block < h {
+                    body.dropped_nodes.push((nid, 2u8)); // 2 = LEASE_EXPIRED
+                    if !fits_budgets(&body, &evidence) {
+                        body.dropped_nodes.pop();
+                        break;
                     }
                 }
-                passed.sort();
-                body.passed_archive_nodes = passed;
-                evidence.archive_audits = audit_ev;
             }
         }
+        body.dropped_nodes.sort_by_key(|x| x.0);
+        body.dropped_nodes.dedup_by_key(|x| x.0);
+
+        // 8. SPEC-01 §6.1 Phase 6a: archive audit slice (`h % archive_audit_interval_blocks == 0`)
+        if h.is_multiple_of(params_h.archive_audit_interval_blocks)
+            && body.passed_archive_nodes.is_empty()
+        {
+            let slice = compute_archive_audit_slice(&core.store, &core.store, h, &slashed_phase2);
+            if !slice.is_empty() {
+                if core.store.archivable_list_len(h - 1) == 0 {
+                    body.passed_archive_nodes = slice;
+                } else if let Some(proofs_for_h) = core.pending_archive_audits.get(&h) {
+                    for &nid in &slice {
+                        if evidence.archive_audits.len() >= params_h.max_archive_audits_per_block {
+                            break;
+                        }
+                        if let Some(proof) = proofs_for_h.get(&nid)
+                            && verify_archive_audit_proof(&core.store, &core.store, proof, h, &slice)
+                                .is_ok()
+                        {
+                            body.passed_archive_nodes.push(nid);
+                            evidence.archive_audits.push(proof.clone());
+                            if !body_was_queued && !fits_budgets(&body, &evidence) {
+                                body.passed_archive_nodes.pop();
+                                evidence.archive_audits.pop();
+                                break;
+                            }
+                        }
+                    }
+                    body.passed_archive_nodes.sort();
+                }
+            }
+        }
+    }
+
+    for nid in evict_leave_nodes {
+        core.pending_node_leaves.remove(&nid);
+    }
+    for nid in evict_update_nodes {
+        core.pending_node_updates.remove(&nid);
     }
 
     let NodeCore {
@@ -551,11 +878,13 @@ fn try_propose_current_round(node: &NodeInner) -> Vec<BftAction> {
         wal,
         bft,
         pending_records,
+        pending_ledger_txs,
         ..
     } = &mut *core;
 
-    bft.try_propose(&node.auth_keypair, wal, |round| {
-        let (hdr, body_built, _) = build_candidate_block(
+    let res = bft.try_propose(&node.auth_keypair, wal, |round| {
+        // Fast path: full assembled candidate body succeeds cleanly in O(1).
+        if let Ok((hdr, body_built, _)) = build_candidate_block(
             store,
             store,
             lips,
@@ -567,11 +896,291 @@ fn try_propose_current_round(node: &NodeInner) -> Vec<BftAction> {
             body.clone(),
             pending_records,
             !body_was_queued,
+        ) {
+            // Keep `evidence.da_receipts` trimmed to `body_built.da_confirmed_txs`
+            let da_set: BTreeSet<Hash32> = body_built.da_confirmed_txs.iter().copied().collect();
+            evidence.da_receipts.retain(|r| da_set.contains(&r.tx_cid));
+            return Some((hdr, body_built, evidence));
+        }
+        if body_was_queued {
+            return None;
+        }
+
+        // F-01 Zero-Halt Incremental Dry-Run Fallback: one conflicting/poisoned mempool entry
+        // MUST NEVER halt block production! Incrementally pack only mutually valid items.
+        let mut safe_body = BlockBody::default();
+        let mut safe_ev = ProposeEvidence::default();
+        let mut bad_ledger_cids = BTreeSet::new();
+
+        for ds in &body.double_sign_slashes {
+            let mut trial = safe_body.clone();
+            trial.double_sign_slashes.push(ds.clone());
+            if fits_budgets(&trial, &safe_ev)
+                && build_candidate_block(
+                    store,
+                    store,
+                    lips,
+                    h,
+                    node.node_id,
+                    round,
+                    ts,
+                    reveal.clone(),
+                    trial.clone(),
+                    pending_records,
+                    false,
+                )
+                .is_ok()
+            {
+                safe_body = trial;
+            }
+        }
+        for cert in &body.resolved_disputes {
+            let mut trial = safe_body.clone();
+            trial.resolved_disputes.push(cert.clone());
+            trial.resolved_disputes.sort_by_key(|c| c.ruling.case_id);
+            if fits_budgets(&trial, &safe_ev)
+                && build_candidate_block(
+                    store,
+                    store,
+                    lips,
+                    h,
+                    node.node_id,
+                    round,
+                    ts,
+                    reveal.clone(),
+                    trial.clone(),
+                    pending_records,
+                    false,
+                )
+                .is_ok()
+            {
+                safe_body = trial;
+            }
+        }
+        for tx in &body.filed_disputes {
+            let mut trial = safe_body.clone();
+            trial.filed_disputes.push(tx.clone());
+            trial.filed_disputes.sort_by_key(TxHeader::tx_cid);
+            if fits_budgets(&trial, &safe_ev)
+                && build_candidate_block(
+                    store,
+                    store,
+                    lips,
+                    h,
+                    node.node_id,
+                    round,
+                    ts,
+                    reveal.clone(),
+                    trial.clone(),
+                    pending_records,
+                    false,
+                )
+                .is_ok()
+            {
+                safe_body = trial;
+            }
+        }
+        if !body.executed_tx_refs.is_empty() {
+            let mut trial = safe_body.clone();
+            trial.executed_tx_refs = body.executed_tx_refs.clone();
+            if let Ok((_, built, _)) = build_candidate_block(
+                store,
+                store,
+                lips,
+                h,
+                node.node_id,
+                round,
+                ts,
+                reveal.clone(),
+                trial,
+                pending_records,
+                true,
+            ) && fits_budgets(&built, &safe_ev)
+            {
+                safe_body.executed_tx_refs = built.executed_tx_refs;
+            }
+        }
+        for &cid in &body.da_confirmed_txs {
+            let mut trial = safe_body.clone();
+            trial.da_confirmed_txs.push(cid);
+            trial.da_confirmed_txs.sort();
+            let mut trial_ev = safe_ev.clone();
+            trial_ev.da_receipts.extend(
+                evidence
+                    .da_receipts
+                    .iter()
+                    .filter(|r| r.tx_cid == cid)
+                    .cloned(),
+            );
+            if fits_budgets(&trial, &trial_ev)
+                && build_candidate_block(
+                    store,
+                    store,
+                    lips,
+                    h,
+                    node.node_id,
+                    round,
+                    ts,
+                    reveal.clone(),
+                    trial.clone(),
+                    pending_records,
+                    false,
+                )
+                .is_ok()
+            {
+                safe_body = trial;
+                safe_ev = trial_ev;
+            }
+        }
+        for tx in &body.ledger_txs {
+            let mut trial = safe_body.clone();
+            trial.ledger_txs.push(tx.clone());
+            if fits_budgets(&trial, &safe_ev)
+                && build_candidate_block(
+                    store,
+                    store,
+                    lips,
+                    h,
+                    node.node_id,
+                    round,
+                    ts,
+                    reveal.clone(),
+                    trial.clone(),
+                    pending_records,
+                    false,
+                )
+                .is_ok()
+            {
+                safe_body = trial;
+            } else if verify_ledger_tx_header_for_pool(store, store, tx, h).is_err() {
+                bad_ledger_cids.insert(tx.tx_cid());
+            }
+        }
+        if !bad_ledger_cids.is_empty() {
+            pending_ledger_txs.retain(|tx| !bad_ledger_cids.contains(&tx.tx_cid()));
+        }
+        for upd in &body.node_updates {
+            let mut trial = safe_body.clone();
+            trial.node_updates.push(upd.clone());
+            trial.node_updates.sort_by_key(|u| u.node_id);
+            let mut trial_ev = safe_ev.clone();
+            if let Some(env) = evidence
+                .node_controls
+                .iter()
+                .find(|e| e.node_id == upd.node_id)
+            {
+                trial_ev.node_controls.push(env.clone());
+            }
+            if fits_budgets(&trial, &trial_ev)
+                && build_candidate_block(
+                    store,
+                    store,
+                    lips,
+                    h,
+                    node.node_id,
+                    round,
+                    ts,
+                    reveal.clone(),
+                    trial.clone(),
+                    pending_records,
+                    false,
+                )
+                .is_ok()
+            {
+                safe_body = trial;
+                safe_ev = trial_ev;
+            }
+        }
+        for &(nid, reason) in &body.dropped_nodes {
+            let mut trial = safe_body.clone();
+            trial.dropped_nodes.push((nid, reason));
+            trial.dropped_nodes.sort_by_key(|x| x.0);
+            let mut trial_ev = safe_ev.clone();
+            if reason == 1
+                && let Some(env) = evidence.node_controls.iter().find(|e| e.node_id == nid)
+            {
+                trial_ev.node_controls.push(env.clone());
+            }
+            if fits_budgets(&trial, &trial_ev)
+                && build_candidate_block(
+                    store,
+                    store,
+                    lips,
+                    h,
+                    node.node_id,
+                    round,
+                    ts,
+                    reveal.clone(),
+                    trial.clone(),
+                    pending_records,
+                    false,
+                )
+                .is_ok()
+            {
+                safe_body = trial;
+                safe_ev = trial_ev;
+            }
+        }
+        if !body.passed_archive_nodes.is_empty() {
+            let mut trial = safe_body.clone();
+            trial.passed_archive_nodes = body.passed_archive_nodes.clone();
+            let mut trial_ev = safe_ev.clone();
+            trial_ev.archive_audits = evidence.archive_audits.clone();
+            if fits_budgets(&trial, &trial_ev)
+                && build_candidate_block(
+                    store,
+                    store,
+                    lips,
+                    h,
+                    node.node_id,
+                    round,
+                    ts,
+                    reveal.clone(),
+                    trial.clone(),
+                    pending_records,
+                    false,
+                )
+                .is_ok()
+            {
+                safe_body = trial;
+                safe_ev = trial_ev;
+            }
+        }
+
+        if let Ok((hdr, body_built, _)) = build_candidate_block(
+            store,
+            store,
+            lips,
+            h,
+            node.node_id,
+            round,
+            ts,
+            reveal.clone(),
+            safe_body,
+            pending_records,
+            false,
+        ) {
+            return Some((hdr, body_built, safe_ev));
+        }
+
+        // Ultimate safety net: empty valid block so consensus NEVER halts on mempool poison!
+        let (hdr, body_built, _) = build_candidate_block(
+            store,
+            store,
+            lips,
+            h,
+            node.node_id,
+            round,
+            ts,
+            reveal,
+            BlockBody::default(),
+            pending_records,
+            false,
         )
         .ok()?;
-        Some((hdr, body_built, evidence))
-    })
-    .unwrap_or_default()
+        Some((hdr, body_built, ProposeEvidence::default()))
+    });
+    handle_bft_wal_result(bft, res)
 }
 
 fn verify_and_handle_propose(node: &NodeInner, prop: BlockPropose) -> Vec<BftAction> {
@@ -591,7 +1200,7 @@ fn verify_and_handle_propose(node: &NodeInner, prop: BlockPropose) -> Vec<BftAct
         tx_manifest_hashes,
         ..
     } = &mut *core;
-    bft.on_propose(prop, &node.auth_keypair, wal, |hdr, body| {
+    let res = bft.on_propose(prop, &node.auth_keypair, wal, |hdr, body| {
         let block_recs = resolve_records_for_body(store, pending_records, records_by_cert, body);
         if apply_block(store, store, lips, hdr, body, &block_recs).is_err() {
             return false;
@@ -605,8 +1214,8 @@ fn verify_and_handle_propose(node: &NodeInner, prop: BlockPropose) -> Vec<BftAct
             return false;
         }
         true
-    })
-    .unwrap_or_default()
+    });
+    handle_bft_wal_result(bft, res)
 }
 
 pub(super) fn dispatch_bft_actions(
@@ -775,6 +1384,20 @@ pub(super) fn dispatch_bft_actions(
                             .await
                                 && let Ok(prop) = BlockPropose::from_cbor(&val)
                             {
+                                // F-05: Pre-check pulled `0x65` proposal signature/hash/quota BEFORE `0x70` pulls!
+                                let pre_ok = {
+                                    let core = node_c.core.lock().unwrap();
+                                    let params = core.store.params_at(core.bft.cfg.height);
+                                    prop.header.header_hash() == request.header_hash
+                                        && core.bft.precheck_propose_before_pulls(
+                                            &prop,
+                                            params.max_executed_txs_per_block,
+                                            params.max_block_body_bytes,
+                                        )
+                                };
+                                if !pre_ok {
+                                    continue;
+                                }
                                 if !prop.body.executed_tx_refs.is_empty() {
                                     ensure_missing_tx_records(
                                         node_c.clone(),
@@ -797,8 +1420,11 @@ pub(super) fn dispatch_bft_actions(
                     node.metrics
                         .double_signs_detected
                         .fetch_add(1, Ordering::Relaxed);
-                    {
+                    let should_broadcast = {
                         let mut core = node.core.lock().unwrap();
+                        if core.double_signs.len() >= MAX_PENDING_DOUBLE_SIGNS {
+                            core.double_signs.remove(0);
+                        }
                         core.double_signs.push(ds.clone());
                         let dup = core.pending_double_signs.iter().any(|x| {
                             x.witness_id == ds.witness_id
@@ -809,17 +1435,22 @@ pub(super) fn dispatch_bft_actions(
                         if !dup && core.pending_double_signs.len() < MAX_PENDING_DOUBLE_SIGNS {
                             core.pending_double_signs.push(ds.clone());
                         }
-                    }
-                    let peers: Vec<NodeId> = node.peers.read().await.keys().copied().collect();
-                    for t in peers {
-                        let node_c = node.clone();
-                        let dsc = ds.clone();
-                        tokio::spawn(async move {
-                            if let Ok(conn) = get_or_connect_peer(node_c, t, None).await {
-                                let _ =
-                                    send_one_way_typed(&conn, TAG_DOUBLE_SIGN_REPORT, &dsc).await;
-                            }
-                        });
+                        // F-12: Deduplicate outbound `0x66` broadcasts per `(witness_id, height)`.
+                        core.broadcast_double_signs
+                            .insert((ds.witness_id, ds.block_height))
+                    };
+                    if should_broadcast {
+                        let peers: Vec<NodeId> = node.peers.read().await.keys().copied().collect();
+                        for t in peers {
+                            let node_c = node.clone();
+                            let dsc = ds.clone();
+                            tokio::spawn(async move {
+                                if let Ok(conn) = get_or_connect_peer(node_c, t, None).await {
+                                    let _ = send_one_way_typed(&conn, TAG_DOUBLE_SIGN_REPORT, &dsc)
+                                        .await;
+                                }
+                            });
+                        }
                     }
                 }
                 BftAction::FinalizeBlock(block) => {
@@ -837,8 +1468,60 @@ pub(super) fn dispatch_bft_actions(
     })
 }
 
+/// F-02 + F-03: Single-pass finalized-block verification & commit (`apply_block` runs ONCE!).
+/// Routes inline `0x82`, S2d-reconstructed blocks, and `0x74/0x75` strictly through
+/// `BftEngine::on_finalized_block` before committing, rolling back `BftStep::Finalized` if
+/// SQLite commit fails so a node can never brick at `Finalized`.
+pub(super) fn finalize_and_commit_block(node: &NodeInner, block: &Block) -> bool {
+    let mut core = node.core.lock().unwrap();
+    if core.bft.step == BftStep::SafetyHalted {
+        return false;
+    }
+    let h = block.header.block_height;
+    if h != core.store.latest_height() + 1 || h != core.bft.cfg.height {
+        return false;
+    }
+    let mut cached: Option<(BTreeMap<Hash32, TxExecutionRecord>, BlockApplyResult)> = None;
+    let acts = {
+        let NodeCore {
+            store,
+            lips,
+            bft,
+            pending_records,
+            records_by_cert,
+            ..
+        } = &mut *core;
+        bft.on_finalized_block(block.clone(), |hdr, body| {
+            let block_recs =
+                resolve_records_for_body(store, pending_records, records_by_cert, body);
+            if block_recs.len() != body.executed_tx_refs.len() {
+                return false;
+            }
+            match apply_block(store, store, lips, hdr, body, &block_recs) {
+                Ok(res) => {
+                    cached = Some((block_recs, res));
+                    true
+                }
+                Err(_) => false,
+            }
+        })
+    };
+    if !matches!(acts.as_slice(), [BftAction::FinalizeBlock(_)]) {
+        return false;
+    }
+    let Some((block_recs, res)) = cached else {
+        core.bft.reset_uncommitted_finalization();
+        return false;
+    };
+    commit_precomputed_block(node, &mut core, block, &block_recs, &res)
+}
+
 pub(super) fn commit_finalized_block(node: &NodeInner, block: &Block) -> bool {
     let mut core = node.core.lock().unwrap();
+    // F-02: Never commit any block once `BftEngine` has entered `SafetyHalted`!
+    if core.bft.step == BftStep::SafetyHalted {
+        return false;
+    }
     let h = block.header.block_height;
     let cur_h = core.store.latest_height();
     if h != cur_h + 1 {
@@ -859,15 +1542,36 @@ pub(super) fn commit_finalized_block(node: &NodeInner, block: &Block) -> bool {
         &block_recs,
     ) {
         Ok(r) => r,
-        Err(_) => return false,
+        Err(_) => {
+            core.bft.reset_uncommitted_finalization();
+            return false;
+        }
     };
-    let NodeCore { store, wal, .. } = &mut *core;
-    if store
-        .commit_block_and_clean_wal(wal, block, &block_recs, &res)
+    commit_precomputed_block(node, &mut core, block, &block_recs, &res)
+}
+
+fn commit_precomputed_block(
+    node: &NodeInner,
+    core: &mut NodeCore,
+    block: &Block,
+    block_recs: &BTreeMap<Hash32, TxExecutionRecord>,
+    res: &BlockApplyResult,
+) -> bool {
+    let h = block.header.block_height;
+    // F-04 / F-14 / P3D-20: Commit SQLite atomically FIRST; once committed, treat WAL truncation
+    // failure as a logged warning and ALWAYS advance BftEngine to `h + 1` and prune mempools!
+    if core
+        .store
+        .commit_block_atomic(block, block_recs, res)
         .is_err()
     {
+        core.bft.reset_uncommitted_finalization();
         return false;
     }
+    if let Err(e) = core.wal.truncate_committed_through(h) {
+        eprintln!("WARN: post-commit WAL truncate failed at height {h}: {e}");
+    }
+
     core.queued_bodies.remove(&h);
     // Remove included & expired entries across all bounded mempools!
     let params_h = core.store.params_at(h);
@@ -877,8 +1581,23 @@ pub(super) fn commit_finalized_block(node: &NodeInner, block: &Block) -> bool {
         .iter()
         .map(TxHeader::tx_cid)
         .collect();
+    // P3C-06: Track ALL finalized `(sender, seq_num)` pairs so competing RPC sequence locks are cleared!
+    let mut finalized_sender_seqs: BTreeSet<(WalletId, u64)> = BTreeSet::new();
+    for tx in &block.body.ledger_txs {
+        finalized_sender_seqs.insert((tx.sender, tx.seq_num));
+    }
+    for tx in &block.body.filed_disputes {
+        finalized_sender_seqs.insert((tx.sender, tx.seq_num));
+    }
+    for (tx_cid, _) in &block.body.executed_tx_refs {
+        if let Some(rec) = block_recs.get(tx_cid) {
+            finalized_sender_seqs.insert((rec.tx_header.sender, rec.tx_header.seq_num));
+        }
+    }
+
     core.pending_ledger_txs.retain(|tx| {
         !included_cids.contains(&tx.tx_cid())
+            && !finalized_sender_seqs.contains(&(tx.sender, tx.seq_num))
             && h < tx
                 .block_ref
                 .saturating_add(params_h.tx_inclusion_window_blocks)
@@ -901,6 +1620,35 @@ pub(super) fn commit_finalized_block(node: &NodeInner, block: &Block) -> bool {
         core.pending_review_certs.remove(&cid);
         core.pending_review_votes
             .retain(|(k_cid, _, _, _), _| *k_cid != cid);
+    }
+    // F-20: Prune stale-epoch `pending_review_certs` and `pending_review_votes` against on-chain `CaseLeaf`!
+    {
+        let NodeCore {
+            store,
+            pending_review_certs,
+            pending_review_votes,
+            ..
+        } = &mut *core;
+        pending_review_certs.retain(|case_id, cert| {
+            store
+                .get_leaf(StateTreeId::Goals, &key_hash32(PREFIX_CASE, case_id))
+                .and_then(|raw| CaseLeaf::decode_canonical(&raw).ok())
+                .is_some_and(|c| {
+                    c.status == CaseLeaf::STATUS_IN_REVIEW
+                        && c.panel_height == cert.ruling.panel_height
+                        && c.panel_epoch == cert.ruling.panel_epoch
+                })
+        });
+        pending_review_votes.retain(|(case_id, ph, pe, _), _| {
+            store
+                .get_leaf(StateTreeId::Goals, &key_hash32(PREFIX_CASE, case_id))
+                .and_then(|raw| CaseLeaf::decode_canonical(&raw).ok())
+                .is_some_and(|c| {
+                    c.status == CaseLeaf::STATUS_IN_REVIEW
+                        && c.panel_height == *ph
+                        && c.panel_epoch == *pe
+                })
+        });
     }
     core.pending_records.retain(|_, rec| {
         h < rec
@@ -925,19 +1673,77 @@ pub(super) fn commit_finalized_block(node: &NodeInner, block: &Block) -> bool {
                 && p.step == ds.step)
         });
     }
+    // F-19: Track last executed `block_ref` per node_id to block `[h-2]` control envelope replays!
+    let fallback_ctrl_ref = h.saturating_sub(1);
+    for upd in &block.body.node_updates {
+        let executed_ref = core
+            .pending_node_updates
+            .remove(&upd.node_id)
+            .map(|(env, _)| env.block_ref)
+            .unwrap_or(fallback_ctrl_ref);
+        core.last_committed_control_ref
+            .entry(upd.node_id)
+            .and_modify(|prev| *prev = (*prev).max(executed_ref))
+            .or_insert(executed_ref);
+    }
+    for &(nid, reason) in &block.body.dropped_nodes {
+        let removed_ref = core
+            .pending_node_leaves
+            .remove(&nid)
+            .map(|env| env.block_ref);
+        core.pending_node_updates.remove(&nid);
+        if reason == 1 {
+            let executed_ref = removed_ref.unwrap_or(fallback_ctrl_ref);
+            core.last_committed_control_ref
+                .entry(nid)
+                .and_modify(|prev| *prev = (*prev).max(executed_ref))
+                .or_insert(executed_ref);
+        }
+    }
+    core.last_committed_control_ref
+        .retain(|_, ref_h| ref_h.saturating_add(2) >= h);
     core.pending_node_updates
         .retain(|_, (env, _)| h < env.block_ref.saturating_add(2));
     core.pending_node_leaves
         .retain(|_, env| h < env.block_ref.saturating_add(2));
-    for upd in &block.body.node_updates {
-        core.pending_node_updates.remove(&upd.node_id);
-    }
-    for (nid, _) in &block.body.dropped_nodes {
-        core.pending_node_leaves.remove(nid);
-    }
+
     core.committee
         .prune_expired(h, params_h.tx_inclusion_window_blocks);
     core.pending_archive_audits.retain(|&ah, _| ah > h);
+    // F-10: Prune incomplete S2d entries for already-committed heights!
+    core.s2d.prune_committed_through(h);
+    // F-16: Refresh `archive_peers` exclusively from authoritative on-chain `Roster[h]`!
+    if let Some(roster_h) = core.store.roster_at(h) {
+        core.archive_peers = roster_h
+            .into_iter()
+            .filter_map(|(nid, leaf)| leaf.is_archive.then_some(nid))
+            .collect();
+    }
+    // F-24: Bound/prune auxiliary maps so long-running nodes have strictly bounded RAM.
+    core.proposed_rounds.retain(|&(ph, _)| ph > h);
+    core.broadcast_double_signs
+        .retain(|&(_, dh)| dh.saturating_add(64) >= h);
+    core.emitted_audit_heights
+        .retain(|&ah| ah.saturating_add(MAX_EMITTED_AUDIT_HEIGHTS_CACHE as u64) >= h);
+    while core.tx_manifest_hashes.len() > MAX_TX_MANIFEST_HASHES_CACHE {
+        if let Some(first) = core.tx_manifest_hashes.keys().next().copied() {
+            core.tx_manifest_hashes.remove(&first);
+        } else {
+            break;
+        }
+    }
+    while core.local_promoted_receipts.len() > MAX_LOCAL_PROMOTED_RECEIPTS_CACHE {
+        if let Some(first) = core.local_promoted_receipts.keys().next().copied() {
+            core.local_promoted_receipts.remove(&first);
+        } else {
+            break;
+        }
+    }
+    let next_ctx = core.store.active_chain_hash(h + 1);
+    if core.genesis_ready_sigs.len() > 4 {
+        core.genesis_ready_sigs.retain(|ctx, _| *ctx == next_ctx);
+    }
+
     let filed_dispute_cids: Vec<Hash32> = block
         .body
         .filed_disputes
@@ -947,6 +1753,7 @@ pub(super) fn commit_finalized_block(node: &NodeInner, block: &Block) -> bool {
     let filed_set: BTreeSet<Hash32> = filed_dispute_cids.iter().copied().collect();
     core.pending_disputes.retain(|tx| {
         !filed_set.contains(&tx.tx_cid())
+            && !finalized_sender_seqs.contains(&(tx.sender, tx.seq_num))
             && h < tx
                 .block_ref
                 .saturating_add(params_h.tx_inclusion_window_blocks)
@@ -968,22 +1775,40 @@ pub(super) fn commit_finalized_block(node: &NodeInner, block: &Block) -> bool {
         bundles.maybe_auto_export(h, store, Some(archive));
     }
 
-    // Emit WS `FinalizedHeader` & `TxStatus` lifecycle notifications and release N07 seq locks!
+    // Emit WS `FinalizedHeader` to BOTH `event_tx` AND isolated `header_event_tx` (`P3C-10`)!
     let hh = block.header.header_hash();
-    let _ = node.event_tx.send(NodeEvent::FinalizedHeader {
+    let hdr_event = NodeEvent::FinalizedHeader {
         height: h,
         header_hash: hh,
         header: Box::new(block.header.clone()),
         finality_cert: block.finality_cert.clone(),
-    });
+    };
+    let _ = node.event_tx.send(hdr_event.clone());
+    let _ = node.header_event_tx.send(hdr_event);
+
+    // P3C-06: Clear `rpc_seq_locks` for ALL competing `tx_cid`s matching any finalized `(sender, seq_num)`!
+    let mut finalized_cids_all: BTreeSet<Hash32> = included_cids
+        .iter()
+        .chain(filed_set.iter())
+        .copied()
+        .collect();
+    for (tx_cid, _) in &block.body.executed_tx_refs {
+        finalized_cids_all.insert(*tx_cid);
+    }
+    for sk in &finalized_sender_seqs {
+        core.rpc_seq_locks.remove(sk);
+    }
+    for (cid, tr) in core.rpc_tracked.iter_mut() {
+        if finalized_sender_seqs.contains(&(tr.sender, tr.seq_num)) && !finalized_cids_all.contains(cid) {
+            tr.in_flight_compile = false;
+            tr.status = "SUPERSEDED".to_string();
+        }
+    }
+
     for cid in included_cids.iter().chain(filed_set.iter()) {
         if let Some(tr) = core.rpc_tracked.get_mut(cid) {
             tr.in_flight_compile = false;
             tr.status = "FINALIZED".to_string();
-            let sk = (tr.sender, tr.seq_num);
-            if core.rpc_seq_locks.get(&sk) == Some(cid) {
-                core.rpc_seq_locks.remove(&sk);
-            }
         }
         let _ = node.event_tx.send(NodeEvent::TxStatus {
             tx_cid: *cid,
@@ -1015,10 +1840,6 @@ pub(super) fn commit_finalized_block(node: &NodeInner, block: &Block) -> bool {
         if let Some(tr) = core.rpc_tracked.get_mut(tx_cid) {
             tr.in_flight_compile = false;
             tr.status = final_status.clone();
-            let sk = (tr.sender, tr.seq_num);
-            if core.rpc_seq_locks.get(&sk) == Some(tx_cid) {
-                core.rpc_seq_locks.remove(&sk);
-            }
         }
         let _ = node.event_tx.send(NodeEvent::TxStatus {
             tx_cid: *tx_cid,
@@ -1047,7 +1868,7 @@ pub(super) fn commit_finalized_block(node: &NodeInner, block: &Block) -> bool {
             da_confirmed: true,
         });
     }
-    prune_expired_rpc_tracked(&mut core, &node.event_tx);
+    prune_expired_rpc_tracked(core, &node.event_tx);
 
     // Advance BftEngine to height `h + 1`
     let next_cfg = make_bft_config_for_height(&core.store, h + 1);

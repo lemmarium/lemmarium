@@ -31,7 +31,12 @@ WORK_DIR="/tmp/lmr_lean_e2e_$$"
 NODE_PID=""
 
 cleanup() {
+    local rc=$?
     set +e
+    if [[ "$rc" -ne 0 && -f "$WORK_DIR/node.stderr.log" ]]; then
+        echo "--- node.stderr.log (tail 80) ---" >&2
+        tail -n 80 "$WORK_DIR/node.stderr.log" >&2 || true
+    fi
     if [[ -n "$NODE_PID" ]]; then
         kill "$NODE_PID" 2>/dev/null || true
         wait "$NODE_PID" 2>/dev/null || true
@@ -125,11 +130,13 @@ PY
 
 echo '[E2E-LEAN] 4. Proof #1: Real Mathlib.Tactic.Ring (by ring) inside bwrap Lean 4.36.0 kernel...'
 MOD1="U_${ALICE_PFX}.SqExpand"
-cat > "$WORK_DIR/proofs/SqExpand.lean" <<'EOF'
+cat > "$WORK_DIR/proofs/SqExpand.lean" <<EOF
 module
 public import Mathlib.Tactic.Ring
+namespace U_${ALICE_PFX}
 public theorem sq_expand (a b : Int) : (a + b) ^ 2 = a ^ 2 + 2 * a * b + b ^ 2 := by
   ring
+end U_${ALICE_PFX}
 EOF
 P1_OUT=$("$CLI_BIN" submit-proof --rpc "$RPC_URL" --key "$WORK_DIR/alice.json" --module "$MOD1" --file "$WORK_DIR/proofs/SqExpand.lean" --wait)
 P1_CID=$(python3 - "$P1_OUT" <<'PY'
@@ -157,8 +164,10 @@ MOD2="U_${ALICE_PFX}.UseSq"
 cat > "$WORK_DIR/proofs/UseSq.lean" <<EOF
 module
 public import ${MOD1}
+namespace U_${ALICE_PFX}
 public theorem sq_plus_one (x : Int) : (x + 1) ^ 2 = x ^ 2 + 2 * x * 1 + 1 ^ 2 :=
   sq_expand x 1
+end U_${ALICE_PFX}
 EOF
 P2_OUT=$("$CLI_BIN" submit-proof --rpc "$RPC_URL" --key "$WORK_DIR/alice.json" --module "$MOD2" --file "$WORK_DIR/proofs/UseSq.lean" --dep "${MOD1}=${P1_CID}" --wait)
 P2_CID=$(python3 - "$P2_OUT" <<'PY'
@@ -181,11 +190,13 @@ PY
 echo '[E2E-LEAN] 6. Proof #3: Real Lean 4.36.0 0x01 GOAL_CLOSE closing devnet/welcome (10 QED bounty!)...'
 ALICE_BEFORE=$("$CLI_BIN" account --rpc "$RPC_URL" "$ALICE_WALLET")
 MOD3="U_${ALICE_PFX}.WelcomeSol"
-cat > "$WORK_DIR/proofs/WelcomeSol.lean" <<'EOF'
+cat > "$WORK_DIR/proofs/WelcomeSol.lean" <<EOF
 module
+namespace U_${ALICE_PFX}
 public theorem welcome_sol : True := trivial
+end U_${ALICE_PFX}
 EOF
-P3_OUT=$("$CLI_BIN" submit-proof --rpc "$RPC_URL" --key "$WORK_DIR/alice.json" --module "$MOD3" --file "$WORK_DIR/proofs/WelcomeSol.lean" --goal-id "devnet/welcome" --target-decl "welcome_sol" --wait)
+P3_OUT=$("$CLI_BIN" submit-proof --rpc "$RPC_URL" --key "$WORK_DIR/alice.json" --module "$MOD3" --file "$WORK_DIR/proofs/WelcomeSol.lean" --goal-id "devnet/welcome" --target-decl "U_${ALICE_PFX}.welcome_sol" --wait)
 P3_CID=$(python3 - "$P3_OUT" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
@@ -196,15 +207,16 @@ PY
 P3_TX=$("$CLI_BIN" tx --rpc "$RPC_URL" "$P3_CID")
 GOAL_AFTER=$("$CLI_BIN" goal --rpc "$RPC_URL" "devnet/welcome")
 ALICE_AFTER=$("$CLI_BIN" account --rpc "$RPC_URL" "$ALICE_WALLET")
-python3 - "$P3_TX" "$GOAL_AFTER" "$ALICE_BEFORE" "$ALICE_AFTER" <<'PY'
+python3 - "$P3_TX" "$GOAL_AFTER" "$ALICE_BEFORE" "$ALICE_AFTER" "U_${ALICE_PFX}.welcome_sol" <<'PY'
 import json, sys
 tx = json.loads(sys.argv[1])
 goal = json.loads(sys.argv[2])
 before = int(json.loads(sys.argv[3])["balance_lemma"])
 after = int(json.loads(sys.argv[4])["balance_lemma"])
+expected_decl = sys.argv[5]
 oc = tx["execution_record_opt"]["outcome_cert"]["outcome"]
 assert oc["goal_match"] == 1, f"Expected goal_match=1 (PROVED), got {oc}"
-assert oc["matched_decl"] == "welcome_sol", f"Unexpected matched_decl: {oc}"
+assert oc["matched_decl"] == expected_decl, f"Unexpected matched_decl: {oc}"
 assert goal["goal_leaf"]["status"] != 1, f"Goal should no longer be OPEN: {goal}"
 assert after > before + 9_000_000_000, f"Expected ~10 QED bounty payout: before={before} after={after}"
 print(f"[E2E-LEAN]    Proof #3 GOAL_CLOSE PROVED | devnet/welcome closed | Alice balance: {before} -> {after} (+{(after-before)/1e9:.4f} QED)")
@@ -212,9 +224,11 @@ PY
 
 echo '[E2E-LEAN] 7. Proof #4: Genuine Lean type error (1 = 2 := rfl) -> real Lean 4.36.0 kernel REJECT(2)!'
 MOD4="U_${ALICE_PFX}.BadType"
-cat > "$WORK_DIR/proofs/BadType.lean" <<'EOF'
+cat > "$WORK_DIR/proofs/BadType.lean" <<EOF
 module
+namespace U_${ALICE_PFX}
 public theorem bad_type : (1 : Nat) = 2 := rfl
+end U_${ALICE_PFX}
 EOF
 P4_OUT=$("$CLI_BIN" submit-proof --rpc "$RPC_URL" --key "$WORK_DIR/alice.json" --module "$MOD4" --file "$WORK_DIR/proofs/BadType.lean" --wait)
 P4_CID=$(python3 - "$P4_OUT" <<'PY'

@@ -17,7 +17,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use iroh::address_lookup::memory::MemoryLookup;
 use iroh::endpoint::{Connection, presets};
@@ -51,6 +51,7 @@ use crate::p2p::s2d::{
     SHARD_PULL_INTERVAL,
 };
 use crate::p2p::wan_fault_transport::{Region, WanFaultNetwork, lemmarium_bbr3_quic_config};
+use crate::p2p::wire::GLOBAL_INBOUND_BUDGET_KIB;
 use crate::p2p::{GOSSIP_BLK_ALPN, GOSSIP_TX_ALPN};
 use crate::storage::SqliteChainStore;
 use crate::wal::ConsensusWal;
@@ -234,11 +235,15 @@ pub(super) struct NodeCore {
     /// Verified `0x32 NODE_HEARTBEAT` & `0x31 NODE_LEAVE` envelopes queued for next proposal (`NODE_LEAVE > NODE_HEARTBEAT`).
     pub(super) pending_node_updates: BTreeMap<NodeId, (NodeControlEnvelope, NodeHeartbeatUpdate)>,
     pub(super) pending_node_leaves: BTreeMap<NodeId, NodeControlEnvelope>,
+    /// Last executed `block_ref` per `node_id` for `0x31/0x32` anti-replay across `[h-2, h-1]` (`F-19`).
+    pub(super) last_committed_control_ref: BTreeMap<NodeId, u64>,
     pub(super) last_heartbeat_sent_height: u64,
     /// Optional explicit bodies queued for specific heights (used by stress tests to inject 4 MiB blocks!).
     pub(super) queued_bodies: BTreeMap<u64, BlockBody>,
-    /// Historical double-sign reports detected/received (retained for metrics/diagnostics).
+    /// Historical double-sign reports detected/received (retained for metrics/diagnostics, bounded).
     pub(super) double_signs: Vec<DoubleSignReport>,
+    /// Deduplication set `(witness_id, block_height)` for outbound `0x66` broadcasts (`F-12`).
+    pub(super) broadcast_double_signs: BTreeSet<(NodeId, u64)>,
     /// Active verified `0x66` reports waiting to be packed into `body.double_sign_slashes`.
     pub(super) pending_double_signs: Vec<DoubleSignReport>,
     /// Active verified `0x02 PROOF_CHALLENGE` headers waiting to be packed into `body.filed_disputes`.
@@ -283,13 +288,29 @@ pub(super) struct NodeInner {
     pub(super) peers: RwLock<HashMap<NodeId, PeerSession>>,
     pub(super) known_endpoints: RwLock<HashMap<NodeId, EndpointId>>,
     pub(super) event_tx: broadcast::Sender<crate::p2p::rpc_bridge::NodeEvent>,
+    /// Dedicated finalized-header broadcast channel (`P3C-10`, capacity `2048`) isolated from high-volume `TxStatus` bursts.
+    pub(in crate::p2p) header_event_tx: broadcast::Sender<crate::p2p::rpc_bridge::NodeEvent>,
+    /// Bounded concurrency semaphore for `spawn_blocking(verifier.verify)` (`F-09`).
+    pub(super) verify_sem: Arc<Semaphore>,
+    /// Global inbound wire frame byte-budget semaphore (`128 MiB`, `1 KiB` permits, `F-06`).
+    pub(super) inbound_bytes_sem: Arc<Semaphore>,
+    /// Concurrency cap for inbound `/lemmarium/peerdir/1` requests (`F-15`).
+    pub(super) peer_dir_sem: Arc<Semaphore>,
     pub(super) shard_upload_sem: Arc<Semaphore>,
+    /// Cap unbonded peers to `2` of the `8` shard upload slots so `>= 6` stay reserved for on-chain `Roster` peers (`F-17`).
+    pub(super) unbonded_shard_upload_sem: Arc<Semaphore>,
     /// Per-peer upload fairness guard (`<= MAX_SHARD_UPLOAD_PER_PEER` concurrent `WantShard` uploads
     /// per remote peer so 1-2 slow high-RTT peers can never monopolize all upload slots!).
     pub(super) active_shard_upload_peers: StdMutex<BTreeMap<NodeId, usize>>,
     pub(super) shard_push_sem: Arc<Semaphore>,
     pub(super) block_sync_sem: Arc<Semaphore>,
+    /// Dedicated `0x74 WANT_BLOCK` upload slots reserved for on-chain `Roster` peers (`F-17`).
+    pub(super) roster_block_sync_sem: Arc<Semaphore>,
+    /// Coalescing flag preventing `0x7A(HAVE)` floods from spawning unbounded pull ticks (`F-17`).
+    pub(super) s2d_pull_scheduled: AtomicBool,
     pub(super) sync_in_flight: AtomicBool,
+    /// Coalesced recheck flag set when a future `0x82` or `has_more` arrives while `0x74` sync is already running.
+    pub(super) sync_recheck_needed: AtomicBool,
     pub(super) da_retry_in_flight: AtomicBool,
     pub(super) confirm_notify: Arc<Notify>,
     pub(super) metrics: NodeMetrics,
@@ -324,6 +345,7 @@ impl LiveP2pNode {
         verifier: Arc<dyn ProofVerifier>,
     ) -> Result<Self, String> {
         let genesis_hash = cfg.genesis.genesis_hash();
+        let verify_lanes = cfg.params.nominal_lanes_per_node.max(2);
         let genesis_cbor = cfg.genesis.encode_canonical();
         let genesis_goals_cbor = encode_cbor(&CborValue::Array(
             cfg.genesis_goals.iter().map(CanonicalCbor::to_cbor).collect(),
@@ -432,20 +454,38 @@ impl LiveP2pNode {
         let (gossip_tx_tx, gossip_tx_rx) = tx_topic.split();
 
         let now = Instant::now();
+        // F-15: Initialize peer_dir_seq from monotonic Unix-ms timestamp so restarts never
+        // emit stale seq=1 records rejected by peers caching higher sequences!
+        let init_peer_dir_seq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+            .unwrap_or(1)
+            .max(1);
         let mut peer_dir = PeerDirectory::new();
         let self_dir_rec = SignedEndpointRecord::build_signed(
             cfg.genesis.network,
             &genesis_hash,
             &cfg.auth_keypair,
             &endpoint.addr(),
-            1,
+            init_peer_dir_seq,
             true,
         );
         peer_dir.insert_verified(self_dir_rec);
 
+        // F-16: Populate `archive_peers` exclusively from authoritative on-chain `Roster[h]` `is_archive == true`.
+        let initial_archive_peers: BTreeSet<NodeId> = store
+            .roster_at(store.latest_height())
+            .map(|r| {
+                r.into_iter()
+                    .filter_map(|(nid, leaf)| leaf.is_archive.then_some(nid))
+                    .collect()
+            })
+            .unwrap_or_default();
+
         let data_dir_saved = cfg.data_dir.clone();
         let bundles = BundleStore::new(data_dir_saved.clone(), BundleConfig::default());
-        let (event_tx, _) = broadcast::channel(512);
+        let (event_tx, _) = broadcast::channel(8192);
+        let (header_event_tx, _) = broadcast::channel(2048);
         let inner = Arc::new(NodeInner {
             node_id,
             endpoint_id,
@@ -486,12 +526,14 @@ impl LiveP2pNode {
                 local_promoted_receipts: BTreeMap::new(),
                 pending_archive_audits: BTreeMap::new(),
                 emitted_audit_heights: BTreeSet::new(),
-                archive_peers: BTreeSet::new(),
+                archive_peers: initial_archive_peers,
                 pending_node_updates: BTreeMap::new(),
                 pending_node_leaves: BTreeMap::new(),
+                last_committed_control_ref: BTreeMap::new(),
                 last_heartbeat_sent_height: 0,
                 queued_bodies: BTreeMap::new(),
                 double_signs: Vec::new(),
+                broadcast_double_signs: BTreeSet::new(),
                 pending_double_signs: Vec::new(),
                 pending_disputes: Vec::new(),
                 pending_review_votes: BTreeMap::new(),
@@ -508,17 +550,27 @@ impl LiveP2pNode {
             peers: RwLock::new(HashMap::new()),
             known_endpoints: RwLock::new(HashMap::new()),
             event_tx,
+            header_event_tx,
+            verify_sem: Arc::new(Semaphore::new(verify_lanes)),
+            inbound_bytes_sem: Arc::new(Semaphore::new(GLOBAL_INBOUND_BUDGET_KIB)),
+            peer_dir_sem: Arc::new(Semaphore::new(8)),
             shard_upload_sem: Arc::new(Semaphore::new(MAX_SHARD_UPLOAD_SLOTS)),
+            unbonded_shard_upload_sem: Arc::new(Semaphore::new(2)),
             active_shard_upload_peers: StdMutex::new(BTreeMap::new()),
             shard_push_sem: Arc::new(Semaphore::new(MAX_SHARD_PUSH_CONCURRENCY)),
             block_sync_sem: Arc::new(Semaphore::new(1)),
+            // Keep monolithic `0x74` upload concurrency at `1` so 40 Mbps NICs never suffer
+            // multi-block send-window bufferbloat pileup (`F-17` still isolates Roster vs unbonded!).
+            roster_block_sync_sem: Arc::new(Semaphore::new(1)),
+            s2d_pull_scheduled: AtomicBool::new(false),
             sync_in_flight: AtomicBool::new(false),
+            sync_recheck_needed: AtomicBool::new(false),
             da_retry_in_flight: AtomicBool::new(false),
             confirm_notify: Arc::new(Notify::new()),
             metrics: NodeMetrics::default(),
             stopped: AtomicBool::new(false),
             nonce_counter: AtomicU64::new(1),
-            peer_dir_seq: AtomicU64::new(2),
+            peer_dir_seq: AtomicU64::new(init_peer_dir_seq.saturating_add(1)),
             committee_attempt_timeout_ms: AtomicU64::new(DEFAULT_COMMITTEE_ATTEMPT_TIMEOUT_MS),
         });
 
@@ -623,7 +675,7 @@ impl LiveP2pNode {
                         {
                             let node_c = node.clone();
                             tokio::spawn(async move {
-                                s2d_sync::run_lagging_block_sync_tick(node_c.clone()).await;
+                                s2d_sync::run_lagging_block_sync_loop(node_c.clone()).await;
                                 node_c.sync_in_flight.store(false, Ordering::Release);
                             });
                         }

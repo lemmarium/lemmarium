@@ -9,8 +9,9 @@ use lemmarium_crypto::{Hash32, NodeId, verify_auth_sig};
 use crate::cbor::CanonicalCbor;
 use crate::merkle::{CHUNK_SIZE_BYTES, verify_chunk_merkle_proof};
 use crate::seal::{
-    SEAL_NODES_PER_CHUNK, calc_sealed_audit_draw, drg_parents, seal_mask, sector_node_leaf_hash,
-    sloth256_decode, super_sector_leaf_hash, verify_flat_merkle_proof, xor32,
+    MAX_SEALED_SECTORS, SEAL_NODES_PER_CHUNK, calc_sealed_audit_draw, drg_parents, seal_mask,
+    sector_node_leaf_hash, sloth256_decode, super_sector_leaf_hash, verify_flat_merkle_proof,
+    xor32,
 };
 use crate::state_leaves::{
     ArchiveSealLeaf, GasSingletonLeaf, PREFIX_ARCHIVE_SEAL, RosterNodeLeaf, key_gas_singleton,
@@ -22,6 +23,7 @@ use crate::types::{
 };
 
 use super::BlockHistoryView;
+use super::selection::resolve_effective_pre_roster;
 
 pub(super) fn slice_archive_audit_roster(
     roster: &BTreeMap<NodeId, RosterNodeLeaf>,
@@ -61,14 +63,18 @@ pub fn compute_archive_audit_slice(
     if !height.is_multiple_of(params_h.archive_audit_interval_blocks) {
         return Vec::new();
     }
-    let Some(roster_prev) = history.roster_at(height - 1) else {
+    let Ok(roster_prev) = resolve_effective_pre_roster(base_view, history, height, &params_h) else {
         return Vec::new();
     };
-    let gas_cursor = base_view
-        .get_leaf(StateTreeId::Gas, &key_gas_singleton())
-        .and_then(|raw| GasSingletonLeaf::decode_canonical(&raw).ok())
-        .map(|g| g.audit_cursor)
-        .unwrap_or(0);
+    let gas_cursor = if history.recovery_for_block(height).is_some() {
+        0
+    } else {
+        base_view
+            .get_leaf(StateTreeId::Gas, &key_gas_singleton())
+            .and_then(|raw| GasSingletonLeaf::decode_canonical(&raw).ok())
+            .map(|g| g.audit_cursor)
+            .unwrap_or(0)
+    };
     slice_archive_audit_roster(
         &roster_prev,
         slashed_phase2,
@@ -106,19 +112,22 @@ pub fn verify_archive_audit_proof(
     if proof.block_height != expected_height || expected_height == 0 {
         return Err(BlockError::ProtocolRule("0x76 block_height mismatch"));
     }
+    if proof.chunk_bytes.is_empty() || proof.chunk_bytes.len() > CHUNK_SIZE_BYTES {
+        return Err(BlockError::ProtocolRule(
+            "0x76 chunk_bytes length out of bounds (1..=4096)",
+        ));
+    }
     if !audit_slice.contains(&proof.archive_node_id) {
         return Err(BlockError::ProtocolRule("0x76 archive_node_id not in audit_slice"));
     }
     let prev_meta = history
         .block_meta(expected_height - 1)
         .ok_or(BlockError::ProtocolRule("0x76 missing prev block_meta"))?;
-    let roster_prev = history
-        .roster_at(expected_height - 1)
-        .ok_or(BlockError::ProtocolRule("0x76 missing prev roster"))?;
+    let params_h = history.params_at(expected_height);
+    let roster_prev = resolve_effective_pre_roster(base_view, history, expected_height, &params_h)?;
     let arch_leaf = roster_prev
         .get(&proof.archive_node_id)
         .ok_or(BlockError::ProtocolRule("0x76 archive_node_id not in roster"))?;
-    let params_h = history.params_at(expected_height);
     let arch_len = history.archivable_list_len(expected_height - 1);
     if arch_len == 0 {
         return Err(BlockError::ProtocolRule("0x76 empty ArchivableList[h-1]"));
@@ -165,11 +174,18 @@ pub fn verify_archive_audit_proof(
             .ok_or(BlockError::ProtocolRule(
                 "0x76 archive missing 0x07 ArchiveSealLeaf commitment",
             ))?;
+        if seal_leaf.sealed_sectors == 0 || seal_leaf.sealed_sectors > MAX_SEALED_SECTORS {
+            return Err(BlockError::ProtocolRule(
+                "0x76 archive sealed_sectors out of bounds (1..=2^24)",
+            ));
+        }
         if seal_leaf.sealed_sectors < req_sectors {
             return Err(BlockError::ProtocolRule(
                 "0x76 archive sealed_sectors < S_required(h)",
             ));
         }
+        let sealed_sectors_usize = usize::try_from(seal_leaf.sealed_sectors)
+            .map_err(|_| BlockError::ProtocolRule("0x76 sealed_sectors exceeds usize"))?;
         let (exp_sector_id, exp_node_index) = calc_sealed_audit_draw(
             &prev_meta.next_block_seed,
             &proof.archive_node_id,
@@ -180,8 +196,12 @@ pub fn verify_archive_audit_proof(
         if sp.sector_id != exp_sector_id || sp.node_index != exp_node_index {
             return Err(BlockError::ProtocolRule("0x76 seal draw sector/node mismatch"));
         }
-        let global_chunk = exp_sector_id * (params_h.seal_sector_chunks as u64)
-            + (exp_node_index / SEAL_NODES_PER_CHUNK) as u64;
+        let sector_id_usize = usize::try_from(sp.sector_id)
+            .map_err(|_| BlockError::ProtocolRule("0x76 sector_id exceeds usize"))?;
+        let global_chunk = exp_sector_id
+            .checked_mul(params_h.seal_sector_chunks as u64)
+            .and_then(|v| v.checked_add((exp_node_index / SEAL_NODES_PER_CHUNK) as u64))
+            .ok_or(BlockError::ProtocolRule("0x76 global_chunk overflow"))?;
         let (item, expected_chunk_idx) = history
             .archivable_item_by_global_chunk(expected_height - 1, global_chunk)
             .ok_or(BlockError::ProtocolRule(
@@ -192,8 +212,8 @@ pub fn verify_archive_audit_proof(
         let super_leaf = super_sector_leaf_hash(sp.sector_id, &sp.sector_root);
         if !verify_flat_merkle_proof(
             &seal_leaf.replica_super_root,
-            seal_leaf.sealed_sectors as usize,
-            sp.sector_id as usize,
+            sealed_sectors_usize,
+            sector_id_usize,
             &super_leaf,
             &sp.sector_super_proof,
         ) {
@@ -203,12 +223,18 @@ pub fn verify_archive_audit_proof(
         }
 
         // 2. Verify `X_k` and all DRG parents inside `sector_root`
-        let sector_nodes = (params_h.seal_sector_chunks as usize) * (SEAL_NODES_PER_CHUNK as usize);
+        let sector_nodes_u64 = (params_h.seal_sector_chunks as u64)
+            .checked_mul(SEAL_NODES_PER_CHUNK as u64)
+            .ok_or(BlockError::ProtocolRule("0x76 sector_nodes overflow"))?;
+        let sector_nodes = usize::try_from(sector_nodes_u64)
+            .map_err(|_| BlockError::ProtocolRule("0x76 sector_nodes exceeds usize"))?;
+        let node_index_usize = usize::try_from(sp.node_index)
+            .map_err(|_| BlockError::ProtocolRule("0x76 node_index exceeds usize"))?;
         let node_leaf = sector_node_leaf_hash(sp.node_index, &sp.sealed_node);
         if !verify_flat_merkle_proof(
             &sp.sector_root,
             sector_nodes,
-            sp.node_index as usize,
+            node_index_usize,
             &node_leaf,
             &sp.sealed_node_proof,
         ) {
@@ -222,11 +248,13 @@ pub fn verify_archive_audit_proof(
         }
         let mut parent_vals = Vec::with_capacity(expected_parents.len());
         for (&p_idx, (p_val, p_proof)) in expected_parents.iter().zip(sp.parent_nodes.iter()) {
+            let p_idx_usize = usize::try_from(p_idx)
+                .map_err(|_| BlockError::ProtocolRule("0x76 parent index exceeds usize"))?;
             let p_leaf = sector_node_leaf_hash(p_idx, p_val);
             if !verify_flat_merkle_proof(
                 &sp.sector_root,
                 sector_nodes,
-                p_idx as usize,
+                p_idx_usize,
                 &p_leaf,
                 p_proof,
             ) {
@@ -282,12 +310,13 @@ pub fn verify_archive_audit_proof(
     Ok(())
 }
 
-/// Verify a single `0x78 DA_RECEIPT` signature against `Roster[h - 1]` and expected `manifest_hash`.
+/// Verify a single `0x78 DA_RECEIPT` signature against effective pre-roster at `height` and mandatory `expected_manifest_hash`.
 pub fn verify_da_receipt(
+    base_view: &dyn StateView,
     history: &dyn BlockHistoryView,
     receipt: &DaReceipt,
     height: u64,
-    expected_manifest_hash: Option<&Hash32>,
+    expected_manifest_hash: &Hash32,
     valid_archives: &BTreeSet<NodeId>,
 ) -> Result<(), BlockError> {
     if height == 0 {
@@ -298,18 +327,14 @@ pub fn verify_da_receipt(
             "0x78 signer not in valid_archives",
         ));
     }
-    if let Some(exp_mh) = expected_manifest_hash
-        && &receipt.manifest_hash != exp_mh
-    {
+    if &receipt.manifest_hash != expected_manifest_hash {
         return Err(BlockError::ProtocolRule("0x78 manifest_hash mismatch"));
     }
-    let roster_prev = history
-        .roster_at(height - 1)
-        .ok_or(BlockError::ProtocolRule("0x78 missing prev roster"))?;
+    let params_h = history.params_at(height);
+    let roster_prev = resolve_effective_pre_roster(base_view, history, height, &params_h)?;
     let arch_leaf = roster_prev
         .get(&receipt.archive_node_id)
         .ok_or(BlockError::ProtocolRule("0x78 signer missing from roster"))?;
-    let params_h = history.params_at(height);
     let ctx = history.active_chain_hash(height);
     let digest = receipt.sign_digest(history.network(), &ctx);
     verify_auth_sig(

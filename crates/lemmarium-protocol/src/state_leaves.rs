@@ -192,8 +192,10 @@ impl CanonicalCbor for ArchiveSealLeaf {
     fn from_cbor(v: &CborValue) -> Result<Self, CborError> {
         let a = v.as_array_exact(2)?;
         let sealed_sectors = a[0].as_u64()?;
-        if sealed_sectors == 0 {
-            return Err(CborError::ConstraintViolation("0x07 sealed_sectors must be >= 1"));
+        if sealed_sectors == 0 || sealed_sectors > crate::seal::MAX_SEALED_SECTORS {
+            return Err(CborError::ConstraintViolation(
+                "0x07 sealed_sectors must be 1..=2^24",
+            ));
         }
         Ok(Self {
             sealed_sectors,
@@ -961,7 +963,9 @@ impl MemStateStore {
         }
         let mut initial_supply = 0u64;
         for g in goals {
-            initial_supply = initial_supply.saturating_add(g.escrow_lemma);
+            initial_supply = initial_supply
+                .checked_add(g.escrow_lemma)
+                .ok_or(GenesisError::SupplyOverflow)?;
             let leaf = GoalLeaf {
                 parent_id_opt: None,
                 foundation: g.foundation.clone(),
