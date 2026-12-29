@@ -185,11 +185,12 @@ impl HarnessIpcConfig {
         }
     }
 
-    /// Production fail-closed isolation guard (`P3D-07`, `R2D-10`).
+    /// Production fail-closed isolation guard (`P3D-07`, `R2D-10`, `SPEC-02 §2.2.1`).
     ///
     /// On production networks (`Mainnet | Testnet`), `HarnessBackend::Mock` is strictly
-    /// forbidden, and Linux `bwrap` namespace + `cgroup v2` isolation (and prescreening)
-    /// are mandatory; non-Linux hosts fail closed for production.
+    /// forbidden, and certified `x86_64-unknown-linux-gnu` `bwrap --unshare-all --seccomp`
+    /// (`lmr-seccomp-v1` syscall allowlist) + `cgroup v2` isolation (and prescreening) are mandatory;
+    /// non-Linux or non-`x86_64` hosts fail closed for production.
     pub fn validate_for_network(&self, network: Network) -> Result<(), VerifierInfraError> {
         if matches!(network, Network::Mainnet | Network::Testnet)
             && self.backend == HarnessBackend::Mock
@@ -201,11 +202,11 @@ impl HarnessIpcConfig {
         if !network.is_production() {
             return Ok(());
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
             if !self.use_bwrap || !self.use_cgroup {
                 return Err(VerifierInfraError::SandboxStartupFailed(format!(
-                    "SECURITY VIOLATION: {network:?} requires Linux bwrap + cgroup v2 isolation (use_bwrap={}, use_cgroup={})",
+                    "SECURITY VIOLATION: {network:?} requires x86_64 Linux bwrap+seccomp + cgroup v2 isolation (use_bwrap={}, use_cgroup={})",
                     self.use_bwrap, self.use_cgroup
                 )));
             }
@@ -216,10 +217,17 @@ impl HarnessIpcConfig {
             }
             Ok(())
         }
+        #[cfg(all(target_os = "linux", not(target_arch = "x86_64")))]
+        {
+            Err(VerifierInfraError::SandboxStartupFailed(format!(
+                "SECURITY VIOLATION: {network:?} requires certified x86_64-unknown-linux-gnu bwrap+seccomp sandbox isolation, unsupported target_arch='{}'",
+                std::env::consts::ARCH
+            )))
+        }
         #[cfg(not(target_os = "linux"))]
         {
             Err(VerifierInfraError::SandboxStartupFailed(format!(
-                "SECURITY VIOLATION: {network:?} requires Linux bwrap + cgroup v2 sandbox isolation, which is unavailable on target_os='{}'",
+                "SECURITY VIOLATION: {network:?} requires certified x86_64-unknown-linux-gnu bwrap+seccomp + cgroup v2 sandbox isolation, which is unavailable on target_os='{}'",
                 std::env::consts::OS
             )))
         }

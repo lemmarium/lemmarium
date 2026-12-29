@@ -180,8 +180,8 @@ pub(crate) struct Cli {
     #[arg(long, default_value = "python3")]
     pub(crate) python_bin: String,
 
-    /// Enable Linux `bwrap --unshare-all --die-with-parent` sandbox isolation inside Lean verifier
-    /// (defaults to `true` on Linux for `mainnet`/`testnet`, `false` on `devnet`)
+    /// Enable `x86_64` Linux `bwrap --unshare-all --die-with-parent --seccomp` (`lmr-seccomp-v1` syscall allowlist)
+    /// sandbox isolation inside Lean verifier (defaults to `true` on Linux for `mainnet`/`testnet`, `false` on `devnet`)
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     pub(crate) use_bwrap: Option<bool>,
 
