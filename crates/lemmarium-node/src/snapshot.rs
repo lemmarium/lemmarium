@@ -140,8 +140,9 @@ pub fn export_checkpoint_snapshot(
         open_goal_statements.dedup_by(|a, b| a.0 == b.0);
     }
 
-    // 5. Full `ArchivableList[H_cp]` metadata index (hot witnesses MUST receive this to audit `H_cp + 1`!)
-    let archivable_metadata_index = store.get_archivable_items_through(h_cp)?;
+    // 5. Full `ArchivableList[H_cp]` metadata index with exact `included_height` (`SPEC-03 §4.1 rc17`:
+    //    hot witnesses MUST receive exact heights so `S_required(H_cp + 1 .. H_cp + seal_grace_blocks)` matches!)
+    let archivable_metadata_index = store.get_archivable_items_with_height_through(h_cp)?;
 
     let payload = StateSnapshotPayload {
         anchor_header,

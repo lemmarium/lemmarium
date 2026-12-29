@@ -1693,6 +1693,40 @@ impl CanonicalCbor for ReviewRuling {
     }
 }
 
+/// 3-slot `0x55 REVIEW_VOTE` (`SPEC-01 §3.2`, `<= 8 KiB`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewVote {
+    pub ruling: ReviewRuling,
+    pub reviewer_node_id: NodeId,
+    pub sig: AuthSig,
+}
+
+impl ReviewVote {
+    pub fn sign_digest(&self, network: Network, chain_context_hash: &Hash32) -> Hash32 {
+        self.ruling
+            .vote_digest(network, chain_context_hash, &self.reviewer_node_id)
+    }
+}
+
+impl CanonicalCbor for ReviewVote {
+    fn to_cbor(&self) -> CborValue {
+        CborValue::Array(vec![
+            self.ruling.to_cbor(),
+            CborValue::hash32(&self.reviewer_node_id),
+            self.sig.to_cbor(),
+        ])
+    }
+
+    fn from_cbor(v: &CborValue) -> Result<Self, CborError> {
+        let a = v.as_array_exact(3)?;
+        Ok(Self {
+            ruling: ReviewRuling::from_cbor(&a[0])?,
+            reviewer_node_id: a[1].as_hash32()?,
+            sig: AuthSig::from_cbor(&a[2])?,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewCert {
     pub ruling: ReviewRuling,

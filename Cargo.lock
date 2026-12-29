@@ -1823,7 +1823,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "lemmarium-crypto"
-version = "0.1.0-rc14"
+version = "0.1.0-rc17"
 dependencies = [
  "bls12_381_plus",
  "blst",
@@ -1836,7 +1836,7 @@ dependencies = [
 
 [[package]]
 name = "lemmarium-node"
-version = "0.1.0-rc14"
+version = "0.1.0-rc17"
 dependencies = [
  "bytes",
  "futures-lite",
@@ -1860,7 +1860,7 @@ dependencies = [
 
 [[package]]
 name = "lemmarium-protocol"
-version = "0.1.0-rc14"
+version = "0.1.0-rc17"
 dependencies = [
  "hex",
  "lemmarium-crypto",
@@ -1870,7 +1870,7 @@ dependencies = [
 
 [[package]]
 name = "lemmarium-simnet"
-version = "0.1.0-rc14"
+version = "0.1.0-rc17"
 dependencies = [
  "bytes",
  "hex",
@@ -1890,7 +1890,7 @@ dependencies = [
 
 [[package]]
 name = "lemmarium-verifier"
-version = "0.1.0-rc14"
+version = "0.1.0-rc17"
 dependencies = [
  "hex",
  "lemmarium-crypto",

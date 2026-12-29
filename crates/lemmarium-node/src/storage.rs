@@ -540,23 +540,40 @@ impl SqliteChainStore {
     }
 
     pub fn get_archivable_items_through(&self, height: u64) -> Result<Vec<ArchivableItem>, StorageError> {
+        Ok(self
+            .get_archivable_items_with_height_through(height)?
+            .into_iter()
+            .map(|(_, item)| item)
+            .collect())
+    }
+
+    /// Return `(included_height, ArchivableItem)` pairs through `height` in exact canonical `seq_id` order
+    /// (`SPEC-03 §4.1 rc17`: preserves `seal_grace_blocks` boundary alignment across checkpoint snapshots!).
+    pub fn get_archivable_items_with_height_through(
+        &self,
+        height: u64,
+    ) -> Result<Vec<(u64, ArchivableItem)>, StorageError> {
         let mut stmt = self.conn.prepare(
-            "SELECT tx_cid, blob_index, content_role, raw_bytes, chunk_root
+            "SELECT included_height, tx_cid, blob_index, content_role, raw_bytes, chunk_root
              FROM archivable_items WHERE included_height <= ?1 ORDER BY seq_id ASC",
         )?;
         let rows = stmt.query_map(params![height as i64], |r| {
-            let cid: Vec<u8> = r.get(0)?;
-            let blob_index: i64 = r.get(1)?;
-            let content_role: i64 = r.get(2)?;
-            let raw_bytes: i64 = r.get(3)?;
-            let chunk_root: Vec<u8> = r.get(4)?;
-            Ok(ArchivableItem {
-                tx_cid: cid.try_into().unwrap_or([0u8; 32]),
-                blob_index: blob_index as u16,
-                content_role: content_role as u8,
-                raw_bytes: raw_bytes as u32,
-                chunk_root: chunk_root.try_into().unwrap_or([0u8; 32]),
-            })
+            let inc_h: i64 = r.get(0)?;
+            let cid: Vec<u8> = r.get(1)?;
+            let blob_index: i64 = r.get(2)?;
+            let content_role: i64 = r.get(3)?;
+            let raw_bytes: i64 = r.get(4)?;
+            let chunk_root: Vec<u8> = r.get(5)?;
+            Ok((
+                inc_h as u64,
+                ArchivableItem {
+                    tx_cid: cid.try_into().unwrap_or([0u8; 32]),
+                    blob_index: blob_index as u16,
+                    content_role: content_role as u8,
+                    raw_bytes: raw_bytes as u32,
+                    chunk_root: chunk_root.try_into().unwrap_or([0u8; 32]),
+                },
+            ))
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
@@ -833,10 +850,11 @@ impl SqliteChainStore {
             }
         }
 
-        // 5. Replace `archivable_items` in exact deterministic sequence order (with cumulative `4 KiB` slots)
+        // 5. Replace `archivable_items` in exact deterministic sequence order (preserving exact `included_height`
+        //    and cumulative `4 KiB` slots so `S_required(h)` across `seal_grace_blocks` matches full-history nodes!)
         tx.execute("DELETE FROM archivable_items", [])?;
         let mut cur_chunk = 0u64;
-        for item in &payload.archivable_metadata_index {
+        for (inc_h, item) in &payload.archivable_metadata_index {
             let n_chunks = (item.raw_bytes as u64).div_ceil(4096).max(1);
             let c_start = cur_chunk;
             let c_end = cur_chunk + n_chunks;
@@ -847,7 +865,7 @@ impl SqliteChainStore {
                     chunk_start, chunk_end
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
-                    0i64,
+                    *inc_h as i64,
                     item.tx_cid.as_slice(),
                     item.blob_index as i64,
                     item.content_role as i64,

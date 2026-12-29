@@ -1168,7 +1168,8 @@ async fn test_m3_da_03_trusted_checkpoint_snapshot_with_0x07_seal_leaves_and_pos
         .map(|k| (k.public_key().derive_node_id(), k))
         .collect();
 
-    // Commit 3 real compiled txs totaling 3 + 3 + 3 = 9 chunks -> 2 complete Sectors sealed BEFORE H_cp = 10!
+    // Commit 3 real compiled txs at `h = 2` totaling 3 + 3 + 3 = 9 chunks -> 2 complete Sectors sealed
+    // well BEFORE `H_cp = 10` (`h = 2 <= H_cp - seal_grace_blocks = 8`).
     for k in 0..3usize {
         let src = make_lean_source(&format!("snap{k}"), 9_500 + k * 500);
         let (_, rec, push) = make_signed_compile_tx_and_record(
@@ -1191,15 +1192,56 @@ async fn test_m3_da_03_trusted_checkpoint_snapshot_with_0x07_seal_leaves_and_pos
             .await;
     }
 
+    // Pause at `h = 8` and commit a 4th tx (`13,000 B` = 4 chunks -> total 13 chunks -> Sector #2 completes!)
+    // at `h = 9` (`= H_cp - 1`, strictly INSIDE `seal_grace_blocks = 2` right before `H_cp = 10`!)
+    // This explicitly guards the `rc17` snapshot `included_height` grace-boundary invariant:
+    //   - `S_required(11)` MUST be `2` (excluding `h = 9` because `11 - 1 - 2 = 8 < 9`)
+    //   - `S_required(12)` MUST be `3` (including `h = 9` because `12 - 1 - 2 = 9 >= 9`)!
+    for n in &nodes {
+        n.set_max_auto_height(8);
+    }
+    wait_all_height(&nodes, 8, Duration::from_secs(30)).await;
+    let blk8 = nodes[0].get_block(8).expect("block 8");
+    let src_grace = make_lean_source("snap_grace_h9", 13_000);
+    assert_eq!(src_grace.len().div_ceil(4096), 4);
+    let (_, rec_g, push_g) = make_signed_compile_tx_and_record(
+        &mut prover,
+        &genesis,
+        &params,
+        8,
+        blk8.header.next_block_seed,
+        &roster_ref,
+        &key_map,
+        "Lemmarium.SnapGraceH9",
+        &src_grace,
+    );
+    nodes[0].submit_confirmed_tx_record(rec_g).await.unwrap();
+    let _ = nodes[2]
+        .push_source_da_to_peer(nodes[0].node_id(), push_g.clone())
+        .await;
+    let _ = nodes[2]
+        .push_source_da_to_peer(nodes[1].node_id(), push_g)
+        .await;
+
     for n in &nodes {
         n.set_max_auto_height(10);
     }
-    wait_all_height(&nodes, 10, Duration::from_secs(30)).await;
+    wait_all_height(&nodes, 10, Duration::from_secs(20)).await;
 
     let arch0_seal = nodes[0]
         .on_chain_seal_commitment(&nodes[0].node_id())
         .expect("Archive #0 0x07 leaf present before snapshot H_cp = 10");
-    assert_eq!(arch0_seal.sealed_sectors, 2);
+    assert!(arch0_seal.sealed_sectors >= 2);
+    assert_eq!(
+        nodes[0].required_sealed_sectors_at(11),
+        2,
+        "Full-history node MUST exclude h=9 in-grace Sector #2 from S_required(11)!"
+    );
+    assert_eq!(
+        nodes[0].required_sealed_sectors_at(12),
+        3,
+        "Full-history node MUST include h=9 Sector #2 once grace expires at S_required(12)!"
+    );
 
     // Export trusted checkpoint snapshot at `H_cp = 10` using 4 KiB chunks (multi-chunk verification!)
     let (manifest, chunks) = nodes[0]
@@ -1248,7 +1290,8 @@ async fn test_m3_da_03_trusted_checkpoint_snapshot_with_0x07_seal_leaves_and_pos
     );
     assert_eq!(node_c.latest_height(), 0);
 
-    // Positive test: valid snapshot import -> preserves `0x07` ArchiveSealLeafs & exact 4 JMT roots!
+    // Positive test: valid snapshot import -> preserves `0x07` ArchiveSealLeafs, exact `included_height`
+    // grace boundaries, AND exact 4 JMT roots!
     node_c
         .import_snapshot(&manifest, &trusted_manifest_sha, &chunks)
         .expect("valid snapshot import");
@@ -1256,13 +1299,23 @@ async fn test_m3_da_03_trusted_checkpoint_snapshot_with_0x07_seal_leaves_and_pos
     assert_eq!(node_c.state_roots(), nodes[0].state_roots());
     assert_eq!(node_c.archivable_items(), nodes[0].archivable_items());
     assert_eq!(
+        node_c.required_sealed_sectors_at(11),
+        2,
+        "Snapshot-imported node MUST match full-history S_required(11) == 2 (no in-grace consensus split!)"
+    );
+    assert_eq!(
+        node_c.required_sealed_sectors_at(12),
+        3,
+        "Snapshot-imported node MUST match full-history S_required(12) == 3!"
+    );
+    assert_eq!(
         node_c.on_chain_seal_commitment(&nodes[0].node_id()),
         Some(arch0_seal),
         "Snapshot import MUST preserve Tree 1 0x07 ArchiveSealLeafs!"
     );
 
     // Restart 4-node cluster from disk and advance `11..=15` (proving `pack_000000.sealed` + SQLite
-    // survive restart cleanly AND crossing Mode 1 Sealed Audit Block `h = 15`!)
+    // survive restart cleanly AND crossing Mode 1 Sealed Audit Block `h = 15` with `S_required(15) == 3`!)
     for n in nodes {
         n.shutdown().await;
     }
@@ -1285,9 +1338,8 @@ async fn test_m3_da_03_trusted_checkpoint_snapshot_with_0x07_seal_leaves_and_pos
         .await;
         restarted.push(n);
     }
-    assert_eq!(
-        restarted[0].sealed_sector_count(),
-        2,
+    assert!(
+        restarted[0].sealed_sector_count() >= 2,
         "Restarted Archive #0 must reload sealed_sectors from disk SQLite + pack_000000.sealed!"
     );
     connect_full_mesh(&restarted, &lookups2).await;

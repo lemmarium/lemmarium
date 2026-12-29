@@ -27,8 +27,9 @@ use lemmarium_protocol::state_view::BlockError;
 use lemmarium_protocol::types::{
     ArchiveAuditProof, Block, BlockBody, BlockFinalizedAnnounce, BlockHeader, BlockPropose,
     BlockShardPush, BlockShardSync, CommitteeAttestation, CommitteeOutcome, CommitteeOutcomeCert,
-    ContentBlobRef, DaReceipt, DoubleSignReport, Network, NodeControlEnvelope, PeerHello,
-    RecoveryTuple, ReviewCert, TxExecutionRecord, TxHeader, TxPayloadHead, WireFrame,
+    ContentBlobRef, DaReceipt, DoubleSignReport, GenesisReady, Network, NodeControlEnvelope,
+    PeerHello, RecoveryTuple, ReviewCert, ReviewVote, TxExecutionRecord, TxHeader, TxPayloadHead,
+    WireFrame,
 };
 
 fn arb_cbor_value(max_depth: u32) -> BoxedStrategy<CborValue> {
@@ -71,7 +72,9 @@ fn fuzz_all_protocol_struct_decoders(raw: &[u8]) {
     check_roundtrip_if_ok::<BlockShardSync>(raw);
     check_roundtrip_if_ok::<TxExecutionRecord>(raw);
     check_roundtrip_if_ok::<CommitteeOutcome>(raw);
+    check_roundtrip_if_ok::<ReviewVote>(raw);
     check_roundtrip_if_ok::<ReviewCert>(raw);
+    check_roundtrip_if_ok::<GenesisReady>(raw);
     check_roundtrip_if_ok::<DoubleSignReport>(raw);
     check_roundtrip_if_ok::<ArchiveAuditProof>(raw);
     check_roundtrip_if_ok::<DaReceipt>(raw);

@@ -21,35 +21,38 @@ use lemmarium_crypto::{AuthKeypair, AuthPubKey, BlsSecretKey, Hash32, NodeId, sh
 use lemmarium_protocol::cbor::{CanonicalCbor, CborValue, encode_cbor};
 use lemmarium_protocol::executor::{
     BlockHistoryView, LipRegistry, apply_block, bls_seed_reveal_digest, build_candidate_block,
-    compute_archive_audit_slice, required_sealed_sectors, select_committee, select_witnesses,
-    verify_archive_audit_proof, verify_da_receipt, verify_double_sign_report_for_pool,
-    verify_ledger_tx_header_for_pool, verify_node_control_envelope, verify_propose_evidence,
-    verify_tx_execution_record_for_pool,
+    compute_archive_audit_slice, required_sealed_sectors, select_committee, select_reviewers,
+    select_witnesses, verify_archive_audit_proof, verify_da_receipt,
+    verify_double_sign_report_for_pool, verify_ledger_tx_header_for_pool,
+    verify_node_control_envelope, verify_proof_challenge_for_pool, verify_propose_evidence,
+    verify_review_cert_for_pool, verify_review_vote_for_pool, verify_tx_execution_record_for_pool,
 };
 use lemmarium_protocol::merkle::chunk_root;
 use lemmarium_protocol::params::{GenesisConfig, GenesisGoalEntry, ProtocolParams};
 use lemmarium_protocol::snapshot::StateSnapshotManifest;
 use lemmarium_protocol::state_leaves::{
-    ArchiveSealLeaf, GasSingletonLeaf, PREFIX_ARCHIVE_SEAL, PREFIX_DA_CONFIRMED, PREFIX_REJECT,
-    PREFIX_ROSTER_NODE, PREFIX_STUB, WalletLeaf, key_gas_singleton, key_hash32,
+    ArchiveSealLeaf, CaseLeaf, GasSingletonLeaf, PREFIX_ARCHIVE_SEAL, PREFIX_CASE,
+    PREFIX_DA_CONFIRMED, PREFIX_REJECT, PREFIX_ROSTER_NODE, PREFIX_STUB, StubLeaf, WalletLeaf,
+    key_gas_singleton, key_hash32,
 };
 use lemmarium_protocol::state_view::{StateTreeId, StateView};
 use lemmarium_protocol::types::{
     ArchivableItem, ArchiveAuditProof, ArchiveSealCommitment, Block, BlockBody,
-    BlockFinalizedAnnounce, BlockPropose,
-    BlockResponse, BlockShardPush, BlockShardSync, CommitteeCommit, CommitteeOutcome,
-    CommitteePropose, CommitteeReveal, DaPushSource, DaReceipt, DoubleSignReport,
-    GOSSIP_BLK_MAX_MESSAGE_BYTES, GOSSIP_MIN_SUBSCRIPTION_CAPACITY, GOSSIP_TX_MAX_MESSAGE_BYTES,
-    LedgerTxForward, Network, NodeControl, NodeControlEnvelope, NodeHeartbeatUpdate,
-    ProposeEvidence, SourceResponse, StreamStatus, TAG_ARCHIVE_AUDIT_PROOF,
+    BlockFinalizedAnnounce, BlockPropose, BlockResponse, BlockShardPush, BlockShardSync,
+    CommitteeCommit, CommitteeOutcome, CommitteePropose, CommitteeReveal, DaPushSource, DaReceipt,
+    DoubleSignReport, GOSSIP_BLK_MAX_MESSAGE_BYTES, GOSSIP_MIN_SUBSCRIPTION_CAPACITY,
+    GOSSIP_TX_MAX_MESSAGE_BYTES, GenesisReady, LedgerTxForward, Network, NodeControl,
+    NodeControlEnvelope, NodeHeartbeatUpdate, ProposeEvidence, ReviewCert, ReviewRuling,
+    ReviewVote, SourceResponse, StreamStatus, TAG_ARCHIVE_AUDIT_PROOF,
     TAG_BLOCK_FINALIZED_ANNOUNCE, TAG_BLOCK_PRECOMMIT, TAG_BLOCK_PREVOTE, TAG_BLOCK_PROPOSE,
     TAG_BLOCK_RESPONSE, TAG_BLOCK_SHARD_PUSH, TAG_BLOCK_SHARD_SYNC, TAG_COMMITTEE_COMMIT,
     TAG_COMMITTEE_CONFIRM, TAG_COMMITTEE_PROPOSE, TAG_COMMITTEE_REJECT, TAG_COMMITTEE_REVEAL,
-    TAG_DA_PUSH_SOURCE, TAG_DA_RECEIPT, TAG_DOUBLE_SIGN_REPORT, TAG_LEDGER_TX_FORWARD,
-    TAG_NODE_HEARTBEAT, TAG_NODE_LEAVE, TAG_SOURCE_RESPONSE, TAG_TX_RECORD_RESPONSE,
-    TAG_WANT_BLOCK, TAG_WANT_PROPOSAL, TAG_WANT_SOURCE, TAG_WANT_TX_RECORD, TxEnvelope,
-    TxExecutionRecord, TxHeader, TxPayloadHead, TxRecordResponse, Vote, WIRE_ALPN, WantBlock,
-    WantProposal, WantSource, WantTxRecord, gossip_blk_topic_id, gossip_tx_topic_id,
+    TAG_DA_PUSH_SOURCE, TAG_DA_RECEIPT, TAG_DOUBLE_SIGN_REPORT, TAG_GENESIS_READY,
+    TAG_LEDGER_TX_FORWARD, TAG_NODE_HEARTBEAT, TAG_NODE_LEAVE, TAG_REVIEW_CERT, TAG_REVIEW_VOTE,
+    TAG_SOURCE_RESPONSE, TAG_TX_RECORD_RESPONSE, TAG_WANT_BLOCK, TAG_WANT_PROPOSAL,
+    TAG_WANT_SOURCE, TAG_WANT_TX_RECORD, TxEnvelope, TxExecutionRecord, TxHeader, TxPayloadHead,
+    TxRecordResponse, Vote, WIRE_ALPN, WantBlock, WantProposal, WantSource, WantTxRecord,
+    gossip_blk_topic_id, gossip_tx_topic_id,
 };
 use lemmarium_verifier::{MockVerifier, ProofVerifier, VerifyRequest};
 use tokio::sync::{Notify, RwLock, Semaphore};
@@ -86,6 +89,11 @@ const MAX_PENDING_RECORDS: usize = 4096;
 const MAX_PENDING_LEDGER_TXS: usize = 4096;
 const MAX_PENDING_DA_RECEIPTS: usize = 4096;
 const MAX_PENDING_DOUBLE_SIGNS: usize = 256;
+const MAX_PENDING_DISPUTES: usize = 256;
+const MAX_PENDING_REVIEW_CERTS: usize = 256;
+const MAX_COMMITTEE_ESCALATIONS: usize = 64;
+const MAX_COMMITTEE_ATTEMPT: u8 = 3;
+const DEFAULT_COMMITTEE_ATTEMPT_TIMEOUT_MS: u64 = 12_000;
 const MAX_STUB_LEAN_RAW_BYTES: usize = 65_536;
 
 /// Optional adversarial behavior for live-QUIC Byzantine torture testing.
@@ -167,6 +175,10 @@ pub struct NodeMetrics {
     pub committee_commits_sent: AtomicU64,
     pub committee_reveals_sent: AtomicU64,
     pub committee_records_sealed: AtomicU64,
+    pub committee_attempt_escalations: AtomicU64,
+    pub review_votes_received: AtomicU64,
+    pub review_certs_sealed: AtomicU64,
+    pub genesis_ready_received: AtomicU64,
     pub heartbeats_sent: AtomicU64,
     pub peer_dir_records_learned: AtomicU64,
 }
@@ -206,10 +218,17 @@ pub struct NodeMetricsSnapshot {
     pub committee_commits_sent: u64,
     pub committee_reveals_sent: u64,
     pub committee_records_sealed: u64,
+    pub committee_attempt_escalations: u64,
+    pub review_votes_received: u64,
+    pub review_certs_sealed: u64,
+    pub genesis_ready_received: u64,
     pub heartbeats_sent: u64,
     pub peer_dir_records_learned: u64,
     pub connected_peers: usize,
 }
+
+type ReviewVoteKey = (Hash32, u64, u32, Hash32);
+type ReviewVoteBucket = BTreeMap<NodeId, (ReviewRuling, lemmarium_crypto::AuthSig)>;
 
 struct PeerSession {
     conn: Connection,
@@ -249,6 +268,16 @@ struct NodeCore {
     double_signs: Vec<DoubleSignReport>,
     /// Active verified `0x66` reports waiting to be packed into `body.double_sign_slashes`.
     pending_double_signs: Vec<DoubleSignReport>,
+    /// Active verified `0x02 PROOF_CHALLENGE` headers waiting to be packed into `body.filed_disputes`.
+    pending_disputes: Vec<TxHeader>,
+    /// Active verified `0x55 REVIEW_VOTE` tallies keyed by `(case_id, panel_height, panel_epoch, ruling_hash)`.
+    pending_review_votes: BTreeMap<ReviewVoteKey, ReviewVoteBucket>,
+    /// Sealed/verified `0x56 REVIEW_CERT` rulings keyed by `case_id` waiting for `body.resolved_disputes`.
+    pending_review_certs: BTreeMap<Hash32, ReviewCert>,
+    /// Verified `0x60 GENESIS_READY` ignition barrier signatures keyed by `chain_context_hash`.
+    genesis_ready_sigs: BTreeMap<Hash32, BTreeMap<NodeId, GenesisReady>>,
+    /// Submitted compile txs tracked for automatic committee `attempt = 0 -> 1 -> 2 -> 3` expansion!
+    committee_escalations: BTreeMap<Hash32, (TxEnvelope, u8, Instant)>,
     proposed_rounds: BTreeSet<(u64, u32)>,
     round_started_at: Instant,
     last_block_committed_at: Instant,
@@ -290,6 +319,7 @@ struct NodeInner {
     stopped: AtomicBool,
     nonce_counter: AtomicU64,
     peer_dir_seq: AtomicU64,
+    committee_attempt_timeout_ms: AtomicU64,
 }
 
 /// Handle to a running async `LiveP2pNode` over real `iroh 1.7.0` QUIC BBRv3.
@@ -481,6 +511,11 @@ impl LiveP2pNode {
                 queued_bodies: BTreeMap::new(),
                 double_signs: Vec::new(),
                 pending_double_signs: Vec::new(),
+                pending_disputes: Vec::new(),
+                pending_review_votes: BTreeMap::new(),
+                pending_review_certs: BTreeMap::new(),
+                genesis_ready_sigs: BTreeMap::new(),
+                committee_escalations: BTreeMap::new(),
                 proposed_rounds: BTreeSet::new(),
                 round_started_at: now,
                 last_block_committed_at: now,
@@ -500,6 +535,7 @@ impl LiveP2pNode {
             stopped: AtomicBool::new(false),
             nonce_counter: AtomicU64::new(1),
             peer_dir_seq: AtomicU64::new(2),
+            committee_attempt_timeout_ms: AtomicU64::new(DEFAULT_COMMITTEE_ATTEMPT_TIMEOUT_MS),
         });
 
         let wire_handler = WireHandler {
@@ -589,7 +625,8 @@ impl LiveP2pNode {
                         }
                     }
 
-                    // Auto-propose & BFT round timeout tick
+                    // Auto-propose & BFT round timeout tick + Committee `attempt > 0` escalation
+                    maybe_escalate_committee_attempts(node.clone()).await;
                     if node.is_archive {
                         maybe_seal_new_sectors_and_heartbeat(node.clone()).await;
                         let next_h = node.core.lock().unwrap().store.latest_height() + 1;
@@ -808,13 +845,108 @@ impl LiveP2pNode {
     }
 
     /// Submit a complete wallet-signed `TxEnvelope` through the full live P2P network:
+    /// - `0x02 PROOF_CHALLENGE`: verifies header + `role = 5` evidence blobs, pushes `0x77` to
+    ///   archives & witnesses, queues into `pending_disputes`, and forwards `0x64` to all witnesses!
     /// - Direct ledger tx (`0x10 / 0x11 / 0x21 / 0x23 / 0xF0`): verifies and broadcasts `0x64 LEDGER_TX_FORWARD`
     ///   to all current height `W` witnesses.
     /// - Compiled tx (`0x01 / 0x03 / 0x20 / 0x22`): verifies envelope & blobs, selects committee at `block_ref`,
-    ///   dispatches `0x50 COMMITTEE_PROPOSE` to every committee member (driving `0x51 -> 0x53 -> 0x80/0x81`),
-    ///   and pushes `0x77 DA_PUSH_SOURCE` to active Archive peers!
+    ///   dispatches `0x50 COMMITTEE_PROPOSE(attempt = 0)` (with automatic `attempt = 1..=3` expansion
+    ///   on timeout!), and pushes `0x77 DA_PUSH_SOURCE` to active Archive peers!
     pub async fn submit_tx_envelope(&self, env: TxEnvelope) -> Result<Hash32, String> {
         let tx_cid = env.header.tx_cid();
+        if matches!(
+            env.header.payload_head,
+            TxPayloadHead::ProofChallenge { .. }
+        ) {
+            verify_tx_envelope_basic(&self.inner, &env)?;
+            let (witnesses, active_archives) = {
+                let mut core = self.inner.core.lock().unwrap();
+                let h_next = core.store.latest_height() + 1;
+                verify_proof_challenge_for_pool(&core.store, &core.store, &env.header, h_next)
+                    .map_err(|e| e.to_string())?;
+                if !core.pending_disputes.iter().any(|t| t.tx_cid() == tx_cid)
+                    && core.pending_disputes.len() < MAX_PENDING_DISPUTES
+                {
+                    core.pending_disputes.push(env.header.clone());
+                }
+                let archives = core
+                    .store
+                    .get_leaf(StateTreeId::Gas, &key_gas_singleton())
+                    .and_then(|raw| GasSingletonLeaf::decode_canonical(&raw).ok())
+                    .map(|g| g.active_archives_sorted)
+                    .unwrap_or_default();
+                (core.bft.cfg.witnesses.clone(), archives)
+            };
+            // Push `0x77 DA_PUSH_SOURCE` (`role = 5`) to both active archives and current witnesses (`SPEC-03 §2.1 #2`)
+            let da_push = DaPushSource {
+                tx_header: env.header.clone(),
+                blobs: env
+                    .blobs
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, b)| (i as u16, b))
+                    .collect(),
+            };
+            let mut da_targets: BTreeSet<NodeId> = active_archives.into_iter().collect();
+            da_targets.extend(witnesses.iter().copied());
+            for target in da_targets {
+                if target == self.inner.node_id {
+                    let mut core = self.inner.core.lock().unwrap();
+                    let h_next = core.store.latest_height() + 1;
+                    let ctx = core.store.active_chain_hash(h_next);
+                    let _ = core.archive.ingest_da_push(
+                        &da_push,
+                        self.inner.network,
+                        &ctx,
+                        self.inner.node_id,
+                        &self.inner.auth_keypair,
+                        Instant::now(),
+                    );
+                } else {
+                    let node_c = self.inner.clone();
+                    let push_c = da_push.clone();
+                    tokio::spawn(async move {
+                        if let Ok(conn) = get_or_connect_peer(node_c, target, None).await
+                            && let Ok((mut send, mut recv)) = conn.open_bi().await
+                            && write_typed_frame_timeout(
+                                &mut send,
+                                TAG_DA_PUSH_SOURCE,
+                                &push_c,
+                                Duration::from_secs(8),
+                            )
+                            .await
+                            .is_ok()
+                        {
+                            let _ = send.finish();
+                            let _ = read_status(&mut recv, Duration::from_secs(4)).await;
+                        }
+                    });
+                }
+            }
+            let fwd = LedgerTxForward {
+                tx_header: env.header,
+            };
+            for w in witnesses {
+                if w == self.inner.node_id {
+                    continue;
+                }
+                let node_c = self.inner.clone();
+                let fwd_c = fwd.clone();
+                tokio::spawn(async move {
+                    if let Ok(conn) = get_or_connect_peer(node_c, w, None).await {
+                        let _ = send_one_way_typed_timeout(
+                            &conn,
+                            TAG_LEDGER_TX_FORWARD,
+                            &fwd_c,
+                            Duration::from_secs(3),
+                        )
+                        .await;
+                    }
+                });
+            }
+            return Ok(tx_cid);
+        }
+
         if !env.header.payload_head.is_compile_tx() {
             let witnesses = {
                 let mut core = self.inner.core.lock().unwrap();
@@ -852,11 +984,16 @@ impl LiveP2pNode {
             return Ok(tx_cid);
         }
 
-        // Compile tx (`0x01 / 0x03 / 0x20 / 0x22`): verify header + blobs, then dispatch `0x50` + `0x77`
+        // Compile tx (`0x01 / 0x03 / 0x20 / 0x22`): verify header + blobs, register for `attempt` escalation,
+        // then dispatch `0x50(attempt = 0)` + `0x77`
         verify_tx_envelope_basic(&self.inner, &env)?;
         let (pool, active_archives) = {
-            let core = self.inner.core.lock().unwrap();
+            let mut core = self.inner.core.lock().unwrap();
             let (pool, _) = select_committee_for_tx(&core.store, &env.header, 0)?;
+            if core.committee_escalations.len() < MAX_COMMITTEE_ESCALATIONS {
+                core.committee_escalations
+                    .insert(tx_cid, (env.clone(), 0, Instant::now()));
+            }
             let archives = core
                 .store
                 .get_leaf(StateTreeId::Gas, &key_gas_singleton())
@@ -1286,6 +1423,173 @@ impl LiveP2pNode {
             .is_some()
     }
 
+    pub fn get_stub_leaf(&self, tx_cid: &Hash32) -> Option<StubLeaf> {
+        let core = self.inner.core.lock().unwrap();
+        core.store
+            .get_leaf(StateTreeId::Stubs, &key_hash32(PREFIX_STUB, tx_cid))
+            .and_then(|raw| StubLeaf::decode_canonical(&raw).ok())
+    }
+
+    pub fn get_case_leaf(&self, case_id: &Hash32) -> Option<CaseLeaf> {
+        let core = self.inner.core.lock().unwrap();
+        core.store
+            .get_leaf(StateTreeId::Goals, &key_hash32(PREFIX_CASE, case_id))
+            .and_then(|raw| CaseLeaf::decode_canonical(&raw).ok())
+    }
+
+    /// Deterministically compute the active review panel for `case_id` (`IN_REVIEW`).
+    pub fn review_panel_for_case(&self, case_id: &Hash32) -> Vec<NodeId> {
+        let core = self.inner.core.lock().unwrap();
+        let Some(case_leaf) = core
+            .store
+            .get_leaf(StateTreeId::Goals, &key_hash32(PREFIX_CASE, case_id))
+            .and_then(|raw| CaseLeaf::decode_canonical(&raw).ok())
+        else {
+            return Vec::new();
+        };
+        if case_leaf.status != CaseLeaf::STATUS_IN_REVIEW {
+            return Vec::new();
+        }
+        let panel_params = core.store.params_at(case_leaf.panel_height);
+        let Some(panel_roster) = core.store.roster_at(case_leaf.panel_height) else {
+            return Vec::new();
+        };
+        let Some(panel_meta) = core.store.block_meta(case_leaf.panel_height) else {
+            return Vec::new();
+        };
+        select_reviewers(
+            &panel_roster,
+            &panel_meta.next_block_seed,
+            case_leaf.panel_height,
+            case_id,
+            case_leaf.panel_epoch,
+            &case_leaf.review_foundation,
+            &case_leaf.excluded_nodes_sorted,
+            &case_leaf.excluded_wallets_sorted,
+            &panel_params,
+        )
+    }
+
+    /// Sign and broadcast a `0x55 REVIEW_VOTE` for `ruling` to the active review panel & current witnesses;
+    /// automatically seals & broadcasts `0x56 REVIEW_CERT` when `>= review_quorum` matching votes are collected!
+    pub async fn submit_review_vote(
+        &self,
+        ruling: ReviewRuling,
+    ) -> Result<Option<ReviewCert>, String> {
+        let (vote, targets) = {
+            let core = self.inner.core.lock().unwrap();
+            let panel_ctx = core.store.active_chain_hash(ruling.panel_height);
+            let mut vote = ReviewVote {
+                ruling,
+                reviewer_node_id: self.inner.node_id,
+                sig: lemmarium_crypto::AuthSig {
+                    alg_id: self.inner.auth_keypair.alg_id(),
+                    sig_bytes: Vec::new(),
+                },
+            };
+            let dig = vote.sign_digest(self.inner.network, &panel_ctx);
+            vote.sig = self
+                .inner
+                .auth_keypair
+                .sign_deterministic(&dig)
+                .map_err(|e| e.to_string())?;
+            let (panel, _) = verify_review_vote_for_pool(&core.store, &core.store, &vote)
+                .map_err(|e| e.to_string())?;
+            let mut targets: BTreeSet<NodeId> = panel.into_iter().collect();
+            targets.extend(core.bft.cfg.witnesses.iter().copied());
+            (vote, targets)
+        };
+
+        let maybe_cert = ingest_review_vote(&self.inner, vote.clone())?;
+        for t in targets {
+            if t == self.inner.node_id {
+                continue;
+            }
+            let node_c = self.inner.clone();
+            let vc = vote.clone();
+            tokio::spawn(async move {
+                if let Ok(conn) = get_or_connect_peer(node_c, t, None).await {
+                    let _ = send_one_way_typed_timeout(
+                        &conn,
+                        TAG_REVIEW_VOTE,
+                        &vc,
+                        Duration::from_secs(3),
+                    )
+                    .await;
+                }
+            });
+        }
+        if let Some(ref cert) = maybe_cert {
+            broadcast_review_cert_to_witnesses(self.inner.clone(), cert.clone()).await;
+        }
+        Ok(maybe_cert)
+    }
+
+    /// Sign and broadcast `0x60 GENESIS_READY` ignition barrier frame to all connected peers,
+    /// returning the current verified `GenesisReady` signer count for `active_chain_hash`.
+    pub async fn broadcast_genesis_ready(&self) -> Result<usize, String> {
+        let (msg, count) = {
+            let mut core = self.inner.core.lock().unwrap();
+            let h = core.store.latest_height();
+            let ctx = core.store.active_chain_hash(h + 1);
+            let mut msg = GenesisReady {
+                chain_context_hash: ctx,
+                seed_node_id: self.inner.node_id,
+                sig: lemmarium_crypto::AuthSig {
+                    alg_id: self.inner.auth_keypair.alg_id(),
+                    sig_bytes: Vec::new(),
+                },
+            };
+            let dig = msg.sign_digest(self.inner.network);
+            msg.sig = self
+                .inner
+                .auth_keypair
+                .sign_deterministic(&dig)
+                .map_err(|e| e.to_string())?;
+            let entry = core.genesis_ready_sigs.entry(ctx).or_default();
+            entry.insert(self.inner.node_id, msg.clone());
+            (msg, entry.len())
+        };
+        let peers: Vec<NodeId> = self.inner.peers.read().await.keys().copied().collect();
+        for p in peers {
+            let node_c = self.inner.clone();
+            let mc = msg.clone();
+            tokio::spawn(async move {
+                if let Ok(conn) = get_or_connect_peer(node_c, p, None).await {
+                    let _ = send_one_way_typed_timeout(
+                        &conn,
+                        TAG_GENESIS_READY,
+                        &mc,
+                        Duration::from_secs(3),
+                    )
+                    .await;
+                }
+            });
+        }
+        Ok(count)
+    }
+
+    pub fn genesis_ready_count(&self, chain_ctx: &Hash32) -> usize {
+        self.inner
+            .core
+            .lock()
+            .unwrap()
+            .genesis_ready_sigs
+            .get(chain_ctx)
+            .map_or(0, BTreeMap::len)
+    }
+
+    pub fn set_committee_attempt_timeout_for_test(&self, d: Duration) {
+        self.inner
+            .committee_attempt_timeout_ms
+            .store(d.as_millis().max(1) as u64, Ordering::Release);
+    }
+
+    pub fn required_sealed_sectors_at(&self, audit_height: u64) -> u64 {
+        let core = self.inner.core.lock().unwrap();
+        required_sealed_sectors(&core.store, audit_height)
+    }
+
     pub fn has_reject_leaf(&self, tx_cid: &Hash32) -> bool {
         let core = self.inner.core.lock().unwrap();
         core.store
@@ -1658,6 +1962,10 @@ impl LiveP2pNode {
             committee_commits_sent: m.committee_commits_sent.load(Ordering::Relaxed),
             committee_reveals_sent: m.committee_reveals_sent.load(Ordering::Relaxed),
             committee_records_sealed: m.committee_records_sealed.load(Ordering::Relaxed),
+            committee_attempt_escalations: m.committee_attempt_escalations.load(Ordering::Relaxed),
+            review_votes_received: m.review_votes_received.load(Ordering::Relaxed),
+            review_certs_sealed: m.review_certs_sealed.load(Ordering::Relaxed),
+            genesis_ready_received: m.genesis_ready_received.load(Ordering::Relaxed),
             heartbeats_sent: m.heartbeats_sent.load(Ordering::Relaxed),
             peer_dir_records_learned: m.peer_dir_records_learned.load(Ordering::Relaxed),
             connected_peers,
@@ -1953,7 +2261,31 @@ async fn handle_wire_stream(
                     let mut core = node.core.lock().unwrap();
                     let h_next = core.store.latest_height() + 1;
                     let cid = fwd.tx_header.tx_cid();
-                    if core.pending_ledger_txs.iter().any(|t| t.tx_cid() == cid) {
+                    if matches!(
+                        fwd.tx_header.payload_head,
+                        TxPayloadHead::ProofChallenge { .. }
+                    ) {
+                        if core.pending_disputes.iter().any(|t| t.tx_cid() == cid) {
+                            true
+                        } else if core.pending_disputes.len() >= MAX_PENDING_DISPUTES {
+                            false
+                        } else if verify_proof_challenge_for_pool(
+                            &core.store,
+                            &core.store,
+                            &fwd.tx_header,
+                            h_next,
+                        )
+                        .is_ok()
+                        {
+                            core.pending_disputes.push(fwd.tx_header);
+                            true
+                        } else {
+                            node.metrics
+                                .invalid_ledger_txs_rejected
+                                .fetch_add(1, Ordering::Relaxed);
+                            false
+                        }
+                    } else if core.pending_ledger_txs.iter().any(|t| t.tx_cid() == cid) {
                         true
                     } else if core.pending_ledger_txs.len() >= MAX_PENDING_LEDGER_TXS {
                         false
@@ -2076,6 +2408,106 @@ async fn handle_wire_stream(
                 let _ = write_status(
                     &mut send,
                     if ok {
+                        StreamStatus::Ok
+                    } else {
+                        StreamStatus::InvalidMsg
+                    },
+                )
+                .await;
+            } else {
+                let _ = write_status(&mut send, StreamStatus::InvalidMsg).await;
+            }
+            let _ = send.finish();
+        }
+        TAG_REVIEW_VOTE => {
+            if let Ok(vote) = ReviewVote::from_cbor(&val) {
+                match ingest_review_vote(&node, vote) {
+                    Ok(maybe_cert) => {
+                        let _ = write_status(&mut send, StreamStatus::Ok).await;
+                        let _ = send.finish();
+                        if let Some(cert) = maybe_cert {
+                            broadcast_review_cert_to_witnesses(node, cert).await;
+                        }
+                        return;
+                    }
+                    Err(_) => {
+                        let _ = write_status(&mut send, StreamStatus::InvalidMsg).await;
+                    }
+                }
+            } else {
+                let _ = write_status(&mut send, StreamStatus::InvalidMsg).await;
+            }
+            let _ = send.finish();
+        }
+        TAG_REVIEW_CERT => {
+            if let Ok(cert) = ReviewCert::from_cbor(&val) {
+                let accepted = {
+                    let mut core = node.core.lock().unwrap();
+                    let h_next = core.store.latest_height() + 1;
+                    if core.pending_review_certs.contains_key(&cert.ruling.case_id) {
+                        true
+                    } else if core.pending_review_certs.len() >= MAX_PENDING_REVIEW_CERTS {
+                        false
+                    } else if verify_review_cert_for_pool(&core.store, &core.store, &cert, h_next)
+                        .is_ok()
+                    {
+                        core.pending_review_certs
+                            .insert(cert.ruling.case_id, cert);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                let _ = write_status(
+                    &mut send,
+                    if accepted {
+                        StreamStatus::Ok
+                    } else {
+                        StreamStatus::InvalidMsg
+                    },
+                )
+                .await;
+            } else {
+                let _ = write_status(&mut send, StreamStatus::InvalidMsg).await;
+            }
+            let _ = send.finish();
+        }
+        TAG_GENESIS_READY => {
+            if let Ok(gr) = GenesisReady::from_cbor(&val) {
+                let accepted = {
+                    let mut core = node.core.lock().unwrap();
+                    let h_next = core.store.latest_height() + 1;
+                    let params = core.store.params_at(h_next);
+                    let expected_ctx = core.store.active_chain_hash(h_next);
+                    let pk_opt = core
+                        .store
+                        .roster_at(core.store.latest_height())
+                        .and_then(|r| r.get(&gr.seed_node_id).map(|l| l.auth_pubkey.clone()));
+                    if gr.chain_context_hash == expected_ctx
+                        && let Some(pk) = pk_opt
+                        && verify_auth_sig(
+                            &pk,
+                            &gr.sign_digest(node.network),
+                            &gr.sig,
+                            &params.enabled_sig_algs,
+                        )
+                        .is_ok()
+                    {
+                        node.metrics
+                            .genesis_ready_received
+                            .fetch_add(1, Ordering::Relaxed);
+                        core.genesis_ready_sigs
+                            .entry(gr.chain_context_hash)
+                            .or_default()
+                            .insert(gr.seed_node_id, gr);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                let _ = write_status(
+                    &mut send,
+                    if accepted {
                         StreamStatus::Ok
                     } else {
                         StreamStatus::InvalidMsg
@@ -2698,10 +3130,41 @@ fn try_propose_current_round(node: &NodeInner) -> Vec<BftAction> {
     let mut body = if let Some(queued) = core.queued_bodies.get(&h).cloned() {
         queued
     } else {
-        // Pre-filter `pending_ledger_txs` so stale/expired/duplicate-(sender,seq) entries never fail candidate build.
+        // Pre-filter `pending_disputes` (`0x02`) & `pending_ledger_txs` sharing `(sender, seq_num)` tracking!
+        let mut seen_sender_seq: BTreeSet<(lemmarium_crypto::WalletId, u64)> = BTreeSet::new();
+        let mut resolved = Vec::new();
+        for cert in core.pending_review_certs.values() {
+            if resolved.len() >= params_h.max_disputes_per_block {
+                break;
+            }
+            if verify_review_cert_for_pool(&core.store, &core.store, cert, h).is_ok() {
+                resolved.push(cert.clone());
+            }
+        }
+        resolved.sort_by_key(|c| c.ruling.case_id);
+
+        let mut filed = Vec::new();
+        let mut seen_dispute_targets = BTreeSet::new();
+        for tx in &core.pending_disputes {
+            if filed.len() >= params_h.max_disputes_per_block {
+                break;
+            }
+            if seen_sender_seq.contains(&(tx.sender, tx.seq_num)) {
+                continue;
+            }
+            if let TxPayloadHead::ProofChallenge { target_tx_cid, .. } = &tx.payload_head
+                && !seen_dispute_targets.contains(target_tx_cid)
+                && verify_proof_challenge_for_pool(&core.store, &core.store, tx, h).is_ok()
+            {
+                seen_dispute_targets.insert(*target_tx_cid);
+                seen_sender_seq.insert((tx.sender, tx.seq_num));
+                filed.push(tx.clone());
+            }
+        }
+        filed.sort_by_key(TxHeader::tx_cid);
+
         let mut front = Vec::new();
         let mut commits = Vec::new();
-        let mut seen_sender_seq: BTreeSet<(lemmarium_crypto::WalletId, u64)> = BTreeSet::new();
         for tx in &core.pending_ledger_txs {
             if seen_sender_seq.contains(&(tx.sender, tx.seq_num)) {
                 continue;
@@ -2728,6 +3191,8 @@ fn try_propose_current_round(node: &NodeInner) -> Vec<BftAction> {
             }
         }
         BlockBody {
+            filed_disputes: filed,
+            resolved_disputes: resolved,
             double_sign_slashes: slashes,
             ledger_txs: front,
             ..Default::default()
@@ -2769,6 +3234,11 @@ fn try_propose_current_round(node: &NodeInner) -> Vec<BftAction> {
     let mut slashed_phase2: BTreeSet<NodeId> = BTreeSet::new();
     for ds in &body.double_sign_slashes {
         slashed_phase2.insert(ds.witness_id);
+    }
+    for cert in &body.resolved_disputes {
+        if cert.ruling.verdict == 1 {
+            slashed_phase2.extend(cert.ruling.offending_nodes.iter().copied());
+        }
     }
     if body.da_confirmed_txs.is_empty() && !core.pending_da_receipts.is_empty() {
         let valid_archives: BTreeSet<NodeId> = core
@@ -3248,8 +3718,20 @@ fn try_commit_block_and_advance(node: &NodeInner, block: &Block) -> bool {
     for (tx_cid, _) in &block.body.executed_tx_refs {
         core.archive.mark_confirmed(*tx_cid);
         core.committee.mark_tx_sealed(*tx_cid);
+        core.committee_escalations.remove(tx_cid);
         core.pending_records.remove(tx_cid);
         core.records_by_cert.retain(|(cid, _), _| cid != tx_cid);
+    }
+    core.committee_escalations.retain(|_, (env, _, _)| {
+        h < env
+            .header
+            .block_ref
+            .saturating_add(params_h.tx_inclusion_window_blocks)
+    });
+    for cert in &block.body.resolved_disputes {
+        let cid = cert.ruling.case_id;
+        core.pending_review_certs.remove(&cid);
+        core.pending_review_votes.retain(|(k_cid, _, _, _), _| *k_cid != cid);
     }
     core.pending_records.retain(|_, rec| {
         h < rec
@@ -3293,6 +3775,11 @@ fn try_commit_block_and_advance(node: &NodeInner, block: &Block) -> bool {
         .iter()
         .map(TxHeader::tx_cid)
         .collect();
+    let filed_set: BTreeSet<Hash32> = filed_dispute_cids.iter().copied().collect();
+    core.pending_disputes.retain(|tx| {
+        !filed_set.contains(&tx.tx_cid())
+            && h < tx.block_ref.saturating_add(params_h.tx_inclusion_window_blocks)
+    });
     let _ = core.archive.on_block_committed(
         h,
         params_h.tx_inclusion_window_blocks,
@@ -5593,6 +6080,171 @@ async fn emit_node_control_with_seal_override(
         });
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Dispute Review Panel (`0x55 -> 0x56`) & Committee `attempt > 0` Escalation
+// ---------------------------------------------------------------------------
+
+fn ingest_review_vote(node: &NodeInner, vote: ReviewVote) -> Result<Option<ReviewCert>, String> {
+    let mut core = node.core.lock().unwrap();
+    let (_, quorum) = verify_review_vote_for_pool(&core.store, &core.store, &vote)
+        .map_err(|e| e.to_string())?;
+    node.metrics
+        .review_votes_received
+        .fetch_add(1, Ordering::Relaxed);
+    let case_id = vote.ruling.case_id;
+    if core.pending_review_certs.contains_key(&case_id) {
+        return Ok(None);
+    }
+    let key = (
+        case_id,
+        vote.ruling.panel_height,
+        vote.ruling.panel_epoch,
+        vote.ruling.ruling_hash(),
+    );
+    let votes_map = core.pending_review_votes.entry(key).or_default();
+    votes_map.insert(vote.reviewer_node_id, (vote.ruling.clone(), vote.sig));
+    if votes_map.len() >= quorum {
+        let mut sorted_votes: Vec<(NodeId, lemmarium_crypto::AuthSig)> = votes_map
+            .iter()
+            .map(|(nid, (_, sig))| (*nid, sig.clone()))
+            .collect();
+        sorted_votes.sort_by_key(|(nid, _)| *nid);
+        let cert = ReviewCert {
+            ruling: vote.ruling,
+            votes: sorted_votes,
+        };
+        if core.pending_review_certs.len() < MAX_PENDING_REVIEW_CERTS {
+            core.pending_review_certs.insert(case_id, cert.clone());
+        }
+        node.metrics
+            .review_certs_sealed
+            .fetch_add(1, Ordering::Relaxed);
+        return Ok(Some(cert));
+    }
+    Ok(None)
+}
+
+async fn broadcast_review_cert_to_witnesses(node: Arc<NodeInner>, cert: ReviewCert) {
+    let targets: Vec<NodeId> = {
+        let core = node.core.lock().unwrap();
+        core.bft.cfg.witnesses.clone()
+    };
+    for t in targets {
+        if t == node.node_id {
+            continue;
+        }
+        let node_c = node.clone();
+        let cc = cert.clone();
+        tokio::spawn(async move {
+            if let Ok(conn) = get_or_connect_peer(node_c, t, None).await {
+                let _ = send_one_way_typed_timeout(
+                    &conn,
+                    TAG_REVIEW_CERT,
+                    &cc,
+                    Duration::from_secs(5),
+                )
+                .await;
+            }
+        });
+    }
+}
+
+async fn maybe_escalate_committee_attempts(node: Arc<NodeInner>) {
+    let timeout = Duration::from_millis(node.committee_attempt_timeout_ms.load(Ordering::Acquire));
+    let dispatches: Vec<(Vec<NodeId>, CommitteePropose)> = {
+        let mut core = node.core.lock().unwrap();
+        if core.committee_escalations.is_empty() {
+            return;
+        }
+        let h_next = core.store.latest_height() + 1;
+        let now = Instant::now();
+        let mut to_remove = Vec::new();
+        let mut ready = Vec::new();
+        let cids: Vec<Hash32> = core.committee_escalations.keys().copied().collect();
+        for cid in cids {
+            let done = core.committee.is_tx_sealed(&cid)
+                || core.pending_records.contains_key(&cid)
+                || core
+                    .store
+                    .get_leaf(StateTreeId::Stubs, &key_hash32(PREFIX_STUB, &cid))
+                    .is_some()
+                || core
+                    .store
+                    .get_leaf(StateTreeId::Stubs, &key_hash32(PREFIX_REJECT, &cid))
+                    .is_some();
+            if done {
+                to_remove.push(cid);
+                continue;
+            }
+            let (env_ref, cur_attempt, last_sent) = {
+                let entry = &core.committee_escalations[&cid];
+                (entry.0.clone(), entry.1, entry.2)
+            };
+            let win = core
+                .store
+                .params_at(env_ref.header.block_ref.max(1))
+                .tx_inclusion_window_blocks;
+            if h_next > env_ref.header.block_ref.saturating_add(win)
+                || cur_attempt >= MAX_COMMITTEE_ATTEMPT
+            {
+                to_remove.push(cid);
+                continue;
+            }
+            if last_sent.elapsed() >= timeout {
+                let next_attempt = cur_attempt + 1;
+                if let Ok((pool, _)) =
+                    select_committee_for_tx(&core.store, &env_ref.header, next_attempt)
+                {
+                    if let Some(entry) = core.committee_escalations.get_mut(&cid) {
+                        entry.1 = next_attempt;
+                        entry.2 = now;
+                    }
+                    ready.push((
+                        pool,
+                        CommitteePropose {
+                            tx_envelope: env_ref,
+                            attempt: next_attempt,
+                        },
+                    ));
+                }
+            }
+        }
+        for cid in to_remove {
+            core.committee_escalations.remove(&cid);
+        }
+        ready
+    };
+
+    for (pool, prop) in dispatches {
+        node.metrics
+            .committee_attempt_escalations
+            .fetch_add(1, Ordering::Relaxed);
+        for member in pool {
+            if member == node.node_id {
+                let node_c = node.clone();
+                let prop_c = prop.clone();
+                tokio::spawn(async move {
+                    let _ = handle_committee_propose(node_c, None, prop_c).await;
+                });
+            } else {
+                let node_c = node.clone();
+                let prop_c = prop.clone();
+                tokio::spawn(async move {
+                    if let Ok(conn) = get_or_connect_peer(node_c, member, None).await {
+                        let _ = send_one_way_typed_timeout(
+                            &conn,
+                            TAG_COMMITTEE_PROPOSE,
+                            &prop_c,
+                            Duration::from_secs(5),
+                        )
+                        .await;
+                    }
+                });
+            }
+        }
+    }
 }
 
 /// Silence unused import lint when `PREFIX_ROSTER_NODE` is kept for protocol consistency.

@@ -19,16 +19,16 @@ use lemmarium_node::committee::run_committee_verification;
 use lemmarium_node::p2p::node::{ByzantineMode, LiveNodeConfig, LiveP2pNode, P2pTransportMode};
 use lemmarium_protocol::LEMMA_PER_QED;
 use lemmarium_protocol::cbor::CanonicalCbor;
-use lemmarium_protocol::executor::LipRegistry;
+use lemmarium_protocol::executor::{LipRegistry, select_committee};
 use lemmarium_protocol::merkle::merkle_root;
 use lemmarium_protocol::params::{GenesisConfig, GenesisGoalEntry, GenesisSeed, ProtocolParams};
-use lemmarium_protocol::state_leaves::RosterNodeLeaf;
+use lemmarium_protocol::state_leaves::{CaseLeaf, RosterNodeLeaf, StubLeaf};
 use lemmarium_protocol::types::{
-    DaPushSource, DoubleSignReport, LedgerTxForward, Network, StreamStatus,
+    DaPushSource, DoubleSignReport, LedgerTxForward, Network, ReviewRuling, StreamStatus,
     TAG_COMMITTEE_CONFIRM, TAG_DA_RECEIPT, TAG_DOUBLE_SIGN_REPORT, TAG_LEDGER_TX_FORWARD,
-    TxEnvelope, TxPayloadHead, Vote,
+    TxEnvelope, TxPayloadHead, Vote, calc_case_id,
 };
-use lemmarium_simnet::{SimWallet, build_proof_submit_tx};
+use lemmarium_simnet::{SimWallet, build_challenge_tx, build_proof_submit_tx};
 use lemmarium_verifier::{MockRule, MockVerifier};
 
 fn temp_test_dir(tag: &str) -> PathBuf {
@@ -921,6 +921,295 @@ async fn test_m3_harden_02_sparse_peer_directory_0x32_heartbeat_0x66_auto_slash_
     );
 
     n0_restarted.shutdown().await;
+    for n in nodes {
+        n.shutdown().await;
+    }
+    let _ = std::fs::remove_dir_all(&root_dir);
+}
+
+/// Test 3: End-to-end live-QUIC `0x60 GENESIS_READY` ignition barrier, automatic Committee
+/// `attempt = 0 -> 1` (`3 -> 5`) expansion when 2 of 3 initial checkers hit Priority-0 infra error,
+/// AND full `0x02 PROOF_CHALLENGE` -> `0x24 IN_REVIEW` -> `0x55 REVIEW_VOTE` -> `0x56 REVIEW_CERT`
+/// `UPHELD_COMMITTEE_LIE` slashing & stub revocation across an 8-node UDP QUIC cluster!
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_m3_harden_03_live_0x02_dispute_0x55_0x56_review_panel_0x60_genesis_ready_and_attempt_expansion()
+{
+    let salt = 0x83;
+    let flags = [true, true, false, false, false, false, false, false];
+    let (genesis, goals, params, secrets) = make_genesis(salt, &flags);
+    let gh = genesis.genesis_hash();
+    let root_dir = temp_test_dir("t3");
+    let shared_verifier = Arc::new(MockVerifier::new());
+
+    let lookups: Vec<MemoryLookup> = (0..8).map(|_| MemoryLookup::new()).collect();
+    let mut nodes: Vec<LiveP2pNode> = Vec::new();
+    for (i, sec) in secrets.into_iter().enumerate() {
+        let dir = root_dir.join(format!("node_{i}"));
+        let bootstrap = if i == 0 {
+            vec![]
+        } else {
+            lookups[i].add_endpoint_info(nodes[0].endpoint_addr());
+            vec![nodes[0].endpoint_id()]
+        };
+        let n = spawn_node_with_verifier(
+            &genesis,
+            &goals,
+            &params,
+            sec,
+            dir,
+            true,
+            60,
+            Duration::from_millis(450),
+            ByzantineMode::Honest,
+            lookups[i].clone(),
+            bootstrap,
+            shared_verifier.clone(),
+        )
+        .await;
+        n.set_committee_attempt_timeout_for_test(Duration::from_millis(500));
+        nodes.push(n);
+    }
+    connect_full_mesh(&nodes, &lookups).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    // -------------------------------------------------------------------------
+    // 3A: `0x60 GENESIS_READY` ignition barrier across all 8 nodes
+    // -------------------------------------------------------------------------
+    for n in &nodes {
+        n.broadcast_genesis_ready()
+            .await
+            .expect("broadcast 0x60 GENESIS_READY");
+    }
+    let gr_deadline = Instant::now() + Duration::from_secs(10);
+    while nodes[0].genesis_ready_count(&gh) < 8 {
+        assert!(
+            Instant::now() < gr_deadline,
+            "0x60 GENESIS_READY did not reach 8/8 (got {})",
+            nodes[0].genesis_ready_count(&gh)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let snap0 = nodes[0].metrics_snapshot().await;
+    assert!(snap0.genesis_ready_received >= 7);
+
+    // Fund prover (6 QED) and challenger (15 QED >= challenge_min_bond_lemma 10 QED + fees!)
+    let mut faucet = SimWallet::from_seed(SIG_ALG_ED25519, 180);
+    let mut prover = SimWallet::from_seed(SIG_ALG_ED25519, 181);
+    let mut challenger = SimWallet::from_seed(SIG_ALG_ED25519, 182);
+    for (recip, count) in [(prover.wallet_id, 6usize), (challenger.wallet_id, 15usize)] {
+        for _ in 0..count {
+            let hdr = faucet.sign_tx(
+                Network::Devnet,
+                gh,
+                0,
+                None,
+                None,
+                TxPayloadHead::DevnetAirdrop { recipient: recip },
+            );
+            nodes[0]
+                .submit_tx_envelope(TxEnvelope {
+                    header: hdr,
+                    blobs: Vec::new(),
+                })
+                .await
+                .expect("airdrop");
+        }
+    }
+    wait_all_height(&nodes, 1, Duration::from_secs(20)).await;
+    faucet.pubkey_cached = true;
+
+    // -------------------------------------------------------------------------
+    // 3B: Live Committee `attempt = 0 -> 1` (`m = 3 -> 5`) automatic expansion!
+    //     Inject Priority-0 infra errors on 2 of the 3 `attempt = 0` checkers ->
+    //     `attempt = 0` stalls at 1/2 -> auto-escalates to `attempt = 1` (5 checkers, 3 healthy) ->
+    //     seals `TxExecutionRecord` and commits `0x11 StubLeaf`!
+    // -------------------------------------------------------------------------
+    let blk1 = nodes[0].get_block(1).expect("block 1");
+    let roster_1 = genesis_roster_map(&genesis, &params);
+    let src_exp = "theorem live_attempt_escalation : True := trivial\n";
+    let hdr_exp = build_proof_submit_tx(
+        &mut prover,
+        Network::Devnet,
+        gh,
+        1,
+        "Lemmarium.AttemptEscalation",
+        "mathlib-v4.36.0",
+        5,
+        BTreeMap::new(),
+        None,
+        src_exp,
+    );
+    let cid_exp = hdr_exp.tx_cid();
+    let (pool0, req_k) = select_committee(
+        &roster_1,
+        &blk1.header.next_block_seed,
+        1,
+        &hdr_exp.sender,
+        hdr_exp.seq_num,
+        "mathlib-v4.36.0",
+        0,
+        Network::Devnet,
+        &params,
+    )
+    .expect("select attempt 0 committee");
+    assert_eq!(pool0.len(), 3);
+    assert_eq!(req_k, 2);
+
+    // Fault 2 of 3 initial checkers with Priority-0 infra error so attempt=0 CANNOT reach quorum!
+    for &down_nid in &pool0[..2] {
+        shared_verifier.set_rule(
+            Some(down_nid),
+            Some(cid_exp),
+            MockRule {
+                raise_infra_error: Some("simulated sandbox offline".into()),
+                ..Default::default()
+            },
+        );
+    }
+    nodes[2]
+        .submit_tx_envelope(TxEnvelope {
+            header: hdr_exp,
+            blobs: vec![encode_wire_zstd(src_exp.as_bytes()).unwrap()],
+        })
+        .await
+        .expect("submit escalation compile tx");
+
+    let esc_deadline = Instant::now() + Duration::from_secs(25);
+    loop {
+        if nodes.iter().all(|n| n.has_stub_leaf(&cid_exp)) {
+            break;
+        }
+        assert!(
+            Instant::now() < esc_deadline,
+            "attempt=0->1 escalated tx did not commit 0x11; escalations={}",
+            nodes[2].metrics_snapshot().await.committee_attempt_escalations
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let snap2 = nodes[2].metrics_snapshot().await;
+    assert!(
+        snap2.committee_attempt_escalations >= 1,
+        "submitter MUST have auto-escalated committee from attempt 0 to attempt 1!"
+    );
+
+    // -------------------------------------------------------------------------
+    // 3C: Live `0x02 PROOF_CHALLENGE` -> `0x24 IN_REVIEW` -> `0x55 REVIEW_VOTE` -> `0x56 REVIEW_CERT`
+    //     (`UPHELD_COMMITTEE_LIE` slashes offending checker(s) + revokes `0x11 StubLeaf`!)
+    // -------------------------------------------------------------------------
+    let stub_exp = nodes[0]
+        .get_stub_leaf(&cid_exp)
+        .expect("stub_exp committed");
+    assert!(stub_exp.signers_sorted.len() >= 2);
+    let cur_h = nodes[0].latest_height();
+    let evidence_raw = b"-- counterexample witness proving dishonest committee verdict\ntheorem refute_exp : False := sorry\n";
+    let chal_hdr = build_challenge_tx(
+        &mut challenger,
+        Network::Devnet,
+        gh,
+        cur_h,
+        1, // challenge_kind = 1
+        cid_exp,
+        "mathlib-v4.36.0",
+        12 * LEMMA_PER_QED, // >= 10 QED min challenge bond
+        50_000_000,
+        evidence_raw,
+    );
+    let chal_env = TxEnvelope {
+        header: chal_hdr,
+        blobs: vec![encode_wire_zstd(evidence_raw).unwrap()],
+    };
+    nodes[0]
+        .submit_tx_envelope(chal_env)
+        .await
+        .expect("submit live 0x02 PROOF_CHALLENGE");
+
+    let case_id = calc_case_id(&cid_exp, 0);
+    let case_deadline = Instant::now() + Duration::from_secs(20);
+    let case_leaf = loop {
+        if nodes.iter().all(|n| {
+            n.get_case_leaf(&case_id)
+                .is_some_and(|c| c.status == CaseLeaf::STATUS_IN_REVIEW)
+        }) {
+            break nodes[0].get_case_leaf(&case_id).unwrap();
+        }
+        assert!(
+            Instant::now() < case_deadline,
+            "0x02 case did not enter STATUS_IN_REVIEW on all 8 nodes"
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    };
+
+    let panel = nodes[0].review_panel_for_case(&case_id);
+    assert_eq!(
+        panel.len(),
+        params.review_panel_size,
+        "5-reviewer panel must be deterministically elected from non-excluded nodes"
+    );
+
+    // Build `UPHELD_COMMITTEE_LIE` ruling targeting one offending committee signer (so 7 honest nodes remain!)
+    let offender = stub_exp.signers_sorted[0];
+    let ruling = ReviewRuling {
+        case_id,
+        panel_height: case_leaf.panel_height,
+        panel_epoch: case_leaf.panel_epoch,
+        target_tx_cid: cid_exp,
+        verdict: 1, // UPHELD_COMMITTEE_LIE
+        offending_nodes: vec![offender],
+    };
+
+    // Negative test: a node NOT in `panel` MUST fail to submit a `0x55 REVIEW_VOTE`!
+    let non_panel_idx = nodes
+        .iter()
+        .position(|n| !panel.contains(&n.node_id()))
+        .expect("at least one non-panel node");
+    assert!(
+        nodes[non_panel_idx]
+            .submit_review_vote(ruling.clone())
+            .await
+            .is_err(),
+        "non-panel node MUST NOT be allowed to sign 0x55 REVIEW_VOTE!"
+    );
+
+    // Positive test: 4 of 5 elected panel reviewers vote over live QUIC `0x55` -> auto-seals `0x56` ->
+    // packed into `body.resolved_disputes` -> revokes `cid_exp` & slashes `offender`!
+    let panel_indices: Vec<usize> = panel
+        .iter()
+        .map(|nid| nodes.iter().position(|n| n.node_id() == *nid).unwrap())
+        .collect();
+    for &idx in &panel_indices[..params.review_quorum] {
+        let _ = nodes[idx]
+            .submit_review_vote(ruling.clone())
+            .await
+            .expect("panel reviewer submits 0x55 REVIEW_VOTE");
+    }
+
+    let ruling_deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if nodes.iter().all(|n| {
+            n.get_case_leaf(&case_id)
+                .is_some_and(|c| c.status == CaseLeaf::STATUS_UPHELD_LIE)
+                && n.get_stub_leaf(&cid_exp)
+                    .is_some_and(|s| s.status == StubLeaf::STATUS_REVOKED_UNSOUND)
+                && n.is_node_revoked(&offender)
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < ruling_deadline,
+            "0x56 REVIEW_CERT ruling did not finalize across all 8 nodes; case={:?}, stub={:?}, revoked={}",
+            nodes[0].get_case_leaf(&case_id).map(|c| c.status),
+            nodes[0].get_stub_leaf(&cid_exp).map(|s| s.status),
+            nodes[0].is_node_revoked(&offender),
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    // Verify all 8 nodes converge to bit-identical 4 JMT roots after UPHELD_LIE ruling!
+    let r_end = nodes[0].state_roots();
+    for (idx, n) in nodes.iter().enumerate() {
+        assert_eq!(n.state_roots(), r_end, "node {idx} state roots diverged after 0x56 ruling");
+    }
+
     for n in nodes {
         n.shutdown().await;
     }

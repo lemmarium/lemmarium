@@ -46,9 +46,9 @@ use crate::state_view::{BlockError, StateDelta, StateTreeId, StateView};
 use crate::types::{
     ArchivableItem, ArchiveAuditProof, BlockBody, BlockHeader, DOMAIN_BLS_POP_V1,
     DOMAIN_BLS_SEED_V1, DOMAIN_NODE_REG_V1, DaReceipt, DoubleSignReport, Lemma, Network,
-    NodeHeartbeatUpdate, ProposeEvidence, RecoveryTuple, ReviewCert, TAG_TX_DEVNET_AIRDROP,
-    TAG_TX_GOAL_COMMIT, TAG_TX_GOAL_DECOMPOSE, TAG_TX_PROOF_CHALLENGE, TAG_TX_PROOF_PATCH,
-    TAG_TX_PROOF_SUBMIT, TxExecutionRecord, TxHeader, TxPayloadHead, UnixSec,
+    NodeHeartbeatUpdate, ProposeEvidence, RecoveryTuple, ReviewCert, ReviewVote,
+    TAG_TX_DEVNET_AIRDROP, TAG_TX_GOAL_COMMIT, TAG_TX_GOAL_DECOMPOSE, TAG_TX_PROOF_CHALLENGE,
+    TAG_TX_PROOF_PATCH, TAG_TX_PROOF_SUBMIT, TxExecutionRecord, TxHeader, TxPayloadHead, UnixSec,
     calc_archive_audit_draw, calc_archive_audit_item_index, calc_case_id,
     calc_double_sign_fact_hash, calc_next_block_seed, sign_digest,
 };
@@ -123,6 +123,8 @@ pub struct LipParamOverride {
     pub da_required_copies: Option<usize>,
     pub reward_bucket_blocks: Option<u64>,
     pub wall_clock_slack_bps: Option<u16>,
+    /// `rc17`: sealing grace window (LIP-tunable; `seal_sector_chunks` & `seal_sloth_rounds` are immutable!).
+    pub seal_grace_blocks: Option<u64>,
 }
 
 impl LipParamOverride {
@@ -177,6 +179,9 @@ impl LipParamOverride {
         }
         if let Some(v) = self.wall_clock_slack_bps {
             p.wall_clock_slack_bps = v;
+        }
+        if let Some(v) = self.seal_grace_blocks {
+            p.seal_grace_blocks = v;
         }
     }
 }
@@ -2461,13 +2466,17 @@ pub fn verify_ledger_tx_header_for_pool(
     let tag = tx.payload_head.tag();
     if !matches!(
         tag,
-        crate::types::TAG_TX_QED_TRANSFER
+        crate::types::TAG_TX_PROOF_CHALLENGE
+            | crate::types::TAG_TX_QED_TRANSFER
             | crate::types::TAG_TX_NODE_BOND
             | crate::types::TAG_TX_GOAL_SPONSOR
             | crate::types::TAG_TX_GOAL_COMMIT
             | crate::types::TAG_TX_DEVNET_AIRDROP
     ) {
         return Err(BlockError::ProtocolRule("non-ledger tx in 0x64"));
+    }
+    if tag == crate::types::TAG_TX_PROOF_CHALLENGE {
+        return verify_proof_challenge_for_pool(base_view, history, tx, h_next);
     }
     if tag == TAG_TX_DEVNET_AIRDROP && history.network().is_production() {
         return Err(BlockError::ProductionDevnetAirdropForbidden);
@@ -2485,6 +2494,172 @@ pub fn verify_ledger_tx_header_for_pool(
         &params_h,
     )?;
     Ok(())
+}
+
+/// Standalone cryptographic admission check for `0x02 PROOF_CHALLENGE` before queuing into `filed_disputes`.
+pub fn verify_proof_challenge_for_pool(
+    base_view: &dyn StateView,
+    history: &dyn BlockHistoryView,
+    tx: &TxHeader,
+    h_next: u64,
+) -> Result<(), BlockError> {
+    if h_next == 0 {
+        return Err(BlockError::ProtocolRule("h_next == 0"));
+    }
+    let prev_meta = history
+        .block_meta(h_next - 1)
+        .ok_or(BlockError::ProtocolRule("0x02 missing prev_meta"))?;
+    let mut scratch = WorkingState::new(base_view);
+    let pre_roster = load_roster_map(base_view);
+    let pre_unbonds = load_unbond_map(base_view);
+    let params_h = history.params_at(h_next);
+    let chain_ctx = history.active_chain_hash(h_next);
+    let dummy_proposer = pre_roster
+        .keys()
+        .next()
+        .copied()
+        .unwrap_or([0u8; 32]);
+    let dummy_wallet = pre_roster
+        .values()
+        .next()
+        .map(|l| l.reward_wallet)
+        .unwrap_or([0u8; 32]);
+    let mut burned = 0u64;
+    let mut new_arch = Vec::new();
+    validate_and_apply_filed_dispute(
+        &mut scratch,
+        tx,
+        history.network(),
+        &chain_ctx,
+        h_next,
+        prev_meta.next_transfer_fee_lemma,
+        prev_meta.next_ema_base_rate,
+        &dummy_proposer,
+        &dummy_wallet,
+        &pre_roster,
+        &pre_unbonds,
+        &params_h,
+        &mut burned,
+        &mut new_arch,
+    )
+}
+
+/// Standalone cryptographic verification for `0x55 REVIEW_VOTE` (`SPEC-01 §3.2`).
+/// Returns `(selected_panel_nodes, required_review_quorum)` for the case's frozen `panel_height`.
+pub fn verify_review_vote_for_pool(
+    base_view: &dyn StateView,
+    history: &dyn BlockHistoryView,
+    vote: &ReviewVote,
+) -> Result<(Vec<NodeId>, usize), BlockError> {
+    let ruling = &vote.ruling;
+    let case_key = key_hash32(PREFIX_CASE, &ruling.case_id);
+    let case_leaf = base_view
+        .get_leaf(StateTreeId::Goals, &case_key)
+        .and_then(|raw| CaseLeaf::decode_canonical(&raw).ok())
+        .ok_or(BlockError::ProtocolRule("0x55 target case missing"))?;
+    if case_leaf.status != CaseLeaf::STATUS_IN_REVIEW {
+        return Err(BlockError::ProtocolRule("0x55 case not IN_REVIEW"));
+    }
+    if ruling.panel_height != case_leaf.panel_height
+        || ruling.panel_epoch != case_leaf.panel_epoch
+        || ruling.target_tx_cid != case_leaf.target_tx_cid
+    {
+        return Err(BlockError::ProtocolRule(
+            "0x55 ruling panel_height/panel_epoch/target mismatch",
+        ));
+    }
+    match ruling.verdict {
+        1 => {
+            if ruling.offending_nodes.is_empty() {
+                return Err(BlockError::ProtocolRule(
+                    "0x55 UPHELD_COMMITTEE_LIE requires non-empty offending_nodes",
+                ));
+            }
+            for w in ruling.offending_nodes.windows(2) {
+                if w[0] >= w[1] {
+                    return Err(BlockError::ProtocolRule(
+                        "0x55 offending_nodes not strictly ascending",
+                    ));
+                }
+            }
+            for off in &ruling.offending_nodes {
+                if !case_leaf.at_risk_nodes_sorted.contains(off) {
+                    return Err(BlockError::ProtocolRule(
+                        "0x55 offending_node not in at_risk_nodes_sorted",
+                    ));
+                }
+            }
+        }
+        2 | 3 => {
+            if !ruling.offending_nodes.is_empty() {
+                return Err(BlockError::ProtocolRule(
+                    "0x55 verdict 2/3 must have empty offending_nodes",
+                ));
+            }
+        }
+        _ => return Err(BlockError::ProtocolRule("0x55 invalid verdict")),
+    }
+    let panel_params = history.params_at(case_leaf.panel_height);
+    let panel_roster = history
+        .roster_at(case_leaf.panel_height)
+        .ok_or(BlockError::ProtocolRule("0x55 missing roster at panel_height"))?;
+    let panel_meta = history
+        .block_meta(case_leaf.panel_height)
+        .ok_or(BlockError::ProtocolRule("0x55 missing meta at panel_height"))?;
+    let panel = select_reviewers(
+        &panel_roster,
+        &panel_meta.next_block_seed,
+        case_leaf.panel_height,
+        &ruling.case_id,
+        case_leaf.panel_epoch,
+        &case_leaf.review_foundation,
+        &case_leaf.excluded_nodes_sorted,
+        &case_leaf.excluded_wallets_sorted,
+        &panel_params,
+    );
+    if !panel.contains(&vote.reviewer_node_id) {
+        return Err(BlockError::ProtocolRule(
+            "0x55 voter not in selected review panel",
+        ));
+    }
+    let reviewer_leaf = panel_roster
+        .get(&vote.reviewer_node_id)
+        .ok_or(BlockError::ProtocolRule("0x55 reviewer missing in panel_roster"))?;
+    let panel_ctx = history.active_chain_hash(case_leaf.panel_height);
+    let digest = vote.sign_digest(history.network(), &panel_ctx);
+    verify_auth_sig(
+        &reviewer_leaf.auth_pubkey,
+        &digest,
+        &vote.sig,
+        &panel_params.enabled_sig_algs,
+    )
+    .map_err(|_| BlockError::InvalidSignature("0x55 review vote sig"))?;
+    Ok((panel, panel_params.review_quorum))
+}
+
+/// Standalone cryptographic admission check for `0x56 REVIEW_CERT` before queuing into `resolved_disputes`.
+pub fn verify_review_cert_for_pool(
+    base_view: &dyn StateView,
+    history: &dyn BlockHistoryView,
+    cert: &ReviewCert,
+    h_next: u64,
+) -> Result<(), BlockError> {
+    if h_next == 0 {
+        return Err(BlockError::ProtocolRule("h_next == 0"));
+    }
+    let mut scratch = WorkingState::new(base_view);
+    let params_h = history.params_at(h_next);
+    let mut burned = 0u64;
+    let mut slashed = BTreeSet::new();
+    validate_and_apply_review_cert(
+        &mut scratch,
+        history,
+        cert,
+        h_next,
+        &params_h,
+        &mut burned,
+        &mut slashed,
+    )
 }
 
 /// Standalone cryptographic admission check for `0x66 DOUBLE_SIGN_REPORT` before queuing into mempool.

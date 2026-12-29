@@ -419,14 +419,16 @@ impl CanonicalCbor for SnapshotAuxiliaryPayloads {
     }
 }
 
-/// Complete 5-element Canonical CBOR `StateSnapshotPayload` (`SPEC-03 §4.1`).
+/// Complete 5-element Canonical CBOR `StateSnapshotPayload` (`SPEC-03 §4.1 rc17`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StateSnapshotPayload {
     pub anchor_header: SnapshotAnchorHeader,
     pub state_trees: SnapshotStateTrees,
     pub certified_lookback_window: SnapshotLookbackWindow,
     pub active_auxiliary_payloads: SnapshotAuxiliaryPayloads,
-    pub archivable_metadata_index: Vec<ArchivableItem>,
+    /// `(included_height, ArchivableItem)` in exact canonical append order (`included_height`
+    /// non-decreasing and `<= H_cp`), preserving exact `seal_grace_blocks` cutoff alignment!
+    pub archivable_metadata_index: Vec<(u64, ArchivableItem)>,
 }
 
 impl CanonicalCbor for StateSnapshotPayload {
@@ -439,7 +441,7 @@ impl CanonicalCbor for StateSnapshotPayload {
             CborValue::Array(
                 self.archivable_metadata_index
                     .iter()
-                    .map(CanonicalCbor::to_cbor)
+                    .map(|(h, item)| CborValue::Array(vec![CborValue::uint(*h), item.to_cbor()]))
                     .collect(),
             ),
         ])
@@ -447,9 +449,18 @@ impl CanonicalCbor for StateSnapshotPayload {
 
     fn from_cbor(v: &CborValue) -> Result<Self, CborError> {
         let a = v.as_array_exact(5)?;
-        let mut archivable_metadata_index = Vec::new();
+        let mut archivable_metadata_index: Vec<(u64, ArchivableItem)> = Vec::new();
         for it in a[4].as_array()? {
-            archivable_metadata_index.push(ArchivableItem::from_cbor(it)?);
+            let pair = it.as_array_exact(2)?;
+            let inc_h = pair[0].as_u64()?;
+            if let Some((prev_h, _)) = archivable_metadata_index.last()
+                && *prev_h > inc_h
+            {
+                return Err(CborError::ConstraintViolation(
+                    "archivable_metadata_index included_height not non-decreasing",
+                ));
+            }
+            archivable_metadata_index.push((inc_h, ArchivableItem::from_cbor(&pair[1])?));
         }
         Ok(Self {
             anchor_header: SnapshotAnchorHeader::from_cbor(&a[0])?,
@@ -749,6 +760,15 @@ pub fn verify_snapshot_payload(
         if &sha256(raw_stmt) != expected_cid {
             return Err(SnapshotError::AuxiliaryHashMismatch(
                 "open_goal_statement SHA256 != 0x21.statement_cid",
+            ));
+        }
+    }
+
+    // 8. Verify every `archivable_metadata_index` entry has `included_height <= manifest.height`
+    for &(inc_h, _) in &payload.archivable_metadata_index {
+        if inc_h > manifest.height {
+            return Err(SnapshotError::LookbackWindowInvalid(
+                "archivable_metadata_index included_height > H_cp",
             ));
         }
     }
