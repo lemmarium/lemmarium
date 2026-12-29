@@ -1,0 +1,347 @@
+//! Binary-private CLI argument definitions, validation, and verifier builder for `lemmarium-node`.
+
+pub(crate) mod cluster;
+pub(crate) mod keys;
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use clap::{Parser, ValueEnum};
+use lemmarium_crypto::{Hash32, WalletId};
+use lemmarium_node::bundles::{
+    BundleConfig, DEFAULT_BUNDLE_INTERVAL_BLOCKS, DEFAULT_RETAINED_CHECKPOINTS,
+};
+use lemmarium_node::rpc::strict_json::parse_hash32_str;
+use lemmarium_protocol::snapshot::MAX_SNAPSHOT_CHUNK_BYTES;
+use lemmarium_protocol::types::Network;
+use lemmarium_verifier::{
+    HarnessBackend, HarnessIpcConfig, HarnessIpcVerifier, MockVerifier, ProofVerifier,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum NetworkArg {
+    Devnet,
+    Testnet,
+    Mainnet,
+}
+
+impl From<NetworkArg> for Network {
+    fn from(v: NetworkArg) -> Self {
+        match v {
+            NetworkArg::Devnet => Network::Devnet,
+            NetworkArg::Testnet => Network::Testnet,
+            NetworkArg::Mainnet => Network::Mainnet,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum StorageModeArg {
+    Hot,
+    Archive,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum SyncModeArg {
+    Full,
+    Checkpoint,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum KeyAlgArg {
+    Mldsa44,
+    Ed25519,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum VerifierBackendArg {
+    Mock,
+    Sandbox,
+    ShadowNanoda,
+    Shadow,
+}
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "lemmarium-node",
+    version,
+    about = "Lemmarium consensus, Archive DA, Public JSON-RPC 2.0 / WS, and Local Admin node daemon"
+)]
+pub(crate) struct Cli {
+    // -----------------------------------------------------------------------
+    // Core Identity, Network & Storage (`SPEC-01 / SPEC-03 / SPEC-04`)
+    // -----------------------------------------------------------------------
+    /// Persistent data directory (SQLite state, WAL, archive sectors, bundles, keys, webui.token)
+    #[arg(long, default_value = "./lemmarium-data")]
+    pub(crate) data_dir: PathBuf,
+
+    /// Target Lemmarium network (`devnet`, `testnet`, `mainnet`)
+    #[arg(long, value_enum, default_value_t = NetworkArg::Devnet)]
+    pub(crate) network: NetworkArg,
+
+    /// Path to canonical CBOR `GenesisConfig` file (required for multi-node join without `--cluster`)
+    #[arg(long)]
+    pub(crate) genesis: Option<PathBuf>,
+
+    /// Optional path to `genesis-goals.cbor.zst` seed goals archive
+    #[arg(long)]
+    pub(crate) genesis_goals: Option<PathBuf>,
+
+    /// Optional path to JSON bootstrap peer list (`[{ node_id, endpoint_id, addr }, ...]`)
+    #[arg(long)]
+    pub(crate) bootstrap: Option<PathBuf>,
+
+    /// Local UDP bind address for QUIC BBRv3 P2P transport (use `:0` for ephemeral port)
+    #[arg(long, default_value = "127.0.0.1:9000")]
+    pub(crate) bind: SocketAddr,
+
+    /// Historical source retention mode (`hot` bounded LRU cache vs `archive` permanent DA + Pack Sectors)
+    #[arg(long, value_enum, default_value_t = StorageModeArg::Hot)]
+    pub(crate) storage_mode: StorageModeArg,
+
+    /// Shorthand alias for `--storage-mode archive`
+    #[arg(long)]
+    pub(crate) archive: bool,
+
+    /// Override hot-node bounded LRU source cache size in MiB (default 1536 MiB = 1.5 GiB)
+    #[arg(long)]
+    pub(crate) hot_cache_mib: Option<u64>,
+
+    /// 32-byte `WalletId` hex address receiving block/committee/archive rewards (NEVER accepts private keys!)
+    #[arg(long)]
+    pub(crate) reward_wallet: Option<String>,
+
+    /// Signature algorithm used when generating a new persistent `<data_dir>/keys/node.key.json`
+    #[arg(long, value_enum, default_value_t = KeyAlgArg::Mldsa44)]
+    pub(crate) key_alg: KeyAlgArg,
+
+    // -----------------------------------------------------------------------
+    // Sync & Rolling Checkpoint Bundles (`SPEC-03 §3` & `SPEC-05 §2.1, §4.2`)
+    // -----------------------------------------------------------------------
+    /// Initial synchronization strategy (`full` genesis replay vs `checkpoint` snapshot anchor;
+    /// note: `checkpoint` currently validates & records `--trusted-checkpoint` while automated
+    /// remote snapshot download is pending — use `LiveP2pNode::import_snapshot` for direct import)
+    #[arg(long, value_enum, default_value_t = SyncModeArg::Full)]
+    pub(crate) sync_mode: SyncModeArg,
+
+    /// Trusted checkpoint anchor `<height>:<manifest_sha256_hex>` (required with `--sync-mode checkpoint`)
+    #[arg(long)]
+    pub(crate) trusted_checkpoint: Option<String>,
+
+    /// Enable rolling `state` (plus `goals` & `stubs`) checkpoint bundle serving (`GET /bundles/...`)
+    #[arg(long)]
+    pub(crate) serve_snapshots: bool,
+
+    /// Enable rolling `goals` & `stubs` zero-trust catalog bundle serving (`GET /bundles/...`)
+    #[arg(long)]
+    pub(crate) serve_catalog: bool,
+
+    /// Automatic rolling bundle export cadence in blocks (`0` disables periodic auto-export)
+    #[arg(long, default_value_t = DEFAULT_BUNDLE_INTERVAL_BLOCKS)]
+    pub(crate) bundle_interval: u64,
+
+    /// Maximum bytes per static bundle chunk (`1 ..= 1048576`, default 1 MiB)
+    #[arg(long, default_value_t = MAX_SNAPSHOT_CHUNK_BYTES)]
+    pub(crate) bundle_chunk_bytes: u32,
+
+    /// Export initial checkpoint bundles for enabled kinds as soon as block height >= 1
+    #[arg(long)]
+    pub(crate) export_bundles_on_start: bool,
+
+    // -----------------------------------------------------------------------
+    // Public RPC & Physically Isolated Local Admin (`SPEC-05 §2.1 & §6`)
+    // -----------------------------------------------------------------------
+    /// Bind address for Public 4-route JSON-RPC 2.0 + WebSocket server (zero `admin_*` routes!)
+    #[arg(long)]
+    pub(crate) rpc_listen: Option<SocketAddr>,
+
+    /// Bind address for physically isolated Local Admin JSON-RPC 2.0 server (MUST be 127.0.0.1 / ::1;
+    /// writes startup 256-bit Bearer token ONLY to `<data_dir>/webui.token` and never logs it)
+    #[arg(long)]
+    pub(crate) admin_listen: Option<SocketAddr>,
+
+    // -----------------------------------------------------------------------
+    // Devnet & Runtime Tuning
+    // -----------------------------------------------------------------------
+    /// Boot an immediate standalone 1-node Devnet (`allow_single_node_bootstrap = true`, persisted keys)
+    #[arg(long)]
+    pub(crate) devnet_single_node: bool,
+
+    /// Proof verification backend (`mock`, `sandbox` [real Lean 4.36.0], `shadow-nanoda`, `shadow`)
+    #[arg(long, value_enum, default_value_t = VerifierBackendArg::Mock)]
+    pub(crate) verifier: VerifierBackendArg,
+
+    /// Path to `lemmarium-harness` repository (contains `verifier/cli.py`, used when `--verifier != mock`)
+    #[arg(long)]
+    pub(crate) harness_dir: Option<PathBuf>,
+
+    /// Python interpreter used to launch `lemmarium-harness` IPC (`python3` by default)
+    #[arg(long, default_value = "python3")]
+    pub(crate) python_bin: String,
+
+    /// Enable Linux `bwrap --unshare-all --die-with-parent` sandbox isolation inside Lean verifier
+    #[arg(long)]
+    pub(crate) use_bwrap: bool,
+
+    /// Enable Linux `systemd-run` cgroup v2 (`MemoryMax=8G`, `TasksMax=48`) isolation inside Lean verifier
+    #[arg(long)]
+    pub(crate) use_cgroup: bool,
+
+    /// Override `export_profile` in `--devnet-single-node` (`0` = PROP_ONLY, `1` = SLIM_ROUTE_C)
+    #[arg(long)]
+    pub(crate) export_profile: Option<u8>,
+
+    /// Target block production interval in milliseconds (default 2000 ms in single-node devnet, 60000 ms otherwise)
+    #[arg(long)]
+    pub(crate) block_interval_ms: Option<u64>,
+
+    /// Base BFT round timeout in milliseconds (exponential backoff `base * 1.5^r`, capped at 60s)
+    #[arg(long, default_value_t = 5_000)]
+    pub(crate) round_timeout_ms: u64,
+
+    /// Stop automatic block production after reaching this height (`0` = unlimited)
+    #[arg(long, default_value_t = 0)]
+    pub(crate) max_height: u64,
+
+    /// Optional auto-shutdown deadline in seconds (`0` = run until Ctrl-C; defaults to 120s in `--cluster` mode)
+    #[arg(long)]
+    pub(crate) max_run_secs: Option<u64>,
+
+    /// Override Tokio async worker thread count (useful for 64+ process multi-node benchmarks)
+    #[arg(long)]
+    pub(crate) worker_threads: Option<usize>,
+
+    /// Periodically atomically write JSON `NodeMetricsSnapshot` to this path
+    #[arg(long)]
+    pub(crate) status_out: Option<PathBuf>,
+
+    // -----------------------------------------------------------------------
+    // Multi-Process WAN Stress Cluster Mode (`scripts/wsl_netns_*wan_stress.sh`)
+    // -----------------------------------------------------------------------
+    /// Run in deterministic multi-process cluster mode from a `cluster.json` file
+    #[arg(long)]
+    pub(crate) cluster: Option<PathBuf>,
+
+    /// Node index inside `--cluster` JSON (required with `--cluster` unless `--gen-heavy-body` is set)
+    #[arg(long)]
+    pub(crate) index: Option<usize>,
+
+    /// Pre-generated canonical CBOR heavy `BlockBody` file (cluster mode)
+    #[arg(long)]
+    pub(crate) heavy_body_file: Option<PathBuf>,
+
+    /// Pre-generate shared heavy ML-DSA-44 `BlockBody` CBOR once from `--cluster` and exit
+    #[arg(long)]
+    pub(crate) gen_heavy_body: Option<PathBuf>,
+}
+
+impl Cli {
+    pub(crate) fn is_archive(&self) -> bool {
+        self.archive || self.storage_mode == StorageModeArg::Archive
+    }
+
+    pub(crate) fn effective_bundle_config(&self) -> BundleConfig {
+        BundleConfig {
+            serve_snapshots: self.serve_snapshots,
+            serve_catalog: self.serve_catalog,
+            bundle_interval: self.bundle_interval,
+            chunk_size_bytes: self.bundle_chunk_bytes.clamp(1, MAX_SNAPSHOT_CHUNK_BYTES),
+            max_retained_checkpoints: DEFAULT_RETAINED_CHECKPOINTS,
+        }
+    }
+}
+
+pub(crate) struct ValidatedCliArgs {
+    pub(crate) reward_wallet: Option<WalletId>,
+    pub(crate) trusted_checkpoint: Option<(u64, Hash32)>,
+    pub(crate) verifier: Arc<dyn ProofVerifier>,
+}
+
+fn parse_trusted_checkpoint(raw: &str) -> Result<(u64, Hash32), String> {
+    let (h_str, hash_str) = raw.split_once(':').ok_or_else(|| {
+        "--trusted-checkpoint must use '<height>:<64-hex-manifest-sha256>' format".to_string()
+    })?;
+    let height: u64 = h_str
+        .parse()
+        .map_err(|e| format!("invalid checkpoint height '{h_str}': {e}"))?;
+    if height == 0 {
+        return Err("--trusted-checkpoint height must be >= 1".into());
+    }
+    let digest = parse_hash32_str(hash_str.trim(), "--trusted-checkpoint digest")?;
+    Ok((height, digest))
+}
+
+fn resolve_harness_dir(cli_opt: Option<&Path>) -> PathBuf {
+    if let Some(p) = cli_opt {
+        return p.to_path_buf();
+    }
+    if let Ok(env_p) = std::env::var("LEMMARIUM_HARNESS_DIR")
+        && !env_p.trim().is_empty()
+    {
+        return PathBuf::from(env_p);
+    }
+    PathBuf::from("../lemmarium-harness")
+}
+
+pub(crate) fn build_verifier_from_cli(cli: &Cli) -> Result<Arc<dyn ProofVerifier>, String> {
+    let backend = match cli.verifier {
+        VerifierBackendArg::Mock => return Ok(Arc::new(MockVerifier::new())),
+        VerifierBackendArg::Sandbox => HarnessBackend::Sandbox,
+        VerifierBackendArg::ShadowNanoda => HarnessBackend::ShadowNanoda,
+        VerifierBackendArg::Shadow => HarnessBackend::Shadow,
+    };
+    let harness_dir = resolve_harness_dir(cli.harness_dir.as_deref());
+    let mut cfg = HarnessIpcConfig::new(backend, harness_dir);
+    cfg.python_bin = cli.python_bin.clone();
+    cfg.use_bwrap = cli.use_bwrap;
+    cfg.use_cgroup = cli.use_cgroup;
+    let ipc = HarnessIpcVerifier::new(cfg)?;
+    Ok(Arc::new(ipc))
+}
+
+pub(crate) fn validate_early_cli(cli: &Cli) -> Result<ValidatedCliArgs, String> {
+    if let Some(admin_addr) = cli.admin_listen
+        && !admin_addr.ip().is_loopback()
+    {
+        return Err(format!(
+            "SECURITY VIOLATION: --admin-listen MUST bind a loopback address (127.0.0.1 / ::1), got {admin_addr}"
+        ));
+    }
+    if cli.bundle_chunk_bytes == 0 || cli.bundle_chunk_bytes > MAX_SNAPSHOT_CHUNK_BYTES {
+        return Err(format!(
+            "--bundle-chunk-bytes must be within 1..={MAX_SNAPSHOT_CHUNK_BYTES}, got {}",
+            cli.bundle_chunk_bytes
+        ));
+    }
+    if cli.devnet_single_node && cli.network != NetworkArg::Devnet {
+        return Err("--devnet-single-node is ONLY allowed with --network devnet".into());
+    }
+    if let Some(ep) = cli.export_profile
+        && ep > 1
+    {
+        return Err(format!(
+            "--export-profile must be 0 (PROP_ONLY) or 1 (SLIM_ROUTE_C), got {ep}"
+        ));
+    }
+    let reward_wallet = match &cli.reward_wallet {
+        Some(hex_str) => Some(parse_hash32_str(hex_str.trim(), "--reward-wallet")?),
+        None => None,
+    };
+    let trusted_cp = match &cli.trusted_checkpoint {
+        Some(raw) => Some(parse_trusted_checkpoint(raw)?),
+        None => None,
+    };
+    if cli.sync_mode == SyncModeArg::Checkpoint && trusted_cp.is_none() {
+        return Err(
+            "--sync-mode checkpoint requires --trusted-checkpoint <height>:<manifest_sha256_hex>"
+                .into(),
+        );
+    }
+    let verifier = build_verifier_from_cli(cli)?;
+    Ok(ValidatedCliArgs {
+        reward_wallet,
+        trusted_checkpoint: trusted_cp,
+        verifier,
+    })
+}

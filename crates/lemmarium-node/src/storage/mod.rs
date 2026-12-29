@@ -1,0 +1,565 @@
+//! SQLite ACID atomic block storage (`SPEC-03 §3.2`).
+//!
+//! Implements both `StateView` and `BlockHistoryView` directly over SQLite (`WAL` journal mode,
+//! `SYNCHRONOUS = FULL`) with strict two-step block commit:
+//!   1. Single `BEGIN IMMEDIATE ... COMMIT` ACID transaction writing 4-tree state delta,
+//!      `Block` (`BlockHeader + BlockBody + FinalityCert`), `Roster[h]`, `TxExecutionRecord`s,
+//!      and `ArchivableList[h]`.
+//!   2. Only AFTER SQLite commit succeeds, idempotently clean external `ConsensusWal` for `<= h`.
+
+mod commit;
+mod queries;
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::Path;
+
+use lemmarium_crypto::{Hash32, NodeId};
+use lemmarium_protocol::cbor::{CanonicalCbor, CborValue, decode_strict_cbor, encode_cbor};
+use lemmarium_protocol::executor::{BlockHistoryView, HistoricalBlockMeta, LipRegistry};
+use lemmarium_protocol::merkle::{JmtTree, SmtProof};
+use lemmarium_protocol::params::{GenesisConfig, GenesisGoalEntry, MIN_BASE_RATE_LEMMA, ProtocolParams};
+use lemmarium_protocol::state_leaves::{PREFIX_ROSTER_NODE, RosterNodeLeaf};
+use lemmarium_protocol::state_view::{StateTreeId, StateView};
+use lemmarium_protocol::types::{ArchivableItem, Network, RecoveryTuple};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+
+use crate::wal::WalError;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StorageError {
+    Sqlite(String),
+    Protocol(String),
+    Wal(WalError),
+}
+
+impl fmt::Display for StorageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for StorageError {}
+
+impl From<rusqlite::Error> for StorageError {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Sqlite(e.to_string())
+    }
+}
+
+impl From<WalError> for StorageError {
+    fn from(e: WalError) -> Self {
+        Self::Wal(e)
+    }
+}
+
+/// Single state-tree mutation persisted per block for `lmr_getBlocks(detail = "results"|"full")`.
+pub type StateLeafMutation = (StateTreeId, Vec<u8>, Option<Vec<u8>>);
+
+/// Persistent SQLite state + block store implementing `StateView` & `BlockHistoryView`.
+pub struct SqliteChainStore {
+    conn: Connection,
+    network: Network,
+    genesis_hash: Hash32,
+    initial_foundation: String,
+    base_params: ProtocolParams,
+    lips: LipRegistry,
+    recoveries: BTreeMap<u64, RecoveryTuple>,
+    jmt_trees: [JmtTree; 4],
+}
+
+impl SqliteChainStore {
+    /// Open (or create) a SQLite DB on disk at `path`.
+    pub fn open(
+        path: impl AsRef<Path>,
+        genesis: &GenesisConfig,
+        goals: &[GenesisGoalEntry],
+        base_params: ProtocolParams,
+        lips: LipRegistry,
+    ) -> Result<Self, StorageError> {
+        let conn = Connection::open(path)?;
+        Self::setup_connection(conn, genesis, goals, base_params, lips)
+    }
+
+    /// Open an in-memory SQLite DB (`:memory:`) with the exact same schema & ACID transactions.
+    pub fn open_in_memory(
+        genesis: &GenesisConfig,
+        goals: &[GenesisGoalEntry],
+        base_params: ProtocolParams,
+        lips: LipRegistry,
+    ) -> Result<Self, StorageError> {
+        let conn = Connection::open_in_memory()?;
+        Self::setup_connection(conn, genesis, goals, base_params, lips)
+    }
+
+    fn setup_connection(
+        mut conn: Connection,
+        genesis: &GenesisConfig,
+        goals: &[GenesisGoalEntry],
+        base_params: ProtocolParams,
+        lips: LipRegistry,
+    ) -> Result<Self, StorageError> {
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = FULL;
+            PRAGMA foreign_keys = ON;
+
+            CREATE TABLE IF NOT EXISTS meta (
+                k TEXT PRIMARY KEY,
+                v BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS state_leaves (
+                tree_id INTEGER NOT NULL,
+                key_bytes BLOB NOT NULL,
+                val_cbor BLOB NOT NULL,
+                PRIMARY KEY (tree_id, key_bytes)
+            );
+            CREATE TABLE IF NOT EXISTS blocks (
+                height INTEGER PRIMARY KEY,
+                header_hash BLOB NOT NULL,
+                header_cbor BLOB NOT NULL,
+                body_cbor BLOB NOT NULL,
+                finality_cert_cbor BLOB NOT NULL,
+                timestamp_utc INTEGER NOT NULL,
+                next_block_seed BLOB NOT NULL,
+                next_base_rate INTEGER NOT NULL,
+                next_ema_base_rate INTEGER NOT NULL,
+                next_transfer_fee_lemma INTEGER NOT NULL,
+                active_chain_hash BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS historical_rosters (
+                height INTEGER PRIMARY KEY,
+                roster_cbor BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS tx_records (
+                tx_cid BLOB PRIMARY KEY,
+                cert_hash BLOB NOT NULL,
+                included_height INTEGER NOT NULL,
+                record_cbor BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS archivable_items (
+                seq_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                included_height INTEGER NOT NULL,
+                tx_cid BLOB NOT NULL,
+                blob_index INTEGER NOT NULL,
+                content_role INTEGER NOT NULL,
+                raw_bytes INTEGER NOT NULL,
+                chunk_root BLOB NOT NULL,
+                chunk_start INTEGER NOT NULL DEFAULT 0,
+                chunk_end INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_archivable_chunk_end ON archivable_items (chunk_end);
+            CREATE TABLE IF NOT EXISTS active_lips_history (
+                height INTEGER NOT NULL,
+                lip_id INTEGER NOT NULL,
+                PRIMARY KEY (height, lip_id)
+            );
+            CREATE TABLE IF NOT EXISTS recoveries (
+                halt_block INTEGER PRIMARY KEY,
+                recovery_cbor BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS block_state_deltas (
+                height INTEGER NOT NULL,
+                tree_id INTEGER NOT NULL,
+                key_bytes BLOB NOT NULL,
+                val_cbor BLOB,
+                PRIMARY KEY (height, tree_id, key_bytes)
+            );
+            CREATE TABLE IF NOT EXISTS active_stubs (
+                tx_cid BLOB PRIMARY KEY,
+                stub_lean_zstd BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS open_goal_statements (
+                goal_id TEXT PRIMARY KEY,
+                statement_raw BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS tx_index (
+                tx_cid BLOB PRIMARY KEY,
+                included_height INTEGER NOT NULL,
+                tx_kind INTEGER NOT NULL
+            );
+            ",
+        )?;
+
+        let genesis_hash = genesis.genesis_hash();
+        let existing_gh: Option<Vec<u8>> = conn
+            .query_row("SELECT v FROM meta WHERE k = 'genesis_hash'", [], |r| r.get(0))
+            .optional()?;
+
+        if let Some(gh) = existing_gh {
+            if gh.as_slice() != genesis_hash.as_slice() {
+                return Err(StorageError::Protocol("SQLite DB genesis_hash mismatch".into()));
+            }
+        } else {
+            // Initialize State[0] inside a single BEGIN IMMEDIATE transaction
+            let (mem0, roots0) =
+                lemmarium_protocol::state_leaves::MemStateStore::from_genesis(genesis, goals, &base_params)
+                    .map_err(|e| StorageError::Protocol(e.to_string()))?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "INSERT INTO meta (k, v) VALUES ('genesis_hash', ?1)",
+                params![genesis_hash.as_slice()],
+            )?;
+            tx.execute(
+                "INSERT INTO meta (k, v) VALUES ('latest_height', ?1)",
+                params![0u64.to_be_bytes().as_slice()],
+            )?;
+            for (tree_idx, map) in mem0.trees().iter().enumerate() {
+                for (k, v) in map {
+                    tx.execute(
+                        "INSERT INTO state_leaves (tree_id, key_bytes, val_cbor) VALUES (?1, ?2, ?3)",
+                        params![tree_idx as i64, k.as_slice(), v.as_slice()],
+                    )?;
+                }
+            }
+            let init_transfer_fee = base_params.transfer_base_fee_lemma;
+            tx.execute(
+                "INSERT INTO blocks (
+                    height, header_hash, header_cbor, body_cbor, finality_cert_cbor,
+                    timestamp_utc, next_block_seed, next_base_rate, next_ema_base_rate,
+                    next_transfer_fee_lemma, active_chain_hash
+                 ) VALUES (0, ?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    roots0.genesis_state_hash.as_slice(),
+                    &[][..],
+                    &[][..],
+                    &[][..],
+                    genesis.genesis_seed.as_slice(),
+                    MIN_BASE_RATE_LEMMA as i64,
+                    MIN_BASE_RATE_LEMMA as i64,
+                    init_transfer_fee as i64,
+                    genesis_hash.as_slice(),
+                ],
+            )?;
+            // Persist full Tree 0 leaves at height 0 (for Roster[0] lookups & exact `roster_merkle_root` snapshots!)
+            let roster0_entries: Vec<(Vec<u8>, Vec<u8>)> = mem0.scan_prefix(StateTreeId::Roster, &[]);
+            let roster0_cbor = encode_roster_snapshot(&roster0_entries);
+            tx.execute(
+                "INSERT INTO historical_rosters (height, roster_cbor) VALUES (0, ?1)",
+                params![roster0_cbor.as_slice()],
+            )?;
+            // Seed initial open goal statements (`SPEC-05 §4.1`)
+            for g in goals {
+                tx.execute(
+                    "INSERT OR REPLACE INTO open_goal_statements (goal_id, statement_raw) VALUES (?1, ?2)",
+                    params![g.goal_id.as_str(), g.statement_raw_bytes.as_slice()],
+                )?;
+            }
+            tx.commit()?;
+        }
+
+        // Reload any saved recoveries
+        let mut recoveries = BTreeMap::new();
+        {
+            let mut stmt = conn.prepare("SELECT halt_block, recovery_cbor FROM recoveries")?;
+            let rows = stmt.query_map([], |r| {
+                let hb: i64 = r.get(0)?;
+                let raw: Vec<u8> = r.get(1)?;
+                Ok((hb as u64, raw))
+            })?;
+            for row in rows {
+                let (hb, raw) = row?;
+                let rec = RecoveryTuple::decode_canonical(&raw)
+                    .map_err(|e| StorageError::Protocol(e.to_string()))?;
+                recoveries.insert(hb, rec);
+            }
+        }
+
+        // Populate incremental JMT caches once on open/startup from committed `state_leaves`
+        let mut jmt_trees: [JmtTree; 4] = Default::default();
+        {
+            let mut stmt = conn.prepare("SELECT tree_id, key_bytes, val_cbor FROM state_leaves")?;
+            let rows = stmt.query_map([], |r| {
+                let tid: i64 = r.get(0)?;
+                let k: Vec<u8> = r.get(1)?;
+                let v: Vec<u8> = r.get(2)?;
+                Ok((tid, k, v))
+            })?;
+            for row in rows {
+                let (tid, k, v) = row?;
+                if (0..4).contains(&tid) {
+                    jmt_trees[tid as usize].insert_raw(&k, &v);
+                }
+            }
+        }
+
+        Ok(Self {
+            conn,
+            network: genesis.network,
+            genesis_hash,
+            initial_foundation: genesis.initial_foundation.clone(),
+            base_params,
+            lips,
+            recoveries,
+            jmt_trees,
+        })
+    }
+
+    pub fn current_roots(&self) -> [Hash32; 4] {
+        [
+            self.jmt_trees[0].root(),
+            self.jmt_trees[1].root(),
+            self.jmt_trees[2].root(),
+            self.jmt_trees[3].root(),
+        ]
+    }
+
+    pub fn prove_leaf(&self, tree: StateTreeId, key_bytes: &[u8]) -> SmtProof {
+        self.jmt_trees[tree as usize].prove(key_bytes)
+    }
+
+    pub fn latest_height(&self) -> u64 {
+        let raw: Vec<u8> = self
+            .conn
+            .query_row("SELECT v FROM meta WHERE k = 'latest_height'", [], |r| r.get(0))
+            .expect("latest_height exists");
+        u64::from_be_bytes(raw.try_into().expect("8-byte latest_height"))
+    }
+
+    pub fn base_params(&self) -> &ProtocolParams {
+        &self.base_params
+    }
+
+    pub fn lips(&self) -> &LipRegistry {
+        &self.lips
+    }
+
+    pub fn genesis_seed(&self) -> Hash32 {
+        self.block_meta(0)
+            .map(|m| m.next_block_seed)
+            .unwrap_or([0u8; 32])
+    }
+}
+
+fn encode_roster_snapshot(entries: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
+    encode_cbor(&CborValue::Array(
+        entries
+            .iter()
+            .map(|(k, v)| CborValue::Array(vec![CborValue::bytes(k.clone()), CborValue::bytes(v.clone())]))
+            .collect(),
+    ))
+}
+
+fn decode_roster_snapshot(raw: &[u8]) -> Option<BTreeMap<NodeId, RosterNodeLeaf>> {
+    let val = decode_strict_cbor(raw).ok()?;
+    let arr = val.as_array().ok()?;
+    let mut map = BTreeMap::new();
+    for item in arr {
+        let pair = item.as_array_exact(2).ok()?;
+        let k = pair[0].as_bytes().ok()?;
+        let v = pair[1].as_bytes().ok()?;
+        if k.len() == 33 && k[0] == PREFIX_ROSTER_NODE {
+            let mut nid = [0u8; 32];
+            nid.copy_from_slice(&k[1..33]);
+            let leaf_val = decode_strict_cbor(v).ok()?;
+            let leaf = RosterNodeLeaf::from_cbor(&leaf_val).ok()?;
+            map.insert(nid, leaf);
+        }
+    }
+    Some(map)
+}
+
+impl StateView for SqliteChainStore {
+    fn get_leaf(&self, tree: StateTreeId, key_bytes: &[u8]) -> Option<Vec<u8>> {
+        self.conn
+            .query_row(
+                "SELECT val_cbor FROM state_leaves WHERE tree_id = ?1 AND key_bytes = ?2",
+                params![tree as i64, key_bytes],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    fn scan_prefix(&self, tree: StateTreeId, prefix: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut stmt = if prefix.is_empty() {
+            self.conn
+                .prepare(
+                    "SELECT key_bytes, val_cbor FROM state_leaves WHERE tree_id = ?1 ORDER BY key_bytes ASC",
+                )
+                .unwrap()
+        } else {
+            self.conn
+                .prepare(
+                    "SELECT key_bytes, val_cbor FROM state_leaves WHERE tree_id = ?1 AND substr(key_bytes, 1, ?2) = ?3 ORDER BY key_bytes ASC",
+                )
+                .unwrap()
+        };
+        if prefix.is_empty() {
+            stmt.query_map(params![tree as i64], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .filter_map(Result::ok)
+                .collect()
+        } else {
+            stmt.query_map(params![tree as i64, prefix.len() as i64, prefix], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect()
+        }
+    }
+
+    fn compute_updated_root(
+        &self,
+        tree: StateTreeId,
+        mutations: &[(&[u8], Option<&[u8]>)],
+    ) -> Option<Hash32> {
+        Some(self.jmt_trees[tree as usize].preview_root_with_mutations(mutations))
+    }
+}
+
+impl BlockHistoryView for SqliteChainStore {
+    fn network(&self) -> Network {
+        self.network
+    }
+
+    fn genesis_hash(&self) -> Hash32 {
+        self.genesis_hash
+    }
+
+    fn active_chain_hash(&self, height: u64) -> Hash32 {
+        let mut cur = self.genesis_hash;
+        for (&halt_block, rec) in &self.recoveries {
+            if height > halt_block {
+                cur = rec.recovery_hash();
+            }
+        }
+        cur
+    }
+
+    fn block_meta(&self, height: u64) -> Option<HistoricalBlockMeta> {
+        type MetaRow = (Vec<u8>, i64, Vec<u8>, i64, i64, i64);
+        let row: Option<MetaRow> = self
+            .conn
+            .query_row(
+                "SELECT header_hash, timestamp_utc, next_block_seed, next_base_rate, next_ema_base_rate, next_transfer_fee_lemma
+                 FROM blocks WHERE height = ?1",
+                params![height as i64],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let (hh, ts, seed, br, ema, tf) = row?;
+        Some(HistoricalBlockMeta {
+            header_hash: hh.try_into().ok()?,
+            timestamp_utc: ts as u64,
+            next_block_seed: seed.try_into().ok()?,
+            next_base_rate: br as u64,
+            next_ema_base_rate: ema as u64,
+            next_transfer_fee_lemma: tf as u64,
+        })
+    }
+
+    fn roster_at(&self, height: u64) -> Option<BTreeMap<NodeId, RosterNodeLeaf>> {
+        let raw: Vec<u8> = self
+            .conn
+            .query_row(
+                "SELECT roster_cbor FROM historical_rosters WHERE height = ?1",
+                params![height as i64],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()?;
+        decode_roster_snapshot(&raw)
+    }
+
+    fn archivable_list_len(&self, height: u64) -> u64 {
+        self.conn
+            .query_row(
+                "SELECT COUNT(*) FROM archivable_items WHERE included_height <= ?1",
+                params![height as i64],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0) as u64
+    }
+
+    fn archivable_item_at(&self, height: u64, index: u64) -> Option<ArchivableItem> {
+        self.conn
+            .query_row(
+                "SELECT tx_cid, blob_index, content_role, raw_bytes, chunk_root
+                 FROM archivable_items WHERE included_height <= ?1
+                 ORDER BY seq_id ASC LIMIT 1 OFFSET ?2",
+                params![height as i64, index as i64],
+                |r| queries::row_to_archivable_item(r, 0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    fn archivable_total_chunks(&self, height: u64) -> u64 {
+        self.conn
+            .query_row(
+                "SELECT COALESCE(MAX(chunk_end), 0) FROM archivable_items WHERE included_height <= ?1",
+                params![height as i64],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0) as u64
+    }
+
+    fn archivable_item_by_global_chunk(
+        &self,
+        height: u64,
+        global_chunk_idx: u64,
+    ) -> Option<(ArchivableItem, u32)> {
+        let (item, c_start) = self
+            .conn
+            .query_row(
+                "SELECT tx_cid, blob_index, content_role, raw_bytes, chunk_root, chunk_start
+                 FROM archivable_items
+                 WHERE included_height <= ?1 AND chunk_end > ?2
+                 ORDER BY seq_id ASC LIMIT 1",
+                params![height as i64, global_chunk_idx as i64],
+                |r| Ok((queries::row_to_archivable_item(r, 0)?, r.get::<_, i64>(5)?)),
+            )
+            .optional()
+            .ok()
+            .flatten()?;
+        let local_chunk = global_chunk_idx.checked_sub(c_start as u64)? as u32;
+        Some((item, local_chunk))
+    }
+
+    fn recovery_for_block(&self, height: u64) -> Option<&RecoveryTuple> {
+        if height == 0 {
+            return None;
+        }
+        self.recoveries.get(&(height - 1))
+    }
+
+    fn params_at(&self, height: u64) -> ProtocolParams {
+        let mut p = self.base_params.clone();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT lip_id FROM active_lips_history WHERE height = ?1 ORDER BY lip_id ASC")
+            .unwrap();
+        let ids: Vec<u32> = stmt
+            .query_map(params![height as i64], |r| Ok(r.get::<_, i64>(0)? as u32))
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        for id in ids {
+            if let Some(ov) = self.lips.known.get(&id) {
+                ov.apply_to(&mut p);
+            }
+        }
+        p
+    }
+
+    fn active_foundations_at(&self, _height: u64) -> Vec<String> {
+        vec![self.initial_foundation.clone()]
+    }
+}
