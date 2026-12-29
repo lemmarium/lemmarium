@@ -4,6 +4,7 @@ pub mod committee;
 pub mod handshake;
 pub mod node;
 pub mod peer_dir;
+pub mod rpc_bridge;
 pub mod s2d;
 pub mod wan_fault_transport;
 pub mod wire;

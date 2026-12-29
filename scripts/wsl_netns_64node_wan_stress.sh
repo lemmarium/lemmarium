@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Lemmarium M3 64-Node Real Linux Kernel Multi-Process Global WAN Stress Test (`v1.0.0-rc15`)
 #
-# Launches **64 independent OS `lemmarium_p2p_node` processes** inside **64 isolated Linux
+# Launches **64 independent OS `lemmarium-node` processes** inside **64 isolated Linux
 # network namespaces** (`lmr64_n0..lmr64_n63`) across 4 continents (`16 CN / 16 US / 16 EU / 16 SA`),
 # interconnected via 4 continental Linux bridges + `lmr64_router` with real kernel:
 #   - `tc tbf rate 40mbit burst 1mbit` per node (40 Mbps home broadband)
@@ -15,7 +15,7 @@ set -euo pipefail
 #     (`400` first-spend `ML-DSA-44` txs, `6 + 2` Cauchy RS-FEC) block at `h = 3`, live double fault
 #     (`kill -9` on 2 nodes + hard EU continental partition) + ext4 SQLite/WAL recovery + heal!
 
-BIN="${1:-/tmp/lmr_wsl_target/release/lemmarium_p2p_node}"
+BIN="${1:-/tmp/lmr_wsl_target/release/lemmarium-node}"
 N_NODES=64
 WORK_DIR="/tmp/lmr64_netns_stress_$$"
 PIDS=()
@@ -201,7 +201,7 @@ PY
 echo "[NETNS-64] Pre-generating shared ~1.54 MiB (400 ML-DSA-44 txs) BlockBody CBOR once..."
 "$BIN" --cluster "$WORK_DIR/cluster.json" --gen-heavy-body "$WORK_DIR/heavy_body.cbor"
 
-echo "[NETNS-64] Launching 64 independent OS lemmarium_p2p_node processes (--worker-threads 2, sparse K=10, n63=Byzantine)..."
+echo "[NETNS-64] Launching 64 independent OS lemmarium-node processes (--worker-threads 2, sparse K=10, n63=Byzantine)..."
 START_TS=$(date +%s)
 for ((i = 0; i < N_NODES; i++)); do
     ip netns exec "lmr64_n${i}" "$BIN" \

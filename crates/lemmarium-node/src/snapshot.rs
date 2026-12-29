@@ -106,9 +106,12 @@ pub fn export_checkpoint_snapshot(
         }
     }
 
-    // 4. `active_auxiliary_payloads`: open goal statements (resolved via Archive store if available)
-    let mut open_goal_statements = Vec::new();
-    if let Some(arch) = archive_store {
+    // 4. `active_auxiliary_payloads`: open goal statements (prefer full-node `open_goal_statements` table,
+    //    falling back to `ArchiveDaStore` if needed)
+    let mut open_goal_statements = store.get_all_open_goal_statements_sorted()?;
+    if open_goal_statements.is_empty()
+        && let Some(arch) = archive_store
+    {
         let archivable = store.get_archivable_items_through(h_cp)?;
         for (k, raw) in store.scan_prefix(StateTreeId::Goals, &[PREFIX_GOAL]) {
             if k.len() <= 1 {

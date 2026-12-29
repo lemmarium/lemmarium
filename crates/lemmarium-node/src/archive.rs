@@ -799,6 +799,14 @@ impl ArchiveDaStore {
         Ok((sealed_now, self.seal_commitment()))
     }
 
+    pub fn hot_cache_bytes(&self) -> usize {
+        self.hot_cache_bytes
+    }
+
+    pub fn staging_bytes(&self) -> usize {
+        self.staging_bytes
+    }
+
     /// Store a verified blob into the bounded non-archive hot cache (e.g. Checker / hot witness).
     pub fn insert_hot_cache(&mut self, tx_cid: Hash32, blob_index: u16, raw: Vec<u8>) {
         if self.hot_cache_max_bytes == 0 {

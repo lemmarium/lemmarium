@@ -22,14 +22,19 @@ use lemmarium_protocol::snapshot::{
     SnapshotAnchorHeader, StateSnapshotManifest, StateSnapshotPayload,
 };
 use lemmarium_protocol::state_leaves::{
-    LipStateLeaf, MemStateStore, PREFIX_LIP_STATE, PREFIX_ROSTER_NODE, RosterNodeLeaf,
+    CaseLeaf, CommitLeaf, GoalLeaf, Hash32Leaf, LipStateLeaf, PREFIX_CASE, PREFIX_COMMIT,
+    PREFIX_DECL_LOCK, PREFIX_GOAL, PREFIX_LIP_STATE, PREFIX_MODULE_LOCK, PREFIX_PAYOUT_PLAN,
+    PREFIX_ROSTER_NODE, PREFIX_ROUTE, PREFIX_STUB, PayoutPlanLeaf, RosterNodeLeaf, RouteLeaf,
+    StubLeaf, key_str,
 };
 use lemmarium_protocol::state_view::{StateTreeId, StateView};
 use lemmarium_protocol::types::{
-    ArchivableItem, Block, BlockHeader, FinalityCert, Network, RecoveryTuple, TxExecutionRecord,
+    ArchivableItem, Block, BlockHeader, CommitteeOutcome, FinalityCert, Network, RecoveryTuple,
+    TxExecutionRecord, TxPayloadHead,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
+use crate::archive::decode_wire_zstd;
 use crate::wal::{ConsensusWal, WalError};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,6 +63,9 @@ impl From<WalError> for StorageError {
         Self::Wal(e)
     }
 }
+
+/// Single state-tree mutation persisted per block for `lmr_getBlocks(detail = "results"|"full")`.
+pub type StateLeafMutation = (StateTreeId, Vec<u8>, Option<Vec<u8>>);
 
 /// Persistent SQLite state + block store implementing `StateView` & `BlockHistoryView`.
 pub struct SqliteChainStore {
@@ -162,6 +170,26 @@ impl SqliteChainStore {
                 halt_block INTEGER PRIMARY KEY,
                 recovery_cbor BLOB NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS block_state_deltas (
+                height INTEGER NOT NULL,
+                tree_id INTEGER NOT NULL,
+                key_bytes BLOB NOT NULL,
+                val_cbor BLOB,
+                PRIMARY KEY (height, tree_id, key_bytes)
+            );
+            CREATE TABLE IF NOT EXISTS active_stubs (
+                tx_cid BLOB PRIMARY KEY,
+                stub_lean_zstd BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS open_goal_statements (
+                goal_id TEXT PRIMARY KEY,
+                statement_raw BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS tx_index (
+                tx_cid BLOB PRIMARY KEY,
+                included_height INTEGER NOT NULL,
+                tx_kind INTEGER NOT NULL
+            );
             ",
         )?;
 
@@ -176,8 +204,9 @@ impl SqliteChainStore {
             }
         } else {
             // Initialize State[0] inside a single BEGIN IMMEDIATE transaction
-            let (mem0, roots0) = MemStateStore::from_genesis(genesis, goals, &base_params)
-                .map_err(|e| StorageError::Protocol(e.to_string()))?;
+            let (mem0, roots0) =
+                lemmarium_protocol::state_leaves::MemStateStore::from_genesis(genesis, goals, &base_params)
+                    .map_err(|e| StorageError::Protocol(e.to_string()))?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute(
                 "INSERT INTO meta (k, v) VALUES ('genesis_hash', ?1)",
@@ -221,6 +250,13 @@ impl SqliteChainStore {
                 "INSERT INTO historical_rosters (height, roster_cbor) VALUES (0, ?1)",
                 params![roster0_cbor.as_slice()],
             )?;
+            // Seed initial open goal statements (`SPEC-05 §4.1`)
+            for g in goals {
+                tx.execute(
+                    "INSERT OR REPLACE INTO open_goal_statements (goal_id, statement_raw) VALUES (?1, ?2)",
+                    params![g.goal_id.as_str(), g.statement_raw_bytes.as_slice()],
+                )?;
+            }
             tx.commit()?;
         }
 
@@ -362,7 +398,7 @@ impl SqliteChainStore {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        // 1. Apply 4-tree state delta
+        // 1. Apply 4-tree state delta & record per-block `block_state_deltas` (`SPEC-05 §3.4`)
         for ((tree, key), val_opt) in &apply_res.delta.mutations {
             match val_opt {
                 Some(v) => {
@@ -370,11 +406,33 @@ impl SqliteChainStore {
                         "INSERT OR REPLACE INTO state_leaves (tree_id, key_bytes, val_cbor) VALUES (?1, ?2, ?3)",
                         params![*tree as i64, key.as_slice(), v.as_slice()],
                     )?;
+                    tx.execute(
+                        "INSERT OR REPLACE INTO block_state_deltas (height, tree_id, key_bytes, val_cbor) VALUES (?1, ?2, ?3, ?4)",
+                        params![h as i64, *tree as i64, key.as_slice(), v.as_slice()],
+                    )?;
+                    // Prune revoked or patch-superseded old root stubs from active_stubs (`SPEC-05 §4.1 #2`)
+                    if *tree == StateTreeId::Stubs
+                        && key.len() == 33
+                        && key[0] == PREFIX_STUB
+                        && let Ok(cv) = decode_strict_cbor(v)
+                        && let Ok(leaf) = StubLeaf::from_cbor(&cv)
+                        && (leaf.status == StubLeaf::STATUS_REVOKED_UNSOUND
+                            || leaf.active_patch_cid_opt.is_some())
+                    {
+                        tx.execute(
+                            "DELETE FROM active_stubs WHERE tx_cid = ?1",
+                            params![&key[1..33]],
+                        )?;
+                    }
                 }
                 None => {
                     tx.execute(
                         "DELETE FROM state_leaves WHERE tree_id = ?1 AND key_bytes = ?2",
                         params![*tree as i64, key.as_slice()],
+                    )?;
+                    tx.execute(
+                        "INSERT OR REPLACE INTO block_state_deltas (height, tree_id, key_bytes, val_cbor) VALUES (?1, ?2, ?3, NULL)",
+                        params![h as i64, *tree as i64, key.as_slice()],
                     )?;
                 }
             }
@@ -445,7 +503,21 @@ impl SqliteChainStore {
             )?;
         }
 
-        // 4. Persist TxExecutionRecords
+        // 4. Persist TxExecutionRecords, O(1) `tx_index`, active `Stub.lean`, and open goal statements (`SPEC-05 §4.1`)
+        for hdr in &block.body.ledger_txs {
+            let cid = hdr.tx_cid();
+            tx.execute(
+                "INSERT OR REPLACE INTO tx_index (tx_cid, included_height, tx_kind) VALUES (?1, ?2, ?3)",
+                params![cid.as_slice(), h as i64, hdr.payload_head.tag() as i64],
+            )?;
+        }
+        for hdr in &block.body.filed_disputes {
+            let cid = hdr.tx_cid();
+            tx.execute(
+                "INSERT OR REPLACE INTO tx_index (tx_cid, included_height, tx_kind) VALUES (?1, ?2, ?3)",
+                params![cid.as_slice(), h as i64, hdr.payload_head.tag() as i64],
+            )?;
+        }
         for (tx_cid, cert_hash) in &block.body.executed_tx_refs {
             if let Some(rec) = records.get(tx_cid) {
                 let rec_cbor = rec.encode_canonical();
@@ -453,6 +525,60 @@ impl SqliteChainStore {
                     "INSERT OR REPLACE INTO tx_records (tx_cid, cert_hash, included_height, record_cbor) VALUES (?1, ?2, ?3, ?4)",
                     params![tx_cid.as_slice(), cert_hash.as_slice(), h as i64, rec_cbor.as_slice()],
                 )?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO tx_index (tx_cid, included_height, tx_kind) VALUES (?1, ?2, ?3)",
+                    params![tx_cid.as_slice(), h as i64, rec.tx_header.payload_head.tag() as i64],
+                )?;
+                if rec.outcome_cert.outcome.verdict_kind == CommitteeOutcome::VERDICT_PASS {
+                    if let Some(stub_zstd) = &rec.stub_lean_zstd {
+                        // Persist compressed active stub unless already revoked/superseded in same block
+                        let mut stub_key = [0u8; 33];
+                        stub_key[0] = PREFIX_STUB;
+                        stub_key[1..33].copy_from_slice(tx_cid);
+                        let is_active_now = tx
+                            .query_row(
+                                "SELECT val_cbor FROM state_leaves WHERE tree_id = 1 AND key_bytes = ?1",
+                                params![&stub_key[..]],
+                                |r| r.get::<_, Vec<u8>>(0),
+                            )
+                            .optional()?
+                            .and_then(|raw| decode_strict_cbor(&raw).ok())
+                            .and_then(|cv| StubLeaf::from_cbor(&cv).ok())
+                            .is_some_and(|leaf| {
+                                matches!(leaf.status, StubLeaf::STATUS_CONFIRMED | StubLeaf::STATUS_HEALED)
+                                    && leaf.active_patch_cid_opt.is_none()
+                            });
+                        if is_active_now {
+                            tx.execute(
+                                "INSERT OR REPLACE INTO active_stubs (tx_cid, stub_lean_zstd) VALUES (?1, ?2)",
+                                params![tx_cid.as_slice(), stub_zstd.as_slice()],
+                            )?;
+                        }
+                    }
+                    match &rec.tx_header.payload_head {
+                        TxPayloadHead::GoalCreate { goal_id, .. } => {
+                            if let Some(stmt_zstd) = rec.goal_statements_zstd.first()
+                                && let Ok(raw) = decode_wire_zstd(stmt_zstd, 65_536)
+                            {
+                                tx.execute(
+                                    "INSERT OR REPLACE INTO open_goal_statements (goal_id, statement_raw) VALUES (?1, ?2)",
+                                    params![goal_id.as_str(), raw.as_slice()],
+                                )?;
+                            }
+                        }
+                        TxPayloadHead::GoalDecompose { subgoals, .. } => {
+                            for (sub, stmt_zstd) in subgoals.iter().zip(rec.goal_statements_zstd.iter()) {
+                                if let Ok(raw) = decode_wire_zstd(stmt_zstd, 131_072) {
+                                    tx.execute(
+                                        "INSERT OR REPLACE INTO open_goal_statements (goal_id, statement_raw) VALUES (?1, ?2)",
+                                        params![sub.goal_id.as_str(), raw.as_slice()],
+                                    )?;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
 
@@ -607,6 +733,301 @@ impl SqliteChainStore {
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// Return `(included_height, TxExecutionRecord)` for `tx_cid` in O(1).
+    pub fn get_tx_record_with_height(
+        &self,
+        tx_cid: &Hash32,
+    ) -> Result<Option<(u64, TxExecutionRecord)>, StorageError> {
+        let row: Option<(i64, Vec<u8>)> = self
+            .conn
+            .query_row(
+                "SELECT included_height, record_cbor FROM tx_records WHERE tx_cid = ?1",
+                params![tx_cid.as_slice()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((h, bytes)) = row else {
+            return Ok(None);
+        };
+        let rec = TxExecutionRecord::decode_canonical(&bytes)
+            .map_err(|e| StorageError::Protocol(e.to_string()))?;
+        Ok(Some((h as u64, rec)))
+    }
+
+    /// O(1) lookup of `(included_height, tx_kind)` for ANY committed transaction (ledger, dispute, or compile).
+    pub fn get_tx_index(&self, tx_cid: &Hash32) -> Result<Option<(u64, u8)>, StorageError> {
+        let row: Option<(i64, i64)> = self
+            .conn
+            .query_row(
+                "SELECT included_height, tx_kind FROM tx_index WHERE tx_cid = ?1",
+                params![tx_cid.as_slice()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(h, k)| (h as u64, k as u8)))
+    }
+
+    /// Return all persisted `TxExecutionRecord`s included at `height`, ordered by `BlockBody.executed_tx_refs`.
+    pub fn get_block_tx_records(
+        &self,
+        height: u64,
+    ) -> Result<Vec<TxExecutionRecord>, StorageError> {
+        let Some(blk) = self.get_block(height)? else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::with_capacity(blk.body.executed_tx_refs.len());
+        for (cid, _) in &blk.body.executed_tx_refs {
+            if let Some(rec) = self.get_tx_record(cid)? {
+                out.push(rec);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Return all 4-tree state leaf mutations persisted at `height` (`SPEC-05 §3.4 detail="results"|"full"`).
+    pub fn get_block_state_deltas(
+        &self,
+        height: u64,
+    ) -> Result<Vec<StateLeafMutation>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT tree_id, key_bytes, val_cbor FROM block_state_deltas
+             WHERE height = ?1 ORDER BY tree_id ASC, key_bytes ASC",
+        )?;
+        let rows = stmt.query_map(params![height as i64], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, Option<Vec<u8>>>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (tid, k, v) = row?;
+            let tree = match tid {
+                0 => StateTreeId::Roster,
+                1 => StateTreeId::Stubs,
+                2 => StateTreeId::Goals,
+                3 => StateTreeId::Gas,
+                _ => continue,
+            };
+            out.push((tree, k, v));
+        }
+        Ok(out)
+    }
+
+    /// Fetch compressed active `Stub.lean` bytes for `tx_cid` (falling back to `tx_records`).
+    pub fn get_active_stub_zstd(&self, tx_cid: &Hash32) -> Result<Option<Vec<u8>>, StorageError> {
+        if let Some(z) = self
+            .conn
+            .query_row(
+                "SELECT stub_lean_zstd FROM active_stubs WHERE tx_cid = ?1",
+                params![tx_cid.as_slice()],
+                |r| r.get::<_, Vec<u8>>(0),
+            )
+            .optional()?
+        {
+            return Ok(Some(z));
+        }
+        Ok(self
+            .get_tx_record(tx_cid)?
+            .and_then(|rec| rec.stub_lean_zstd))
+    }
+
+    /// Fetch decompressed UTF-8 `Stub.lean` bytes for `tx_cid`.
+    pub fn get_active_stub_utf8(&self, tx_cid: &Hash32) -> Result<Option<Vec<u8>>, StorageError> {
+        let Some(z) = self.get_active_stub_zstd(tx_cid)? else {
+            return Ok(None);
+        };
+        let raw = decode_wire_zstd(&z, 65_536)
+            .map_err(|e| StorageError::Protocol(format!("stub zstd decode failed: {e}")))?;
+        Ok(Some(raw))
+    }
+
+    /// Return all active un-superseded `(tx_cid, stub_lean_utf8_bytes)` strictly ascending by `tx_cid`
+    /// (`SPEC-05 §4.2 #2 StubBundle`).
+    pub fn get_all_active_stubs_raw_sorted(&self) -> Result<Vec<(Hash32, Vec<u8>)>, StorageError> {
+        let mut out = Vec::new();
+        for (k, v) in self.scan_prefix(StateTreeId::Stubs, &[PREFIX_STUB]) {
+            if k.len() != 33 {
+                continue;
+            }
+            let mut cid = [0u8; 32];
+            cid.copy_from_slice(&k[1..33]);
+            let cv = decode_strict_cbor(&v).map_err(|e| StorageError::Protocol(e.to_string()))?;
+            let leaf = StubLeaf::from_cbor(&cv).map_err(|e| StorageError::Protocol(e.to_string()))?;
+            if matches!(leaf.status, StubLeaf::STATUS_CONFIRMED | StubLeaf::STATUS_HEALED)
+                && leaf.active_patch_cid_opt.is_none()
+                && leaf.stub_cid_opt.is_some()
+                && let Some(raw) = self.get_active_stub_utf8(&cid)?
+            {
+                out.push((cid, raw));
+            }
+        }
+        out.sort_by_key(|a| a.0);
+        out.dedup_by(|a, b| a.0 == b.0);
+        Ok(out)
+    }
+
+    /// Fetch persisted raw UTF-8 statement bytes for `goal_id` in O(1).
+    pub fn get_goal_statement_raw(&self, goal_id: &str) -> Result<Option<Vec<u8>>, StorageError> {
+        let row: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT statement_raw FROM open_goal_statements WHERE goal_id = ?1",
+                params![goal_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Return all open (`OPEN | REOPENED | PENDING_SUPERSEDE`) `(goal_id, statement_raw)` sorted ascending
+    /// by UTF-8 bytes (`SPEC-05 §4.2 #1 GoalBundle` & `SPEC-03 §4.1 StateSnapshot`).
+    pub fn get_all_open_goal_statements_sorted(
+        &self,
+    ) -> Result<Vec<(String, Vec<u8>)>, StorageError> {
+        let mut out = Vec::new();
+        for (k, v) in self.scan_prefix(StateTreeId::Goals, &[PREFIX_GOAL]) {
+            if k.len() <= 1 {
+                continue;
+            }
+            if let Ok(cv) = decode_strict_cbor(&v)
+                && let Ok(gl) = GoalLeaf::from_cbor(&cv)
+                && matches!(
+                    gl.status,
+                    GoalLeaf::STATUS_OPEN
+                        | GoalLeaf::STATUS_REOPENED
+                        | GoalLeaf::STATUS_PENDING_SUPERSEDE
+                )
+            {
+                let gid = String::from_utf8_lossy(&k[1..]).into_owned();
+                if let Some(raw) = self.get_goal_statement_raw(&gid)?
+                    && lemmarium_crypto::sha256(&raw) == gl.statement_cid
+                {
+                    out.push((gid, raw));
+                }
+            }
+        }
+        out.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        out.dedup_by(|a, b| a.0 == b.0);
+        Ok(out)
+    }
+
+    /// O(1) lookup of `0x12 || module_name` lock -> `tx_cid`.
+    pub fn resolve_module_lock(&self, module_name: &str) -> Option<Hash32> {
+        let raw = self.get_leaf(StateTreeId::Stubs, &key_str(PREFIX_MODULE_LOCK, module_name))?;
+        let cv = decode_strict_cbor(&raw).ok()?;
+        Some(Hash32Leaf::from_cbor(&cv).ok()?.0)
+    }
+
+    /// O(1) lookup of `0x13 || decl_fqn` lock -> `tx_cid`.
+    pub fn resolve_decl_lock(&self, decl_fqn: &str) -> Option<Hash32> {
+        let raw = self.get_leaf(StateTreeId::Stubs, &key_str(PREFIX_DECL_LOCK, decl_fqn))?;
+        let cv = decode_strict_cbor(&raw).ok()?;
+        Some(Hash32Leaf::from_cbor(&cv).ok()?.0)
+    }
+
+    /// Lookup a single Goal (`0x21`) plus its statement, decomposition routes (`0x22`),
+    /// active blind commits (`0x23`), blocking dispute cases (`0x24`), and payout plans (`0x25`).
+    #[allow(clippy::type_complexity)]
+    pub fn get_goal_details(
+        &self,
+        goal_id: &str,
+    ) -> Result<
+        Option<(
+            GoalLeaf,
+            Option<Vec<u8>>,
+            Vec<(Hash32, RouteLeaf)>,
+            Vec<(Hash32, CommitLeaf)>,
+            Vec<(Hash32, CaseLeaf)>,
+            Vec<(Hash32, PayoutPlanLeaf)>,
+        )>,
+        StorageError,
+    > {
+        let Some(raw) = self.get_leaf(StateTreeId::Goals, &key_str(PREFIX_GOAL, goal_id)) else {
+            return Ok(None);
+        };
+        let cv = decode_strict_cbor(&raw).map_err(|e| StorageError::Protocol(e.to_string()))?;
+        let goal_leaf = GoalLeaf::from_cbor(&cv).map_err(|e| StorageError::Protocol(e.to_string()))?;
+        let stmt = self.get_goal_statement_raw(goal_id)?;
+
+        let mut routes = Vec::new();
+        for (k, v) in self.scan_prefix(StateTreeId::Goals, &[PREFIX_ROUTE]) {
+            if k.len() == 33
+                && let Ok(cv) = decode_strict_cbor(&v)
+                && let Ok(r) = RouteLeaf::from_cbor(&cv)
+                && r.parent_id == goal_id
+            {
+                let mut rid = [0u8; 32];
+                rid.copy_from_slice(&k[1..33]);
+                routes.push((rid, r));
+            }
+        }
+        let mut commits = Vec::new();
+        for (k, v) in self.scan_prefix(StateTreeId::Goals, &[PREFIX_COMMIT]) {
+            if k.len() == 33
+                && let Ok(cv) = decode_strict_cbor(&v)
+                && let Ok(c) = CommitLeaf::from_cbor(&cv)
+                && c.goal_id == goal_id
+            {
+                let mut cid = [0u8; 32];
+                cid.copy_from_slice(&k[1..33]);
+                commits.push((cid, c));
+            }
+        }
+        let mut cases = Vec::new();
+        for cid in &goal_leaf.blocking_case_ids_sorted {
+            if let Some(v) = self.get_leaf(
+                StateTreeId::Goals,
+                &lemmarium_protocol::state_leaves::key_hash32(PREFIX_CASE, cid),
+            ) && let Ok(cv) = decode_strict_cbor(&v)
+                && let Ok(c) = CaseLeaf::from_cbor(&cv)
+            {
+                cases.push((*cid, c));
+            }
+        }
+        let mut payouts = Vec::new();
+        for (k, v) in self.scan_prefix(StateTreeId::Goals, &[PREFIX_PAYOUT_PLAN]) {
+            if k.len() == 33
+                && let Ok(cv) = decode_strict_cbor(&v)
+                && let Ok(p) = PayoutPlanLeaf::from_cbor(&cv)
+                && p.goal_id == goal_id
+            {
+                let mut pid = [0u8; 32];
+                pid.copy_from_slice(&k[1..33]);
+                payouts.push((pid, p));
+            }
+        }
+        Ok(Some((goal_leaf, stmt, routes, commits, cases, payouts)))
+    }
+
+    /// Return the single `ArchivableItem` matching `(tx_cid, blob_index)` if committed in `ArchivableList`.
+    pub fn get_archivable_item_by_key(
+        &self,
+        tx_cid: &Hash32,
+        blob_index: u16,
+    ) -> Result<Option<ArchivableItem>, StorageError> {
+        type Row = (Vec<u8>, i64, i64, i64, Vec<u8>);
+        let row: Option<Row> = self
+            .conn
+            .query_row(
+                "SELECT tx_cid, blob_index, content_role, raw_bytes, chunk_root
+                 FROM archivable_items WHERE tx_cid = ?1 AND blob_index = ?2 ORDER BY seq_id ASC LIMIT 1",
+                params![tx_cid.as_slice(), blob_index as i64],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        Ok(row.and_then(|(cid, bi, role, rb, cr)| {
+            Some(ArchivableItem {
+                tx_cid: cid.try_into().ok()?,
+                blob_index: bi as u16,
+                content_role: role as u8,
+                raw_bytes: rb as u32,
+                chunk_root: cr.try_into().ok()?,
+            })
+        }))
     }
 
     pub fn get_tx_record(&self, tx_cid: &Hash32) -> Result<Option<TxExecutionRecord>, StorageError> {
@@ -877,7 +1298,14 @@ impl SqliteChainStore {
             )?;
         }
 
-        // 6. Replace `recoveries` & advance `latest_height`
+        // 6. Replace `open_goal_statements`, `recoveries` & advance `latest_height`
+        tx.execute("DELETE FROM open_goal_statements", [])?;
+        for (gid, raw_stmt) in &payload.active_auxiliary_payloads.open_goal_statements {
+            tx.execute(
+                "INSERT OR REPLACE INTO open_goal_statements (goal_id, statement_raw) VALUES (?1, ?2)",
+                params![gid.as_str(), raw_stmt.as_slice()],
+            )?;
+        }
         tx.execute("DELETE FROM recoveries", [])?;
         for rec in &recoveries {
             let raw = rec.encode_canonical();

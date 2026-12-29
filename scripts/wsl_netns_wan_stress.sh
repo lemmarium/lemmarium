@@ -8,12 +8,12 @@ set -euo pipefail
 #   - CN <-> US:       ~200 ms (~2.0% RTT loss)
 #   - CN <-> EU:       ~500 ms (~2.5% RTT loss)
 #   - EU <-> SA:       ~1000 ms (~3.0% RTT loss)
-# Launches 8 independent OS `lemmarium-p2p-node` processes (1 Byzantine equivocator),
+# Launches 8 independent OS `lemmarium-node` processes (1 Byzantine equivocator),
 # injects a heavy ML-DSA-44 block (~3.1 MiB, RS-FEC) at height 3, executes a live `kill -9`
 # + hard European continental partition + SQLite/WAL crash-restart + heal, and asserts
 # 8/8 identical 4-JMT state roots at height 6 with ZERO `Event::Lagged`.
 
-BIN="${1:-/tmp/lmr_wsl_target/release/lemmarium_p2p_node}"
+BIN="${1:-/tmp/lmr_wsl_target/release/lemmarium-node}"
 WORK_DIR="/tmp/lmr_netns_stress_$$"
 PIDS=()
 
@@ -179,7 +179,7 @@ launch_node() {
     PIDS[$idx]=$pid
 }
 
-echo "[NETNS] Launching 8 real independent OS lemmarium-p2p-node processes (n7=Byzantine equivocator, h=4 ~3.1 MiB ML-DSA-44 block)..."
+echo "[NETNS] Launching 8 real independent OS lemmarium-node processes (n7=Byzantine equivocator, h=4 ~3.1 MiB ML-DSA-44 block)..."
 T_START=$(date +%s)
 for i in 0 1 2 3 4 5 6 7; do
     launch_node "$i"

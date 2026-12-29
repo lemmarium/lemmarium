@@ -10,6 +10,7 @@
 
 extern crate alloc;
 
+pub mod bundles;
 pub mod cbor;
 pub mod consensus;
 pub mod economics;

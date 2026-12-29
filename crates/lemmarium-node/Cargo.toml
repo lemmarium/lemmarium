@@ -6,10 +6,15 @@ license.workspace = true
 repository.workspace = true
 rust-version = "1.87"
 
+[[bin]]
+name = "lemmarium-node"
+path = "src/main.rs"
+
 [dependencies]
 lemmarium-crypto.workspace = true
 lemmarium-protocol.workspace = true
 lemmarium-verifier.workspace = true
+clap.workspace = true
 rusqlite.workspace = true
 hex.workspace = true
 serde.workspace = true
@@ -25,3 +30,7 @@ noq-udp.workspace = true
 n0-watcher.workspace = true
 n0-future.workspace = true
 zstd.workspace = true
+axum.workspace = true
+base64.workspace = true
+getrandom.workspace = true
+futures-util.workspace = true

@@ -22,3 +22,11 @@ noq-udp.workspace = true
 n0-watcher.workspace = true
 n0-future.workspace = true
 rand = "0.10"
+
+[dev-dependencies]
+serde_json.workspace = true
+reqwest.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+base64.workspace = true
+rusqlite.workspace = true
