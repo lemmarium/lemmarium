@@ -1,5 +1,5 @@
 //! Async HTTP JSON-RPC 2.0, Binary Bundle Chunk, Admin RPC, and WebSocket Subscription Client
-//! hardened against OOM / redirect / timeout / protocol-violation attacks (`P3C-07`, `R2C-09`).
+//! hardened against OOM / redirect / timeout / protocol-violation attacks (`P3C-07`, `R2C-09`, `R3C-05`).
 
 use std::time::Duration;
 
@@ -77,18 +77,39 @@ pub(crate) async fn send_ws_text_timeout(
         .map_err(|e| format!("WS send failed: {e}"))
 }
 
-/// Read the next JSON-RPC text frame with explicit timeout, responding to `Ping`,
-/// rejecting unexpected `Binary` frames, and propagating errors / closes (`R2C-09`).
+/// Read the next JSON-RPC text frame with explicit per-frame `read_timeout` and optional
+/// `overall_deadline` enforced across `Ping`/`Pong` keepalive frames, rejecting unexpected
+/// `Binary` frames, and propagating errors / closes (`R2C-09`, `R3C-05`).
 pub(crate) async fn read_next_ws_json(
     ws: &mut HardenedWsStream,
     read_timeout: Duration,
+    overall_deadline: Option<Instant>,
 ) -> Result<Value, String> {
+    let pong_cap = Duration::from_secs(WS_SEND_TIMEOUT_SECS);
     loop {
-        let next_opt = timeout(read_timeout, ws.next()).await.map_err(|_| {
-            format!(
-                "WS read timed out after {}ms",
-                read_timeout.as_millis()
-            )
+        let (step_read_timeout, read_hit_deadline) = match overall_deadline {
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err("timed out waiting for terminal WebSocket tx event".into());
+                }
+                if remaining <= read_timeout {
+                    (remaining, true)
+                } else {
+                    (read_timeout, false)
+                }
+            }
+            None => (read_timeout, false),
+        };
+        let next_opt = timeout(step_read_timeout, ws.next()).await.map_err(|_| {
+            if read_hit_deadline {
+                "timed out waiting for terminal WebSocket tx event".to_string()
+            } else {
+                format!(
+                    "WS read timed out after {}ms",
+                    step_read_timeout.as_millis()
+                )
+            }
         })?;
         let Some(msg_res) = next_opt else {
             return Err("WS connection closed unexpectedly".into());
@@ -109,13 +130,31 @@ pub(crate) async fn read_next_ws_json(
                 return Err("WS protocol violation: unexpected binary frame".into());
             }
             Message::Ping(payload) => {
-                timeout(
-                    Duration::from_secs(WS_SEND_TIMEOUT_SECS),
-                    ws.send(Message::Pong(payload)),
-                )
-                .await
-                .map_err(|_| "WS pong send timed out".to_string())?
-                .map_err(|e| format!("WS pong send error: {e}"))?;
+                let pong_limit = pong_cap.min(read_timeout);
+                let (step_pong_timeout, pong_hit_deadline) = match overall_deadline {
+                    Some(deadline) => {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            return Err("timed out waiting for terminal WebSocket tx event".into());
+                        }
+                        if remaining <= pong_limit {
+                            (remaining, true)
+                        } else {
+                            (pong_limit, false)
+                        }
+                    }
+                    None => (pong_cap, false),
+                };
+                timeout(step_pong_timeout, ws.send(Message::Pong(payload)))
+                    .await
+                    .map_err(|_| {
+                        if pong_hit_deadline {
+                            "timed out waiting for terminal WebSocket tx event".to_string()
+                        } else {
+                            "WS pong send timed out".to_string()
+                        }
+                    })?
+                    .map_err(|e| format!("WS pong send error: {e}"))?;
             }
             Message::Pong(_) | Message::Frame(_) => {}
             Message::Close(frame) => {
@@ -346,12 +385,11 @@ impl RpcClient {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(format!(
-                    "WS lmr_subscribeTx timed out after {}ms waiting for terminal status",
+                    "timed out waiting for terminal WebSocket tx event after {}ms",
                     total_timeout.as_millis()
                 ));
             }
-            let step_timeout = read_timeout.min(remaining);
-            let val = read_next_ws_json(&mut ws, step_timeout).await?;
+            let val = read_next_ws_json(&mut ws, read_timeout, Some(deadline)).await?;
             if let Some(err) = val.get("error") {
                 return Err(format!("WS lmr_subscribeTx error: {err}"));
             }
@@ -609,5 +647,43 @@ mod tests {
             .unwrap();
         assert_eq!(ok["status"], "FINALIZED");
         assert_eq!(ok["included_block"], "42");
+    }
+
+    #[tokio::test]
+    async fn r3c05_ws_ping_flood_respects_overall_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await
+                && let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await
+            {
+                let _ = ws.next().await;
+                for i in 0u8..50 {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    if ws.send(Message::Ping(vec![i].into())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        let started = Instant::now();
+        let err = RpcClient::new(&format!("http://{addr}"))
+            .wait_for_tx_terminal_with_timeouts(
+                &"bb".repeat(32),
+                Duration::from_secs(2),
+                Duration::from_millis(200),
+                Duration::from_millis(180),
+            )
+            .await
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            err.contains("timed out waiting for terminal WebSocket tx event"),
+            "expected overall deadline timeout error, got: {err}"
+        );
+        assert!(
+            elapsed <= Duration::from_millis(400),
+            "Ping keepalive loop MUST terminate within overall deadline (<= 400ms), took {elapsed:?}"
+        );
     }
 }

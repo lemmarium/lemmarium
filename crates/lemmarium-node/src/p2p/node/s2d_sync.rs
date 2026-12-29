@@ -30,8 +30,8 @@ use crate::p2p::s2d::{
     full_shard_bitmask, verify_announce,
 };
 use crate::p2p::wire::{
-    DEFAULT_STREAM_IO_TIMEOUT, read_frame, read_status, read_status_and_frame, write_status,
-    write_status_and_frame, write_status_and_frame_timeout, write_typed_frame,
+    DEFAULT_STREAM_IO_TIMEOUT, read_frame_expected_tag, read_status, read_status_and_frame,
+    write_status, write_status_and_frame, write_status_and_frame_timeout, write_typed_frame,
     write_typed_frame_timeout,
 };
 
@@ -42,7 +42,8 @@ use super::bft_driver::{
     finalize_and_commit_block, make_bft_config_for_height, resolve_effective_pre_roster,
 };
 use super::wire_server::{
-    get_or_connect_peer, is_on_chain_roster_peer, send_one_way_typed, send_one_way_typed_timeout,
+    get_or_connect_peer, is_on_chain_roster_peer, remove_peer_if_matching, send_one_way_typed,
+    send_one_way_typed_timeout,
 };
 use super::{ByzantineMode, LiveP2pNode, NodeCore, NodeInner};
 
@@ -587,7 +588,7 @@ pub(super) async fn announce_and_seed_s2d(node: Arc<NodeInner>, block: Block) {
                     if res.is_ok() {
                         ok = true;
                     } else if conn.close_reason().is_some() {
-                        node_c.peers.write().await.remove(&target);
+                        remove_peer_if_matching(&node_c, &target, conn.stable_id()).await;
                     }
                 }
                 if !ok
@@ -813,7 +814,8 @@ async fn post_process_shard_ingest(
                                 )
                                 .await;
                                 if res.is_err() && conn.close_reason().is_some() {
-                                    node_c.peers.write().await.remove(&target);
+                                    remove_peer_if_matching(&node_c, &target, conn.stable_id())
+                                        .await;
                                 }
                             }
                         });
@@ -1011,7 +1013,7 @@ pub(super) fn run_s2d_pull_and_fallback_tick(
                             .fetch_add(1, Ordering::Relaxed);
                         // Dead connection -> 12s quarantine; single timeout -> 1.5s backoff (escalates if repeated!)
                         let backoff = if conn.close_reason().is_some() {
-                            node_c.peers.write().await.remove(&peer);
+                            remove_peer_if_matching(&node_c, &peer, conn.stable_id()).await;
                             Duration::from_secs(12)
                         } else {
                             Duration::from_millis(1_500)
@@ -1158,7 +1160,7 @@ async fn pull_blocks_via_0x74(
                 .unwrap_or_else(|_| Err(ConnectionError::LocallyClosed))
         else {
             if conn.close_reason().is_some() {
-                node.peers.write().await.remove(&p);
+                remove_peer_if_matching(&node, &p, conn.stable_id()).await;
             }
             continue;
         };
@@ -1167,7 +1169,7 @@ async fn pull_blocks_via_0x74(
             .is_err()
         {
             if conn.close_reason().is_some() {
-                node.peers.write().await.remove(&p);
+                remove_peer_if_matching(&node, &p, conn.stable_id()).await;
             }
             continue;
         }
@@ -1261,7 +1263,7 @@ async fn pull_blocks_via_0x74(
             Ok(Err(_)) => {}
             Err(_) => {
                 if conn.close_reason().is_some() {
-                    node.peers.write().await.remove(&p);
+                    remove_peer_if_matching(&node, &p, conn.stable_id()).await;
                 }
             }
         }
@@ -1339,12 +1341,10 @@ async fn send_want_shard(
     if status != StreamStatus::Ok {
         return Ok(Err(status));
     }
-    let (frame, val) = read_frame(&mut recv, Duration::from_secs(6))
-        .await
-        .map_err(|e| format!("read_frame: {e}"))?;
-    if frame.msg_tag != TAG_BLOCK_SHARD_PUSH {
-        return Err(format!("unexpected shard tag {}", frame.msg_tag));
-    }
+    let (_frame, val) =
+        read_frame_expected_tag(&mut recv, TAG_BLOCK_SHARD_PUSH, Duration::from_secs(6))
+            .await
+            .map_err(|e| format!("read_frame_expected_tag: {e}"))?;
     let push = BlockShardPush::from_cbor(&val).map_err(|e| e.to_string())?;
     Ok(Ok(push))
 }

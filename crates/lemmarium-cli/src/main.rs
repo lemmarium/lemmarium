@@ -135,6 +135,9 @@ pub(crate) enum Commands {
         /// Optional independent peer RPC URL for cross-checking `BlockHeader[block_ref]` hash & fee rates
         #[arg(long)]
         peer_rpc: Option<String>,
+        /// Explicit Devnet-only override allowing unanchored `BlockHeader[block_ref]` fee verification without `--catalog` or `--peer-rpc` (FORBIDDEN on mainnet/testnet)
+        #[arg(long)]
+        allow_unanchored_devnet: bool,
     },
     /// Query `lmr_getTx`
     Tx {

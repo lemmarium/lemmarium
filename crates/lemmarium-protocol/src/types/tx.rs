@@ -23,6 +23,10 @@ use super::{
 /// Global hard maximum uncompressed size (`256 KiB`) for any single `ContentBlobRef` (`SPEC-01 §0.5`).
 pub const MAX_BLOB_RAW_BYTES: u32 = 262_144;
 
+/// Hard maximum total uncompressed evidence bytes (`384 KiB`) across all `role == 5` blobs
+/// in a single `0x02 PROOF_CHALLENGE` (`SPEC-01 §1.2`, `disputes.rs` & `snapshot.rs`).
+pub const MAX_CHALLENGE_TOTAL_RAW_BYTES: u64 = 384 * 1024;
+
 /// Validate a canonical ASCII Lean 4 declaration identifier (`1..=256` ASCII bytes, dot-separated
 /// segments matching `[A-Za-z_][A-Za-z0-9_']*`, forbidding whitespace/quotes/newlines/slashes/`..`).
 pub fn is_valid_lean_ident(s: &str) -> bool {

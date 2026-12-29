@@ -87,15 +87,18 @@ pub(super) fn build_patch_dag(stubs: &BTreeMap<Hash32, StubLeaf>) -> PatchDag<Ha
 }
 
 /// Recompute `taint_reasons_sorted` and `status` across all `0x11` leaves using
-/// the exact `PatchDag` effective-dependency fixed point (`SPEC-01 §6.1 / C03`).
+/// the exact `PatchDag` effective-dependency fixed point (`SPEC-01 §6.1 / C03 / R3B-01`).
 /// Returns the set of all currently unhealthy (`TAINTED` or `REVOKED_UNSOUND`) `0x11` CIDs.
 pub(crate) fn recompute_stub_dag(state: &mut WorkingState<'_>) -> BTreeSet<Hash32> {
     let stubs = load_all_stubs(state);
     let dag = build_patch_dag(&stubs);
+    let mut evaluated = dag.eval_all_status_with_reasons();
     let mut bad = BTreeSet::new();
     for (cid, mut leaf) in stubs {
-        let reasons = dag.taint_reasons_sorted(&cid);
-        let status = match dag.eval_status(&cid).unwrap_or(StubStatus::Confirmed) {
+        let (stub_status, reasons) = evaluated
+            .remove(&cid)
+            .unwrap_or((StubStatus::Confirmed, Vec::new()));
+        let status = match stub_status {
             StubStatus::Confirmed => StubLeaf::STATUS_CONFIRMED,
             StubStatus::Tainted => StubLeaf::STATUS_TAINTED,
             StubStatus::RevokedUnsound => StubLeaf::STATUS_REVOKED_UNSOUND,

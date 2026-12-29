@@ -138,7 +138,7 @@ public theorem sq_expand (a b : Int) : (a + b) ^ 2 = a ^ 2 + 2 * a * b + b ^ 2 :
   ring
 end U_${ALICE_PFX}
 EOF
-P1_OUT=$("$CLI_BIN" submit-proof --rpc "$RPC_URL" --key "$WORK_DIR/alice.json" --module "$MOD1" --file "$WORK_DIR/proofs/SqExpand.lean" --wait)
+P1_OUT=$("$CLI_BIN" submit-proof --rpc "$RPC_URL" --key "$WORK_DIR/alice.json" --module "$MOD1" --file "$WORK_DIR/proofs/SqExpand.lean" --allow-unanchored-devnet --wait)
 P1_CID=$(python3 - "$P1_OUT" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
@@ -169,7 +169,7 @@ public theorem sq_plus_one (x : Int) : (x + 1) ^ 2 = x ^ 2 + 2 * x * 1 + 1 ^ 2 :
   sq_expand x 1
 end U_${ALICE_PFX}
 EOF
-P2_OUT=$("$CLI_BIN" submit-proof --rpc "$RPC_URL" --key "$WORK_DIR/alice.json" --module "$MOD2" --file "$WORK_DIR/proofs/UseSq.lean" --dep "${MOD1}=${P1_CID}" --wait)
+P2_OUT=$("$CLI_BIN" submit-proof --rpc "$RPC_URL" --key "$WORK_DIR/alice.json" --module "$MOD2" --file "$WORK_DIR/proofs/UseSq.lean" --dep "${MOD1}=${P1_CID}" --allow-unanchored-devnet --wait)
 P2_CID=$(python3 - "$P2_OUT" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
@@ -196,7 +196,7 @@ namespace U_${ALICE_PFX}
 public theorem welcome_sol : True := trivial
 end U_${ALICE_PFX}
 EOF
-P3_OUT=$("$CLI_BIN" submit-proof --rpc "$RPC_URL" --key "$WORK_DIR/alice.json" --module "$MOD3" --file "$WORK_DIR/proofs/WelcomeSol.lean" --goal-id "devnet/welcome" --target-decl "U_${ALICE_PFX}.welcome_sol" --wait)
+P3_OUT=$("$CLI_BIN" submit-proof --rpc "$RPC_URL" --key "$WORK_DIR/alice.json" --module "$MOD3" --file "$WORK_DIR/proofs/WelcomeSol.lean" --goal-id "devnet/welcome" --target-decl "U_${ALICE_PFX}.welcome_sol" --allow-unanchored-devnet --wait)
 P3_CID=$(python3 - "$P3_OUT" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
@@ -230,7 +230,7 @@ namespace U_${ALICE_PFX}
 public theorem bad_type : (1 : Nat) = 2 := rfl
 end U_${ALICE_PFX}
 EOF
-P4_OUT=$("$CLI_BIN" submit-proof --rpc "$RPC_URL" --key "$WORK_DIR/alice.json" --module "$MOD4" --file "$WORK_DIR/proofs/BadType.lean" --wait)
+P4_OUT=$("$CLI_BIN" submit-proof --rpc "$RPC_URL" --key "$WORK_DIR/alice.json" --module "$MOD4" --file "$WORK_DIR/proofs/BadType.lean" --allow-unanchored-devnet --wait)
 P4_CID=$(python3 - "$P4_OUT" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
@@ -256,7 +256,7 @@ cat > "$WORK_DIR/proofs/SorryFail.lean" <<'EOF'
 module
 public theorem cheat : False := by sorry
 EOF
-P5_PRE=$("$CLI_BIN" submit-proof --rpc "$RPC_URL" --key "$WORK_DIR/alice.json" --module "$MOD5" --file "$WORK_DIR/proofs/SorryFail.lean" --preflight-only)
+P5_PRE=$("$CLI_BIN" submit-proof --rpc "$RPC_URL" --key "$WORK_DIR/alice.json" --module "$MOD5" --file "$WORK_DIR/proofs/SorryFail.lean" --allow-unanchored-devnet --preflight-only)
 python3 - "$P5_PRE" <<'PY'
 import json, sys
 p = json.loads(sys.argv[1])

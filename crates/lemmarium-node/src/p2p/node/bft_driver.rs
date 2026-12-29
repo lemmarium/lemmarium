@@ -48,7 +48,9 @@ use super::archive_da::{
     spawn_post_commit_archive_tasks,
 };
 use super::s2d_sync::announce_and_seed_s2d;
-use super::wire_server::{get_or_connect_peer, send_one_way_typed, send_one_way_typed_timeout};
+use super::wire_server::{
+    get_or_connect_peer, remove_peer_if_matching, send_one_way_typed, send_one_way_typed_timeout,
+};
 use super::{ByzantineMode, NodeCore, NodeInner};
 
 const MAX_PENDING_DOUBLE_SIGNS: usize = 256;
@@ -1403,7 +1405,8 @@ pub(super) fn dispatch_bft_actions(
                                     )
                                     .await;
                                     if res.is_err() && conn.close_reason().is_some() {
-                                        node_c.peers.write().await.remove(&t);
+                                        remove_peer_if_matching(&node_c, &t, conn.stable_id())
+                                            .await;
                                     }
                                 }
                             });

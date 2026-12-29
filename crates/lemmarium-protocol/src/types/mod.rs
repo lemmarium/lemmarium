@@ -13,10 +13,10 @@ pub use self::block::{
 };
 pub use self::tx::{
     CommitteeAttestation, CommitteeOutcome, CommitteeOutcomeCert, ContentBlobRef, ExportedDecl,
-    GoalCloseSpec, MAX_BLOB_RAW_BYTES, NodeRegisterSpec, SubgoalHeadSpec, TxEnvelope,
-    TxExecutionRecord, TxHeader, TxPayloadHead, calc_committee_commit_hash,
-    calc_exported_decls_hash, calc_goal_commit_hash, empty_stub_iface_v3_cbor, is_valid_lean_ident,
-    is_valid_lean_module_name,
+    GoalCloseSpec, MAX_BLOB_RAW_BYTES, MAX_CHALLENGE_TOTAL_RAW_BYTES, NodeRegisterSpec,
+    SubgoalHeadSpec, TxEnvelope, TxExecutionRecord, TxHeader, TxPayloadHead,
+    calc_committee_commit_hash, calc_exported_decls_hash, calc_goal_commit_hash,
+    empty_stub_iface_v3_cbor, is_valid_lean_ident, is_valid_lean_module_name,
 };
 pub use self::wire::{
     ArchivableItem, ArchiveAuditProof, ArchiveSealCommitment, CommitteeCommit, CommitteePropose,

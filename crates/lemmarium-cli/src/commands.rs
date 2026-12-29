@@ -1,5 +1,5 @@
 //! Subcommand execution handlers for `lemmarium-cli` (`SPEC-05`, hardened for `P3C-01`, `P3C-07`,
-//! `R2C-01`, `R2C-04`, `R2C-05`, `R2C-06`, `R2C-10`).
+//! `R2C-01`, `R2C-04`, `R2C-05`, `R2C-06`, `R2C-10`, `R3C-03`).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -306,6 +306,7 @@ pub(crate) async fn execute(command: Commands) -> Result<Value, String> {
             genesis_hash,
             catalog,
             peer_rpc,
+            allow_unanchored_devnet,
         } => {
             let (exp_net, exp_gh) =
                 parse_optional_chain_pins(network.as_deref(), genesis_hash.as_deref())?;
@@ -355,6 +356,7 @@ pub(crate) async fn execute(command: Commands) -> Result<Value, String> {
                 ctx.ema_base_rate,
                 catalog.as_deref(),
                 peer_rpc.as_deref(),
+                allow_unanchored_devnet,
             )
             .await?;
             let params = match ctx.network {
@@ -992,8 +994,9 @@ async fn fetch_submit_context(
     })
 }
 
-/// Authenticate `lmr_getStatus` fee rates against `BlockHeader[block_ref]` (plus optional
-/// `--catalog` and/or `--peer-rpc` cross-checks) BEFORE signing a fee-uncapped compile tx (`R2C-05`).
+/// Authenticate `lmr_getStatus` fee rates against `BlockHeader[block_ref]` with a mandatory
+/// cryptographic trust anchor (`--catalog` and/or `--peer-rpc`, or Devnet-only
+/// `--allow-unanchored-devnet`) BEFORE signing a fee-uncapped compile tx (`R2C-05`, `R3C-03`).
 #[allow(clippy::too_many_arguments)]
 async fn verify_block_ref_fee_rates(
     client: &RpcClient,
@@ -1005,6 +1008,7 @@ async fn verify_block_ref_fee_rates(
     status_ema_base_rate: u64,
     catalog_dir_opt: Option<&Path>,
     peer_rpc_opt: Option<&str>,
+    allow_unanchored_devnet: bool,
 ) -> Result<(), String> {
     if block_ref == 0 {
         if status_base_rate != MIN_BASE_RATE_LEMMA || status_ema_base_rate != MIN_BASE_RATE_LEMMA {
@@ -1034,6 +1038,27 @@ async fn verify_block_ref_fee_rates(
             validate_chain_pin(peer_net, &peer_gh, Some(network), Some(genesis_hash))?;
         }
         return Ok(());
+    }
+
+    // R3C-03: Fail closed for `block_ref > 0` unless `--catalog` or `--peer-rpc` anchors
+    // `BlockHeader[block_ref]` (or explicit Devnet-only `--allow-unanchored-devnet` override).
+    if catalog_dir_opt.is_none() && peer_rpc_opt.is_none() {
+        if allow_unanchored_devnet {
+            if network != Network::Devnet {
+                return Err(format!(
+                    "SECURITY VIOLATION: --allow-unanchored-devnet is strictly forbidden on '{}'",
+                    network_to_str(network)
+                ));
+            }
+            eprintln!(
+                "warning: verifying BlockHeader #{block_ref} fee rates without --catalog or --peer-rpc (--allow-unanchored-devnet on devnet)"
+            );
+        } else {
+            return Err(format!(
+                "SECURITY VIOLATION: BlockHeader #{block_ref} fee verification is NOT cryptographically anchored; supply --catalog <dir> (synced to #{block_ref} or #{}) or --peer-rpc <url> (or --allow-unanchored-devnet on devnet only)",
+                block_ref.saturating_sub(1)
+            ));
+        }
     }
 
     let blocks_res = client
@@ -2934,6 +2959,7 @@ mod tests {
             120_000_000,
             None,
             None,
+            true,
         )
         .await
         .unwrap_err();
@@ -2953,6 +2979,7 @@ mod tests {
             120_000_000,
             None,
             Some(&lying_peer_url),
+            false,
         )
         .await
         .unwrap_err();
@@ -2972,6 +2999,84 @@ mod tests {
             120_000_000,
             None,
             Some(&matching_peer_url),
+            false,
+        )
+        .await
+        .unwrap();
+
+        // 4. R3C-03: `block_ref > 0` without `--catalog` or `--peer-rpc` MUST FAIL CLOSED
+        //    on Mainnet, Testnet, AND Devnet unless Devnet-only `--allow-unanchored-devnet` is set!
+        for net in [Network::Mainnet, Network::Testnet, Network::Devnet] {
+            let err = verify_block_ref_fee_rates(
+                &primary,
+                10,
+                net,
+                &gh,
+                &gh,
+                250_000_000,
+                120_000_000,
+                None,
+                None,
+                false,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.contains("SECURITY VIOLATION") && err.contains("NOT cryptographically anchored"),
+                "expected unanchored fail-closed on {net:?}, got: {err}"
+            );
+        }
+
+        // 5. R3C-03: `--allow-unanchored-devnet` is STRICTLY FORBIDDEN on Mainnet and Testnet!
+        for prod_net in [Network::Mainnet, Network::Testnet] {
+            let err = verify_block_ref_fee_rates(
+                &primary,
+                10,
+                prod_net,
+                &gh,
+                &gh,
+                250_000_000,
+                120_000_000,
+                None,
+                None,
+                true,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.contains("SECURITY VIOLATION") && err.contains("strictly forbidden"),
+                "expected --allow-unanchored-devnet rejection on {prod_net:?}, got: {err}"
+            );
+        }
+
+        // 6. R3C-03: `--allow-unanchored-devnet` permits Devnet (still verifying BlockHeader rates)!
+        verify_block_ref_fee_rates(
+            &primary,
+            10,
+            Network::Devnet,
+            &gh,
+            &gh,
+            250_000_000,
+            120_000_000,
+            None,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+
+        // 7. R3C-03: `block_ref == 0` is already anchored to `MIN_BASE_RATE_LEMMA` (succeeds without anchor)!
+        verify_block_ref_fee_rates(
+            &primary,
+            0,
+            Network::Mainnet,
+            &gh,
+            &gh,
+            MIN_BASE_RATE_LEMMA,
+            MIN_BASE_RATE_LEMMA,
+            None,
+            None,
+            false,
         )
         .await
         .unwrap();

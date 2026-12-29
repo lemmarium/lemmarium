@@ -21,9 +21,9 @@ use crate::state_leaves::{
 };
 use crate::state_view::{BlockError, StateTreeId, StateView};
 use crate::types::{
-    ArchivableItem, DoubleSignReport, Lemma, MAX_BLOB_RAW_BYTES, ReviewCert,
-    TAG_TX_GOAL_DECOMPOSE, TAG_TX_PROOF_PATCH, TAG_TX_PROOF_SUBMIT, TxHeader, TxPayloadHead,
-    calc_case_id, calc_double_sign_fact_hash,
+    ArchivableItem, DoubleSignReport, Lemma, MAX_BLOB_RAW_BYTES, MAX_CHALLENGE_TOTAL_RAW_BYTES,
+    ReviewCert, TAG_TX_GOAL_DECOMPOSE, TAG_TX_PROOF_PATCH, TAG_TX_PROOF_SUBMIT, TxHeader,
+    TxPayloadHead, calc_case_id, calc_double_sign_fact_hash,
 };
 
 use super::goals::{
@@ -509,7 +509,7 @@ pub(super) fn validate_and_apply_filed_dispute(
                 }
                 total_raw = total_raw.saturating_add(b.raw_bytes as u64);
             }
-            if total_raw > 384 * 1024 {
+            if total_raw > MAX_CHALLENGE_TOTAL_RAW_BYTES {
                 return Err(BlockError::ProtocolRule(
                     "0x02 challenge_kind 5 total evidence raw_bytes exceeds 384 KiB",
                 ));

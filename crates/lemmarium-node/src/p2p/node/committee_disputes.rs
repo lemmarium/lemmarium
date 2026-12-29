@@ -22,8 +22,9 @@ use lemmarium_protocol::executor::{
 use lemmarium_protocol::merkle::chunk_root;
 use lemmarium_protocol::params::ProtocolParams;
 use lemmarium_protocol::state_leaves::{
-    CaseLeaf, GasSingletonLeaf, Hash32Leaf, PREFIX_CASE, PREFIX_MODULE_LOCK, PREFIX_REJECT,
-    PREFIX_STUB, PREFIX_WALLET, StubLeaf, WalletLeaf, key_gas_singleton, key_hash32,
+    CaseLeaf, GasSingletonLeaf, GoalLeaf, Hash32Leaf, PREFIX_CASE, PREFIX_GOAL,
+    PREFIX_MODULE_LOCK, PREFIX_REJECT, PREFIX_STUB, PREFIX_WALLET, StubLeaf, WalletLeaf,
+    key_gas_singleton, key_hash32, key_str,
 };
 use lemmarium_protocol::state_view::{StateTreeId, StateView};
 use lemmarium_protocol::types::{
@@ -884,6 +885,172 @@ fn load_stub_transitive_axioms(store: &SqliteChainStore, active_cid: &Hash32) ->
     store.get_active_stub_axioms(active_cid)
 }
 
+/// Abstract read-only lookup for transitive `DepStubInput` closure collection (`R3D-03`).
+trait DepStubSource {
+    fn get_stub_leaf(&self, cid: &Hash32) -> Option<StubLeaf>;
+    fn resolve_module_name(&self, root_cid: &Hash32) -> Option<String>;
+    fn load_stub_lean(&self, cid: &Hash32) -> Option<String>;
+    fn load_stub_axioms(&self, cid: &Hash32) -> Option<Vec<String>>;
+    fn load_patch_used_dep_cids(&self, patch_cid: &Hash32) -> Vec<Hash32>;
+}
+
+impl DepStubSource for SqliteChainStore {
+    fn get_stub_leaf(&self, cid: &Hash32) -> Option<StubLeaf> {
+        self.get_leaf(StateTreeId::Stubs, &key_hash32(PREFIX_STUB, cid))
+            .and_then(|raw| StubLeaf::decode_canonical(&raw).ok())
+    }
+
+    fn resolve_module_name(&self, root_cid: &Hash32) -> Option<String> {
+        resolve_stub_module_name(self, root_cid)
+    }
+
+    fn load_stub_lean(&self, cid: &Hash32) -> Option<String> {
+        load_stub_lean_utf8(self, cid)
+    }
+
+    fn load_stub_axioms(&self, cid: &Hash32) -> Option<Vec<String>> {
+        load_stub_transitive_axioms(self, cid)
+    }
+
+    fn load_patch_used_dep_cids(&self, patch_cid: &Hash32) -> Vec<Hash32> {
+        if let Some(patch_leaf) = self.get_stub_leaf(patch_cid) {
+            patch_leaf.used_dep_cids_sorted
+        } else if let Ok(Some(patch_rec)) = self.get_tx_record(patch_cid) {
+            patch_rec.outcome_cert.outcome.used_dep_cids
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+/// Collect the bounded (`<= MAX_TRANSITIVE_DEPS`) transitive dependency stub closure starting
+/// from `queue` (`P3D-05/09/18`, `R2D-03b`, `R3D-03`).
+fn collect_transitive_dep_stubs_from_queue<S: DepStubSource>(
+    store: &S,
+    mut queue: VecDeque<(Option<String>, Hash32)>,
+    require_healthy: bool,
+    allow_root_fallback: bool,
+    context_label: &str,
+) -> Result<Vec<DepStubInput>, String> {
+    let mut out = Vec::new();
+    let mut visited: BTreeSet<Hash32> = BTreeSet::new();
+    while let Some((mod_opt, root_cid)) = queue.pop_front() {
+        if !visited.insert(root_cid) {
+            continue;
+        }
+        if visited.len() > MAX_TRANSITIVE_DEPS {
+            return Err(format!(
+                "DepsUnavailable: {context_label} transitive dependency closure exceeds cap"
+            ));
+        }
+        let Some(leaf) = store.get_stub_leaf(&root_cid) else {
+            return Err(format!(
+                "DepsUnavailable: {context_label} upstream StubLeaf missing locally"
+            ));
+        };
+        if require_healthy && !leaf.is_healthy() {
+            return Err("0x03 deps_lock references tainted or revoked upstream stub".into());
+        }
+        let active_cid = leaf.active_patch_cid_opt.unwrap_or(root_cid);
+        let module_name = match mod_opt {
+            Some(m) => m,
+            None => store.resolve_module_name(&root_cid).ok_or_else(|| {
+                format!("DepsUnavailable: {context_label} transitive dep module_name missing")
+            })?,
+        };
+        let (resolved_active_cid, stub_lean_utf8) =
+            if let Some(s) = store.load_stub_lean(&active_cid) {
+                (active_cid, s)
+            } else if allow_root_fallback
+                && active_cid != root_cid
+                && let Some(s) = store.load_stub_lean(&root_cid)
+            {
+                (root_cid, s)
+            } else {
+                return Err(format!(
+                    "DepsUnavailable: {context_label} upstream Stub.lean missing locally"
+                ));
+            };
+        let transitive_axioms = if allow_root_fallback {
+            store
+                .load_stub_axioms(&resolved_active_cid)
+                .or_else(|| {
+                    (resolved_active_cid != root_cid)
+                        .then(|| store.load_stub_axioms(&root_cid))
+                        .flatten()
+                })
+                .unwrap_or_default()
+        } else {
+            store.load_stub_axioms(&resolved_active_cid).ok_or_else(|| {
+                format!(
+                    "DepsUnavailable: {context_label} upstream transitive_axioms missing locally"
+                )
+            })?
+        };
+
+        // Queue transitive dependencies from root leaf (and active patch if patched)
+        for &t_cid in &leaf.used_dep_cids_sorted {
+            if !visited.contains(&t_cid) {
+                queue.push_back((None, t_cid));
+            }
+        }
+        if resolved_active_cid != root_cid {
+            for t_cid in store.load_patch_used_dep_cids(&resolved_active_cid) {
+                if !visited.contains(&t_cid) {
+                    queue.push_back((None, t_cid));
+                }
+            }
+        }
+
+        out.push(DepStubInput {
+            module_name,
+            tx_cid: root_cid,
+            active_cid: resolved_active_cid,
+            stub_lean_utf8,
+            transitive_axioms,
+        });
+    }
+    Ok(out)
+}
+
+/// Collect the bounded transitive `DepStubInput` closure for a `deps_lock` map (`R3D-03`).
+fn collect_transitive_dep_stubs<S: DepStubSource>(
+    store: &S,
+    seed_deps: &BTreeMap<String, Hash32>,
+    require_healthy: bool,
+    allow_root_fallback: bool,
+) -> Result<Vec<DepStubInput>, String> {
+    if seed_deps.is_empty() {
+        return Ok(Vec::new());
+    }
+    let queue: VecDeque<(Option<String>, Hash32)> = seed_deps
+        .iter()
+        .map(|(dep_mod, &dep_cid)| (Some(dep_mod.clone()), dep_cid))
+        .collect();
+    let label = if allow_root_fallback {
+        "goal dep"
+    } else {
+        "deps_lock"
+    };
+    collect_transitive_dep_stubs_from_queue(
+        store,
+        queue,
+        require_healthy,
+        allow_root_fallback,
+        label,
+    )
+}
+
+struct ResolvedVerifyInputs {
+    dep_stubs: Vec<DepStubInput>,
+    goal_close_stmt: Option<String>,
+    parent_goal_stmt: Option<String>,
+    patch_target_opt: Option<Hash32>,
+    root_stub_opt: Option<String>,
+    root_dep_stubs: Vec<DepStubInput>,
+    goal_dep_stubs: Vec<DepStubInput>,
+}
+
 fn select_committee_for_tx(
     store: &SqliteChainStore,
     hdr: &TxHeader,
@@ -1251,10 +1418,11 @@ async fn run_committee_propose_work_inner(
     let vres = if let Some(cached) = cached_vres {
         cached
     } else {
-        // F-07 + P3D-02/03/05/09/12/18 + R2D-03a/b: Collect transitive `deps_lock` closure,
-        // `0x22` parent goal statement, `0x03` root Stub.lean + `root_dep_stubs`, and `0x01`
-        // goal_close statement. Abort cleanly as Priority-0 `DepsUnavailable` if missing!
-        let (dep_stubs, goal_close_stmt, parent_goal_stmt, patch_target_opt, root_stub_opt, root_dep_stubs) = {
+        // F-07 + P3D-02/03/05/09/12/18 + R2D-03a/b + R3D-03: Collect transitive `deps_lock`
+        // closure, `0x22` parent goal statement + `goal_dep_stubs`, `0x03` root Stub.lean +
+        // `root_dep_stubs`, and `0x01` goal_close statement + `goal_dep_stubs`. Abort cleanly as
+        // Priority-0 `DepsUnavailable` if any required dependency artifact is missing!
+        let resolved = {
             let core = node.core.lock().unwrap();
             if core.committee.is_tx_sealed(&tx_cid) || core.pending_records.contains_key(&tx_cid) {
                 return Ok(());
@@ -1296,190 +1464,42 @@ async fn run_committee_propose_work_inner(
                             "DepsUnavailable: 0x03 target root Stub.lean missing".to_string()
                         })?;
 
-                    let mut root_deps = Vec::new();
-                    if !target_leaf.used_dep_cids_sorted.is_empty() {
-                        let mut r_queue: VecDeque<Hash32> = target_leaf
+                    let root_deps = if target_leaf.used_dep_cids_sorted.is_empty() {
+                        Vec::new()
+                    } else {
+                        let r_queue: VecDeque<(Option<String>, Hash32)> = target_leaf
                             .used_dep_cids_sorted
                             .iter()
                             .copied()
+                            .map(|cid| (None, cid))
                             .collect();
-                        let mut r_visited: BTreeSet<Hash32> = BTreeSet::new();
-                        while let Some(root_cid) = r_queue.pop_front() {
-                            if !r_visited.insert(root_cid) {
-                                continue;
-                            }
-                            if r_visited.len() > MAX_TRANSITIVE_DEPS {
-                                return Err(
-                                    "DepsUnavailable: 0x03 root transitive deps exceed cap".into(),
-                                );
-                            }
-                            let Some(leaf) = core
-                                .store
-                                .get_leaf(StateTreeId::Stubs, &key_hash32(PREFIX_STUB, &root_cid))
-                                .and_then(|raw| StubLeaf::decode_canonical(&raw).ok())
-                            else {
-                                return Err(
-                                    "DepsUnavailable: 0x03 root dep StubLeaf missing locally"
-                                        .into(),
-                                );
-                            };
-                            let active_cid = leaf.active_patch_cid_opt.unwrap_or(root_cid);
-                            let module_name = resolve_stub_module_name(&core.store, &root_cid)
-                                .ok_or_else(|| {
-                                    "DepsUnavailable: 0x03 root dep module_name missing".to_string()
-                                })?;
-                            let (resolved_active_cid, stub_lean_utf8) =
-                                if let Some(s) = load_stub_lean_utf8(&core.store, &active_cid) {
-                                    (active_cid, s)
-                                } else if active_cid != root_cid
-                                    && let Some(s) = load_stub_lean_utf8(&core.store, &root_cid)
-                                {
-                                    (root_cid, s)
-                                } else {
-                                    return Err(
-                                        "DepsUnavailable: 0x03 root dep Stub.lean missing locally"
-                                            .into(),
-                                    );
-                                };
-                            let transitive_axioms =
-                                load_stub_transitive_axioms(&core.store, &resolved_active_cid)
-                                    .or_else(|| {
-                                        (resolved_active_cid != root_cid)
-                                            .then(|| {
-                                                load_stub_transitive_axioms(&core.store, &root_cid)
-                                            })
-                                            .flatten()
-                                    })
-                                    .unwrap_or_default();
-
-                            for &t_cid in &leaf.used_dep_cids_sorted {
-                                if !r_visited.contains(&t_cid) {
-                                    r_queue.push_back(t_cid);
-                                }
-                            }
-                            if resolved_active_cid != root_cid {
-                                if let Some(patch_leaf) = core
-                                    .store
-                                    .get_leaf(
-                                        StateTreeId::Stubs,
-                                        &key_hash32(PREFIX_STUB, &resolved_active_cid),
-                                    )
-                                    .and_then(|raw| StubLeaf::decode_canonical(&raw).ok())
-                                {
-                                    for &t_cid in &patch_leaf.used_dep_cids_sorted {
-                                        if !r_visited.contains(&t_cid) {
-                                            r_queue.push_back(t_cid);
-                                        }
-                                    }
-                                } else if let Ok(Some(patch_rec)) =
-                                    core.store.get_tx_record(&resolved_active_cid)
-                                {
-                                    for &t_cid in &patch_rec.outcome_cert.outcome.used_dep_cids {
-                                        if !r_visited.contains(&t_cid) {
-                                            r_queue.push_back(t_cid);
-                                        }
-                                    }
-                                }
-                            }
-
-                            root_deps.push(DepStubInput {
-                                module_name,
-                                tx_cid: root_cid,
-                                active_cid: resolved_active_cid,
-                                stub_lean_utf8,
-                                transitive_axioms,
-                            });
-                        }
-                    }
+                        collect_transitive_dep_stubs_from_queue(
+                            &core.store,
+                            r_queue,
+                            false,
+                            true,
+                            "0x03 root dep",
+                        )?
+                    };
                     (Some(*target_tx_cid), Some(root_stub), root_deps)
                 } else {
                     (None, None, Vec::new())
                 };
 
             // Transitive closure of `deps_lock` via `StubLeaf.used_dep_cids_sorted` (`P3D-05/09/18`)
-            let mut dep_stubs = Vec::new();
             let is_patch = patch_target_opt.is_some();
-            if let Some(deps_lock) = prop.tx_envelope.header.payload_head.deps_lock_opt() {
-                let mut queue: VecDeque<(Option<String>, Hash32)> = deps_lock
-                    .iter()
-                    .map(|(dep_mod, &dep_cid)| (Some(dep_mod.clone()), dep_cid))
-                    .collect();
-                let mut visited: BTreeSet<Hash32> = BTreeSet::new();
-                while let Some((mod_opt, root_cid)) = queue.pop_front() {
-                    if !visited.insert(root_cid) {
-                        continue;
-                    }
-                    if visited.len() > MAX_TRANSITIVE_DEPS {
-                        return Err(
-                            "DepsUnavailable: transitive dependency closure exceeds cap".into(),
-                        );
-                    }
-                    let Some(leaf) = core
-                        .store
-                        .get_leaf(StateTreeId::Stubs, &key_hash32(PREFIX_STUB, &root_cid))
-                        .and_then(|raw| StubLeaf::decode_canonical(&raw).ok())
-                    else {
-                        return Err("DepsUnavailable: upstream StubLeaf missing locally".into());
-                    };
-                    if is_patch && !leaf.is_healthy() {
-                        return Err(
-                            "0x03 deps_lock references tainted or revoked upstream stub".into(),
-                        );
-                    }
-                    let active_cid = leaf.active_patch_cid_opt.unwrap_or(root_cid);
-                    let module_name = match mod_opt {
-                        Some(m) => m,
-                        None => resolve_stub_module_name(&core.store, &root_cid).ok_or_else(
-                            || "DepsUnavailable: transitive dep module_name missing".to_string(),
-                        )?,
-                    };
-                    let stub_lean_utf8 = load_stub_lean_utf8(&core.store, &active_cid)
-                        .ok_or_else(|| {
-                            "DepsUnavailable: upstream Stub.lean missing locally".to_string()
-                        })?;
-                    let transitive_axioms = load_stub_transitive_axioms(&core.store, &active_cid)
-                        .ok_or_else(|| {
-                            "DepsUnavailable: upstream transitive_axioms missing locally"
-                                .to_string()
-                        })?;
+            let dep_stubs =
+                if let Some(deps_lock) = prop.tx_envelope.header.payload_head.deps_lock_opt() {
+                    collect_transitive_dep_stubs(&core.store, deps_lock, is_patch, false)?
+                } else {
+                    Vec::new()
+                };
 
-                    // Queue transitive dependencies from root leaf (and active patch if patched)
-                    for &t_cid in &leaf.used_dep_cids_sorted {
-                        if !visited.contains(&t_cid) {
-                            queue.push_back((None, t_cid));
-                        }
-                    }
-                    if active_cid != root_cid {
-                        if let Some(patch_leaf) = core
-                            .store
-                            .get_leaf(StateTreeId::Stubs, &key_hash32(PREFIX_STUB, &active_cid))
-                            .and_then(|raw| StubLeaf::decode_canonical(&raw).ok())
-                        {
-                            for &t_cid in &patch_leaf.used_dep_cids_sorted {
-                                if !visited.contains(&t_cid) {
-                                    queue.push_back((None, t_cid));
-                                }
-                            }
-                        } else if let Ok(Some(patch_rec)) = core.store.get_tx_record(&active_cid) {
-                            for &t_cid in &patch_rec.outcome_cert.outcome.used_dep_cids {
-                                if !visited.contains(&t_cid) {
-                                    queue.push_back((None, t_cid));
-                                }
-                            }
-                        }
-                    }
-
-                    dep_stubs.push(DepStubInput {
-                        module_name,
-                        tx_cid: root_cid,
-                        active_cid,
-                        stub_lean_utf8,
-                        transitive_axioms,
-                    });
-                }
-            }
-
-            let goal_close_stmt = if let TxPayloadHead::ProofSubmit {
+            // R3D-03: For `0x01 ProofSubmit { goal_close: Some(gc) }`, resolve BOTH the goal's
+            // statement AND the transitive closure of `GoalLeaf.deps_lock` into `goal_dep_stubs`
+            // (with `require_healthy = false` + root fallback so even a refutation of a goal
+            // importing a tainted stub can compile `LmrGoalStmt`!).
+            let (goal_close_stmt, goal_close_deps) = if let TxPayloadHead::ProofSubmit {
                 goal_close: Some(gc),
                 ..
             } = &prop.tx_envelope.header.payload_head
@@ -1495,38 +1515,75 @@ async fn run_committee_propose_work_inner(
                 let stmt = String::from_utf8(raw).map_err(|_| {
                     "DepsUnavailable: goal_close statement invalid UTF-8".to_string()
                 })?;
-                Some(stmt)
-            } else {
-                None
-            };
-
-            let parent_goal_stmt = if let TxPayloadHead::GoalDecompose { parent_goal_id, .. } =
-                &prop.tx_envelope.header.payload_head
-            {
-                let raw = core
+                let goal_leaf = core
                     .store
-                    .get_goal_statement_raw(parent_goal_id)
-                    .ok()
-                    .flatten()
+                    .get_leaf(StateTreeId::Goals, &key_str(PREFIX_GOAL, &gc.goal_id))
+                    .and_then(|raw_leaf| GoalLeaf::decode_canonical(&raw_leaf).ok())
                     .ok_or_else(|| {
-                        "DepsUnavailable: 0x22 parent goal statement missing locally".to_string()
+                        "DepsUnavailable: goal_close GoalLeaf missing locally".to_string()
                     })?;
-                let stmt = String::from_utf8(raw).map_err(|_| {
-                    "DepsUnavailable: 0x22 parent goal statement invalid UTF-8".to_string()
-                })?;
-                Some(stmt)
+                let g_deps = collect_transitive_dep_stubs(
+                    &core.store,
+                    &goal_leaf.deps_lock,
+                    false,
+                    true,
+                )?;
+                (Some(stmt), g_deps)
             } else {
-                None
+                (None, Vec::new())
             };
 
-            (
+            // R3D-03: For `0x22 GoalDecompose { parent_goal_id }`, resolve BOTH the parent goal's
+            // statement AND the transitive closure of parent `GoalLeaf.deps_lock` into `goal_dep_stubs`!
+            let (parent_goal_stmt, parent_goal_deps) =
+                if let TxPayloadHead::GoalDecompose { parent_goal_id, .. } =
+                    &prop.tx_envelope.header.payload_head
+                {
+                    let raw = core
+                        .store
+                        .get_goal_statement_raw(parent_goal_id)
+                        .ok()
+                        .flatten()
+                        .ok_or_else(|| {
+                            "DepsUnavailable: 0x22 parent goal statement missing locally"
+                                .to_string()
+                        })?;
+                    let stmt = String::from_utf8(raw).map_err(|_| {
+                        "DepsUnavailable: 0x22 parent goal statement invalid UTF-8".to_string()
+                    })?;
+                    let parent_leaf = core
+                        .store
+                        .get_leaf(StateTreeId::Goals, &key_str(PREFIX_GOAL, parent_goal_id))
+                        .and_then(|raw_leaf| GoalLeaf::decode_canonical(&raw_leaf).ok())
+                        .ok_or_else(|| {
+                            "DepsUnavailable: 0x22 parent GoalLeaf missing locally".to_string()
+                        })?;
+                    let g_deps = collect_transitive_dep_stubs(
+                        &core.store,
+                        &parent_leaf.deps_lock,
+                        false,
+                        true,
+                    )?;
+                    (Some(stmt), g_deps)
+                } else {
+                    (None, Vec::new())
+                };
+
+            let goal_dep_stubs = if !goal_close_deps.is_empty() {
+                goal_close_deps
+            } else {
+                parent_goal_deps
+            };
+
+            ResolvedVerifyInputs {
                 dep_stubs,
                 goal_close_stmt,
                 parent_goal_stmt,
                 patch_target_opt,
                 root_stub_opt,
                 root_dep_stubs,
-            )
+                goal_dep_stubs,
+            }
         };
 
         // Run `ProofVerifier::verify` on blocking threadpool gated by `node.verify_sem` (`F-09`)!
@@ -1538,10 +1595,11 @@ async fn run_committee_propose_work_inner(
             node.node_id,
             params_ref,
         )
-        .with_context(dep_stubs, goal_close_stmt)
-        .with_decompose_context(parent_goal_stmt, subgoal_sources_utf8)
-        .with_patch_context_opt(patch_target_opt, root_stub_opt)
-        .with_patch_root_deps(root_dep_stubs);
+        .with_context(resolved.dep_stubs, resolved.goal_close_stmt)
+        .with_decompose_context(resolved.parent_goal_stmt, subgoal_sources_utf8)
+        .with_patch_context_opt(resolved.patch_target_opt, resolved.root_stub_opt)
+        .with_patch_root_deps(resolved.root_dep_stubs)
+        .with_goal_deps(resolved.goal_dep_stubs);
 
         let verify_permit = node
             .verify_sem
@@ -2630,4 +2688,169 @@ pub(in crate::p2p) async fn submit_tx_envelope_inner(
         }
     }
     Ok(tx_cid)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use lemmarium_crypto::Hash32;
+    use lemmarium_protocol::state_leaves::StubLeaf;
+    use lemmarium_protocol::types::TAG_TX_PROOF_SUBMIT;
+
+    use super::{DepStubSource, MAX_TRANSITIVE_DEPS, collect_transitive_dep_stubs};
+
+    #[derive(Default)]
+    struct MockDepStore {
+        leaves: BTreeMap<Hash32, StubLeaf>,
+        mod_names: BTreeMap<Hash32, String>,
+        stub_leans: BTreeMap<Hash32, String>,
+        axioms: BTreeMap<Hash32, Vec<String>>,
+        patch_deps: BTreeMap<Hash32, Vec<Hash32>>,
+    }
+
+    impl DepStubSource for MockDepStore {
+        fn get_stub_leaf(&self, cid: &Hash32) -> Option<StubLeaf> {
+            self.leaves.get(cid).cloned()
+        }
+
+        fn resolve_module_name(&self, root_cid: &Hash32) -> Option<String> {
+            self.mod_names.get(root_cid).cloned()
+        }
+
+        fn load_stub_lean(&self, cid: &Hash32) -> Option<String> {
+            self.stub_leans.get(cid).cloned()
+        }
+
+        fn load_stub_axioms(&self, cid: &Hash32) -> Option<Vec<String>> {
+            self.axioms.get(cid).cloned()
+        }
+
+        fn load_patch_used_dep_cids(&self, patch_cid: &Hash32) -> Vec<Hash32> {
+            self.patch_deps.get(patch_cid).cloned().unwrap_or_default()
+        }
+    }
+
+    fn make_stub_leaf(
+        status: u8,
+        used_deps: Vec<Hash32>,
+        active_patch: Option<Hash32>,
+    ) -> StubLeaf {
+        StubLeaf {
+            tx_kind: TAG_TX_PROOF_SUBMIT,
+            status,
+            foundation: "mathlib-v4.36.0".to_string(),
+            stub_cid_opt: Some([0x22; 32]),
+            exported_decls_hash: [0x33; 32],
+            used_dep_cids_sorted: used_deps,
+            taint_reasons_sorted: if status == StubLeaf::STATUS_TAINTED {
+                vec![[0xEE; 32]]
+            } else {
+                Vec::new()
+            },
+            active_patch_cid_opt: active_patch,
+            orig_revoked: false,
+            sender: [0x44; 32],
+            cu_declared: 1,
+            signers_sorted: vec![[0x55; 32]],
+        }
+    }
+
+    #[test]
+    fn r3d03_collect_transitive_dep_stubs_walks_goal_deps_patches_and_tainted_fallback() {
+        let cid_a = [0x0A; 32];
+        let cid_a_patch = [0x1A; 32];
+        let cid_b = [0x0B; 32];
+        let cid_c = [0x0C; 32];
+
+        let mut store = MockDepStore::default();
+        // Root A (healed via patch A_patch) depends on B; patch A_patch also depends on C (tainted!)
+        store.leaves.insert(
+            cid_a,
+            make_stub_leaf(StubLeaf::STATUS_HEALED, vec![cid_b], Some(cid_a_patch)),
+        );
+        store.leaves.insert(
+            cid_b,
+            make_stub_leaf(StubLeaf::STATUS_CONFIRMED, vec![cid_a], None), // cycle back to A
+        );
+        store.leaves.insert(
+            cid_c,
+            make_stub_leaf(StubLeaf::STATUS_TAINTED, Vec::new(), None),
+        );
+
+        store.mod_names.insert(cid_a, "MathDep.A".into());
+        store.mod_names.insert(cid_b, "MathDep.B".into());
+        store.mod_names.insert(cid_c, "MathDep.C".into());
+
+        store.stub_leans.insert(cid_a, "def rootA : Prop := True".into());
+        store
+            .stub_leans
+            .insert(cid_a_patch, "def patchedA : Prop := True".into());
+        store.stub_leans.insert(cid_b, "def rootB : Prop := True".into());
+        store.stub_leans.insert(cid_c, "def taintedC : Prop := True".into());
+
+        store.axioms.insert(cid_a_patch, vec!["propext".into()]);
+        store.axioms.insert(cid_b, vec![]);
+        store.axioms.insert(cid_c, vec!["Classical.choice".into()]);
+
+        store.patch_deps.insert(cid_a_patch, vec![cid_c]);
+
+        let mut goal_deps_lock = BTreeMap::new();
+        goal_deps_lock.insert("MathDep.A".to_string(), cid_a);
+
+        // Goal dependency resolution (`require_healthy = false`, `allow_root_fallback = true`):
+        // walks A (patched to A_patch) -> B (cycle safe) + C (from patch_deps, tainted allowed!)
+        let collected = collect_transitive_dep_stubs(&store, &goal_deps_lock, false, true)
+            .expect("goal transitive closure must succeed even with tainted dep & cycle");
+        assert_eq!(collected.len(), 3);
+        assert_eq!(collected[0].module_name, "MathDep.A");
+        assert_eq!(collected[0].tx_cid, cid_a);
+        assert_eq!(collected[0].active_cid, cid_a_patch);
+        assert_eq!(collected[0].stub_lean_utf8, "def patchedA : Prop := True");
+        assert_eq!(collected[1].module_name, "MathDep.B");
+        assert_eq!(collected[2].module_name, "MathDep.C");
+
+        // `require_healthy = true` (0x03 PROOF_PATCH) MUST reject transitive tainted dep C!
+        let err = collect_transitive_dep_stubs(&store, &goal_deps_lock, true, false)
+            .expect_err("require_healthy must reject tainted transitive dep");
+        assert!(err.contains("tainted or revoked"), "unexpected err: {err}");
+
+        // If patch stub is missing locally, goal mode falls back to root A stub, while strict mode fails
+        store.stub_leans.remove(&cid_a_patch);
+        let fallback = collect_transitive_dep_stubs(&store, &goal_deps_lock, false, true)
+            .expect("goal fallback must use root_cid Stub.lean when active_patch stub missing");
+        assert_eq!(fallback[0].active_cid, cid_a);
+        assert_eq!(fallback[0].stub_lean_utf8, "def rootA : Prop := True");
+
+        let strict_err = collect_transitive_dep_stubs(&store, &goal_deps_lock, false, false)
+            .expect_err("strict deps_lock must fail DepsUnavailable when active patch stub missing");
+        assert!(strict_err.starts_with("DepsUnavailable:"));
+    }
+
+    #[test]
+    fn r3d03_collect_transitive_dep_stubs_enforces_max_transitive_deps_cap() {
+        let mut store = MockDepStore::default();
+        let count = MAX_TRANSITIVE_DEPS + 2;
+        for i in 0..count {
+            let mut cid = [0u8; 32];
+            cid[0..4].copy_from_slice(&(i as u32).to_be_bytes());
+            let mut next = Vec::new();
+            if i + 1 < count {
+                let mut ncid = [0u8; 32];
+                ncid[0..4].copy_from_slice(&((i + 1) as u32).to_be_bytes());
+                next.push(ncid);
+            }
+            store
+                .leaves
+                .insert(cid, make_stub_leaf(StubLeaf::STATUS_CONFIRMED, next, None));
+            store.mod_names.insert(cid, format!("Chain.M{i}"));
+            store.stub_leans.insert(cid, "def x : Prop := True".into());
+            store.axioms.insert(cid, Vec::new());
+        }
+        let mut seed = BTreeMap::new();
+        seed.insert("Chain.M0".to_string(), [0u8; 32]);
+        let err = collect_transitive_dep_stubs(&store, &seed, false, true)
+            .expect_err("chain exceeding MAX_TRANSITIVE_DEPS must fail closed");
+        assert!(err.contains("exceeds cap"), "unexpected err: {err}");
+    }
 }

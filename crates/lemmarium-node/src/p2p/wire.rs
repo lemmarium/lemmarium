@@ -55,6 +55,9 @@ pub struct InboundByteBudgetGuard {
     _pool_permit: Option<OwnedSemaphorePermit>,
 }
 
+/// Alias for `InboundByteBudgetGuard` exported for `R3A-01` budgeted tag-checked frame readers.
+pub type InboundByteGuard = InboundByteBudgetGuard;
+
 /// Validate a 5-byte `/lemmarium/wire/1` frame header (`u32_be(body_len) || u8(msg_tag)`).
 /// Returns `(msg_tag, cbor_len)`.
 pub fn validate_frame_header(hdr: [u8; 5]) -> Result<(u8, usize), WireIoError> {
@@ -196,6 +199,29 @@ where
         val,
         guard,
     ))
+}
+
+async fn read_frame_from_reader_expected_tag<R: ChunkReader>(
+    reader: &mut R,
+    expected_tag: u8,
+    pool_budget_kib: Option<&Arc<Semaphore>>,
+) -> Result<(WireFrame, CborValue, InboundByteGuard), WireIoError> {
+    let mut actual_tag = expected_tag;
+    let res = read_frame_from_reader_checked(reader, None, pool_budget_kib, |msg_tag, _body_len| {
+        if msg_tag != expected_tag {
+            actual_tag = msg_tag;
+            return Err(StreamStatus::InvalidMsg);
+        }
+        Ok(())
+    })
+    .await;
+    res.map_err(|e| match e {
+        WireIoError::RejectedByHeader(_) => WireIoError::UnexpectedTag {
+            expected: expected_tag,
+            actual: actual_tag,
+        },
+        other => other,
+    })
 }
 
 #[derive(Debug)]
@@ -391,6 +417,39 @@ where
     .map_err(|_| WireIoError::Timeout)?
 }
 
+/// Read one framed `/lemmarium/wire/1` packet, enforcing `msg_tag == expected_tag` in the 5-byte
+/// header callback BEFORE allocating or reading any payload bytes (`R3A-01`).
+pub async fn read_frame_expected_tag(
+    recv: &mut RecvStream,
+    expected_tag: u8,
+    timeout: Duration,
+) -> Result<(WireFrame, CborValue), WireIoError> {
+    let (frame, val, _guard) = tokio::time::timeout(
+        timeout,
+        read_frame_from_reader_expected_tag(recv, expected_tag, None),
+    )
+    .await
+    .map_err(|_| WireIoError::Timeout)??;
+    Ok((frame, val))
+}
+
+/// Read one framed `/lemmarium/wire/1` packet, enforcing BOTH `msg_tag == expected_tag` in the
+/// 5-byte header callback AND upfront byte reservation from `pool_budget_kib` BEFORE allocating
+/// or reading any payload bytes (`R3A-01`).
+pub async fn read_frame_expected_tag_budgeted(
+    recv: &mut RecvStream,
+    expected_tag: u8,
+    timeout: Duration,
+    pool_budget_kib: &Arc<Semaphore>,
+) -> Result<(WireFrame, CborValue, InboundByteGuard), WireIoError> {
+    tokio::time::timeout(
+        timeout,
+        read_frame_from_reader_expected_tag(recv, expected_tag, Some(pool_budget_kib)),
+    )
+    .await
+    .map_err(|_| WireIoError::Timeout)?
+}
+
 /// Read a single 1-byte transport status code.
 pub async fn read_status(recv: &mut RecvStream, timeout: Duration) -> Result<StreamStatus, WireIoError> {
     tokio::time::timeout(timeout, async {
@@ -404,7 +463,8 @@ pub async fn read_status(recv: &mut RecvStream, timeout: Duration) -> Result<Str
     .map_err(|_| WireIoError::Timeout)?
 }
 
-/// Read `status || (if Ok => Frame(expected_tag))` from a request/response stream.
+/// Read `status || (if Ok => Frame(expected_tag))` from a request/response stream, enforcing
+/// `expected_tag` on the 5-byte header before reading payload bytes (`R3A-01`).
 pub async fn read_status_and_frame(
     recv: &mut RecvStream,
     expected_tag: u8,
@@ -414,13 +474,7 @@ pub async fn read_status_and_frame(
     if status != StreamStatus::Ok {
         return Ok(Err(status));
     }
-    let (frame, val) = read_frame(recv, timeout).await?;
-    if frame.msg_tag != expected_tag {
-        return Err(WireIoError::UnexpectedTag {
-            expected: expected_tag,
-            actual: frame.msg_tag,
-        });
-    }
+    let (frame, val) = read_frame_expected_tag(recv, expected_tag, timeout).await?;
     Ok(Ok((frame, val)))
 }
 
@@ -609,5 +663,86 @@ mod tests {
         assert_eq!(peer_a.available_permits(), 4);
         drop(held);
         assert_eq!(pool_sem.available_permits(), 4);
+    }
+
+    #[tokio::test]
+    async fn r3a01_read_frame_expected_tag_rejects_wrong_tag_on_5byte_header_before_body() {
+        // 1. An 8 MiB `TAG_BLOCK_PROPOSE` frame sent where `TAG_PEER_HELLO` is expected MUST be
+        //    rejected immediately on the 5-byte header BEFORE reserving budget or reading body bytes!
+        let mut raw_wrong = Vec::new();
+        raw_wrong.extend_from_slice(&(8u32 * 1024 * 1024).to_be_bytes());
+        raw_wrong.push(TAG_BLOCK_PROPOSE);
+        raw_wrong.extend_from_slice(&[0xEE; 64]);
+
+        let zero_budget = Arc::new(Semaphore::new(0));
+        let mut wrong_reader = SliceReader {
+            data: raw_wrong,
+            pos: 0,
+            max_step: 16,
+        };
+        let err = read_frame_from_reader_expected_tag(
+            &mut wrong_reader,
+            TAG_PEER_HELLO,
+            Some(&zero_budget),
+        )
+        .await
+        .expect_err("wrong tag must fail immediately on 5-byte header");
+        assert!(matches!(
+            err,
+            WireIoError::UnexpectedTag {
+                expected: TAG_PEER_HELLO,
+                actual: TAG_BLOCK_PROPOSE,
+            }
+        ));
+        assert_eq!(
+            wrong_reader.pos, 5,
+            "zero body bytes may be read after wrong-tag 5-byte header rejection"
+        );
+
+        // 2. Matching `TAG_PEER_HELLO` whose claimed size exceeds pool budget fails upfront at byte 5
+        let mut raw_over_budget = Vec::new();
+        raw_over_budget.extend_from_slice(&(4096u32).to_be_bytes());
+        raw_over_budget.push(TAG_PEER_HELLO);
+        raw_over_budget.extend_from_slice(&[0xDD; 64]);
+
+        let tiny_budget = Arc::new(Semaphore::new(1));
+        let mut over_reader = SliceReader {
+            data: raw_over_budget,
+            pos: 0,
+            max_step: 16,
+        };
+        let err_budget = read_frame_from_reader_expected_tag(
+            &mut over_reader,
+            TAG_PEER_HELLO,
+            Some(&tiny_budget),
+        )
+        .await
+        .expect_err("matching tag over pool budget must fail upfront");
+        assert!(matches!(err_budget, WireIoError::BudgetExhausted));
+        assert_eq!(over_reader.pos, 5, "zero body bytes read on budget exhaustion");
+        assert_eq!(tiny_budget.available_permits(), 1);
+
+        // 3. Matching `TAG_PEER_HELLO` within pool budget succeeds and releases permits on guard drop
+        let payload = encode_cbor(&CborValue::bytes(vec![0x7C; 2500]));
+        let mut ok_wire = Vec::new();
+        ok_wire.extend_from_slice(&((1 + payload.len()) as u32).to_be_bytes());
+        ok_wire.push(TAG_PEER_HELLO);
+        ok_wire.extend_from_slice(&payload);
+
+        let ok_budget = Arc::new(Semaphore::new(4));
+        let mut ok_reader = SliceReader {
+            data: ok_wire,
+            pos: 0,
+            max_step: 256,
+        };
+        let (frame, val, guard): (WireFrame, CborValue, InboundByteGuard) =
+            read_frame_from_reader_expected_tag(&mut ok_reader, TAG_PEER_HELLO, Some(&ok_budget))
+                .await
+                .expect("expected tag within budget must succeed");
+        assert_eq!(frame.msg_tag, TAG_PEER_HELLO);
+        assert_eq!(val.as_bytes().unwrap().len(), 2500);
+        assert_eq!(ok_budget.available_permits(), 1);
+        drop(guard);
+        assert_eq!(ok_budget.available_permits(), 4);
     }
 }

@@ -14,7 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use lemmarium_crypto::{Hash32, sha256};
-use lemmarium_protocol::bundles::validate_module_namespace;
+use lemmarium_protocol::bundles::{is_reserved_lean_root, validate_module_namespace};
 use lemmarium_protocol::types::{
     CommitteeOutcome, ExportedDecl, Network, TAG_TX_GOAL_CREATE, TAG_TX_GOAL_DECOMPOSE,
     TAG_TX_PROOF_PATCH, TAG_TX_PROOF_SUBMIT, TxPayloadHead, is_valid_lean_ident,
@@ -566,6 +566,29 @@ fn prepare_verify_tx(
         _ => unreachable!(),
     };
 
+    // Validate every optional target/parent goal dependency module name (`R3D-03`).
+    if matches!(action_tag, TAG_TX_PROOF_SUBMIT | TAG_TX_GOAL_DECOMPOSE)
+        && !req.goal_dep_stubs.is_empty()
+    {
+        for goal_dep in &req.goal_dep_stubs {
+            if let Err(reason) = validate_strict_module_name(&goal_dep.module_name) {
+                return Ok(PreSpawnDecision::DeterministicReject(Box::new(
+                    make_deterministic_reject(
+                        req,
+                        tx_cid,
+                        foundation,
+                        CommitteeOutcome::REJECT_SYNTAX_OR_CANONICAL,
+                        0,
+                        format!(
+                            "invalid goal_dep module_name '{}': {reason}",
+                            goal_dep.module_name
+                        ),
+                    ),
+                )));
+            }
+        }
+    }
+
     let budget_raw = (cu_declared as u64).saturating_mul(req.heartbeats_raw_per_cu);
     let deps_json: Vec<serde_json::Value> = req
         .dep_stubs
@@ -607,6 +630,21 @@ fn prepare_verify_tx(
             obj.insert(
                 "root_deps".to_string(),
                 serde_json::Value::Array(root_deps_json),
+            );
+        }
+    }
+    if matches!(action_tag, TAG_TX_PROOF_SUBMIT | TAG_TX_GOAL_DECOMPOSE)
+        && !req.goal_dep_stubs.is_empty()
+    {
+        let goal_deps_json: Vec<serde_json::Value> = req
+            .goal_dep_stubs
+            .iter()
+            .map(serialize_dep_stub_json)
+            .collect();
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert(
+                "goal_deps".to_string(),
+                serde_json::Value::Array(goal_deps_json),
             );
         }
     }
@@ -994,6 +1032,24 @@ fn parse_and_harden_response(
                     ),
                 ));
             }
+            // Enforce `R3D-02`: `0x01` / `0x03` exported declarations MUST NOT use reserved Lean
+            // root namespaces (case-insensitive, matching `compile_tx.rs:303-308, 372-377`).
+            if matches!(action_tag, TAG_TX_PROOF_SUBMIT | TAG_TX_PROOF_PATCH) {
+                let root_seg = d.name.split('.').next().unwrap_or("");
+                if is_reserved_lean_root(root_seg) {
+                    return Ok(make_deterministic_reject(
+                        req,
+                        tx_cid,
+                        foundation,
+                        CommitteeOutcome::REJECT_SYNTAX_OR_CANONICAL,
+                        wire.heartbeats_raw,
+                        format!(
+                            "exported declaration '{}' uses reserved Lean root namespace '{root_seg}'",
+                            d.name
+                        ),
+                    ));
+                }
+            }
         }
         if used_dep_cids.len() > MAX_USED_DEP_CIDS {
             return Ok(make_deterministic_reject(
@@ -1007,6 +1063,31 @@ fn parse_and_harden_response(
                     used_dep_cids.len()
                 ),
             ));
+        }
+        // Enforce `R3D-02`: every `used_dep_cid` on `PASS` MUST appear in the tx's declared
+        // `deps_lock` values (matching `compile_tx.rs:261-268`). Unknown CIDs absent even from
+        // `req.dep_stubs` already failed above as `InternalExporterError`; transitive deps present
+        // in `req.dep_stubs` but omitted from `deps_lock` downgrade cleanly to billed `REJECT(4)`.
+        let locked_cids: BTreeSet<Hash32> = req
+            .tx_header
+            .payload_head
+            .deps_lock_opt()
+            .map(|m| m.values().copied().collect())
+            .unwrap_or_default();
+        for dep_cid in &used_dep_cids {
+            if !locked_cids.contains(dep_cid) {
+                return Ok(make_deterministic_reject(
+                    req,
+                    tx_cid,
+                    foundation,
+                    CommitteeOutcome::REJECT_SYNTAX_OR_CANONICAL,
+                    wire.heartbeats_raw,
+                    format!(
+                        "used_dep_cid {} is absent from declared deps_lock",
+                        hex::encode(dep_cid)
+                    ),
+                ));
+            }
         }
         if let Some(long_ax) = transitive_axioms
             .iter()
@@ -2560,5 +2641,602 @@ mod tests {
             panic!("expected Ready for 0x01");
         };
         assert!(p_0x01.get("root_deps").is_none());
+    }
+
+    #[test]
+    fn r3d02_reserved_root_exported_decl_downgraded_to_billed_reject4() {
+        let params = ProtocolParams::devnet_v1();
+        let zero_hash = hex::encode([0x11u8; 32]);
+        let src = "public theorem ok : True := trivial\n";
+        let stub_txt = "axiom burn : True\n";
+        let stub_hex = hex::encode(sha256(stub_txt.as_bytes()));
+
+        let make_pass_resp = |decl_names: &[&str], hb: u64| {
+            let decls: Vec<serde_json::Value> = decl_names
+                .iter()
+                .map(|name| json!({ "name": name, "kind": 1, "pe_type_hash": zero_hash }))
+                .collect();
+            json!({
+                "schema_version": HARNESS_SCHEMA_VERSION,
+                "verify": {
+                    "schema_version": HARNESS_SCHEMA_VERSION,
+                    "export_profile": 0,
+                    "verdict_kind": 1,
+                    "reject_kind": 0,
+                    "error": "",
+                    "heartbeats_raw": hb,
+                    "exported_decls": decls,
+                    "transitive_axioms": [],
+                    "used_dep_cids": [],
+                    "stub_sha256": stub_hex
+                },
+                "goal_match": 0,
+                "matched_decl": null,
+                "stub_text": stub_txt
+            })
+            .to_string()
+        };
+
+        // 1. 0x01 ProofSubmit exporting reserved root decls (`Mathlib.burn`, `mathlib.burn`, `IO.burn`) -> billed REJECT(4)
+        let tx_0x01 = make_proof_submit_tx("Demo.Burn", BTreeMap::new(), None, src);
+        let tx_0x01_cid = tx_0x01.tx_cid();
+        let req_0x01 = VerifyRequest::from_tx(
+            Network::Devnet,
+            [0x44; 32],
+            tx_0x01,
+            src.into(),
+            [0x09; 32],
+            &params,
+        );
+        for (decl_names, hb) in [
+            (&["Mathlib.burn"][..], 612u64),
+            (&["mathlib.burn"][..], 613u64),
+            (&["Demo.safe", "IO.burn"][..], 614u64),
+        ] {
+            let resp = make_pass_resp(decl_names, hb);
+            let res = parse_and_harden_response(
+                &req_0x01,
+                tx_0x01_cid,
+                TAG_TX_PROOF_SUBMIT,
+                "mathlib-v4.36.0",
+                &resp,
+            )
+            .expect("0x01 reserved-root exported decl must downgrade cleanly to REJECT(4)");
+            assert_eq!(res.outcome.verdict_kind, CommitteeOutcome::VERDICT_REJECT);
+            assert_eq!(
+                res.outcome.reject_kind,
+                CommitteeOutcome::REJECT_SYNTAX_OR_CANONICAL
+            );
+            assert_eq!(res.heartbeats_raw, hb);
+            assert!(res.stub_lean_raw.is_none());
+            assert!(res.outcome.stub_cid.is_none());
+            assert!(res.outcome.exported_decls.is_empty());
+            assert!(res.outcome.validate_invariants().is_ok());
+            assert_eq!(
+                res.outcome.verdict_hash,
+                res.outcome
+                    .calc_verdict_hash(Network::Devnet, &[0x44; 32], "mathlib-v4.36.0")
+            );
+        }
+
+        // Positive control on 0x01: non-reserved `Demo.safe` stays PASS
+        let ok_resp_0x01 = make_pass_resp(&["Demo.safe"], 615);
+        let res_ok_0x01 = parse_and_harden_response(
+            &req_0x01,
+            tx_0x01_cid,
+            TAG_TX_PROOF_SUBMIT,
+            "mathlib-v4.36.0",
+            &ok_resp_0x01,
+        )
+        .unwrap();
+        assert_eq!(res_ok_0x01.outcome.verdict_kind, CommitteeOutcome::VERDICT_PASS);
+
+        // 2. 0x03 ProofPatch exporting reserved root decls (`Mathlib.burn`, `mathlib.burn`) -> billed REJECT(4)
+        let root_target = [0xCC; 32];
+        let tx_0x03 = sign_test_tx(TxPayloadHead::ProofPatch {
+            target_tx_cid: root_target,
+            foundation: "mathlib-v4.36.0".into(),
+            compute_units: 1,
+            priority_tip_lemma: 0,
+            deps_lock: BTreeMap::new(),
+            content_manifest: vec![ContentBlobRef {
+                role: 6,
+                cid: sha256(src.as_bytes()),
+                raw_bytes: src.len() as u32,
+                chunk_root: sha256(src.as_bytes()),
+            }],
+        });
+        let tx_0x03_cid = tx_0x03.tx_cid();
+        let req_0x03 = VerifyRequest::from_tx(
+            Network::Devnet,
+            [0x44; 32],
+            tx_0x03,
+            src.into(),
+            [0x09; 32],
+            &params,
+        )
+        .with_patch_context(root_target, "axiom ok : True\n".into());
+
+        for (decl_names, hb) in [
+            (&["Mathlib.burn"][..], 712u64),
+            (&["mathlib.burn"][..], 713u64),
+        ] {
+            let resp = make_pass_resp(decl_names, hb);
+            let res = parse_and_harden_response(
+                &req_0x03,
+                tx_0x03_cid,
+                TAG_TX_PROOF_PATCH,
+                "mathlib-v4.36.0",
+                &resp,
+            )
+            .expect("0x03 reserved-root exported decl must downgrade cleanly to REJECT(4)");
+            assert_eq!(res.outcome.verdict_kind, CommitteeOutcome::VERDICT_REJECT);
+            assert_eq!(
+                res.outcome.reject_kind,
+                CommitteeOutcome::REJECT_SYNTAX_OR_CANONICAL
+            );
+            assert_eq!(res.heartbeats_raw, hb);
+            assert!(res.stub_lean_raw.is_none());
+            assert!(res.outcome.stub_cid.is_none());
+            assert!(res.outcome.exported_decls.is_empty());
+            assert!(res.outcome.validate_invariants().is_ok());
+            assert_eq!(
+                res.outcome.verdict_hash,
+                res.outcome
+                    .calc_verdict_hash(Network::Devnet, &[0x44; 32], "mathlib-v4.36.0")
+            );
+        }
+
+        // Positive control on 0x03: non-reserved `Demo.safe` stays PASS
+        let ok_resp_0x03 = make_pass_resp(&["Demo.safe"], 714);
+        let res_ok_0x03 = parse_and_harden_response(
+            &req_0x03,
+            tx_0x03_cid,
+            TAG_TX_PROOF_PATCH,
+            "mathlib-v4.36.0",
+            &ok_resp_0x03,
+        )
+        .unwrap();
+        assert_eq!(res_ok_0x03.outcome.verdict_kind, CommitteeOutcome::VERDICT_PASS);
+    }
+
+    #[test]
+    fn r3d02_transitive_used_dep_absent_from_deps_lock_downgraded_to_billed_reject4() {
+        let params = ProtocolParams::devnet_v1();
+        let zero_hash = hex::encode([0x11u8; 32]);
+        let src = "public theorem use_trans : True := trivial\n";
+        let stub_txt = "axiom use_trans : True\n";
+        let stub_hex = hex::encode(sha256(stub_txt.as_bytes()));
+
+        // `cid_a` is a transitive dependency present in `req.dep_stubs` (transitive closure),
+        // but OMITTED from the tx's declared `deps_lock` (which only locks `cid_b`).
+        let cid_a = [0xA1; 32];
+        let cid_b = [0xB2; 32];
+        let cid_unknown = [0xFF; 32];
+        let dep_stubs = vec![
+            DepStubInput {
+                module_name: "Demo.DepA".into(),
+                tx_cid: cid_a,
+                active_cid: cid_a,
+                stub_lean_utf8: "axiom dep_a : True\n".into(),
+                transitive_axioms: vec![],
+            },
+            DepStubInput {
+                module_name: "Demo.DepB".into(),
+                tx_cid: cid_b,
+                active_cid: cid_b,
+                stub_lean_utf8: "axiom dep_b : True\n".into(),
+                transitive_axioms: vec![],
+            },
+        ];
+
+        let tx = make_proof_submit_tx(
+            "Demo.UseTrans",
+            BTreeMap::from([("Demo.DepB".into(), cid_b)]),
+            None,
+            src,
+        );
+        let tx_cid = tx.tx_cid();
+        let req = VerifyRequest::from_tx(
+            Network::Devnet,
+            [0x44; 32],
+            tx,
+            src.into(),
+            [0x09; 32],
+            &params,
+        )
+        .with_context(dep_stubs.clone(), None);
+
+        let make_dep_resp = |used: &[Hash32], hb: u64| {
+            let used_hex: Vec<String> = used.iter().map(hex::encode).collect();
+            json!({
+                "schema_version": HARNESS_SCHEMA_VERSION,
+                "verify": {
+                    "schema_version": HARNESS_SCHEMA_VERSION,
+                    "export_profile": 0,
+                    "verdict_kind": 1,
+                    "reject_kind": 0,
+                    "error": "",
+                    "heartbeats_raw": hb,
+                    "exported_decls": [{ "name": "use_trans", "kind": 1, "pe_type_hash": zero_hash }],
+                    "transitive_axioms": [],
+                    "used_dep_cids": used_hex,
+                    "stub_sha256": stub_hex
+                },
+                "goal_match": 0,
+                "matched_decl": null,
+                "stub_text": stub_txt
+            })
+            .to_string()
+        };
+
+        // 1. Transitive `cid_a` in `dep_stubs` but absent from `deps_lock` -> deterministic billed REJECT(4)
+        let resp_undeclared = make_dep_resp(&[cid_a, cid_b], 901);
+        let res_undeclared = parse_and_harden_response(
+            &req,
+            tx_cid,
+            TAG_TX_PROOF_SUBMIT,
+            "mathlib-v4.36.0",
+            &resp_undeclared,
+        )
+        .expect("transitive used_dep absent from deps_lock must downgrade cleanly to REJECT(4)");
+        assert_eq!(
+            res_undeclared.outcome.verdict_kind,
+            CommitteeOutcome::VERDICT_REJECT
+        );
+        assert_eq!(
+            res_undeclared.outcome.reject_kind,
+            CommitteeOutcome::REJECT_SYNTAX_OR_CANONICAL
+        );
+        assert_eq!(res_undeclared.heartbeats_raw, 901);
+        assert!(res_undeclared.stub_lean_raw.is_none());
+        assert!(res_undeclared.outcome.stub_cid.is_none());
+        assert!(res_undeclared.outcome.used_dep_cids.is_empty());
+        assert!(res_undeclared.outcome.validate_invariants().is_ok());
+        assert_eq!(
+            res_undeclared.outcome.verdict_hash,
+            res_undeclared
+                .outcome
+                .calc_verdict_hash(Network::Devnet, &[0x44; 32], "mathlib-v4.36.0")
+        );
+
+        // 2. Declared `cid_b` only -> PASS with `used_dep_cids == [cid_b]`
+        let resp_declared = make_dep_resp(&[cid_b], 902);
+        let res_declared = parse_and_harden_response(
+            &req,
+            tx_cid,
+            TAG_TX_PROOF_SUBMIT,
+            "mathlib-v4.36.0",
+            &resp_declared,
+        )
+        .unwrap();
+        assert_eq!(
+            res_declared.outcome.verdict_kind,
+            CommitteeOutcome::VERDICT_PASS
+        );
+        assert_eq!(res_declared.outcome.used_dep_cids, vec![cid_b]);
+
+        // 3. Unknown CID not even in `req.dep_stubs` -> MUST remain Priority-0 InternalExporterError
+        let resp_unknown = make_dep_resp(&[cid_unknown], 903);
+        assert!(matches!(
+            parse_and_harden_response(
+                &req,
+                tx_cid,
+                TAG_TX_PROOF_SUBMIT,
+                "mathlib-v4.36.0",
+                &resp_unknown,
+            ),
+            Err(VerifierInfraError::InternalExporterError(_))
+        ));
+
+        // 4. Also enforced on 0x03 ProofPatch (matches `compile_tx.rs:261-268` across all compile tx types)
+        let root_target = [0xCC; 32];
+        let tx_0x03 = sign_test_tx(TxPayloadHead::ProofPatch {
+            target_tx_cid: root_target,
+            foundation: "mathlib-v4.36.0".into(),
+            compute_units: 1,
+            priority_tip_lemma: 0,
+            deps_lock: BTreeMap::from([("Demo.DepB".into(), cid_b)]),
+            content_manifest: vec![ContentBlobRef {
+                role: 6,
+                cid: sha256(src.as_bytes()),
+                raw_bytes: src.len() as u32,
+                chunk_root: sha256(src.as_bytes()),
+            }],
+        });
+        let tx_0x03_cid = tx_0x03.tx_cid();
+        let req_0x03 = VerifyRequest::from_tx(
+            Network::Devnet,
+            [0x44; 32],
+            tx_0x03,
+            src.into(),
+            [0x09; 32],
+            &params,
+        )
+        .with_context(dep_stubs, None)
+        .with_patch_context(root_target, "axiom use_trans : True\n".into());
+        let resp_0x03_undeclared = make_dep_resp(&[cid_a], 904);
+        let res_0x03 = parse_and_harden_response(
+            &req_0x03,
+            tx_0x03_cid,
+            TAG_TX_PROOF_PATCH,
+            "mathlib-v4.36.0",
+            &resp_0x03_undeclared,
+        )
+        .expect("0x03 undeclared transitive dep must downgrade cleanly to REJECT(4)");
+        assert_eq!(res_0x03.outcome.verdict_kind, CommitteeOutcome::VERDICT_REJECT);
+        assert_eq!(
+            res_0x03.outcome.reject_kind,
+            CommitteeOutcome::REJECT_SYNTAX_OR_CANONICAL
+        );
+        assert_eq!(res_0x03.heartbeats_raw, 904);
+    }
+
+    #[test]
+    fn r3d03_goal_dep_stubs_serialized_into_goal_deps_json() {
+        let params = ProtocolParams::devnet_v1();
+        let cfg = HarnessIpcConfig::new(HarnessBackend::Sandbox, PathBuf::from("."));
+
+        let tx_dep_root = [0x11; 32];
+        let tx_dep_active = [0x12; 32];
+        let goal_dep_root = [0x21; 32];
+        let goal_dep_active = [0x22; 32];
+
+        let tx_dep = DepStubInput {
+            module_name: "Demo.TxDep".into(),
+            tx_cid: tx_dep_root,
+            active_cid: tx_dep_active,
+            stub_lean_utf8: "axiom tx_dep : True\n".into(),
+            transitive_axioms: vec!["propext".into()],
+        };
+        let goal_dep = DepStubInput {
+            module_name: "Demo.GoalDep".into(),
+            tx_cid: goal_dep_root,
+            active_cid: goal_dep_active,
+            stub_lean_utf8: "axiom goal_dep_pred : Prop\n".into(),
+            transitive_axioms: vec!["Classical.choice".into()],
+        };
+        let expected_goal_deps_json = json!([{
+            "mod_name": "Demo.GoalDep",
+            "tx_cid": hex::encode(goal_dep_root),
+            "active_cid": hex::encode(goal_dep_active),
+            "stub_lean": "axiom goal_dep_pred : Prop\n",
+            "transitive_axioms": ["Classical.choice"],
+        }]);
+
+        // 1. 0x01 ProofSubmit (`goal_close`) with `with_goal_deps(...)` serializes `"goal_deps"`
+        let gc_src = "public theorem solve_g : True := trivial\n";
+        let tx_0x01_gc = make_proof_submit_tx(
+            "Demo.SolveGoal",
+            BTreeMap::from([("Demo.TxDep".into(), tx_dep_root)]),
+            Some(GoalCloseSpec {
+                goal_id: "g-99".into(),
+                reopen_epoch: 0,
+                target_decl: "solve_g".into(),
+                commit_salt_opt: None,
+            }),
+            gc_src,
+        );
+        let req_0x01 = VerifyRequest::from_tx(
+            Network::Devnet,
+            [0x44; 32],
+            tx_0x01_gc.clone(),
+            gc_src.into(),
+            [0x09; 32],
+            &params,
+        )
+        .with_context(
+            vec![tx_dep.clone()],
+            Some("import Demo.GoalDep\ndef GoalStatement : Prop := goal_dep_pred\n".into()),
+        )
+        .with_goal_deps(vec![goal_dep.clone()]);
+
+        let PreSpawnDecision::Ready { payload: p1, .. } =
+            prepare_verify_tx(&cfg, &req_0x01).expect("0x01 goal_close with goal_deps ready")
+        else {
+            panic!("expected Ready for valid 0x01 goal_close with goal_deps");
+        };
+        assert_eq!(p1["action_tag"], TAG_TX_PROOF_SUBMIT);
+        assert_eq!(p1["goal_deps"], expected_goal_deps_json);
+        assert_eq!(p1["deps"][0]["mod_name"], "Demo.TxDep");
+
+        // 1b. 0x01 without `goal_dep_stubs` omits `"goal_deps"` for backwards compatibility
+        let req_0x01_no_gd = VerifyRequest::from_tx(
+            Network::Devnet,
+            [0x44; 32],
+            tx_0x01_gc.clone(),
+            gc_src.into(),
+            [0x09; 32],
+            &params,
+        )
+        .with_context(
+            vec![tx_dep.clone()],
+            Some("def GoalStatement : Prop := True\n".into()),
+        );
+        let PreSpawnDecision::Ready {
+            payload: p1_empty, ..
+        } = prepare_verify_tx(&cfg, &req_0x01_no_gd).unwrap()
+        else {
+            panic!("expected Ready for 0x01 without goal_deps");
+        };
+        assert!(p1_empty.get("goal_deps").is_none());
+
+        // 2. 0x22 GOAL_DECOMPOSE with `with_goal_deps(...)` serializes `"goal_deps"`
+        let bridge_src = "public theorem bridge : True := trivial\n";
+        let sg0 = "def GoalStatement : Prop := True -- 0\n";
+        let sg1 = "def GoalStatement : Prop := True -- 1\n";
+        let tx_0x22 = sign_test_tx(TxPayloadHead::GoalDecompose {
+            parent_goal_id: "g-parent".into(),
+            foundation: "mathlib-v4.36.0".into(),
+            bridge_weight_bps: 1_000,
+            subgoals: vec![
+                SubgoalHeadSpec {
+                    goal_id: "sg-0".into(),
+                    weight_bps: 500,
+                },
+                SubgoalHeadSpec {
+                    goal_id: "sg-1".into(),
+                    weight_bps: 500,
+                },
+            ],
+            sincerity_deposit_lemma: 1_000,
+            compute_units: 2,
+            priority_tip_lemma: 0,
+            deps_lock: BTreeMap::from([("Demo.TxDep".into(), tx_dep_root)]),
+            content_manifest: vec![
+                ContentBlobRef {
+                    role: 3,
+                    cid: sha256(bridge_src.as_bytes()),
+                    raw_bytes: bridge_src.len() as u32,
+                    chunk_root: sha256(bridge_src.as_bytes()),
+                },
+                ContentBlobRef {
+                    role: 4,
+                    cid: sha256(sg0.as_bytes()),
+                    raw_bytes: sg0.len() as u32,
+                    chunk_root: sha256(sg0.as_bytes()),
+                },
+                ContentBlobRef {
+                    role: 4,
+                    cid: sha256(sg1.as_bytes()),
+                    raw_bytes: sg1.len() as u32,
+                    chunk_root: sha256(sg1.as_bytes()),
+                },
+            ],
+        });
+        let req_0x22 = VerifyRequest::from_tx(
+            Network::Devnet,
+            [0x44; 32],
+            tx_0x22.clone(),
+            bridge_src.into(),
+            [0x09; 32],
+            &params,
+        )
+        .with_context(vec![tx_dep], None)
+        .with_decompose_context(
+            Some("import Demo.GoalDep\ndef GoalStatement : Prop := goal_dep_pred\n".into()),
+            vec![sg0.into(), sg1.into()],
+        )
+        .with_goal_deps(vec![goal_dep.clone()]);
+
+        let PreSpawnDecision::Ready { payload: p22, .. } =
+            prepare_verify_tx(&cfg, &req_0x22).expect("0x22 GOAL_DECOMPOSE with goal_deps ready")
+        else {
+            panic!("expected Ready for valid 0x22 with goal_deps");
+        };
+        assert_eq!(p22["action_tag"], TAG_TX_GOAL_DECOMPOSE);
+        assert_eq!(p22["goal_deps"], expected_goal_deps_json);
+
+        // 2b. 0x22 without `goal_dep_stubs` omits `"goal_deps"`
+        let req_0x22_no_gd = VerifyRequest::from_tx(
+            Network::Devnet,
+            [0x44; 32],
+            tx_0x22.clone(),
+            bridge_src.into(),
+            [0x09; 32],
+            &params,
+        )
+        .with_decompose_context(
+            Some("def GoalStatement : Prop := True\n".into()),
+            vec![sg0.into(), sg1.into()],
+        );
+        let PreSpawnDecision::Ready {
+            payload: p22_empty, ..
+        } = prepare_verify_tx(&cfg, &req_0x22_no_gd).unwrap()
+        else {
+            panic!("expected Ready for 0x22 without goal_deps");
+        };
+        assert!(p22_empty.get("goal_deps").is_none());
+
+        // 3. Invalid `goal_dep` module_name on both 0x01 and 0x22 -> pre-spawn paid REJECT(4)
+        let bad_goal_dep = DepStubInput {
+            module_name: "../evil".into(),
+            tx_cid: goal_dep_root,
+            active_cid: goal_dep_active,
+            stub_lean_utf8: "axiom bad : True\n".into(),
+            transitive_axioms: vec![],
+        };
+        let req_0x01_bad_gd = VerifyRequest::from_tx(
+            Network::Devnet,
+            [0x44; 32],
+            tx_0x01_gc,
+            gc_src.into(),
+            [0x09; 32],
+            &params,
+        )
+        .with_context(vec![], Some("def GoalStatement : Prop := True\n".into()))
+        .with_goal_deps(vec![bad_goal_dep.clone()]);
+        match prepare_verify_tx(&cfg, &req_0x01_bad_gd).unwrap() {
+            PreSpawnDecision::DeterministicReject(res) => {
+                assert_eq!(res.outcome.verdict_kind, CommitteeOutcome::VERDICT_REJECT);
+                assert_eq!(
+                    res.outcome.reject_kind,
+                    CommitteeOutcome::REJECT_SYNTAX_OR_CANONICAL
+                );
+                assert_eq!(res.heartbeats_raw, 0);
+            }
+            PreSpawnDecision::Ready { .. } => {
+                panic!("expected pre-spawn REJECT(4) for invalid goal_dep module_name on 0x01");
+            }
+        }
+
+        let req_0x22_bad_gd = VerifyRequest::from_tx(
+            Network::Devnet,
+            [0x44; 32],
+            tx_0x22,
+            bridge_src.into(),
+            [0x09; 32],
+            &params,
+        )
+        .with_decompose_context(
+            Some("def GoalStatement : Prop := True\n".into()),
+            vec![sg0.into(), sg1.into()],
+        )
+        .with_goal_deps(vec![bad_goal_dep]);
+        match prepare_verify_tx(&cfg, &req_0x22_bad_gd).unwrap() {
+            PreSpawnDecision::DeterministicReject(res) => {
+                assert_eq!(res.outcome.verdict_kind, CommitteeOutcome::VERDICT_REJECT);
+                assert_eq!(
+                    res.outcome.reject_kind,
+                    CommitteeOutcome::REJECT_SYNTAX_OR_CANONICAL
+                );
+                assert_eq!(res.heartbeats_raw, 0);
+            }
+            PreSpawnDecision::Ready { .. } => {
+                panic!("expected pre-spawn REJECT(4) for invalid goal_dep module_name on 0x22");
+            }
+        }
+
+        // 4. Non-{0x01, 0x22} tx (`0x03 PROOF_PATCH`) with `goal_dep_stubs` attached does NOT emit `"goal_deps"`
+        let root_target = [0xCC; 32];
+        let tx_0x03 = sign_test_tx(TxPayloadHead::ProofPatch {
+            target_tx_cid: root_target,
+            foundation: "mathlib-v4.36.0".into(),
+            compute_units: 1,
+            priority_tip_lemma: 0,
+            deps_lock: BTreeMap::new(),
+            content_manifest: vec![ContentBlobRef {
+                role: 6,
+                cid: sha256(gc_src.as_bytes()),
+                raw_bytes: gc_src.len() as u32,
+                chunk_root: sha256(gc_src.as_bytes()),
+            }],
+        });
+        let req_0x03 = VerifyRequest::from_tx(
+            Network::Devnet,
+            [0x44; 32],
+            tx_0x03,
+            gc_src.into(),
+            [0x09; 32],
+            &params,
+        )
+        .with_patch_context(root_target, "axiom solve_g : True\n".into())
+        .with_goal_deps(vec![goal_dep]);
+        let PreSpawnDecision::Ready { payload: p3, .. } =
+            prepare_verify_tx(&cfg, &req_0x03).unwrap()
+        else {
+            panic!("expected Ready for 0x03");
+        };
+        assert!(p3.get("goal_deps").is_none());
     }
 }

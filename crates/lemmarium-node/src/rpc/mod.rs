@@ -24,17 +24,22 @@ use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::connect_info::{ConnectInfo, Connected};
+use axum::extract::connect_info::ConnectInfo;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use lemmarium_protocol::cbor::CanonicalCbor;
 use lemmarium_protocol::types::{MAX_BLOB_RAW_BYTES, TxEnvelope, TxHeader};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
+use tower::ServiceExt;
 
 use crate::archive::encode_wire_zstd;
 use crate::bundles::{BundleKind, BundleLookupError};
@@ -337,13 +342,8 @@ impl BoundedTcpListener {
             tracker: ConnTracker::new(max_global, max_per_ip),
         }
     }
-}
 
-impl axum::serve::Listener for BoundedTcpListener {
-    type Io = GuardedTcpStream;
-    type Addr = SocketAddr;
-
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+    async fn accept(&mut self) -> (GuardedTcpStream, SocketAddr) {
         loop {
             match self.listener.accept().await {
                 Ok((stream, addr)) => {
@@ -359,20 +359,10 @@ impl axum::serve::Listener for BoundedTcpListener {
             }
         }
     }
-
-    fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        self.listener.local_addr()
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PeerConnInfo(pub(crate) SocketAddr);
-
-impl Connected<axum::serve::IncomingStream<'_, BoundedTcpListener>> for PeerConnInfo {
-    fn connect_info(target: axum::serve::IncomingStream<'_, BoundedTcpListener>) -> Self {
-        Self(*target.remote_addr())
-    }
-}
 
 /// Fast zero-allocation pre-parse JSON byte, node count & nesting depth limiter (`P3C-05`).
 pub(crate) fn prescreen_json_limits(
@@ -485,6 +475,80 @@ impl RpcServerHandle {
     }
 }
 
+/// Drive accepted `(GuardedTcpStream, SocketAddr)` connections through Hyper HTTP/1.1 with an
+/// explicit per-request `header_read_timeout` and `max_buf_size` (`R3C-04`, closing the keep-alive
+/// Request #2 Slowloris bypass), while preserving `ConnectInfo<PeerConnInfo>` injection,
+/// WebSocket upgrades (`.with_upgrades()`), `ConnGuard` RAII tracking, and graceful shutdown.
+async fn serve_bounded_http1(
+    mut bounded_listener: BoundedTcpListener,
+    app: Router,
+    header_read_timeout: Duration,
+    max_buf_size: usize,
+    shutdown_rx: oneshot::Receiver<()>,
+) {
+    let (signal_tx, signal_rx) = watch::channel(());
+    tokio::spawn(async move {
+        let _ = shutdown_rx.await;
+        drop(signal_rx);
+    });
+
+    let (close_tx, close_rx) = watch::channel(());
+
+    loop {
+        let (stream, remote_addr) = tokio::select! {
+            conn = bounded_listener.accept() => conn,
+            _ = signal_tx.closed() => break,
+        };
+
+        let conn_app = app.clone();
+        let conn_signal_tx = signal_tx.clone();
+        let conn_close_rx = close_rx.clone();
+
+        tokio::spawn(async move {
+            let hyper_service = service_fn(move |mut req: hyper::Request<Incoming>| {
+                let svc = conn_app.clone();
+                async move {
+                    req.extensions_mut()
+                        .insert(ConnectInfo(PeerConnInfo(remote_addr)));
+                    svc.oneshot(req.map(Body::new)).await
+                }
+            });
+
+            let mut http1 = http1::Builder::new();
+            http1
+                .timer(TokioTimer::new())
+                .header_read_timeout(header_read_timeout)
+                .max_buf_size(max_buf_size)
+                .max_header_size(max_buf_size);
+
+            let mut conn = std::pin::pin!(
+                http1
+                    .serve_connection(TokioIo::new(stream), hyper_service)
+                    .with_upgrades()
+            );
+            let mut shutting_down = false;
+
+            loop {
+                tokio::select! {
+                    _ = conn.as_mut() => {
+                        break;
+                    }
+                    _ = conn_signal_tx.closed(), if !shutting_down => {
+                        shutting_down = true;
+                        conn.as_mut().graceful_shutdown();
+                    }
+                }
+            }
+
+            drop(conn_close_rx);
+        });
+    }
+
+    drop(close_rx);
+    drop(bounded_listener);
+    let _ = tokio::time::timeout(Duration::from_secs(5), close_tx.closed()).await;
+}
+
 /// Start the public 4-route JSON-RPC 2.0 / WebSocket / Health / Bundles server (`SPEC-05 §2.1`).
 pub async fn start_public_rpc_server(
     bind_addr: SocketAddr,
@@ -516,16 +580,13 @@ pub async fn start_public_rpc_server(
         BoundedTcpListener::new(listener, MAX_GLOBAL_RPC_CONNS, MAX_PER_IP_RPC_CONNS);
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-    let task = tokio::spawn(async move {
-        let _ = axum::serve(
-            bounded_listener,
-            app.into_make_service_with_connect_info::<PeerConnInfo>(),
-        )
-        .with_graceful_shutdown(async move {
-            let _ = shutdown_rx.await;
-        })
-        .await;
-    });
+    let task = tokio::spawn(serve_bounded_http1(
+        bounded_listener,
+        app,
+        TCP_HEADER_DEADLINE,
+        MAX_HTTP_HEADER_BYTES,
+        shutdown_rx,
+    ));
 
     Ok(RpcServerHandle {
         local_addr,
@@ -1645,5 +1706,165 @@ mod tests {
             panic!("block exceeding hard single-block ceiling must fail");
         };
         assert_eq!(err.code, CODE_PAYLOAD_TOO_LARGE);
+    }
+
+    async fn read_http1_response(stream: &mut TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 512];
+        let header_end = loop {
+            let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut tmp))
+                .await
+                .expect("timed out reading HTTP response headers")
+                .expect("read error on HTTP response headers");
+            assert!(n > 0, "unexpected EOF while reading HTTP response headers");
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let header_text = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+        let content_len = header_text
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    v.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + content_len {
+            let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut tmp))
+                .await
+                .expect("timed out reading HTTP response body")
+                .expect("read error on HTTP response body");
+            assert!(n > 0, "unexpected EOF while reading HTTP response body");
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        String::from_utf8_lossy(&buf[..header_end + content_len]).into_owned()
+    }
+
+    #[tokio::test]
+    async fn r3c_04_keepalive_request2_slowloris_header_killed_by_hyper_timeout() {
+        async fn ping(ConnectInfo(peer): ConnectInfo<PeerConnInfo>) -> String {
+            format!("pong:{}", peer.0.ip())
+        }
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let bounded =
+            BoundedTcpListener::new(listener, MAX_GLOBAL_RPC_CONNS, MAX_PER_IP_RPC_CONNS);
+        let app = Router::new().route("/ping", get(ping));
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let server_task = tokio::spawn(serve_bounded_http1(
+            bounded,
+            app,
+            Duration::from_millis(400),
+            MAX_HTTP_HEADER_BYTES,
+            shutdown_rx,
+        ));
+
+        // 1. Valid Request #1 + Valid Request #2 over the SAME keep-alive TCP socket both succeed
+        //    and preserve `ConnectInfo<PeerConnInfo>`.
+        let mut ok_stream = TcpStream::connect(addr).await.unwrap();
+        ok_stream
+            .write_all(b"GET /x HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        ok_stream.flush().await.unwrap();
+        let resp1 = read_http1_response(&mut ok_stream).await;
+        assert!(
+            resp1.starts_with("HTTP/1.1 404"),
+            "expected 404 on Request #1, got: {resp1:?}"
+        );
+        assert!(
+            !resp1.to_ascii_lowercase().contains("connection: close"),
+            "expected keep-alive socket to remain open after Request #1: {resp1:?}"
+        );
+
+        ok_stream
+            .write_all(b"GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        ok_stream.flush().await.unwrap();
+        let resp2 = read_http1_response(&mut ok_stream).await;
+        assert!(
+            resp2.starts_with("HTTP/1.1 200"),
+            "expected 200 on keep-alive Request #2, got: {resp2:?}"
+        );
+        assert!(
+            resp2.ends_with("pong:127.0.0.1"),
+            "expected ConnectInfo<PeerConnInfo> body on Request #2, got: {resp2:?}"
+        );
+        drop(ok_stream);
+
+        // 2. Keep-Alive Request #2 Slowloris trickle: Request #1 completes cleanly (tripping
+        //    `GuardedTcpStream.header_complete = true`), then Request #2 trickles 1 byte every
+        //    100ms without `\r\n\r\n` — hyper's `header_read_timeout` (400ms) MUST forcibly close
+        //    the TCP connection within `<= 1.5s`!
+        let mut slow_stream = TcpStream::connect(addr).await.unwrap();
+        slow_stream
+            .write_all(b"GET /x HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        slow_stream.flush().await.unwrap();
+        let slow_resp1 = read_http1_response(&mut slow_stream).await;
+        assert!(
+            slow_resp1.starts_with("HTTP/1.1 404"),
+            "expected 404 on Slowloris socket Request #1, got: {slow_resp1:?}"
+        );
+        assert!(
+            !slow_resp1.to_ascii_lowercase().contains("connection: close"),
+            "expected keep-alive socket to remain open before Request #2 trickle: {slow_resp1:?}"
+        );
+
+        let (mut reader, mut writer) = slow_stream.into_split();
+        let started = Instant::now();
+        writer
+            .write_all(b"GET /health HTTP/1.1\r\nX-Slow: ")
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+
+        let trickle_task = tokio::spawn(async move {
+            for _ in 0..30 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if writer.write_all(b"a").await.is_err() {
+                    break;
+                }
+                let _ = writer.flush().await;
+            }
+        });
+
+        let closed_res = tokio::time::timeout(Duration::from_millis(1_500), async {
+            let mut buf = [0u8; 256];
+            loop {
+                match reader.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => continue,
+                }
+            }
+        })
+        .await;
+        let elapsed = started.elapsed();
+        trickle_task.abort();
+
+        assert!(
+            closed_res.is_ok(),
+            "Slowloris Request #2 over keep-alive was NOT forcibly closed within 1.5s ({elapsed:?})"
+        );
+        assert!(
+            elapsed <= Duration::from_millis(1_500),
+            "Slowloris Request #2 close exceeded 1.5s bound ({elapsed:?})"
+        );
+
+        // 3. Graceful shutdown exits cleanly and promptly.
+        let _ = shutdown_tx.send(());
+        tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("server did not shut down within 2s")
+            .expect("server task panicked");
     }
 }

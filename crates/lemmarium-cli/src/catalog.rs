@@ -2,8 +2,9 @@
 //! anchored cold boot -> `lmr_getBlocks(detail = "results")` intraday catch-up -> hardened
 //! `WS lmr_subscribeHeaders` live merge), enforcing chain pinning, streaming chunk SHA-256
 //! verification, fail-closed `FinalityCert` Q(W) quorum & Tree 0/1/2 JMT root verification,
-//! completeness & revocation/closure pruning, and `active_stub_axioms_sorted` persistence
-//! (`P3C-01`, `P3C-07`, `R2C-01`, `R2C-02`, `R2C-03`, `R2C-09`, `R2D-08`).
+//! duplicate-delta rejection, completeness & archive-backed revocation/closure/restore lifecycle,
+//! and `active_stub_axioms_sorted` persistence (`P3C-01`, `P3C-07`, `R2C-01`, `R2C-02`, `R2C-03`,
+//! `R2C-09`, `R2D-08`, `R3C-01`, `R3C-02`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -106,9 +107,43 @@ struct VerifiedStubRecord {
     transitive_axioms: Vec<String>,
 }
 
-type VerifiedRecordPayloads = (Vec<VerifiedStubRecord>, Vec<(String, String)>);
+/// SHA-256-verified archived stub payload eligible for restoration into `active_stubs` (`R3C-02`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ArchivedStubPayload {
+    tx_cid_hex: String,
+    stub_utf8: String,
+    transitive_axioms_json: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct VerifiedRecordPayloads {
+    stubs: Vec<VerifiedStubRecord>,
+    open_goals: Vec<(String, String)>,
+    archived_goals: Vec<(String, String)>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Tree1DeltaPlan {
+    pruned_cids: Vec<String>,
+    restored_stubs: Vec<ArchivedStubPayload>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Tree2DeltaPlan {
+    pruned_gids: Vec<String>,
+    restored_goals: Vec<(String, String)>,
+}
+
+type ArchivedStubRow = (String, Option<String>);
+type ArchivedStubMap = BTreeMap<String, ArchivedStubRow>;
 type RosterHistoryEntry = (u64, BTreeMap<Vec<u8>, Vec<u8>>, Hash32, Hash32);
 type RosterHistoryLookup = (BTreeMap<NodeId, RosterNodeLeaf>, Hash32, Hash32);
+
+/// Consistent with `StateSnapshot` (`snapshot.rs`): goals in `OPEN`, `REOPENED`, or
+/// `PENDING_SUPERSEDE` retain their verified statement in `open_goal_statements` (`R3C-02`).
+fn goal_requires_open_statement(gl: &GoalLeaf) -> bool {
+    gl.is_open() || gl.status == GoalLeaf::STATUS_PENDING_SUPERSEDE
+}
 
 fn open_catalog_db(out_dir: &Path) -> Result<Connection, String> {
     fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
@@ -176,6 +211,15 @@ fn init_catalog_schema(conn: &Connection) -> Result<(), String> {
             transitive_axioms_json TEXT
         );
         CREATE TABLE IF NOT EXISTS open_goal_statements (
+            goal_id TEXT PRIMARY KEY,
+            statement_utf8 TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS archived_stubs (
+            tx_cid TEXT PRIMARY KEY,
+            stub_lean_utf8 TEXT NOT NULL,
+            transitive_axioms_json TEXT
+        );
+        CREATE TABLE IF NOT EXISTS archived_goal_statements (
             goal_id TEXT PRIMARY KEY,
             statement_utf8 TEXT NOT NULL
         );
@@ -690,12 +734,19 @@ type LeafChange = (Vec<u8>, Option<Vec<u8>>);
 
 fn parse_leaf_changes(items: &[Value]) -> Result<Vec<LeafChange>, String> {
     let mut out = Vec::with_capacity(items.len());
+    let mut seen_keys: BTreeSet<Vec<u8>> = BTreeSet::new();
     for (idx, item) in items.iter().enumerate() {
         let kh = item
             .get("leaf_key_hex")
             .and_then(Value::as_str)
             .ok_or_else(|| format!("state_deltas[{idx}] missing leaf_key_hex"))?;
         let k = hex::decode(kh).map_err(|e| format!("state_deltas[{idx}] invalid key hex: {e}"))?;
+        if !seen_keys.insert(k.clone()) {
+            return Err(format!(
+                "SECURITY VIOLATION: duplicate leaf_key_hex in state_deltas[{idx}] ({})",
+                hex::encode(&k)
+            ));
+        }
         let v_opt = match item.get("leaf_value_cbor_hex") {
             None | Some(Value::Null) => None,
             Some(v) => {
@@ -775,20 +826,24 @@ fn parse_transitive_axioms_from_record(rec: &Value, idx: usize) -> Result<Vec<St
 
 /// Strictly verify `executed_records` stubs & goal statements against committed Tree 1 / Tree 2
 /// leaves, rejecting tampered payloads, revoked/tainted/superseded stubs, unreferenced `0x03`
-/// patches, and non-open goals (`R2C-03`, `R2D-08`).
-fn verify_and_extract_block_records<FStub, FGoal>(
+/// patches, and pre-existing non-open goals while cleanly archiving same-block created+closed
+/// goals (`R2C-03`, `R2D-08`, `R3C-02`).
+fn verify_and_extract_block_records<FStub, FGoal, FPrevGoal>(
     recs: &[Value],
     verify_stubs: bool,
     verify_goals: bool,
     lookup_stub_leaf: FStub,
     lookup_goal_leaf: FGoal,
+    lookup_prev_goal_leaf: FPrevGoal,
 ) -> Result<VerifiedRecordPayloads, String>
 where
     FStub: Fn(&Hash32) -> Result<Option<StubLeaf>, String>,
     FGoal: Fn(&str) -> Result<Option<GoalLeaf>, String>,
+    FPrevGoal: Fn(&str) -> Result<Option<GoalLeaf>, String>,
 {
     let mut verified_stubs = Vec::new();
-    let mut verified_goals = Vec::new();
+    let mut open_goals = Vec::new();
+    let mut archived_goals = Vec::new();
 
     for (idx, rec) in recs.iter().enumerate() {
         let tx_cid = parse_hash32_hex(
@@ -956,18 +1011,29 @@ where
                             "SECURITY VIOLATION: goal_create statement for '{goal_id}' has no committed 0x21 GoalLeaf"
                         )
                     })?;
-                    if !gl.is_open() {
-                        return Err(format!(
-                            "SECURITY VIOLATION: executed_records[{idx}] attempts to inject statement for non-open goal '{goal_id}' (status={})",
-                            gl.status
-                        ));
-                    }
                     if gl.statement_cid != actual_cid {
                         return Err(format!(
                             "SECURITY VIOLATION: SHA256(goal_statement) != 0x21 GoalLeaf.statement_cid for goal '{goal_id}'"
                         ));
                     }
-                    verified_goals.push((goal_id.clone(), stmt.to_string()));
+                    if gl.is_open() {
+                        open_goals.push((goal_id.clone(), stmt.to_string()));
+                    } else if lookup_prev_goal_leaf(goal_id)?.is_none() {
+                        // R3C-02: Goal genuinely created AND transitioned in the SAME block:
+                        // keep `STATUS_PENDING_SUPERSEDE` open (matching `StateSnapshot`) and
+                        // archive same-block closed/superseded goals without inserting into
+                        // `open_goal_statements`.
+                        if goal_requires_open_statement(&gl) {
+                            open_goals.push((goal_id.clone(), stmt.to_string()));
+                        } else {
+                            archived_goals.push((goal_id.clone(), stmt.to_string()));
+                        }
+                    } else {
+                        return Err(format!(
+                            "SECURITY VIOLATION: executed_records[{idx}] attempts to inject statement for non-open goal '{goal_id}' (status={})",
+                            gl.status
+                        ));
+                    }
                 }
                 TxPayloadHead::GoalDecompose {
                     subgoals,
@@ -1002,19 +1068,27 @@ where
                                 sg.goal_id
                             )
                         })?;
-                        if !gl.is_open() {
-                            return Err(format!(
-                                "SECURITY VIOLATION: executed_records[{idx}] attempts to inject statement for non-open subgoal '{}' (status={})",
-                                sg.goal_id, gl.status
-                            ));
-                        }
                         if gl.statement_cid != actual_cid {
                             return Err(format!(
                                 "SECURITY VIOLATION: SHA256(subgoal_statement) != 0x21 GoalLeaf.statement_cid for goal '{}'",
                                 sg.goal_id
                             ));
                         }
-                        verified_goals.push((sg.goal_id.clone(), stmt.to_string()));
+                        if gl.is_open() {
+                            open_goals.push((sg.goal_id.clone(), stmt.to_string()));
+                        } else if lookup_prev_goal_leaf(&sg.goal_id)?.is_none() {
+                            // R3C-02: Subgoal genuinely created AND closed/rolled-up in the SAME block
+                            if goal_requires_open_statement(&gl) {
+                                open_goals.push((sg.goal_id.clone(), stmt.to_string()));
+                            } else {
+                                archived_goals.push((sg.goal_id.clone(), stmt.to_string()));
+                            }
+                        } else {
+                            return Err(format!(
+                                "SECURITY VIOLATION: executed_records[{idx}] attempts to inject statement for non-open subgoal '{}' (status={})",
+                                sg.goal_id, gl.status
+                            ));
+                        }
                     }
                 }
                 _ => {
@@ -1026,29 +1100,42 @@ where
         }
     }
 
-    Ok((verified_stubs, verified_goals))
+    Ok(VerifiedRecordPayloads {
+        stubs: verified_stubs,
+        open_goals,
+        archived_goals,
+    })
 }
 
-/// Enforce Tree 1 active stub completeness (blocking RPC censorship/omission) and collect every
-/// unhealthy, deleted, or patch-superseded stub CID to prune AFTER inserts (`R2C-03`).
-fn verify_tree1_completeness_and_compute_prunes<FCurLeaf, FPrevLeaf, FActiveStub>(
+/// Enforce Tree 1 active stub completeness (blocking RPC censorship/omission), auto-restore
+/// SHA-256-verified archived stubs on un-taint / patch-revocation revert, and collect every
+/// unhealthy, deleted, or patch-superseded stub CID to archive & prune AFTER inserts (`R2C-03`, `R3C-02`).
+fn verify_tree1_completeness_and_compute_prunes<
+    FCurLeaf,
+    FPrevLeaf,
+    FActiveStub,
+    FArchivedStub,
+>(
     tree1_changes: &[LeafChange],
     verified_stubs: &[VerifiedStubRecord],
     lookup_current_stub_leaf: FCurLeaf,
     lookup_prev_stub_leaf: FPrevLeaf,
     lookup_existing_active_stub: FActiveStub,
-) -> Result<Vec<String>, String>
+    lookup_archived_stub: FArchivedStub,
+) -> Result<Tree1DeltaPlan, String>
 where
     FCurLeaf: Fn(&Hash32) -> Result<Option<StubLeaf>, String>,
     FPrevLeaf: Fn(&Hash32) -> Result<Option<StubLeaf>, String>,
     FActiveStub: Fn(&str) -> Result<Option<String>, String>,
+    FArchivedStub: Fn(&str) -> Result<Option<ArchivedStubRow>, String>,
 {
     let delivered: BTreeMap<Hash32, Hash32> = verified_stubs
         .iter()
         .map(|rec| (rec.tx_cid, sha256(rec.stub_utf8.as_bytes())))
         .collect();
 
-    let ensure_stub_present =
+    let mut restored_map: BTreeMap<String, ArchivedStubPayload> = BTreeMap::new();
+    let mut ensure_stub_present =
         |target_cid: &Hash32, expected_scid: &Hash32, label: &str| -> Result<(), String> {
             if delivered.get(target_cid) == Some(expected_scid) {
                 return Ok(());
@@ -1057,6 +1144,19 @@ where
             if lookup_existing_active_stub(&cid_hex)?
                 .is_some_and(|existing| sha256(existing.as_bytes()) == *expected_scid)
             {
+                return Ok(());
+            }
+            if let Some((archived_utf8, archived_axioms_json)) = lookup_archived_stub(&cid_hex)?
+                && sha256(archived_utf8.as_bytes()) == *expected_scid
+            {
+                restored_map.insert(
+                    cid_hex.clone(),
+                    ArchivedStubPayload {
+                        tx_cid_hex: cid_hex,
+                        stub_utf8: archived_utf8,
+                        transitive_axioms_json: archived_axioms_json,
+                    },
+                );
                 return Ok(());
             }
             Err(format!(
@@ -1134,18 +1234,24 @@ where
         }
     }
 
-    Ok(pruned_cids.into_iter().collect())
+    Ok(Tree1DeltaPlan {
+        pruned_cids: pruned_cids.into_iter().collect(),
+        restored_stubs: restored_map.into_values().collect(),
+    })
 }
 
-/// Enforce Tree 2 open goal completeness (blocking RPC censorship/omission) and collect every
-/// non-open or deleted goal ID to prune AFTER inserts (`R2C-03`).
-fn verify_tree2_completeness_and_compute_prunes<FOpenGoal>(
+/// Enforce Tree 2 open (`OPEN | REOPENED | PENDING_SUPERSEDE`) goal completeness (blocking RPC
+/// censorship/omission), auto-restore SHA-256-verified archived goal statements on reopen, and
+/// collect every closed/superseded/deleted goal ID to archive & prune AFTER inserts (`R2C-03`, `R3C-02`).
+fn verify_tree2_completeness_and_compute_prunes<FOpenGoal, FArchivedGoal>(
     tree2_changes: &[LeafChange],
     verified_goals: &[(String, String)],
     lookup_existing_open_goal: FOpenGoal,
-) -> Result<Vec<String>, String>
+    lookup_archived_goal: FArchivedGoal,
+) -> Result<Tree2DeltaPlan, String>
 where
     FOpenGoal: Fn(&str) -> Result<Option<String>, String>,
+    FArchivedGoal: Fn(&str) -> Result<Option<String>, String>,
 {
     let delivered: BTreeMap<&str, Hash32> = verified_goals
         .iter()
@@ -1153,6 +1259,7 @@ where
         .collect();
 
     let mut pruned_gids: BTreeSet<String> = BTreeSet::new();
+    let mut restored_goals: BTreeMap<String, String> = BTreeMap::new();
     for (k, v_opt) in tree2_changes {
         if k.len() <= 1 || k[0] != PREFIX_GOAL {
             continue;
@@ -1168,16 +1275,22 @@ where
                     .map_err(|e| format!("corrupt CBOR in 0x21 GoalLeaf '{gid}': {e}"))?;
                 let gl = GoalLeaf::from_cbor(&cv)
                     .map_err(|e| format!("invalid 0x21 GoalLeaf '{gid}': {e}"))?;
-                if gl.is_open() {
+                if goal_requires_open_statement(&gl) {
                     let has_delivered = delivered.get(gid.as_str()) == Some(&gl.statement_cid);
                     let has_existing = !has_delivered
                         && lookup_existing_open_goal(&gid)?
                             .is_some_and(|existing| sha256(existing.as_bytes()) == gl.statement_cid);
                     if !has_delivered && !has_existing {
-                        return Err(format!(
-                            "SECURITY VIOLATION: RPC omitted open goal statement for goal '{gid}' (expected statement_cid {})",
-                            hex::encode(gl.statement_cid)
-                        ));
+                        if let Some(archived_stmt) = lookup_archived_goal(&gid)?
+                            && sha256(archived_stmt.as_bytes()) == gl.statement_cid
+                        {
+                            restored_goals.insert(gid, archived_stmt);
+                        } else {
+                            return Err(format!(
+                                "SECURITY VIOLATION: RPC omitted open goal statement for goal '{gid}' (expected statement_cid {})",
+                                hex::encode(gl.statement_cid)
+                            ));
+                        }
                     }
                 } else {
                     pruned_gids.insert(gid);
@@ -1186,7 +1299,10 @@ where
         }
     }
 
-    Ok(pruned_gids.into_iter().collect())
+    Ok(Tree2DeltaPlan {
+        pruned_gids: pruned_gids.into_iter().collect(),
+        restored_goals: restored_goals.into_iter().collect(),
+    })
 }
 
 fn count_required_active_stubs(tree1_map: &BTreeMap<Vec<u8>, Vec<u8>>) -> Result<usize, String> {
@@ -1448,6 +1564,27 @@ fn apply_result_block_to_db(
         }
     };
 
+    let lookup_prev_goal_leaf = |goal_id: &str| -> Result<Option<GoalLeaf>, String> {
+        let key = key_str(PREFIX_GOAL, goal_id);
+        let raw_opt = conn
+            .query_row(
+                "SELECT val_cbor_hex FROM tree2_leaves WHERE key_hex = ?1",
+                params![hex::encode(&key)],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .map(|vh| hex::decode(&vh).map_err(|e| e.to_string()))
+            .transpose()?;
+        match raw_opt {
+            None => Ok(None),
+            Some(raw) => {
+                let cv = decode_strict_cbor(&raw).map_err(|e| e.to_string())?;
+                Ok(Some(GoalLeaf::from_cbor(&cv).map_err(|e| e.to_string())?))
+            }
+        }
+    };
+
     let lookup_cur_goal_leaf = |goal_id: &str| -> Result<Option<GoalLeaf>, String> {
         let key = key_str(PREFIX_GOAL, goal_id);
         let raw_opt = if let Some(ov) = tree2_overlay.get(&key) {
@@ -1478,19 +1615,23 @@ fn apply_result_block_to_db(
         .map(Vec::as_slice)
         .unwrap_or(&[]);
 
-    // R2C-03: Strictly verify extracted records (blocking unhealthy/superseded stubs & non-open goals)
-    let (verified_stubs, verified_goals) = verify_and_extract_block_records(
+    // R2C-03 & R3C-02: Strictly verify extracted records (blocking unhealthy/superseded stubs &
+    // pre-existing non-open goals while cleanly archiving same-block created+closed goals)
+    let extracted = verify_and_extract_block_records(
         recs,
         true,
         true,
         lookup_cur_stub_leaf,
         lookup_cur_goal_leaf,
+        lookup_prev_goal_leaf,
     )?;
 
-    // R2C-03: Enforce completeness (blocking RPC censorship/omission) & compute post-insert prunes!
-    let pruned_stub_cids = verify_tree1_completeness_and_compute_prunes(
+    // R2C-03 & R3C-02: Enforce completeness (blocking RPC censorship/omission), restore
+    // SHA-256-verified archived payloads on un-taint / patch-revert / reopen, and compute
+    // post-insert archive+prunes!
+    let t1_plan = verify_tree1_completeness_and_compute_prunes(
         &tree1_changes,
-        &verified_stubs,
+        &extracted.stubs,
         lookup_cur_stub_leaf,
         lookup_prev_stub_leaf,
         |cid_hex| {
@@ -1502,14 +1643,32 @@ fn apply_result_block_to_db(
             .optional()
             .map_err(|e| e.to_string())
         },
+        |cid_hex| {
+            conn.query_row(
+                "SELECT stub_lean_utf8, transitive_axioms_json FROM archived_stubs WHERE tx_cid = ?1",
+                params![cid_hex],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())
+        },
     )?;
 
-    let pruned_goal_ids = verify_tree2_completeness_and_compute_prunes(
+    let t2_plan = verify_tree2_completeness_and_compute_prunes(
         &tree2_changes,
-        &verified_goals,
+        &extracted.open_goals,
         |gid| {
             conn.query_row(
                 "SELECT statement_utf8 FROM open_goal_statements WHERE goal_id = ?1",
+                params![gid],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())
+        },
+        |gid| {
+            conn.query_row(
+                "SELECT statement_utf8 FROM archived_goal_statements WHERE goal_id = ?1",
                 params![gid],
                 |r| r.get::<_, String>(0),
             )
@@ -1533,9 +1692,10 @@ fn apply_result_block_to_db(
     apply_tree_leaf_changes_sql(&tx, "tree1_leaves", &tree1_changes)?;
     apply_tree_leaf_changes_sql(&tx, "tree2_leaves", &tree2_changes)?;
 
-    // R2C-03 & R2D-08: Run INSERTs FIRST, then DELETEs AFTER so revoked/tainted/superseded stubs
-    // and closed goals can NEVER survive in the same block!
-    for rec in &verified_stubs {
+    // R2C-03, R2D-08 & R3C-02: Run INSERTs/restores FIRST, then archive BEFORE DELETE so
+    // `active_stubs` and `open_goal_statements` stay strictly clean while verified payloads
+    // remain available for future un-taint / patch-revert / reopen!
+    for rec in &extracted.stubs {
         let axioms_json =
             serde_json::to_string(&rec.transitive_axioms).map_err(|e| e.to_string())?;
         tx.execute(
@@ -1544,18 +1704,55 @@ fn apply_result_block_to_db(
         )
         .map_err(|e| e.to_string())?;
     }
-    for (gid, stmt_utf8) in &verified_goals {
+    for restored in &t1_plan.restored_stubs {
+        tx.execute(
+            "INSERT OR REPLACE INTO active_stubs (tx_cid, stub_lean_utf8, transitive_axioms_json) VALUES (?1, ?2, ?3)",
+            params![
+                &restored.tx_cid_hex,
+                &restored.stub_utf8,
+                restored.transitive_axioms_json.as_deref()
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    for (gid, stmt_utf8) in &extracted.open_goals {
         tx.execute(
             "INSERT OR REPLACE INTO open_goal_statements (goal_id, statement_utf8) VALUES (?1, ?2)",
             params![gid, stmt_utf8],
         )
         .map_err(|e| e.to_string())?;
     }
-    for cid_hex in &pruned_stub_cids {
+    for (gid, stmt_utf8) in &t2_plan.restored_goals {
+        tx.execute(
+            "INSERT OR REPLACE INTO open_goal_statements (goal_id, statement_utf8) VALUES (?1, ?2)",
+            params![gid, stmt_utf8],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    for (gid, stmt_utf8) in &extracted.archived_goals {
+        tx.execute(
+            "INSERT OR REPLACE INTO archived_goal_statements (goal_id, statement_utf8) VALUES (?1, ?2)",
+            params![gid, stmt_utf8],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    for cid_hex in &t1_plan.pruned_cids {
+        tx.execute(
+            "INSERT OR REPLACE INTO archived_stubs (tx_cid, stub_lean_utf8, transitive_axioms_json)
+             SELECT tx_cid, stub_lean_utf8, transitive_axioms_json FROM active_stubs WHERE tx_cid = ?1",
+            params![cid_hex],
+        )
+        .map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM active_stubs WHERE tx_cid = ?1", params![cid_hex])
             .map_err(|e| e.to_string())?;
     }
-    for gid in &pruned_goal_ids {
+    for gid in &t2_plan.pruned_gids {
+        tx.execute(
+            "INSERT OR REPLACE INTO archived_goal_statements (goal_id, statement_utf8)
+             SELECT goal_id, statement_utf8 FROM open_goal_statements WHERE goal_id = ?1",
+            params![gid],
+        )
+        .map_err(|e| e.to_string())?;
         tx.execute(
             "DELETE FROM open_goal_statements WHERE goal_id = ?1",
             params![gid],
@@ -1696,8 +1893,8 @@ async fn catch_up_result_blocks(
 /// Bridge ONLY the lagging tree (`Tree 1` when `stubs` lags, or `Tree 2` when `goals` lags)
 /// from `from_h + 1 ..= target_h` with full contiguous `prev_block_hash` chain, `FinalityCert`
 /// Q(W) quorum against anchored `Tree 0` roster, `stub_cid`/`statement_cid`, completeness,
-/// post-insert pruning, `transitive_axioms`, and 256-bit JMT root verification
-/// (`R2C-01`, `R2C-03`, `R2D-08`).
+/// archive-backed post-insert pruning/restore, `transitive_axioms`, and 256-bit JMT root
+/// verification (`R2C-01`, `R2C-03`, `R2D-08`, `R3C-01`, `R3C-02`).
 #[allow(clippy::too_many_arguments)]
 async fn bridge_lagging_bundle_tree(
     client: &RpcClient,
@@ -1715,9 +1912,11 @@ async fn bridge_lagging_bundle_tree(
     tree1_jmt: &mut JmtTree,
     stubs_map: &mut BTreeMap<String, String>,
     stub_axioms_map: &mut BTreeMap<String, Vec<String>>,
+    archived_stubs_map: &mut ArchivedStubMap,
     tree2_map: &mut BTreeMap<Vec<u8>, Vec<u8>>,
     tree2_jmt: &mut JmtTree,
     goals_map: &mut BTreeMap<String, String>,
+    archived_goals_map: &mut BTreeMap<String, String>,
     bridged_headers: &mut Vec<(u64, Hash32, Value)>,
 ) -> Result<(), String> {
     if target_h <= from_h {
@@ -1881,23 +2080,46 @@ async fn bridge_lagging_bundle_tree(
                         }
                     }
                 };
-                let (new_stubs, _) =
-                    verify_and_extract_block_records(recs, true, false, lookup_cur, |_| Ok(None))?;
-                let pruned_stub_cids = verify_tree1_completeness_and_compute_prunes(
+                let extracted = verify_and_extract_block_records(
+                    recs,
+                    true,
+                    false,
+                    lookup_cur,
+                    |_| Ok(None),
+                    |_| Ok(None),
+                )?;
+                let t1_plan = verify_tree1_completeness_and_compute_prunes(
                     &changes,
-                    &new_stubs,
+                    &extracted.stubs,
                     lookup_cur,
                     lookup_prev,
                     |cid_hex| Ok(stubs_map.get(cid_hex).cloned()),
+                    |cid_hex| Ok(archived_stubs_map.get(cid_hex).cloned()),
                 )?;
-                // INSERTs first, then DELETEs AFTER (`R2C-03`, `R2D-08`)
-                for rec in new_stubs {
+                // INSERTs/restores first, then archive BEFORE DELETE (`R2C-03`, `R2D-08`, `R3C-02`)
+                for rec in extracted.stubs {
                     stubs_map.insert(rec.tx_cid_hex.clone(), rec.stub_utf8);
                     stub_axioms_map.insert(rec.tx_cid_hex, rec.transitive_axioms);
                 }
-                for cid_hex in &pruned_stub_cids {
-                    stubs_map.remove(cid_hex);
-                    stub_axioms_map.remove(cid_hex);
+                for restored in t1_plan.restored_stubs {
+                    stubs_map.insert(restored.tx_cid_hex.clone(), restored.stub_utf8);
+                    if let Some(ax_json) = restored.transitive_axioms_json {
+                        let axioms: Vec<String> = serde_json::from_str(&ax_json)
+                            .map_err(|e| format!("corrupt archived transitive_axioms_json: {e}"))?;
+                        stub_axioms_map.insert(restored.tx_cid_hex, axioms);
+                    }
+                }
+                for cid_hex in &t1_plan.pruned_cids {
+                    if let Some(stub_utf8) = stubs_map.remove(cid_hex) {
+                        let axioms_json = stub_axioms_map
+                            .remove(cid_hex)
+                            .map(|ax| serde_json::to_string(&ax))
+                            .transpose()
+                            .map_err(|e| e.to_string())?;
+                        archived_stubs_map.insert(cid_hex.clone(), (stub_utf8, axioms_json));
+                    } else {
+                        stub_axioms_map.remove(cid_hex);
+                    }
                 }
             } else {
                 let changes = match deltas
@@ -1907,6 +2129,7 @@ async fn bridge_lagging_bundle_tree(
                     Some(arr) => parse_leaf_changes(arr)?,
                     None => Vec::new(),
                 };
+                let prev_tree2_snapshot = tree2_map.clone();
                 for (k, v_opt) in &changes {
                     match v_opt {
                         Some(v) => {
@@ -1924,30 +2147,52 @@ async fn bridge_lagging_bundle_tree(
                         "SECURITY VIOLATION: bridged Tree 2 JMT root mismatch at Block #{h}"
                     ));
                 }
-                let (_, new_goals) = verify_and_extract_block_records(
-                    recs,
-                    false,
-                    true,
-                    |_| Ok(None),
-                    |gid| match tree2_map.get(&key_str(PREFIX_GOAL, gid)) {
+                let lookup_cur_goal = |gid: &str| -> Result<Option<GoalLeaf>, String> {
+                    match tree2_map.get(&key_str(PREFIX_GOAL, gid)) {
                         None => Ok(None),
                         Some(raw) => {
                             let cv = decode_strict_cbor(raw).map_err(|e| e.to_string())?;
                             Ok(Some(GoalLeaf::from_cbor(&cv).map_err(|e| e.to_string())?))
                         }
-                    },
+                    }
+                };
+                let lookup_prev_goal = |gid: &str| -> Result<Option<GoalLeaf>, String> {
+                    match prev_tree2_snapshot.get(&key_str(PREFIX_GOAL, gid)) {
+                        None => Ok(None),
+                        Some(raw) => {
+                            let cv = decode_strict_cbor(raw).map_err(|e| e.to_string())?;
+                            Ok(Some(GoalLeaf::from_cbor(&cv).map_err(|e| e.to_string())?))
+                        }
+                    }
+                };
+                let extracted = verify_and_extract_block_records(
+                    recs,
+                    false,
+                    true,
+                    |_| Ok(None),
+                    lookup_cur_goal,
+                    lookup_prev_goal,
                 )?;
-                let pruned_goal_ids = verify_tree2_completeness_and_compute_prunes(
+                let t2_plan = verify_tree2_completeness_and_compute_prunes(
                     &changes,
-                    &new_goals,
+                    &extracted.open_goals,
                     |gid| Ok(goals_map.get(gid).cloned()),
+                    |gid| Ok(archived_goals_map.get(gid).cloned()),
                 )?;
-                // INSERTs first, then DELETEs AFTER (`R2C-03`)
-                for (gid, stmt) in new_goals {
+                // INSERTs/restores first, then archive BEFORE DELETE (`R2C-03`, `R3C-02`)
+                for (gid, stmt) in extracted.open_goals {
                     goals_map.insert(gid, stmt);
                 }
-                for gid in &pruned_goal_ids {
-                    goals_map.remove(gid);
+                for (gid, stmt) in t2_plan.restored_goals {
+                    goals_map.insert(gid, stmt);
+                }
+                for (gid, stmt) in extracted.archived_goals {
+                    archived_goals_map.insert(gid, stmt);
+                }
+                for gid in &t2_plan.pruned_gids {
+                    if let Some(stmt) = goals_map.remove(gid) {
+                        archived_goals_map.insert(gid.clone(), stmt);
+                    }
                 }
             }
 
@@ -2031,7 +2276,7 @@ async fn watch_catalog_headers_with_timeouts(
 
     let mut sub_id: Option<String> = None;
     loop {
-        let val = read_next_ws_json(&mut ws, read_timeout).await?;
+        let val = read_next_ws_json(&mut ws, read_timeout, None).await?;
         if let Some(err) = val.get("error") {
             return Err(format!("WS lmr_subscribeHeaders error: {err}"));
         }
@@ -2288,6 +2533,8 @@ pub async fn run_catalog_sync(
             let required_active_stubs = count_required_active_stubs(&tree1_map)?;
             let mut stubs_map: BTreeMap<String, String> = BTreeMap::new();
             let mut stub_axioms_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            let mut archived_stubs_map: ArchivedStubMap = BTreeMap::new();
+            let mut archived_goals_map: BTreeMap<String, String> = BTreeMap::new();
             let mut extra_bridged_headers: Vec<(u64, Hash32, Value)> = Vec::new();
 
             let exact_stub_man_res = client
@@ -2400,9 +2647,11 @@ pub async fn run_catalog_sync(
                         &mut bridge_t1_jmt,
                         &mut stubs_map,
                         &mut stub_axioms_map,
+                        &mut archived_stubs_map,
                         &mut tree2_map,
                         &mut tree2_jmt,
                         &mut goals_map,
+                        &mut archived_goals_map,
                         &mut extra_bridged_headers,
                     )
                     .await?;
@@ -2503,6 +2752,20 @@ pub async fn run_catalog_sync(
                 tx.execute(
                     "INSERT OR REPLACE INTO active_stubs (tx_cid, stub_lean_utf8, transitive_axioms_json) VALUES (?1, ?2, ?3)",
                     params![cid_hex, stub_utf8, axioms_json],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            for (cid_hex, (stub_utf8, axioms_json)) in &archived_stubs_map {
+                tx.execute(
+                    "INSERT OR REPLACE INTO archived_stubs (tx_cid, stub_lean_utf8, transitive_axioms_json) VALUES (?1, ?2, ?3)",
+                    params![cid_hex, stub_utf8, axioms_json.as_deref()],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            for (gid, stmt) in &archived_goals_map {
+                tx.execute(
+                    "INSERT OR REPLACE INTO archived_goal_statements (goal_id, statement_utf8) VALUES (?1, ?2)",
+                    params![gid, stmt],
                 )
                 .map_err(|e| e.to_string())?;
             }
@@ -3102,6 +3365,7 @@ mod tests {
             true,
             |_| Ok(None),
             |_| Ok(Some(g_leaf.clone())),
+            |_| Ok(None),
         )
         .unwrap_err();
         assert!(g_err.contains("SHA256(goal_statement)"), "got: {g_err}");
@@ -4180,6 +4444,7 @@ mod tests {
                 }
             },
             |_| Ok(None),
+            |_| Ok(None),
         )
         .unwrap_err();
         assert!(
@@ -4191,7 +4456,7 @@ mod tests {
         let mut healed_root = stub_leaf.clone();
         healed_root.status = StubLeaf::STATUS_HEALED;
         healed_root.active_patch_cid_opt = Some(patch_cid);
-        let (v_stubs, _) = verify_and_extract_block_records(
+        let extracted = verify_and_extract_block_records(
             &[p_rec_json],
             true,
             false,
@@ -4205,10 +4470,11 @@ mod tests {
                 }
             },
             |_| Ok(None),
+            |_| Ok(None),
         )
         .unwrap();
-        assert_eq!(v_stubs.len(), 1);
-        assert_eq!(v_stubs[0].tx_cid, patch_cid);
+        assert_eq!(extracted.stubs.len(), 1);
+        assert_eq!(extracted.stubs[0].tx_cid, patch_cid);
 
         // Also test `bridge_lagging_bundle_tree` rejecting an omitted active stub (`R2C-03`)!
         let omit_blk1 = json!({
@@ -4252,9 +4518,11 @@ mod tests {
         let mut t1_jmt = JmtTree::new();
         let mut s_map = BTreeMap::new();
         let mut ax_map = BTreeMap::new();
+        let mut arch_s_map = BTreeMap::new();
         let mut t2_map = BTreeMap::new();
         let mut t2_jmt = JmtTree::new();
         let mut g_map = BTreeMap::new();
+        let mut arch_g_map = BTreeMap::new();
         let mut b_hdrs = Vec::new();
         let err = bridge_lagging_bundle_tree(
             &client2,
@@ -4272,9 +4540,11 @@ mod tests {
             &mut t1_jmt,
             &mut s_map,
             &mut ax_map,
+            &mut arch_s_map,
             &mut t2_map,
             &mut t2_jmt,
             &mut g_map,
+            &mut arch_g_map,
             &mut b_hdrs,
         )
         .await
@@ -4285,5 +4555,1043 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn make_goal_create_rec_and_leaf(
+        gh: Hash32,
+        wallet_kp: &AuthKeypair,
+        seq_num: u64,
+        goal_id: &str,
+        stmt: &str,
+        status: u8,
+    ) -> (Vec<u8>, GoalLeaf, Value) {
+        let stmt_cid = sha256(stmt.as_bytes());
+        let bref = ContentBlobRef {
+            role: 2,
+            cid: stmt_cid,
+            raw_bytes: stmt.len() as u32,
+            chunk_root: chunk_root(stmt.as_bytes()).unwrap(),
+        };
+        let mut hdr = TxHeader {
+            version: 1,
+            network: Network::Devnet,
+            chain_context_hash: gh,
+            sender: wallet_kp.wallet_id(),
+            sender_pubkey_opt: Some(wallet_kp.public_key()),
+            seq_num,
+            block_ref: 1,
+            payload_head: TxPayloadHead::GoalCreate {
+                goal_id: goal_id.into(),
+                title: format!("Title {goal_id}"),
+                foundation: "mathlib-v4.36.0".into(),
+                deps_lock: BTreeMap::new(),
+                compute_units: 1,
+                priority_tip_lemma: 0,
+                initial_escrow_lemma: 10_000_000_000,
+                content_manifest: vec![bref],
+            },
+            sig: AuthSig {
+                alg_id: SIG_ALG_ED25519,
+                sig_bytes: vec![0u8; 64],
+            },
+        };
+        let tx_cid = hdr.tx_cid();
+        hdr.sig = wallet_kp.sign_deterministic(&tx_cid).unwrap();
+        let leaf = GoalLeaf {
+            parent_id_opt: None,
+            foundation: "mathlib-v4.36.0".into(),
+            statement_cid: stmt_cid,
+            deps_lock: BTreeMap::new(),
+            status,
+            reopen_epoch: 0,
+            escrow_lemma: 10_000_000_000,
+            winning_route_opt: None,
+            closed_by_tx_opt: None,
+            blocking_case_ids_sorted: vec![],
+            deferred_direct_closes_sorted: vec![],
+        };
+        let rec_json = json!({
+            "tx_cid": hex::encode(tx_cid),
+            "tx_header": tx_header_to_json(&hdr),
+            "outcome_cert": {},
+            "stub_lean_utf8_opt": null,
+            "goal_statements_utf8": [stmt],
+        });
+        (key_str(PREFIX_GOAL, goal_id), leaf, rec_json)
+    }
+
+    #[test]
+    fn r3c01_rejects_duplicate_leaf_key_hex_null_and_reinsert_before_modifying_sqlite() {
+        // 1. Direct `parse_leaf_changes` rejects exact AND case-variant hex duplicate keys
+        let dup_items = vec![
+            json!({ "leaf_key_hex": "11aabb", "leaf_value_cbor_hex": null }),
+            json!({ "leaf_key_hex": "11AABB", "leaf_value_cbor_hex": "01" }),
+        ];
+        let err = parse_leaf_changes(&dup_items).unwrap_err();
+        assert!(
+            err.contains("SECURITY VIOLATION: duplicate leaf_key_hex in state_deltas"),
+            "expected duplicate leaf_key_hex violation, got: {err}"
+        );
+
+        // 2. Full block attack: `null` + re-insert unchanged stub/goal keeps JMT root equal,
+        //    but MUST be rejected BEFORE any SQLite write!
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_catalog_schema(&conn).unwrap();
+
+        let (roster_leaves, kps) = make_roster_and_kps();
+        let gh = sha256(b"r3c01-gen");
+        let prev_hh = sha256(b"r3c01-h1");
+        let prev_seed = sha256(b"r3c01-s1");
+        let mut r_jmt = JmtTree::new();
+        for (k, v) in &roster_leaves {
+            r_jmt.insert_raw(k, v);
+        }
+        let roster_root = r_jmt.root();
+
+        let mut state = CatalogTipState {
+            network: Network::Devnet,
+            genesis_hash: gh,
+            chain_context_hash: gh,
+            height: 1,
+            header_hash: prev_hh,
+            next_block_seed: prev_seed,
+            tree1_jmt: Some(JmtTree::new()),
+            tree2_jmt: Some(JmtTree::new()),
+            roster_leaves: Some(roster_leaves),
+        };
+
+        let wallet_kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x41; 32]).unwrap();
+        let stub_text = "-- stub\naxiom keep_me : Prop\n";
+        let (tx_cid, stub_leaf, rec) = make_proof_tx_and_record(
+            gh,
+            &wallet_kp,
+            1,
+            "Demo.Keep",
+            stub_text,
+            vec!["propext".into()],
+            kps[0].0,
+        );
+        let stub_key = key_hash32(PREFIX_STUB, &tx_cid);
+        let stub_val = stub_leaf.encode_canonical();
+
+        let (g_key, g_leaf, g_rec) = make_goal_create_rec_and_leaf(
+            gh,
+            &wallet_kp,
+            2,
+            "g/keep",
+            "def KeepGoal : Prop := True\n",
+            GoalLeaf::STATUS_OPEN,
+        );
+        let g_val = g_leaf.encode_canonical();
+
+        let mut t1 = JmtTree::new();
+        t1.insert_raw(&stub_key, &stub_val);
+        let mut t2 = JmtTree::new();
+        t2.insert_raw(&g_key, &g_val);
+        let hdr2 = BlockHeader {
+            genesis_hash: gh,
+            block_height: 2,
+            prev_block_hash: prev_hh,
+            orig_proposer_id: kps[0].0,
+            orig_round: 0,
+            timestamp_utc: 1_700_000_120,
+            body_hash: sha256(b"r3c01-b2"),
+            proposer_bls_reveal: kps[0].2.sign_pop(&prev_seed),
+            roster_merkle_root: roster_root,
+            stubs_merkle_root: t1.root(),
+            goals_state_merkle_root: t2.root(),
+            gas_state_merkle_root: sha256(b"r3c01-gas2"),
+            next_block_seed: sha256(b"r3c01-s2"),
+            next_base_rate: 1_000_000,
+            next_ema_base_rate: 1_000_000,
+            next_transfer_fee_lemma: 2_000_000,
+        };
+        let fc2 = sign_fc(Network::Devnet, &gh, &hdr2, &kps, 3);
+        let blk2 = json!({
+            "height": "2",
+            "header_hash": hex::encode(hdr2.header_hash()),
+            "header": block_header_to_json(&hdr2),
+            "finality_cert": finality_cert_to_json(&fc2),
+            "state_deltas": {
+                "tree0_roster_changes": [],
+                "tree1_stub_and_name_changes": [{
+                    "leaf_key_hex": hex::encode(&stub_key),
+                    "leaf_value_cbor_hex": hex::encode(&stub_val),
+                }],
+                "tree2_goal_changes": [{
+                    "leaf_key_hex": hex::encode(&g_key),
+                    "leaf_value_cbor_hex": hex::encode(&g_val),
+                }],
+            },
+            "executed_records": [tx_execution_record_to_json(&rec), g_rec],
+        });
+        apply_result_block_to_db(&mut conn, &mut state, &blk2).unwrap();
+
+        // Craft Block #3 with identical JMT roots (`null` + re-insert unchanged leaf) on Tree 1
+        let hdr3 = BlockHeader {
+            genesis_hash: gh,
+            block_height: 3,
+            prev_block_hash: hdr2.header_hash(),
+            orig_proposer_id: kps[0].0,
+            orig_round: 0,
+            timestamp_utc: 1_700_000_180,
+            body_hash: sha256(b"r3c01-b3"),
+            proposer_bls_reveal: kps[0].2.sign_pop(&hdr2.next_block_seed),
+            roster_merkle_root: roster_root,
+            stubs_merkle_root: t1.root(),
+            goals_state_merkle_root: t2.root(),
+            gas_state_merkle_root: sha256(b"r3c01-gas3"),
+            next_block_seed: sha256(b"r3c01-s3"),
+            next_base_rate: 1_000_000,
+            next_ema_base_rate: 1_000_000,
+            next_transfer_fee_lemma: 2_000_000,
+        };
+        let fc3 = sign_fc(Network::Devnet, &gh, &hdr3, &kps, 3);
+        let dup_tree1_blk3 = json!({
+            "height": "3",
+            "header_hash": hex::encode(hdr3.header_hash()),
+            "header": block_header_to_json(&hdr3),
+            "finality_cert": finality_cert_to_json(&fc3),
+            "state_deltas": {
+                "tree0_roster_changes": [],
+                "tree1_stub_and_name_changes": [
+                    { "leaf_key_hex": hex::encode(&stub_key), "leaf_value_cbor_hex": null },
+                    { "leaf_key_hex": hex::encode(&stub_key), "leaf_value_cbor_hex": hex::encode(&stub_val) },
+                ],
+                "tree2_goal_changes": [],
+            },
+            "executed_records": [],
+        });
+        let err = apply_result_block_to_db(&mut conn, &mut state, &dup_tree1_blk3).unwrap_err();
+        assert!(
+            err.contains("SECURITY VIOLATION: duplicate leaf_key_hex in state_deltas"),
+            "expected duplicate tree1 leaf_key_hex rejection, got: {err}"
+        );
+
+        // Also test duplicate `null` + re-insert on Tree 2!
+        let dup_tree2_blk3 = json!({
+            "height": "3",
+            "header_hash": hex::encode(hdr3.header_hash()),
+            "header": block_header_to_json(&hdr3),
+            "finality_cert": finality_cert_to_json(&fc3),
+            "state_deltas": {
+                "tree0_roster_changes": [],
+                "tree1_stub_and_name_changes": [],
+                "tree2_goal_changes": [
+                    { "leaf_key_hex": hex::encode(&g_key), "leaf_value_cbor_hex": null },
+                    { "leaf_key_hex": hex::encode(&g_key), "leaf_value_cbor_hex": hex::encode(&g_val) },
+                ],
+            },
+            "executed_records": [],
+        });
+        let err = apply_result_block_to_db(&mut conn, &mut state, &dup_tree2_blk3).unwrap_err();
+        assert!(
+            err.contains("SECURITY VIOLATION: duplicate leaf_key_hex in state_deltas"),
+            "expected duplicate tree2 leaf_key_hex rejection, got: {err}"
+        );
+
+        // SQLite and tip state MUST remain completely untouched at height 2!
+        assert_eq!(state.height, 2);
+        let active_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM active_stubs", [], |r| r.get(0))
+            .unwrap();
+        let goal_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM open_goal_statements", [], |r| r.get(0))
+            .unwrap();
+        let hdr3_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM headers WHERE height = 3", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(active_cnt, 1, "active_stubs MUST NOT be modified on duplicate delta rejection");
+        assert_eq!(goal_cnt, 1, "open_goal_statements MUST NOT be modified on duplicate delta rejection");
+        assert_eq!(hdr3_cnt, 0, "headers table MUST NOT contain rejected block #3");
+    }
+
+    #[test]
+    fn r3c02_archives_and_restores_untainted_stubs_reopened_goals_and_pending_supersede() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_catalog_schema(&conn).unwrap();
+
+        let (roster_leaves, kps) = make_roster_and_kps();
+        let gh = sha256(b"r3c02-gen");
+        let prev_hh = sha256(b"r3c02-h1");
+        let prev_seed = sha256(b"r3c02-s1");
+        let mut r_jmt = JmtTree::new();
+        for (k, v) in &roster_leaves {
+            r_jmt.insert_raw(k, v);
+        }
+        let roster_root = r_jmt.root();
+
+        let mut state = CatalogTipState {
+            network: Network::Devnet,
+            genesis_hash: gh,
+            chain_context_hash: gh,
+            height: 1,
+            header_hash: prev_hh,
+            next_block_seed: prev_seed,
+            tree1_jmt: Some(JmtTree::new()),
+            tree2_jmt: Some(JmtTree::new()),
+            roster_leaves: Some(roster_leaves),
+        };
+
+        let wallet_kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x42; 32]).unwrap();
+        let stub_text = "-- downstream stub\naxiom downstream : Prop\n";
+        let axioms = vec!["Classical.choice".to_string(), "propext".to_string()];
+        let (tx_cid, stub_leaf, rec) = make_proof_tx_and_record(
+            gh,
+            &wallet_kp,
+            1,
+            "Demo.Downstream",
+            stub_text,
+            axioms,
+            kps[0].0,
+        );
+        let tx_cid_hex = hex::encode(tx_cid);
+        let stub_key = key_hash32(PREFIX_STUB, &tx_cid);
+        let stub_val = stub_leaf.encode_canonical();
+
+        let reopen_stmt = "def ReopenGoal : Prop := True\n";
+        let (g_reopen_key, g_reopen_leaf, g_reopen_rec) = make_goal_create_rec_and_leaf(
+            gh,
+            &wallet_kp,
+            2,
+            "g/reopen",
+            reopen_stmt,
+            GoalLeaf::STATUS_OPEN,
+        );
+        let g_reopen_val = g_reopen_leaf.encode_canonical();
+
+        let ps_stmt = "def PendingSupersedeGoal : Prop := True\n";
+        let (g_ps_key, g_ps_leaf, g_ps_rec) = make_goal_create_rec_and_leaf(
+            gh,
+            &wallet_kp,
+            3,
+            "g/pending",
+            ps_stmt,
+            GoalLeaf::STATUS_OPEN,
+        );
+        let g_ps_val = g_ps_leaf.encode_canonical();
+
+        // Block #2: Create active stub + two open goals
+        let mut t1 = JmtTree::new();
+        t1.insert_raw(&stub_key, &stub_val);
+        let mut t2 = JmtTree::new();
+        t2.insert_raw(&g_reopen_key, &g_reopen_val);
+        t2.insert_raw(&g_ps_key, &g_ps_val);
+
+        let hdr2 = BlockHeader {
+            genesis_hash: gh,
+            block_height: 2,
+            prev_block_hash: prev_hh,
+            orig_proposer_id: kps[0].0,
+            orig_round: 0,
+            timestamp_utc: 1_700_000_120,
+            body_hash: sha256(b"r3c02-b2"),
+            proposer_bls_reveal: kps[0].2.sign_pop(&prev_seed),
+            roster_merkle_root: roster_root,
+            stubs_merkle_root: t1.root(),
+            goals_state_merkle_root: t2.root(),
+            gas_state_merkle_root: sha256(b"r3c02-gas2"),
+            next_block_seed: sha256(b"r3c02-s2"),
+            next_base_rate: 1_000_000,
+            next_ema_base_rate: 1_000_000,
+            next_transfer_fee_lemma: 2_000_000,
+        };
+        let fc2 = sign_fc(Network::Devnet, &gh, &hdr2, &kps, 3);
+        let blk2 = json!({
+            "height": "2",
+            "header_hash": hex::encode(hdr2.header_hash()),
+            "header": block_header_to_json(&hdr2),
+            "finality_cert": finality_cert_to_json(&fc2),
+            "state_deltas": {
+                "tree0_roster_changes": [],
+                "tree1_stub_and_name_changes": [{
+                    "leaf_key_hex": hex::encode(&stub_key),
+                    "leaf_value_cbor_hex": hex::encode(&stub_val),
+                }],
+                "tree2_goal_changes": [
+                    { "leaf_key_hex": hex::encode(&g_reopen_key), "leaf_value_cbor_hex": hex::encode(&g_reopen_val) },
+                    { "leaf_key_hex": hex::encode(&g_ps_key), "leaf_value_cbor_hex": hex::encode(&g_ps_val) },
+                ],
+            },
+            "executed_records": [tx_execution_record_to_json(&rec), g_reopen_rec, g_ps_rec],
+        });
+        apply_result_block_to_db(&mut conn, &mut state, &blk2).unwrap();
+
+        // Block #3: Transitively taint stub, close `g/reopen` (`STATUS_PROVED`), and move
+        // `g/pending` to `STATUS_PENDING_SUPERSEDE`!
+        let mut tainted_leaf = stub_leaf;
+        tainted_leaf.status = StubLeaf::STATUS_TAINTED;
+        tainted_leaf.taint_reasons_sorted = vec![sha256(b"upstream-dep")];
+        let tainted_val = tainted_leaf.encode_canonical();
+
+        let mut proved_goal = g_reopen_leaf.clone();
+        proved_goal.status = GoalLeaf::STATUS_PROVED;
+        let proved_val = proved_goal.encode_canonical();
+
+        let mut ps_goal = g_ps_leaf.clone();
+        ps_goal.status = GoalLeaf::STATUS_PENDING_SUPERSEDE;
+        let ps_val = ps_goal.encode_canonical();
+
+        t1.insert_raw(&stub_key, &tainted_val);
+        t2.insert_raw(&g_reopen_key, &proved_val);
+        t2.insert_raw(&g_ps_key, &ps_val);
+        let hdr3 = BlockHeader {
+            genesis_hash: gh,
+            block_height: 3,
+            prev_block_hash: hdr2.header_hash(),
+            orig_proposer_id: kps[0].0,
+            orig_round: 0,
+            timestamp_utc: 1_700_000_180,
+            body_hash: sha256(b"r3c02-b3"),
+            proposer_bls_reveal: kps[0].2.sign_pop(&hdr2.next_block_seed),
+            roster_merkle_root: roster_root,
+            stubs_merkle_root: t1.root(),
+            goals_state_merkle_root: t2.root(),
+            gas_state_merkle_root: sha256(b"r3c02-gas3"),
+            next_block_seed: sha256(b"r3c02-s3"),
+            next_base_rate: 1_000_000,
+            next_ema_base_rate: 1_000_000,
+            next_transfer_fee_lemma: 2_000_000,
+        };
+        let fc3 = sign_fc(Network::Devnet, &gh, &hdr3, &kps, 3);
+        let blk3 = json!({
+            "height": "3",
+            "header_hash": hex::encode(hdr3.header_hash()),
+            "header": block_header_to_json(&hdr3),
+            "finality_cert": finality_cert_to_json(&fc3),
+            "state_deltas": {
+                "tree0_roster_changes": [],
+                "tree1_stub_and_name_changes": [{
+                    "leaf_key_hex": hex::encode(&stub_key),
+                    "leaf_value_cbor_hex": hex::encode(&tainted_val),
+                }],
+                "tree2_goal_changes": [
+                    { "leaf_key_hex": hex::encode(&g_reopen_key), "leaf_value_cbor_hex": hex::encode(&proved_val) },
+                    { "leaf_key_hex": hex::encode(&g_ps_key), "leaf_value_cbor_hex": hex::encode(&ps_val) },
+                ],
+            },
+            "executed_records": [],
+        });
+        apply_result_block_to_db(&mut conn, &mut state, &blk3).unwrap();
+
+        // Active tables stay clean (tainted stub & proved goal pruned; PENDING_SUPERSEDE kept!)
+        let active_stubs_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM active_stubs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(active_stubs_cnt, 0);
+        let open_reopen: Option<String> = conn
+            .query_row(
+                "SELECT statement_utf8 FROM open_goal_statements WHERE goal_id = 'g/reopen'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(open_reopen, None);
+        let open_ps: Option<String> = conn
+            .query_row(
+                "SELECT statement_utf8 FROM open_goal_statements WHERE goal_id = 'g/pending'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(open_ps.as_deref(), Some(ps_stmt));
+
+        // Archive tables hold verified copies before deletion
+        let (arch_stub, arch_ax): (String, Option<String>) = conn
+            .query_row(
+                "SELECT stub_lean_utf8, transitive_axioms_json FROM archived_stubs WHERE tx_cid = ?1",
+                params![&tx_cid_hex],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(arch_stub, stub_text);
+        assert_eq!(arch_ax.as_deref(), Some("[\"Classical.choice\",\"propext\"]"));
+        let arch_goal: String = conn
+            .query_row(
+                "SELECT statement_utf8 FROM archived_goal_statements WHERE goal_id = 'g/reopen'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(arch_goal, reopen_stmt);
+
+        // Block #4: Upstream heals -> downstream stub un-tainted (`STATUS_CONFIRMED`), `g/reopen`
+        // reopened via dispute uphold (`STATUS_REOPENED`), and `g/pending` finalized as
+        // `STATUS_SUPERSEDED` — all with EMPTY `executed_records`!
+        let mut reopened_goal = g_reopen_leaf;
+        reopened_goal.status = GoalLeaf::STATUS_REOPENED;
+        reopened_goal.reopen_epoch = 1;
+        let reopened_val = reopened_goal.encode_canonical();
+
+        let mut superseded_goal = g_ps_leaf;
+        superseded_goal.status = GoalLeaf::STATUS_SUPERSEDED;
+        let superseded_val = superseded_goal.encode_canonical();
+
+        t1.insert_raw(&stub_key, &stub_val);
+        t2.insert_raw(&g_reopen_key, &reopened_val);
+        t2.insert_raw(&g_ps_key, &superseded_val);
+        let hdr4 = BlockHeader {
+            genesis_hash: gh,
+            block_height: 4,
+            prev_block_hash: hdr3.header_hash(),
+            orig_proposer_id: kps[0].0,
+            orig_round: 0,
+            timestamp_utc: 1_700_000_240,
+            body_hash: sha256(b"r3c02-b4"),
+            proposer_bls_reveal: kps[0].2.sign_pop(&hdr3.next_block_seed),
+            roster_merkle_root: roster_root,
+            stubs_merkle_root: t1.root(),
+            goals_state_merkle_root: t2.root(),
+            gas_state_merkle_root: sha256(b"r3c02-gas4"),
+            next_block_seed: sha256(b"r3c02-s4"),
+            next_base_rate: 1_000_000,
+            next_ema_base_rate: 1_000_000,
+            next_transfer_fee_lemma: 2_000_000,
+        };
+        let fc4 = sign_fc(Network::Devnet, &gh, &hdr4, &kps, 3);
+        let blk4 = json!({
+            "height": "4",
+            "header_hash": hex::encode(hdr4.header_hash()),
+            "header": block_header_to_json(&hdr4),
+            "finality_cert": finality_cert_to_json(&fc4),
+            "state_deltas": {
+                "tree0_roster_changes": [],
+                "tree1_stub_and_name_changes": [{
+                    "leaf_key_hex": hex::encode(&stub_key),
+                    "leaf_value_cbor_hex": hex::encode(&stub_val),
+                }],
+                "tree2_goal_changes": [
+                    { "leaf_key_hex": hex::encode(&g_reopen_key), "leaf_value_cbor_hex": hex::encode(&reopened_val) },
+                    { "leaf_key_hex": hex::encode(&g_ps_key), "leaf_value_cbor_hex": hex::encode(&superseded_val) },
+                ],
+            },
+            "executed_records": [],
+        });
+        apply_result_block_to_db(&mut conn, &mut state, &blk4).unwrap();
+
+        // Un-tainted stub + preserved transitive_axioms_json auto-restored into `active_stubs`!
+        let (restored_stub, restored_ax): (String, Option<String>) = conn
+            .query_row(
+                "SELECT stub_lean_utf8, transitive_axioms_json FROM active_stubs WHERE tx_cid = ?1",
+                params![&tx_cid_hex],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(restored_stub, stub_text);
+        assert_eq!(restored_ax.as_deref(), Some("[\"Classical.choice\",\"propext\"]"));
+
+        // Reopened goal auto-restored into `open_goal_statements`, while `g/pending` (`SUPERSEDED`)
+        // is archived and pruned from `open_goal_statements`!
+        let restored_goal: String = conn
+            .query_row(
+                "SELECT statement_utf8 FROM open_goal_statements WHERE goal_id = 'g/reopen'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(restored_goal, reopen_stmt);
+        let open_ps_after: Option<String> = conn
+            .query_row(
+                "SELECT statement_utf8 FROM open_goal_statements WHERE goal_id = 'g/pending'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(open_ps_after, None);
+        let arch_ps: String = conn
+            .query_row(
+                "SELECT statement_utf8 FROM archived_goal_statements WHERE goal_id = 'g/pending'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(arch_ps, ps_stmt);
+
+        // Block #5 taints stub again; corrupting `archived_stubs` MUST cause Block #6 heal to FAIL CLOSED!
+        t1.insert_raw(&stub_key, &tainted_val);
+        let hdr5 = BlockHeader {
+            genesis_hash: gh,
+            block_height: 5,
+            prev_block_hash: hdr4.header_hash(),
+            orig_proposer_id: kps[0].0,
+            orig_round: 0,
+            timestamp_utc: 1_700_000_300,
+            body_hash: sha256(b"r3c02-b5"),
+            proposer_bls_reveal: kps[0].2.sign_pop(&hdr4.next_block_seed),
+            roster_merkle_root: roster_root,
+            stubs_merkle_root: t1.root(),
+            goals_state_merkle_root: t2.root(),
+            gas_state_merkle_root: sha256(b"r3c02-gas5"),
+            next_block_seed: sha256(b"r3c02-s5"),
+            next_base_rate: 1_000_000,
+            next_ema_base_rate: 1_000_000,
+            next_transfer_fee_lemma: 2_000_000,
+        };
+        let fc5 = sign_fc(Network::Devnet, &gh, &hdr5, &kps, 3);
+        let blk5 = json!({
+            "height": "5",
+            "header_hash": hex::encode(hdr5.header_hash()),
+            "header": block_header_to_json(&hdr5),
+            "finality_cert": finality_cert_to_json(&fc5),
+            "state_deltas": {
+                "tree0_roster_changes": [],
+                "tree1_stub_and_name_changes": [{
+                    "leaf_key_hex": hex::encode(&stub_key),
+                    "leaf_value_cbor_hex": hex::encode(&tainted_val),
+                }],
+                "tree2_goal_changes": [],
+            },
+            "executed_records": [],
+        });
+        apply_result_block_to_db(&mut conn, &mut state, &blk5).unwrap();
+
+        conn.execute(
+            "UPDATE archived_stubs SET stub_lean_utf8 = '-- corrupted archive' WHERE tx_cid = ?1",
+            params![&tx_cid_hex],
+        )
+        .unwrap();
+
+        t1.insert_raw(&stub_key, &stub_val);
+        let hdr6 = BlockHeader {
+            genesis_hash: gh,
+            block_height: 6,
+            prev_block_hash: hdr5.header_hash(),
+            orig_proposer_id: kps[0].0,
+            orig_round: 0,
+            timestamp_utc: 1_700_000_360,
+            body_hash: sha256(b"r3c02-b6"),
+            proposer_bls_reveal: kps[0].2.sign_pop(&hdr5.next_block_seed),
+            roster_merkle_root: roster_root,
+            stubs_merkle_root: t1.root(),
+            goals_state_merkle_root: t2.root(),
+            gas_state_merkle_root: sha256(b"r3c02-gas6"),
+            next_block_seed: sha256(b"r3c02-s6"),
+            next_base_rate: 1_000_000,
+            next_ema_base_rate: 1_000_000,
+            next_transfer_fee_lemma: 2_000_000,
+        };
+        let fc6 = sign_fc(Network::Devnet, &gh, &hdr6, &kps, 3);
+        let blk6 = json!({
+            "height": "6",
+            "header_hash": hex::encode(hdr6.header_hash()),
+            "header": block_header_to_json(&hdr6),
+            "finality_cert": finality_cert_to_json(&fc6),
+            "state_deltas": {
+                "tree0_roster_changes": [],
+                "tree1_stub_and_name_changes": [{
+                    "leaf_key_hex": hex::encode(&stub_key),
+                    "leaf_value_cbor_hex": hex::encode(&stub_val),
+                }],
+                "tree2_goal_changes": [],
+            },
+            "executed_records": [],
+        });
+        let err = apply_result_block_to_db(&mut conn, &mut state, &blk6).unwrap_err();
+        assert!(
+            err.contains("SECURITY VIOLATION") && err.contains("omitted active Stub.lean"),
+            "corrupted archived_stubs row MUST fail closed on restore, got: {err}"
+        );
+    }
+
+    #[test]
+    fn r3c02_same_block_goal_create_and_close_archives_while_rejecting_preexisting_closed_injection()
+    {
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_catalog_schema(&conn).unwrap();
+
+        let (roster_leaves, kps) = make_roster_and_kps();
+        let gh = sha256(b"r3c02-sameblk-gen");
+        let prev_hh = sha256(b"r3c02-sameblk-h1");
+        let prev_seed = sha256(b"r3c02-sameblk-s1");
+        let mut r_jmt = JmtTree::new();
+        for (k, v) in &roster_leaves {
+            r_jmt.insert_raw(k, v);
+        }
+        let roster_root = r_jmt.root();
+
+        let mut state = CatalogTipState {
+            network: Network::Devnet,
+            genesis_hash: gh,
+            chain_context_hash: gh,
+            height: 1,
+            header_hash: prev_hh,
+            next_block_seed: prev_seed,
+            tree1_jmt: Some(JmtTree::new()),
+            tree2_jmt: Some(JmtTree::new()),
+            roster_leaves: Some(roster_leaves),
+        };
+
+        let wallet_kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x43; 32]).unwrap();
+        let old_stmt = "def OldGoal : Prop := True\n";
+        let (old_key, old_open_leaf, old_rec) = make_goal_create_rec_and_leaf(
+            gh,
+            &wallet_kp,
+            1,
+            "g/old",
+            old_stmt,
+            GoalLeaf::STATUS_OPEN,
+        );
+        let old_open_val = old_open_leaf.encode_canonical();
+
+        // Block #2: Create pre-existing goal `g/old` (OPEN)
+        let t1 = JmtTree::new();
+        let mut t2 = JmtTree::new();
+        t2.insert_raw(&old_key, &old_open_val);
+        let hdr2 = BlockHeader {
+            genesis_hash: gh,
+            block_height: 2,
+            prev_block_hash: prev_hh,
+            orig_proposer_id: kps[0].0,
+            orig_round: 0,
+            timestamp_utc: 1_700_000_120,
+            body_hash: sha256(b"sb-b2"),
+            proposer_bls_reveal: kps[0].2.sign_pop(&prev_seed),
+            roster_merkle_root: roster_root,
+            stubs_merkle_root: t1.root(),
+            goals_state_merkle_root: t2.root(),
+            gas_state_merkle_root: sha256(b"sb-gas2"),
+            next_block_seed: sha256(b"sb-s2"),
+            next_base_rate: 1_000_000,
+            next_ema_base_rate: 1_000_000,
+            next_transfer_fee_lemma: 2_000_000,
+        };
+        let fc2 = sign_fc(Network::Devnet, &gh, &hdr2, &kps, 3);
+        let blk2 = json!({
+            "height": "2",
+            "header_hash": hex::encode(hdr2.header_hash()),
+            "header": block_header_to_json(&hdr2),
+            "finality_cert": finality_cert_to_json(&fc2),
+            "state_deltas": {
+                "tree0_roster_changes": [],
+                "tree1_stub_and_name_changes": [],
+                "tree2_goal_changes": [{
+                    "leaf_key_hex": hex::encode(&old_key),
+                    "leaf_value_cbor_hex": hex::encode(&old_open_val),
+                }],
+            },
+            "executed_records": [old_rec.clone()],
+        });
+        apply_result_block_to_db(&mut conn, &mut state, &blk2).unwrap();
+
+        // Block #3: Close pre-existing `g/old` (`STATUS_PROVED`) AND create+close brand-new
+        // `g/instant` (`STATUS_PROVED`) in the SAME block!
+        let mut old_closed_leaf = old_open_leaf;
+        old_closed_leaf.status = GoalLeaf::STATUS_PROVED;
+        let old_closed_val = old_closed_leaf.encode_canonical();
+
+        let instant_stmt = "def InstantGoal : Prop := True\n";
+        let (inst_key, inst_closed_leaf, inst_rec) = make_goal_create_rec_and_leaf(
+            gh,
+            &wallet_kp,
+            2,
+            "g/instant",
+            instant_stmt,
+            GoalLeaf::STATUS_PROVED,
+        );
+        let inst_closed_val = inst_closed_leaf.encode_canonical();
+
+        t2.insert_raw(&old_key, &old_closed_val);
+        t2.insert_raw(&inst_key, &inst_closed_val);
+        let hdr3 = BlockHeader {
+            genesis_hash: gh,
+            block_height: 3,
+            prev_block_hash: hdr2.header_hash(),
+            orig_proposer_id: kps[0].0,
+            orig_round: 0,
+            timestamp_utc: 1_700_000_180,
+            body_hash: sha256(b"sb-b3"),
+            proposer_bls_reveal: kps[0].2.sign_pop(&hdr2.next_block_seed),
+            roster_merkle_root: roster_root,
+            stubs_merkle_root: t1.root(),
+            goals_state_merkle_root: t2.root(),
+            gas_state_merkle_root: sha256(b"sb-gas3"),
+            next_block_seed: sha256(b"sb-s3"),
+            next_base_rate: 1_000_000,
+            next_ema_base_rate: 1_000_000,
+            next_transfer_fee_lemma: 2_000_000,
+        };
+        let fc3 = sign_fc(Network::Devnet, &gh, &hdr3, &kps, 3);
+
+        // 1. Malicious RPC trying to re-inject pre-existing closed goal `g/old` MUST STILL REJECT!
+        let bad_blk3 = json!({
+            "height": "3",
+            "header_hash": hex::encode(hdr3.header_hash()),
+            "header": block_header_to_json(&hdr3),
+            "finality_cert": finality_cert_to_json(&fc3),
+            "state_deltas": {
+                "tree0_roster_changes": [],
+                "tree1_stub_and_name_changes": [],
+                "tree2_goal_changes": [
+                    { "leaf_key_hex": hex::encode(&old_key), "leaf_value_cbor_hex": hex::encode(&old_closed_val) },
+                    { "leaf_key_hex": hex::encode(&inst_key), "leaf_value_cbor_hex": hex::encode(&inst_closed_val) },
+                ],
+            },
+            "executed_records": [old_rec, inst_rec.clone()],
+        });
+        let err = apply_result_block_to_db(&mut conn, &mut state, &bad_blk3).unwrap_err();
+        assert!(
+            err.contains("SECURITY VIOLATION") && err.contains("non-open goal 'g/old'"),
+            "pre-existing closed goal injection MUST be rejected, got: {err}"
+        );
+
+        // 2. Legitimate Block #3 carrying ONLY the brand-new same-block create+close `g/instant` SUCCEEDS!
+        let ok_blk3 = json!({
+            "height": "3",
+            "header_hash": hex::encode(hdr3.header_hash()),
+            "header": block_header_to_json(&hdr3),
+            "finality_cert": finality_cert_to_json(&fc3),
+            "state_deltas": {
+                "tree0_roster_changes": [],
+                "tree1_stub_and_name_changes": [],
+                "tree2_goal_changes": [
+                    { "leaf_key_hex": hex::encode(&old_key), "leaf_value_cbor_hex": hex::encode(&old_closed_val) },
+                    { "leaf_key_hex": hex::encode(&inst_key), "leaf_value_cbor_hex": hex::encode(&inst_closed_val) },
+                ],
+            },
+            "executed_records": [inst_rec],
+        });
+        apply_result_block_to_db(&mut conn, &mut state, &ok_blk3).unwrap();
+
+        // `open_goal_statements` stays 100% clean; BOTH `g/old` and `g/instant` are archived!
+        let open_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM open_goal_statements", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(open_cnt, 0);
+        let arch_inst: String = conn
+            .query_row(
+                "SELECT statement_utf8 FROM archived_goal_statements WHERE goal_id = 'g/instant'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(arch_inst, instant_stmt);
+
+        // 3. Block #4 reopens `g/instant` (`STATUS_REOPENED`) with empty `executed_records` ->
+        //    auto-restores from `archived_goal_statements` into `open_goal_statements`!
+        let mut inst_reopened = inst_closed_leaf;
+        inst_reopened.status = GoalLeaf::STATUS_REOPENED;
+        inst_reopened.reopen_epoch = 1;
+        let inst_reopened_val = inst_reopened.encode_canonical();
+        t2.insert_raw(&inst_key, &inst_reopened_val);
+        let hdr4 = BlockHeader {
+            genesis_hash: gh,
+            block_height: 4,
+            prev_block_hash: hdr3.header_hash(),
+            orig_proposer_id: kps[0].0,
+            orig_round: 0,
+            timestamp_utc: 1_700_000_240,
+            body_hash: sha256(b"sb-b4"),
+            proposer_bls_reveal: kps[0].2.sign_pop(&hdr3.next_block_seed),
+            roster_merkle_root: roster_root,
+            stubs_merkle_root: t1.root(),
+            goals_state_merkle_root: t2.root(),
+            gas_state_merkle_root: sha256(b"sb-gas4"),
+            next_block_seed: sha256(b"sb-s4"),
+            next_base_rate: 1_000_000,
+            next_ema_base_rate: 1_000_000,
+            next_transfer_fee_lemma: 2_000_000,
+        };
+        let fc4 = sign_fc(Network::Devnet, &gh, &hdr4, &kps, 3);
+        let blk4 = json!({
+            "height": "4",
+            "header_hash": hex::encode(hdr4.header_hash()),
+            "header": block_header_to_json(&hdr4),
+            "finality_cert": finality_cert_to_json(&fc4),
+            "state_deltas": {
+                "tree0_roster_changes": [],
+                "tree1_stub_and_name_changes": [],
+                "tree2_goal_changes": [{
+                    "leaf_key_hex": hex::encode(&inst_key),
+                    "leaf_value_cbor_hex": hex::encode(&inst_reopened_val),
+                }],
+            },
+            "executed_records": [],
+        });
+        apply_result_block_to_db(&mut conn, &mut state, &blk4).unwrap();
+        let restored_inst: String = conn
+            .query_row(
+                "SELECT statement_utf8 FROM open_goal_statements WHERE goal_id = 'g/instant'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(restored_inst, instant_stmt);
+    }
+
+    #[tokio::test]
+    async fn r3c02_bridge_lagging_bundle_tree_archives_and_restores_untainted_stub() {
+        let (roster_leaves, kps) = make_roster_and_kps();
+        let gh = sha256(b"r3c02-bridge-gen");
+        let h0_hh = sha256(b"r3c02-bridge-h0");
+        let s0 = sha256(b"r3c02-bridge-s0");
+        let mut r_jmt = JmtTree::new();
+        for (k, v) in &roster_leaves {
+            r_jmt.insert_raw(k, v);
+        }
+        let roster_root = r_jmt.root();
+
+        let wallet_kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x44; 32]).unwrap();
+        let stub_text = "-- bridged stub\naxiom br : Prop\n";
+        let axioms = vec!["propext".to_string()];
+        let (tx_cid, stub_leaf, _rec) = make_proof_tx_and_record(
+            gh,
+            &wallet_kp,
+            1,
+            "Demo.Br",
+            stub_text,
+            axioms.clone(),
+            kps[0].0,
+        );
+        let tx_cid_hex = hex::encode(tx_cid);
+        let stub_key = key_hash32(PREFIX_STUB, &tx_cid);
+        let stub_val = stub_leaf.encode_canonical();
+
+        let mut tainted_leaf = stub_leaf;
+        tainted_leaf.status = StubLeaf::STATUS_TAINTED;
+        tainted_leaf.taint_reasons_sorted = vec![sha256(b"bad-up")];
+        let tainted_val = tainted_leaf.encode_canonical();
+
+        let mut t1_map = BTreeMap::new();
+        let mut t1_jmt = JmtTree::new();
+        t1_map.insert(stub_key.clone(), stub_val.clone());
+        t1_jmt.insert_raw(&stub_key, &stub_val);
+
+        // Block #1 taints stub, Block #2 un-taints stub (both with empty `executed_records`)
+        let mut t1_h1 = t1_jmt.clone();
+        t1_h1.insert_raw(&stub_key, &tainted_val);
+        let hdr1 = BlockHeader {
+            genesis_hash: gh,
+            block_height: 1,
+            prev_block_hash: h0_hh,
+            orig_proposer_id: kps[0].0,
+            orig_round: 0,
+            timestamp_utc: 1_700_000_060,
+            body_hash: sha256(b"br-b1"),
+            proposer_bls_reveal: kps[0].2.sign_pop(&s0),
+            roster_merkle_root: roster_root,
+            stubs_merkle_root: t1_h1.root(),
+            goals_state_merkle_root: JmtTree::new().root(),
+            gas_state_merkle_root: sha256(b"br-g1"),
+            next_block_seed: sha256(b"br-s1"),
+            next_base_rate: 1_000_000,
+            next_ema_base_rate: 1_000_000,
+            next_transfer_fee_lemma: 2_000_000,
+        };
+        let fc1 = sign_fc(Network::Devnet, &gh, &hdr1, &kps, 3);
+        let blk1 = json!({
+            "height": "1",
+            "header_hash": hex::encode(hdr1.header_hash()),
+            "header": block_header_to_json(&hdr1),
+            "finality_cert": finality_cert_to_json(&fc1),
+            "state_deltas": {
+                "tree0_roster_changes": [],
+                "tree1_stub_and_name_changes": [{
+                    "leaf_key_hex": hex::encode(&stub_key),
+                    "leaf_value_cbor_hex": hex::encode(&tainted_val),
+                }],
+                "tree2_goal_changes": [],
+            },
+            "executed_records": [],
+        });
+
+        let mut t1_h2 = t1_h1;
+        t1_h2.insert_raw(&stub_key, &stub_val);
+        let hdr2 = BlockHeader {
+            genesis_hash: gh,
+            block_height: 2,
+            prev_block_hash: hdr1.header_hash(),
+            orig_proposer_id: kps[0].0,
+            orig_round: 0,
+            timestamp_utc: 1_700_000_120,
+            body_hash: sha256(b"br-b2"),
+            proposer_bls_reveal: kps[0].2.sign_pop(&hdr1.next_block_seed),
+            roster_merkle_root: roster_root,
+            stubs_merkle_root: t1_h2.root(),
+            goals_state_merkle_root: JmtTree::new().root(),
+            gas_state_merkle_root: sha256(b"br-g2"),
+            next_block_seed: sha256(b"br-s2"),
+            next_base_rate: 1_000_000,
+            next_ema_base_rate: 1_000_000,
+            next_transfer_fee_lemma: 2_000_000,
+        };
+        let fc2 = sign_fc(Network::Devnet, &gh, &hdr2, &kps, 3);
+        let blk2 = json!({
+            "height": "2",
+            "header_hash": hex::encode(hdr2.header_hash()),
+            "header": block_header_to_json(&hdr2),
+            "finality_cert": finality_cert_to_json(&fc2),
+            "state_deltas": {
+                "tree0_roster_changes": [],
+                "tree1_stub_and_name_changes": [{
+                    "leaf_key_hex": hex::encode(&stub_key),
+                    "leaf_value_cbor_hex": hex::encode(&stub_val),
+                }],
+                "tree2_goal_changes": [],
+            },
+            "executed_records": [],
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8_192];
+                let _ = s.read(&mut buf).await;
+                let resp_body = json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": { "blocks": [blk1, blk2], "next_height_opt": null }
+                })
+                .to_string();
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = s.write_all(hdr.as_bytes()).await;
+                let _ = s.shutdown().await;
+            }
+        });
+
+        let client = RpcClient::new(&format!("http://{addr}"));
+        let mut s_map = BTreeMap::from([(tx_cid_hex.clone(), stub_text.to_string())]);
+        let mut ax_map = BTreeMap::from([(tx_cid_hex.clone(), axioms.clone())]);
+        let mut arch_s_map = BTreeMap::new();
+        let mut t2_map = BTreeMap::new();
+        let mut t2_jmt = JmtTree::new();
+        let mut g_map = BTreeMap::new();
+        let mut arch_g_map = BTreeMap::new();
+        let mut b_hdrs = Vec::new();
+        bridge_lagging_bundle_tree(
+            &client,
+            Network::Devnet,
+            &gh,
+            &gh,
+            0,
+            h0_hh,
+            s0,
+            roster_leaves,
+            2,
+            hdr2.header_hash(),
+            true,
+            &mut t1_map,
+            &mut t1_jmt,
+            &mut s_map,
+            &mut ax_map,
+            &mut arch_s_map,
+            &mut t2_map,
+            &mut t2_jmt,
+            &mut g_map,
+            &mut arch_g_map,
+            &mut b_hdrs,
+        )
+        .await
+        .unwrap();
+        assert_eq!(s_map.get(&tx_cid_hex).map(String::as_str), Some(stub_text));
+        assert_eq!(ax_map.get(&tx_cid_hex), Some(&axioms));
+        assert!(arch_s_map.contains_key(&tx_cid_hex));
     }
 }

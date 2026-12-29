@@ -4,6 +4,7 @@
 //! signature and anchors `network` + original `genesis_hash`.
 
 use std::fmt;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use iroh::EndpointId;
@@ -11,8 +12,12 @@ use iroh::endpoint::Connection;
 use lemmarium_crypto::{AuthKeypair, AuthPubKey, AuthSig, Hash32, NodeId, sha256, verify_auth_sig};
 use lemmarium_protocol::cbor::CanonicalCbor;
 use lemmarium_protocol::types::{Network, PROTOCOL_VERSION_V1, PeerHello, TAG_PEER_HELLO};
+use tokio::sync::Semaphore;
 
-use crate::p2p::wire::{WireIoError, read_frame, write_typed_frame_timeout};
+use crate::p2p::wire::{
+    WireIoError, read_frame_expected_tag, read_frame_expected_tag_budgeted,
+    write_typed_frame_timeout,
+};
 
 /// Unified Stream 0 mutual `0x40 PEER_HELLO` handshake budget (`6s` survives 1 lost packet
 /// over 1,000ms intercontinental WAN links while still preventing slowloris DoS, `F-06`/`F-24`).
@@ -213,10 +218,13 @@ where
         send.finish()
             .map_err(|e| HandshakeError::Connection(e.to_string()))?;
 
-        let (frame, val) = read_frame(&mut recv, HANDSHAKE_TIMEOUT).await?;
-        if frame.msg_tag != TAG_PEER_HELLO {
-            return Err(HandshakeError::WrongTag(frame.msg_tag));
-        }
+        let (frame, val) = read_frame_expected_tag(&mut recv, TAG_PEER_HELLO, HANDSHAKE_TIMEOUT)
+            .await
+            .map_err(|e| match e {
+                WireIoError::UnexpectedTag { actual, .. } => HandshakeError::WrongTag(actual),
+                other => HandshakeError::Io(other),
+            })?;
+        drop(frame);
         let peer_hello = PeerHello::from_cbor(&val).map_err(WireIoError::Cbor)?;
         if peer_hello.node_id == local_hello.node_id {
             return Err(HandshakeError::SelfConnection);
@@ -265,8 +273,8 @@ where
     .await
 }
 
-/// Inbound listener with unified `3s` handshake timeout, self-connection rejection, and
-/// `PREFIX_REVOKED` rejection BEFORE replying (`F-06`/`F-24`).
+/// Inbound listener with unified handshake timeout, self-connection rejection, and
+/// `PREFIX_REVOKED` rejection BEFORE replying (`F-06`/`F-24`/`R3A-01`).
 pub async fn perform_inbound_handshake_checked<F, R>(
     conn: &Connection,
     local_hello: &PeerHello,
@@ -280,6 +288,65 @@ where
     F: Fn(&NodeId) -> Option<AuthPubKey>,
     R: Fn(&NodeId) -> bool,
 {
+    perform_inbound_handshake_inner(
+        conn,
+        local_hello,
+        expected_network,
+        expected_genesis_hash,
+        enabled_sig_algs,
+        lookup_roster_pk,
+        is_revoked,
+        None,
+    )
+    .await
+}
+
+/// Inbound listener enforcing BOTH 5-byte header `TAG_PEER_HELLO` filtering AND upfront inbound
+/// byte-budget reservation from `inbound_budget_kib` before allocating/reading payload bytes,
+/// releasing the byte-budget guard immediately after `PeerHello` decode (`R3A-01`).
+#[allow(clippy::too_many_arguments)]
+pub async fn perform_inbound_handshake_checked_budgeted<F, R>(
+    conn: &Connection,
+    local_hello: &PeerHello,
+    expected_network: Network,
+    expected_genesis_hash: &Hash32,
+    enabled_sig_algs: &[u8],
+    lookup_roster_pk: F,
+    is_revoked: R,
+    inbound_budget_kib: &Arc<Semaphore>,
+) -> Result<VerifiedPeer, HandshakeError>
+where
+    F: Fn(&NodeId) -> Option<AuthPubKey>,
+    R: Fn(&NodeId) -> bool,
+{
+    perform_inbound_handshake_inner(
+        conn,
+        local_hello,
+        expected_network,
+        expected_genesis_hash,
+        enabled_sig_algs,
+        lookup_roster_pk,
+        is_revoked,
+        Some(inbound_budget_kib),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn perform_inbound_handshake_inner<F, R>(
+    conn: &Connection,
+    local_hello: &PeerHello,
+    expected_network: Network,
+    expected_genesis_hash: &Hash32,
+    enabled_sig_algs: &[u8],
+    lookup_roster_pk: F,
+    is_revoked: R,
+    inbound_budget_kib: Option<&Arc<Semaphore>>,
+) -> Result<VerifiedPeer, HandshakeError>
+where
+    F: Fn(&NodeId) -> Option<AuthPubKey>,
+    R: Fn(&NodeId) -> bool,
+{
     tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
         let (mut send, mut recv) = conn
             .accept_bi()
@@ -287,11 +354,36 @@ where
             .map_err(|e| HandshakeError::Connection(e.to_string()))?;
 
         let t0 = Instant::now();
-        let (frame, val) = read_frame(&mut recv, HANDSHAKE_TIMEOUT).await?;
-        if frame.msg_tag != TAG_PEER_HELLO {
-            return Err(HandshakeError::WrongTag(frame.msg_tag));
-        }
-        let peer_hello = PeerHello::from_cbor(&val).map_err(WireIoError::Cbor)?;
+        let peer_hello = if let Some(budget_sem) = inbound_budget_kib {
+            let (frame, val, byte_guard) = read_frame_expected_tag_budgeted(
+                &mut recv,
+                TAG_PEER_HELLO,
+                HANDSHAKE_TIMEOUT,
+                budget_sem,
+            )
+            .await
+            .map_err(|e| match e {
+                WireIoError::UnexpectedTag { actual, .. } => HandshakeError::WrongTag(actual),
+                other => HandshakeError::Io(other),
+            })?;
+            drop(frame);
+            let hello = PeerHello::from_cbor(&val).map_err(WireIoError::Cbor)?;
+            drop(val);
+            drop(byte_guard);
+            hello
+        } else {
+            let (frame, val) =
+                read_frame_expected_tag(&mut recv, TAG_PEER_HELLO, HANDSHAKE_TIMEOUT)
+                    .await
+                    .map_err(|e| match e {
+                        WireIoError::UnexpectedTag { actual, .. } => {
+                            HandshakeError::WrongTag(actual)
+                        }
+                        other => HandshakeError::Io(other),
+                    })?;
+            drop(frame);
+            PeerHello::from_cbor(&val).map_err(WireIoError::Cbor)?
+        };
         if peer_hello.node_id == local_hello.node_id {
             return Err(HandshakeError::SelfConnection);
         }

@@ -21,7 +21,7 @@ use std::fmt;
 use std::sync::Mutex;
 
 use lemmarium_crypto::{Hash32, NodeId, sha256};
-use lemmarium_protocol::bundles::validate_module_namespace;
+use lemmarium_protocol::bundles::{is_reserved_lean_root, validate_module_namespace};
 use lemmarium_protocol::economics::calc_wall_clock_timeout_sec;
 use lemmarium_protocol::lean_canon::verify_canonical_source;
 use lemmarium_protocol::params::{EXPORT_PROFILE_PROP_ONLY, ProtocolParams};
@@ -83,6 +83,9 @@ pub struct VerifyRequest {
     pub root_stub_lean_utf8: Option<String>,
     /// Optional dependency stubs for re-projecting the `0x03 PROOF_PATCH` target root's `Stub.lean` (`R2D-03b`).
     pub root_dep_stubs: Vec<DepStubInput>,
+    /// Optional dependency stubs for compiling the target/parent `GoalStatement` on `0x01` (`goal_close`)
+    /// and `0x22 GOAL_DECOMPOSE` (`R3D-03`).
+    pub goal_dep_stubs: Vec<DepStubInput>,
 }
 
 impl VerifyRequest {
@@ -118,6 +121,7 @@ impl VerifyRequest {
             patch_target_tx_cid: None,
             root_stub_lean_utf8: None,
             root_dep_stubs: Vec::new(),
+            goal_dep_stubs: Vec::new(),
         }
     }
 
@@ -167,6 +171,13 @@ impl VerifyRequest {
     /// Attach optional dependency stubs for re-projecting the `0x03 PROOF_PATCH` target root's `Stub.lean` (`R2D-03b`).
     pub fn with_patch_root_deps(mut self, root_dep_stubs: Vec<DepStubInput>) -> Self {
         self.root_dep_stubs = root_dep_stubs;
+        self
+    }
+
+    /// Attach optional dependency stubs required to compile a target/parent `GoalStatement`
+    /// on `0x01 PROOF_SUBMIT` (`goal_close`) and `0x22 GOAL_DECOMPOSE` (`R3D-03`).
+    pub fn with_goal_deps(mut self, goal_dep_stubs: Vec<DepStubInput>) -> Self {
+        self.goal_dep_stubs = goal_dep_stubs;
         self
     }
 }
@@ -601,60 +612,24 @@ impl ProofVerifier for MockVerifier {
                 };
             exported_decls.truncate(128);
 
-            let (stub_raw, stub_cid) = if matches!(action_tag, TAG_TX_PROOF_SUBMIT | TAG_TX_PROOF_PATCH) {
-                let text = rule.stub_text.unwrap_or_else(|| {
-                    let mut s = String::from("-- Lemmarium Mock Stub v1\n");
-                    for d in &exported_decls {
-                        s.push_str(&format!("axiom {} : Prop\n", d.name));
-                    }
-                    s
-                });
-                let bytes = text.into_bytes();
-                let cid = sha256(&bytes);
-                (Some(bytes), Some(cid))
-            } else {
-                (None, None)
-            };
-
-            let (goal_match, matched_decl) = if let Some(gm) = rule.goal_match {
-                let md = if gm == CommitteeOutcome::GOAL_MATCH_NONE {
-                    None
-                } else {
-                    rule.matched_decl
-                        .or_else(|| goal_close_opt.map(|gc| gc.target_decl.clone()))
-                        .or_else(|| exported_decls.first().map(|d| d.name.clone()))
-                };
-                (gm, md)
-            } else if let Some(gc) = goal_close_opt {
-                (CommitteeOutcome::GOAL_MATCH_PROVED, Some(gc.target_decl.clone()))
-            } else {
-                (CommitteeOutcome::GOAL_MATCH_NONE, None)
-            };
-
-            // Enforce `P3D-04`: `0x01` PASS with `goal_match ∈ {1, 2}` MUST match an exported
-            // theorem (`kind == 1`) in `exported_decls`.
-            let goal_close_invalid = action_tag == TAG_TX_PROOF_SUBMIT
-                && matches!(
-                    goal_match,
-                    CommitteeOutcome::GOAL_MATCH_PROVED | CommitteeOutcome::GOAL_MATCH_REFUTED
-                )
-                && !matched_decl.as_deref().is_some_and(|decl_name| {
-                    let target_ok = goal_close_opt.is_none_or(|gc| gc.target_decl == decl_name);
-                    target_ok
-                        && exported_decls
-                            .iter()
-                            .any(|d| d.name == decl_name && d.kind == 1)
-                });
-
-            if goal_close_invalid {
+            // Enforce `R3D-02`: `0x01` / `0x03` PASS MUST NOT export declarations under a
+            // reserved Lean root namespace (case-insensitive, matching `compile_tx.rs`).
+            if matches!(action_tag, TAG_TX_PROOF_SUBMIT | TAG_TX_PROOF_PATCH)
+                && let Some(bad_decl) = exported_decls.iter().find(|d| {
+                    let root_seg = d.name.split('.').next().unwrap_or("");
+                    is_reserved_lean_root(root_seg)
+                })
+            {
+                let root_seg = bad_decl.name.split('.').next().unwrap_or("");
                 err_msg = format!(
-                    "goal_close matched_decl '{matched_decl:?}' not found as exported theorem (kind=1)"
+                    "exported declaration '{}' uses reserved Lean root namespace '{root_seg}'",
+                    bad_decl.name
                 );
                 let mut out = CommitteeOutcome {
                     tx_cid,
                     block_ref: req.tx_header.block_ref,
                     verdict_kind: CommitteeOutcome::VERDICT_REJECT,
-                    reject_kind: CommitteeOutcome::REJECT_INVALID_GOAL_OR_BRIDGE,
+                    reject_kind: CommitteeOutcome::REJECT_SYNTAX_OR_CANONICAL,
                     verdict_hash: [0u8; 32],
                     stub_cid: None,
                     goal_match: CommitteeOutcome::GOAL_MATCH_NONE,
@@ -667,27 +642,96 @@ impl ProofVerifier for MockVerifier {
                     out.calc_verdict_hash(req.network, &req.genesis_hash, foundation);
                 (out, None)
             } else {
-                let mut axioms = rule.transitive_axioms.unwrap_or_default();
-                axioms.sort();
-                axioms.dedup();
-                axioms.truncate(16);
+                let (stub_raw, stub_cid) =
+                    if matches!(action_tag, TAG_TX_PROOF_SUBMIT | TAG_TX_PROOF_PATCH) {
+                        let text = rule.stub_text.unwrap_or_else(|| {
+                            let mut s = String::from("-- Lemmarium Mock Stub v1\n");
+                            for d in &exported_decls {
+                                s.push_str(&format!("axiom {} : Prop\n", d.name));
+                            }
+                            s
+                        });
+                        let bytes = text.into_bytes();
+                        let cid = sha256(&bytes);
+                        (Some(bytes), Some(cid))
+                    } else {
+                        (None, None)
+                    };
 
-                let mut out = CommitteeOutcome {
-                    tx_cid,
-                    block_ref: req.tx_header.block_ref,
-                    verdict_kind: CommitteeOutcome::VERDICT_PASS,
-                    reject_kind: CommitteeOutcome::REJECT_NONE,
-                    verdict_hash: [0u8; 32],
-                    stub_cid,
-                    goal_match,
-                    matched_decl,
-                    used_dep_cids,
-                    transitive_axioms: axioms,
-                    exported_decls,
+                let (goal_match, matched_decl) = if let Some(gm) = rule.goal_match {
+                    let md = if gm == CommitteeOutcome::GOAL_MATCH_NONE {
+                        None
+                    } else {
+                        rule.matched_decl
+                            .or_else(|| goal_close_opt.map(|gc| gc.target_decl.clone()))
+                            .or_else(|| exported_decls.first().map(|d| d.name.clone()))
+                    };
+                    (gm, md)
+                } else if let Some(gc) = goal_close_opt {
+                    (CommitteeOutcome::GOAL_MATCH_PROVED, Some(gc.target_decl.clone()))
+                } else {
+                    (CommitteeOutcome::GOAL_MATCH_NONE, None)
                 };
-                out.verdict_hash =
-                    out.calc_verdict_hash(req.network, &req.genesis_hash, foundation);
-                (out, stub_raw)
+
+                // Enforce `P3D-04`: `0x01` PASS with `goal_match ∈ {1, 2}` MUST match an exported
+                // theorem (`kind == 1`) in `exported_decls`.
+                let goal_close_invalid = action_tag == TAG_TX_PROOF_SUBMIT
+                    && matches!(
+                        goal_match,
+                        CommitteeOutcome::GOAL_MATCH_PROVED | CommitteeOutcome::GOAL_MATCH_REFUTED
+                    )
+                    && !matched_decl.as_deref().is_some_and(|decl_name| {
+                        let target_ok =
+                            goal_close_opt.is_none_or(|gc| gc.target_decl == decl_name);
+                        target_ok
+                            && exported_decls
+                                .iter()
+                                .any(|d| d.name == decl_name && d.kind == 1)
+                    });
+
+                if goal_close_invalid {
+                    err_msg = format!(
+                        "goal_close matched_decl '{matched_decl:?}' not found as exported theorem (kind=1)"
+                    );
+                    let mut out = CommitteeOutcome {
+                        tx_cid,
+                        block_ref: req.tx_header.block_ref,
+                        verdict_kind: CommitteeOutcome::VERDICT_REJECT,
+                        reject_kind: CommitteeOutcome::REJECT_INVALID_GOAL_OR_BRIDGE,
+                        verdict_hash: [0u8; 32],
+                        stub_cid: None,
+                        goal_match: CommitteeOutcome::GOAL_MATCH_NONE,
+                        matched_decl: None,
+                        used_dep_cids: Vec::new(),
+                        transitive_axioms: Vec::new(),
+                        exported_decls: Vec::new(),
+                    };
+                    out.verdict_hash =
+                        out.calc_verdict_hash(req.network, &req.genesis_hash, foundation);
+                    (out, None)
+                } else {
+                    let mut axioms = rule.transitive_axioms.unwrap_or_default();
+                    axioms.sort();
+                    axioms.dedup();
+                    axioms.truncate(16);
+
+                    let mut out = CommitteeOutcome {
+                        tx_cid,
+                        block_ref: req.tx_header.block_ref,
+                        verdict_kind: CommitteeOutcome::VERDICT_PASS,
+                        reject_kind: CommitteeOutcome::REJECT_NONE,
+                        verdict_hash: [0u8; 32],
+                        stub_cid,
+                        goal_match,
+                        matched_decl,
+                        used_dep_cids,
+                        transitive_axioms: axioms,
+                        exported_decls,
+                    };
+                    out.verdict_hash =
+                        out.calc_verdict_hash(req.network, &req.genesis_hash, foundation);
+                    (out, stub_raw)
+                }
             }
         };
 
@@ -1233,5 +1277,97 @@ mod tests {
         assert_eq!(req.patch_target_tx_cid, Some([0xAA; 32]));
         assert_eq!(req.root_stub_lean_utf8.as_deref(), Some("axiom x : True\n"));
         assert_eq!(req.root_dep_stubs, vec![root_dep]);
+    }
+
+    #[test]
+    fn mock_verifier_r3d02_reserved_root_decls_and_r3d03_goal_deps_builder() {
+        let mv = MockVerifier::new();
+        let params = ProtocolParams::devnet_v1();
+
+        // 1. 0x01 ProofSubmit exporting reserved-root declarations (`Mathlib.burn`, `mathlib.burn`) -> billed REJECT(4)
+        for decl_name in ["Mathlib.burn", "mathlib.burn"] {
+            let src = format!("public theorem {decl_name} : True := trivial\n");
+            let tx = dummy_proof_tx(&src, 1);
+            let res = mv
+                .verify(&VerifyRequest::from_tx(
+                    Network::Devnet,
+                    [0x22; 32],
+                    tx,
+                    src,
+                    [0x01; 32],
+                    &params,
+                ))
+                .unwrap();
+            assert_eq!(
+                res.outcome.verdict_kind,
+                CommitteeOutcome::VERDICT_REJECT,
+                "expected REJECT for 0x01 decl '{decl_name}'"
+            );
+            assert_eq!(
+                res.outcome.reject_kind,
+                CommitteeOutcome::REJECT_SYNTAX_OR_CANONICAL,
+                "expected REJECT(4) for 0x01 decl '{decl_name}'"
+            );
+            assert!(res.heartbeats_raw > 0);
+            assert!(res.stub_lean_raw.is_none());
+            assert!(res.outcome.exported_decls.is_empty());
+        }
+
+        // 2. 0x03 ProofPatch exporting reserved-root declarations (`Mathlib.burn`, `mathlib.burn`) -> billed REJECT(4)
+        let root_cid = [0xAA; 32];
+        for decl_name in ["Mathlib.burn", "mathlib.burn"] {
+            let patch_src = format!("public theorem {decl_name} : True := trivial\n");
+            let patch_tx = sign_dummy_tx(TxPayloadHead::ProofPatch {
+                target_tx_cid: root_cid,
+                foundation: "mathlib-v4.36.0".into(),
+                compute_units: 1,
+                priority_tip_lemma: 0,
+                deps_lock: BTreeMap::new(),
+                content_manifest: vec![ContentBlobRef {
+                    role: 6,
+                    cid: sha256(patch_src.as_bytes()),
+                    raw_bytes: patch_src.len() as u32,
+                    chunk_root: sha256(patch_src.as_bytes()),
+                }],
+            });
+            let req = VerifyRequest::from_tx(
+                Network::Devnet,
+                [0x22; 32],
+                patch_tx,
+                patch_src,
+                [0x01; 32],
+                &params,
+            )
+            .with_patch_context(root_cid, "axiom ok : True\n".into());
+            let res = mv.verify(&req).unwrap();
+            assert_eq!(res.outcome.verdict_kind, CommitteeOutcome::VERDICT_REJECT);
+            assert_eq!(
+                res.outcome.reject_kind,
+                CommitteeOutcome::REJECT_SYNTAX_OR_CANONICAL
+            );
+            assert!(res.heartbeats_raw > 0);
+            assert!(res.stub_lean_raw.is_none());
+        }
+
+        // 3. `VerifyRequest::with_goal_deps` initializes empty and attaches `goal_dep_stubs`
+        let src = "public theorem ok : True := trivial\n";
+        let goal_dep = DepStubInput {
+            module_name: "Demo.GoalDep".into(),
+            tx_cid: [0x77; 32],
+            active_cid: [0x88; 32],
+            stub_lean_utf8: "axiom g_dep : Prop\n".into(),
+            transitive_axioms: vec!["propext".into()],
+        };
+        let req = VerifyRequest::from_tx(
+            Network::Devnet,
+            [0x22; 32],
+            dummy_proof_tx(src, 1),
+            src.into(),
+            [0x01; 32],
+            &params,
+        );
+        assert!(req.goal_dep_stubs.is_empty());
+        let req = req.with_goal_deps(vec![goal_dep.clone()]);
+        assert_eq!(req.goal_dep_stubs, vec![goal_dep]);
     }
 }

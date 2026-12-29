@@ -199,6 +199,7 @@ pub(super) struct PeerSession {
     pub(super) is_inbound: bool,
     pub(super) stream_sem: Arc<Semaphore>,
     pub(super) byte_sem: Arc<Semaphore>,
+    pub(super) byte_sem_is_roster: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Debug)]
@@ -298,8 +299,13 @@ pub(super) struct NodeInner {
     pub(super) verify_sem: Arc<Semaphore>,
     /// Bounded background worker queue cap for inbound `0x50 COMMITTEE_PROPOSE` (`R2A-05`).
     pub(super) committee_queue_sem: Arc<Semaphore>,
-    /// Pre-handshake inbound accept concurrency cap (`R2A-02`).
+    /// Pre-handshake inbound accept concurrency cap (`64`, `R2A-02`).
     pub(super) handshake_sem: Arc<Semaphore>,
+    /// Isolated unbonded pre-handshake concurrency cap (`16` of `64`, permanently reserving `>= 48`
+    /// slots for known on-chain Roster endpoints, `R3A-02`).
+    pub(super) unbonded_handshake_sem: Arc<Semaphore>,
+    /// Per-`EndpointId` concurrent in-flight handshake counter (`<= 2`, `R3A-02`).
+    pub(super) active_handshakes_by_ep: StdMutex<BTreeMap<EndpointId, usize>>,
     /// Roster global inbound wire frame byte-budget semaphore (`112 MiB`, `1 KiB` permits, `R2A-03`).
     pub(super) inbound_bytes_sem: Arc<Semaphore>,
     /// Isolated unbonded global inbound wire frame byte-budget semaphore (`16 MiB`, `1 KiB` permits, `R2A-03`).
@@ -578,6 +584,8 @@ impl LiveP2pNode {
             verify_sem: Arc::new(Semaphore::new(verify_lanes)),
             committee_queue_sem: Arc::new(Semaphore::new(verify_lanes.saturating_mul(4))),
             handshake_sem: Arc::new(Semaphore::new(64)),
+            unbonded_handshake_sem: Arc::new(Semaphore::new(16)),
+            active_handshakes_by_ep: StdMutex::new(BTreeMap::new()),
             inbound_bytes_sem: Arc::new(Semaphore::new(ROSTER_INBOUND_BUDGET_KIB)),
             unbonded_inbound_bytes_sem: Arc::new(Semaphore::new(UNBONDED_INBOUND_BUDGET_KIB)),
             peer_dir_sem: Arc::new(Semaphore::new(8)),

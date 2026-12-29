@@ -1233,6 +1233,7 @@ async fn test_m3_rpc_01_public_4_routes_10_methods_strict_json_n07_ws_bundles_ad
             &cli_mod,
             "--file",
             &lean_file_str,
+            "--allow-unanchored-devnet",
             "--wait",
         ],
     )
@@ -1879,6 +1880,7 @@ async fn test_m3_rpc_03_standalone_lemmarium_node_binary_startup_flags_and_cli_e
             &mod_name,
             "--file",
             &lean_path_str,
+            "--allow-unanchored-devnet",
             "--wait",
         ],
     )

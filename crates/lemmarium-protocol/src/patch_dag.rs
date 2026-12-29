@@ -83,37 +83,100 @@ impl<ID: Clone + Ord> PatchDag<ID> {
         let mut out = BTreeSet::new();
         let mut visited = BTreeSet::new();
         let mut visiting = BTreeSet::new();
-        self.collect_taint(id, &mut visited, &mut visiting, &mut out);
+        self.collect_taint(id, &mut visited, &mut visiting, &mut out, None);
         out.into_iter().collect()
     }
 
+    /// Explicit heap-allocated iterative DFS taint collector (`R3B-01`).
+    ///
+    /// Maintains `(node_id, exiting)` frames on a heap `Vec` instead of the OS call stack so
+    /// arbitrarily deep linear dependency chains never overflow the stack. Preserves exact
+    /// cycle-tainting semantics (`R2B-01`: encountering any active `visiting` node inserts it
+    /// into `out`) and optionally memoizes proven-acyclic subgraphs into `memo`.
     fn collect_taint(
         &self,
-        id: &ID,
+        start_id: &ID,
         visited: &mut BTreeSet<ID>,
         visiting: &mut BTreeSet<ID>,
         out: &mut BTreeSet<ID>,
+        mut memo: Option<&mut BTreeMap<ID, Vec<ID>>>,
     ) {
-        if visiting.contains(id) {
-            // Defense-in-depth (R2B-01): any cycle reachable in `effective_deps` deterministically
-            // taints the cycle entry so no node reaching a cycle can ever evaluate to Confirmed/Healed.
-            out.insert(id.clone());
+        if let Some(m) = memo.as_deref()
+            && let Some(cached) = m.get(start_id)
+        {
+            out.extend(cached.iter().cloned());
             return;
         }
-        if !visited.insert(id.clone()) {
-            return;
+        let mut stack: Vec<(ID, bool)> = alloc::vec![(start_id.clone(), false)];
+        while let Some((cur, exiting)) = stack.pop() {
+            if exiting {
+                visiting.remove(&cur);
+                visited.insert(cur.clone());
+                if let Some(m) = memo.as_deref_mut()
+                    && let Some(node) = self.nodes.get(&cur)
+                {
+                    let deps = self.effective_deps(&cur);
+                    if deps
+                        .iter()
+                        .all(|d| !self.nodes.contains_key(d) || m.contains_key(d))
+                    {
+                        let mut node_reasons = BTreeSet::new();
+                        if node.orig_revoked && node.active_patch_opt.is_none() {
+                            node_reasons.insert(cur.clone());
+                        }
+                        for dep in &deps {
+                            if let Some(dep_reasons) = m.get(dep) {
+                                node_reasons.extend(dep_reasons.iter().cloned());
+                            }
+                        }
+                        m.insert(cur, node_reasons.into_iter().collect());
+                    }
+                }
+                continue;
+            }
+            if visiting.contains(&cur) {
+                // Defense-in-depth (R2B-01): any cycle reachable in `effective_deps` deterministically
+                // taints the cycle entry so no node reaching a cycle can ever evaluate to Confirmed/Healed.
+                out.insert(cur);
+                continue;
+            }
+            if let Some(m) = memo.as_deref()
+                && let Some(cached) = m.get(&cur)
+            {
+                out.extend(cached.iter().cloned());
+                visited.insert(cur);
+                continue;
+            }
+            if visited.contains(&cur) {
+                continue;
+            }
+            let Some(node) = self.nodes.get(&cur) else {
+                visited.insert(cur);
+                continue;
+            };
+            visiting.insert(cur.clone());
+            if node.orig_revoked && node.active_patch_opt.is_none() {
+                out.insert(cur.clone());
+            }
+            let deps = self.effective_deps(&cur);
+            stack.push((cur, true));
+            for dep in deps.into_iter().rev() {
+                stack.push((dep, false));
+            }
         }
-        let Some(node) = self.nodes.get(id) else {
-            return;
-        };
-        visiting.insert(id.clone());
+    }
+
+    #[inline]
+    fn status_from_node_and_reasons(node: &StubDagNode<ID>, reasons: &[ID]) -> StubStatus {
         if node.orig_revoked && node.active_patch_opt.is_none() {
-            out.insert(id.clone());
+            StubStatus::RevokedUnsound
+        } else if !reasons.is_empty() {
+            StubStatus::Tainted
+        } else if node.active_patch_opt.is_some() {
+            StubStatus::Healed
+        } else {
+            StubStatus::Confirmed
         }
-        for dep in self.effective_deps(id) {
-            self.collect_taint(&dep, visited, visiting, out);
-        }
-        visiting.remove(id);
     }
 
     /// Evaluate canonical status of `id`:
@@ -133,6 +196,37 @@ impl<ID: Clone + Ord> PatchDag<ID> {
         }
     }
 
+    /// Evaluate canonical status and sorted deduplicated `taint_reasons` of `id` in a single pass
+    /// (`R3B-01`), avoiding redundant DFS traversals.
+    pub fn eval_status_with_reasons(&self, id: &ID) -> Option<(StubStatus, Vec<ID>)> {
+        let node = self.nodes.get(id)?;
+        let reasons = self.taint_reasons_sorted(id);
+        let status = Self::status_from_node_and_reasons(node, &reasons);
+        Some((status, reasons))
+    }
+
+    /// Evaluate canonical status and sorted deduplicated `taint_reasons` for every node in the DAG,
+    /// memoizing proven-acyclic subgraphs across stubs while preserving exact deterministic
+    /// cycle-tainting semantics (`R3B-01`).
+    pub fn eval_all_status_with_reasons(&self) -> BTreeMap<ID, (StubStatus, Vec<ID>)> {
+        let mut memo: BTreeMap<ID, Vec<ID>> = BTreeMap::new();
+        let mut results: BTreeMap<ID, (StubStatus, Vec<ID>)> = BTreeMap::new();
+        for (id, node) in &self.nodes {
+            let reasons = if let Some(cached) = memo.get(id) {
+                cached.clone()
+            } else {
+                let mut out = BTreeSet::new();
+                let mut visited = BTreeSet::new();
+                let mut visiting = BTreeSet::new();
+                self.collect_taint(id, &mut visited, &mut visiting, &mut out, Some(&mut memo));
+                out.into_iter().collect()
+            };
+            let status = Self::status_from_node_and_reasons(node, &reasons);
+            results.insert(id.clone(), (status, reasons));
+        }
+        results
+    }
+
     /// Compute sorted deduplicated transitive axioms reachable along `effective_deps`.
     pub fn transitive_axioms_sorted(&self, id: &ID) -> Vec<u32> {
         let mut axioms = BTreeSet::new();
@@ -141,21 +235,27 @@ impl<ID: Clone + Ord> PatchDag<ID> {
         axioms.into_iter().collect()
     }
 
-    fn collect_axioms(&self, id: &ID, visited: &mut BTreeSet<ID>, out: &mut BTreeSet<u32>) {
-        if !visited.insert(id.clone()) {
-            return;
-        }
-        let Some(ver) = self.active_version(id) else {
-            return;
-        };
-        let Some(node) = self.nodes.get(&ver) else {
-            return;
-        };
-        for &ax in &node.direct_axioms {
-            out.insert(ax);
-        }
-        for dep in self.effective_deps(id) {
-            self.collect_axioms(&dep, visited, out);
+    /// Explicit heap-allocated iterative DFS axiom collector (`R3B-01`).
+    fn collect_axioms(&self, start_id: &ID, visited: &mut BTreeSet<ID>, out: &mut BTreeSet<u32>) {
+        let mut stack: Vec<ID> = alloc::vec![start_id.clone()];
+        while let Some(cur) = stack.pop() {
+            if !visited.insert(cur.clone()) {
+                continue;
+            }
+            let Some(ver) = self.active_version(&cur) else {
+                continue;
+            };
+            let Some(node) = self.nodes.get(&ver) else {
+                continue;
+            };
+            for &ax in &node.direct_axioms {
+                out.insert(ax);
+            }
+            for dep in self.effective_deps(&cur).into_iter().rev() {
+                if !visited.contains(&dep) {
+                    stack.push(dep);
+                }
+            }
         }
     }
 
@@ -466,5 +566,108 @@ mod tests {
                 "cyclic/cycle-reaching node {id} must evaluate to Tainted"
             );
         }
+    }
+
+    #[test]
+    fn r3b_01_deep_linear_chain_5000_iterative_dfs_and_cyclic_parity() {
+        const DEPTH: u32 = 5_000;
+        let mut dag = PatchDag::<u32>::default();
+        for i in 0..DEPTH {
+            let deps = if i == 0 { vec![] } else { vec![i - 1] };
+            let direct_axioms = match i {
+                0 => vec![1],
+                2_500 => vec![2],
+                4_999 => vec![3],
+                _ => vec![],
+            };
+            dag.insert_node(StubDagNode {
+                id: i,
+                tx_kind: TAG_TX_PROOF_SUBMIT,
+                used_dep_cids: deps,
+                direct_axioms,
+                orig_revoked: false,
+                active_patch_opt: None,
+            });
+        }
+
+        let top = DEPTH - 1;
+        // 1. Healthy 5,000-deep chain: iterative taint/status/axiom traversals complete without stack overflow
+        assert_eq!(dag.taint_reasons_sorted(&top), Vec::<u32>::new());
+        assert_eq!(dag.eval_status(&top), Some(StubStatus::Confirmed));
+        assert_eq!(
+            dag.eval_status_with_reasons(&top),
+            Some((StubStatus::Confirmed, Vec::new()))
+        );
+        assert_eq!(dag.transitive_axioms_sorted(&top), vec![1, 2, 3]);
+
+        // 2. Revoke root S_0: taint propagates cleanly across all 5,000 hops and memoized eval_all matches
+        dag.revoke_stub(&0);
+        assert_eq!(dag.taint_reasons_sorted(&top), vec![0]);
+        assert_eq!(dag.eval_status(&top), Some(StubStatus::Tainted));
+        assert_eq!(
+            dag.eval_status_with_reasons(&top),
+            Some((StubStatus::Tainted, vec![0]))
+        );
+        assert_eq!(
+            dag.eval_status_with_reasons(&0),
+            Some((StubStatus::RevokedUnsound, vec![0]))
+        );
+        assert_eq!(dag.transitive_axioms_sorted(&top), vec![1, 2, 3]);
+
+        let all = dag.eval_all_status_with_reasons();
+        assert_eq!(all.len(), DEPTH as usize);
+        assert_eq!(all.get(&0), Some(&(StubStatus::RevokedUnsound, vec![0])));
+        assert_eq!(all.get(&1), Some(&(StubStatus::Tainted, vec![0])));
+        assert_eq!(all.get(&2_500), Some(&(StubStatus::Tainted, vec![0])));
+        assert_eq!(all.get(&top), Some(&(StubStatus::Tainted, vec![0])));
+
+        // 3. Verify cyclic detection still deterministically taints BOTH A and B (and reaches-cycle C)
+        //    across both single-node and memoized eval_all_status_with_reasons!
+        let mut cyc = PatchDag::<u32>::default();
+        cyc.insert_node(StubDagNode {
+            id: 10, // A -> B
+            tx_kind: TAG_TX_PROOF_SUBMIT,
+            used_dep_cids: vec![20],
+            direct_axioms: vec![7],
+            orig_revoked: false,
+            active_patch_opt: None,
+        });
+        cyc.insert_node(StubDagNode {
+            id: 20, // B -> A (cycle A <-> B)
+            tx_kind: TAG_TX_PROOF_SUBMIT,
+            used_dep_cids: vec![10],
+            direct_axioms: vec![9],
+            orig_revoked: false,
+            active_patch_opt: None,
+        });
+        cyc.insert_node(StubDagNode {
+            id: 30, // C -> [A, D] (diamond branch to acyclic D + cyclic A)
+            tx_kind: TAG_TX_PROOF_SUBMIT,
+            used_dep_cids: vec![10, 40],
+            direct_axioms: vec![11],
+            orig_revoked: false,
+            active_patch_opt: None,
+        });
+        cyc.insert_node(StubDagNode {
+            id: 40, // D: clean acyclic leaf
+            tx_kind: TAG_TX_PROOF_SUBMIT,
+            used_dep_cids: vec![],
+            direct_axioms: vec![13],
+            orig_revoked: false,
+            active_patch_opt: None,
+        });
+
+        let cyc_all = cyc.eval_all_status_with_reasons();
+        for id in [10u32, 20, 30] {
+            let expected = cyc.eval_status_with_reasons(&id).unwrap();
+            assert_eq!(expected.0, StubStatus::Tainted);
+            assert!(!expected.1.is_empty());
+            assert_eq!(cyc_all.get(&id), Some(&expected));
+        }
+        assert_eq!(
+            cyc_all.get(&40),
+            Some(&(StubStatus::Confirmed, Vec::new()))
+        );
+        assert_eq!(cyc.transitive_axioms_sorted(&30), vec![7, 9, 11, 13]);
     }
 }

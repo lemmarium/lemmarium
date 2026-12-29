@@ -25,7 +25,8 @@ use crate::state_leaves::{
     PREFIX_ROSTER_NODE, PREFIX_UNBOND, RosterNodeLeaf, UnbondLeaf,
 };
 use crate::types::{
-    ArchivableItem, BlockHeader, FinalityCert, MAX_BLOB_RAW_BYTES, Network, RecoveryTuple, Vote,
+    ArchivableItem, BlockHeader, FinalityCert, MAX_BLOB_RAW_BYTES, MAX_CHALLENGE_TOTAL_RAW_BYTES,
+    Network, RecoveryTuple, Vote,
 };
 
 pub const SNAPSHOT_VERSION_V1: u8 = 1;
@@ -929,16 +930,12 @@ pub fn verify_snapshot_payload(
     if manifest.height >= 1 {
         required_roster_heights.insert(manifest.height - 1);
     }
-    let mut active_case_ids: BTreeSet<Hash32> = BTreeSet::new();
     let mut active_filed_blocks: BTreeSet<u64> = BTreeSet::new();
     for (k, v) in &payload.state_trees.trees[2] {
         if k.len() == 33 && k[0] == PREFIX_CASE {
             let cv = decode_strict_cbor(v)?;
             let cl = CaseLeaf::from_cbor(&cv)?;
-            let mut case_id = [0u8; 32];
-            case_id.copy_from_slice(&k[1..33]);
             if cl.is_active() {
-                active_case_ids.insert(case_id);
                 active_filed_blocks.insert(cl.filed_block);
             }
             if cl.status == CaseLeaf::STATUS_IN_REVIEW {
@@ -1197,13 +1194,16 @@ pub fn verify_snapshot_payload(
         }
     }
 
-    // 9. Verify `active_auxiliary_payloads.active_case_evidence` when non-empty (`R2D-08`)
+    // 9. Verify `active_auxiliary_payloads.active_case_evidence` when non-empty (`R2D-08` / `R3B-02`):
+    //    EVERY entry MUST match a `role == 5` `archivable_metadata_index` entry at an active `0x24`
+    //    case's `filed_block`, pass exact `raw_bytes` + `chunk_root` verification, and obey the
+    //    `MAX_CHALLENGE_TOTAL_RAW_BYTES` (384 KiB) per-challenge budget.
     if !payload
         .active_auxiliary_payloads
         .active_case_evidence
         .is_empty()
     {
-        if active_case_ids.is_empty() {
+        if active_filed_blocks.is_empty() {
             return Err(SnapshotError::AuxiliaryHashMismatch(
                 "active_case_evidence present while no active 0x24 cases exist",
             ));
@@ -1231,14 +1231,13 @@ pub fn verify_snapshot_payload(
                     "active_case_evidence entry must have 1..=33 blobs",
                 ));
             }
-            let is_active_case_id = active_case_ids.contains(ev_id);
-            let is_active_role5_tx = role5_tx_cids.contains(ev_id);
-            if !is_active_case_id && !is_active_role5_tx {
+            if !role5_tx_cids.contains(ev_id) {
                 return Err(SnapshotError::AuxiliaryHashMismatch(
-                    "active_case_evidence key matches neither active 0x24 case_id nor active role=5 challenge tx_cid",
+                    "active_case_evidence key does not match any active role=5 challenge tx_cid",
                 ));
             }
             let mut prev_bidx: Option<u16> = None;
+            let mut total_raw_bytes: u64 = 0;
             for (bidx, raw) in blobs {
                 if let Some(pb) = prev_bidx
                     && pb >= *bidx
@@ -1253,19 +1252,23 @@ pub fn verify_snapshot_payload(
                         "active_case_evidence blob raw_bytes out of bounds",
                     ));
                 }
-                if is_active_role5_tx {
-                    let Some(item) = role5_archivable.get(&(*ev_id, *bidx)) else {
-                        return Err(SnapshotError::AuxiliaryHashMismatch(
-                            "active_case_evidence blob_index missing from role=5 archivable_metadata_index",
-                        ));
-                    };
-                    if raw.len() != item.raw_bytes as usize
-                        || chunk_root(raw).ok() != Some(item.chunk_root)
-                    {
-                        return Err(SnapshotError::AuxiliaryHashMismatch(
-                            "active_case_evidence blob size or chunk_root mismatch",
-                        ));
-                    }
+                let Some(item) = role5_archivable.get(&(*ev_id, *bidx)) else {
+                    return Err(SnapshotError::AuxiliaryHashMismatch(
+                        "active_case_evidence blob_index missing from role=5 archivable_metadata_index",
+                    ));
+                };
+                if raw.len() != item.raw_bytes as usize
+                    || chunk_root(raw).ok() != Some(item.chunk_root)
+                {
+                    return Err(SnapshotError::AuxiliaryHashMismatch(
+                        "active_case_evidence blob size or chunk_root mismatch",
+                    ));
+                }
+                total_raw_bytes = total_raw_bytes.saturating_add(raw.len() as u64);
+                if total_raw_bytes > MAX_CHALLENGE_TOTAL_RAW_BYTES {
+                    return Err(SnapshotError::AuxiliaryHashMismatch(
+                        "active_case_evidence total raw_bytes per challenge exceeds 384 KiB",
+                    ));
                 }
             }
         }
@@ -1856,5 +1859,240 @@ mod tests {
             project_recovery_roster_for_snapshot(&rec, &empty_roster, &unbond_leaves, &params)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn r3b_02_active_case_evidence_rejects_case_id_bypass_and_384kib_cap() {
+        use crate::state_leaves::key_hash32;
+        use crate::types::calc_case_id;
+
+        let stmt = b"def Goal0 : Prop := True\n";
+        let (kp, bls, params, genesis, store, roots0) = make_single_node_genesis(stmt);
+        let gh = genesis.genesis_hash();
+        let nid = kp.public_key().derive_node_id();
+        let trees0: [Vec<RawKvLeaf>; 4] = [
+            store.scan_prefix(StateTreeId::Roster, &[]),
+            store.scan_prefix(StateTreeId::Stubs, &[]),
+            store.scan_prefix(StateTreeId::Goals, &[]),
+            store.scan_prefix(StateTreeId::Gas, &[]),
+        ];
+        let r0_arr = [
+            roots0.roster_merkle_root_0,
+            roots0.stubs_merkle_root_0,
+            roots0.goals_merkle_root_0,
+            roots0.gas_merkle_root_0,
+        ];
+
+        // Active STATUS_IN_REVIEW 0x24 case filed at block 1, panel_height = 2
+        let target_cid = sha256(b"r3b02-target-stub");
+        let case_id = calc_case_id(&target_cid, 0);
+        let case_leaf = CaseLeaf {
+            target_tx_cid: target_cid,
+            case_nonce: 0,
+            filed_block: 1,
+            panel_height: 2,
+            panel_epoch: 0,
+            review_foundation: "mathlib-v4.36.0".into(),
+            challenger: [0x66; 32],
+            payout_wallet: [0x66; 32],
+            at_risk_nodes_sorted: vec![nid],
+            excluded_nodes_sorted: vec![nid],
+            excluded_wallets_sorted: vec![[0x66; 32]],
+            bond_lemma: 10_000_000_000,
+            status: CaseLeaf::STATUS_IN_REVIEW,
+        };
+        let mut trees_with_case = trees0.clone();
+        trees_with_case[2].push((key_hash32(PREFIX_CASE, &case_id), case_leaf.encode_canonical()));
+        trees_with_case[2].sort_by(|a, b| a.0.cmp(&b.0));
+        let mut jmt2 = JmtTree::new();
+        for (k, v) in &trees_with_case[2] {
+            jmt2.insert_raw(k, v);
+        }
+        let roots_case = [r0_arr[0], r0_arr[1], jmt2.root(), r0_arr[3]];
+
+        let hdr1 = BlockHeader {
+            genesis_hash: gh,
+            block_height: 1,
+            prev_block_hash: roots0.genesis_state_hash,
+            orig_proposer_id: nid,
+            orig_round: 0,
+            timestamp_utc: 1_700_000_060,
+            body_hash: sha256(b"r3b02-b1"),
+            proposer_bls_reveal: bls.sign_pop(b"r3b02-s1"),
+            roster_merkle_root: r0_arr[0],
+            stubs_merkle_root: r0_arr[1],
+            goals_state_merkle_root: r0_arr[2],
+            gas_state_merkle_root: r0_arr[3],
+            next_block_seed: sha256(b"r3b02-seed1"),
+            next_base_rate: 1_000_000,
+            next_ema_base_rate: 1_000_000,
+            next_transfer_fee_lemma: 2_000_000,
+        };
+        let fc1 = sign_header_fc(&hdr1, 0, &kp, Network::Devnet, &gh);
+        let hdr2 = BlockHeader {
+            genesis_hash: gh,
+            block_height: 2,
+            prev_block_hash: hdr1.header_hash(),
+            orig_proposer_id: nid,
+            orig_round: 0,
+            timestamp_utc: 1_700_000_120,
+            body_hash: sha256(b"r3b02-b2"),
+            proposer_bls_reveal: bls.sign_pop(b"r3b02-s2"),
+            roster_merkle_root: roots_case[0],
+            stubs_merkle_root: roots_case[1],
+            goals_state_merkle_root: roots_case[2],
+            gas_state_merkle_root: roots_case[3],
+            next_block_seed: sha256(b"r3b02-seed2"),
+            next_base_rate: 1_000_000,
+            next_ema_base_rate: 1_000_000,
+            next_transfer_fee_lemma: 2_000_000,
+        };
+        let fc2 = sign_header_fc(&hdr2, 0, &kp, Network::Devnet, &gh);
+
+        let base_cp = StateSnapshotPayload {
+            anchor_header: SnapshotAnchorHeader::Block {
+                header: hdr2.clone(),
+                finality_cert: fc2.clone(),
+                recovery_bundle: vec![],
+            },
+            state_trees: SnapshotStateTrees {
+                trees: trees_with_case,
+            },
+            certified_lookback_window: SnapshotLookbackWindow {
+                headers_sorted: vec![(hdr1, fc1), (hdr2.clone(), fc2)],
+                rosters_sorted: vec![
+                    (0, trees0[0].clone()),
+                    (1, trees0[0].clone()),
+                    (2, trees0[0].clone()),
+                ],
+            },
+            active_auxiliary_payloads: SnapshotAuxiliaryPayloads {
+                open_goal_statements: vec![("g0".into(), stmt.to_vec())],
+                active_case_evidence: vec![],
+            },
+            archivable_metadata_index: vec![],
+        };
+
+        let verify_cp = |p: &StateSnapshotPayload| {
+            let raw = p.encode_canonical();
+            let (chunks, hashes) = split_snapshot_chunks(&raw, 65_536);
+            let man = StateSnapshotManifest {
+                version: SNAPSHOT_VERSION_V1,
+                network: Network::Devnet,
+                genesis_hash: gh,
+                height: 2,
+                block_header_hash: hdr2.header_hash(),
+                state_roots: roots_case,
+                chunk_size_bytes: 65_536,
+                total_payload_bytes: raw.len() as u64,
+                chunk_hashes: hashes,
+            };
+            let msha = man.manifest_sha256();
+            verify_snapshot_payload(
+                &man,
+                &msha,
+                Network::Devnet,
+                &gh,
+                &genesis.genesis_seed,
+                &roots0.roster_merkle_root_0,
+                &chunks,
+                &params,
+                &LipRegistry::new(),
+            )
+        };
+
+        // 1. Keying active_case_evidence by an active 0x24 case_id (not matching any role=5
+        //    archivable item) MUST be REJECTED (closes R3B-02 unverified bypass)!
+        let mut cp_case_id_bypass = base_cp.clone();
+        cp_case_id_bypass.active_auxiliary_payloads.active_case_evidence =
+            vec![(case_id, vec![(0, b"unverified garbage bytes".to_vec())])];
+        assert!(matches!(
+            verify_cp(&cp_case_id_bypass),
+            Err(SnapshotError::AuxiliaryHashMismatch(_))
+        ));
+
+        // 2. Valid role=5 challenge evidence totaling exact 384 KiB (256 KiB + 128 KiB) PASSES!
+        let chal_tx_cid = sha256(b"r3b02-challenge-tx");
+        let blob_256k = vec![0xA5u8; MAX_BLOB_RAW_BYTES as usize];
+        let blob_128k = vec![0x5Au8; (MAX_CHALLENGE_TOTAL_RAW_BYTES as usize) - (MAX_BLOB_RAW_BYTES as usize)];
+        let item0 = ArchivableItem {
+            tx_cid: chal_tx_cid,
+            blob_index: 0,
+            content_role: 5,
+            raw_bytes: blob_256k.len() as u32,
+            chunk_root: chunk_root(&blob_256k).unwrap(),
+        };
+        let item1_exact = ArchivableItem {
+            tx_cid: chal_tx_cid,
+            blob_index: 1,
+            content_role: 5,
+            raw_bytes: blob_128k.len() as u32,
+            chunk_root: chunk_root(&blob_128k).unwrap(),
+        };
+        let mut cp_exact_384k = base_cp.clone();
+        cp_exact_384k.archivable_metadata_index = vec![(1, item0.clone()), (1, item1_exact)];
+        cp_exact_384k.active_auxiliary_payloads.active_case_evidence = vec![(
+            chal_tx_cid,
+            vec![(0, blob_256k.clone()), (1, blob_128k)],
+        )];
+        verify_cp(&cp_exact_384k).unwrap();
+
+        // 3. Challenge evidence totaling 384 KiB + 1 byte (each blob individually <= 256 KiB and
+        //    matching archivable_metadata_index) MUST be REJECTED!
+        let blob_128k_plus_1 =
+            vec![0x5Bu8; (MAX_CHALLENGE_TOTAL_RAW_BYTES as usize) - (MAX_BLOB_RAW_BYTES as usize) + 1];
+        let item1_over = ArchivableItem {
+            tx_cid: chal_tx_cid,
+            blob_index: 1,
+            content_role: 5,
+            raw_bytes: blob_128k_plus_1.len() as u32,
+            chunk_root: chunk_root(&blob_128k_plus_1).unwrap(),
+        };
+        let mut cp_over_384k = base_cp.clone();
+        cp_over_384k.archivable_metadata_index = vec![(1, item0), (1, item1_over)];
+        cp_over_384k.active_auxiliary_payloads.active_case_evidence = vec![(
+            chal_tx_cid,
+            vec![(0, blob_256k), (1, blob_128k_plus_1)],
+        )];
+        assert!(matches!(
+            verify_cp(&cp_over_384k),
+            Err(SnapshotError::AuxiliaryHashMismatch(_))
+        ));
+
+        // 4. Non-role=5 archivable item at active filed_block MUST be REJECTED!
+        let non_role5_tx = sha256(b"r3b02-non-role5");
+        let small_raw = b"theorem x : True := trivial\n".to_vec();
+        let non_role5_item = ArchivableItem {
+            tx_cid: non_role5_tx,
+            blob_index: 0,
+            content_role: 1,
+            raw_bytes: small_raw.len() as u32,
+            chunk_root: chunk_root(&small_raw).unwrap(),
+        };
+        let mut cp_non_role5 = base_cp.clone();
+        cp_non_role5.archivable_metadata_index = vec![(1, non_role5_item)];
+        cp_non_role5.active_auxiliary_payloads.active_case_evidence =
+            vec![(non_role5_tx, vec![(0, small_raw.clone())])];
+        assert!(matches!(
+            verify_cp(&cp_non_role5),
+            Err(SnapshotError::AuxiliaryHashMismatch(_))
+        ));
+
+        // 5. Role=5 archivable item at a block height NOT matching any active case's filed_block MUST be REJECTED!
+        let wrong_h_item = ArchivableItem {
+            tx_cid: non_role5_tx,
+            blob_index: 0,
+            content_role: 5,
+            raw_bytes: small_raw.len() as u32,
+            chunk_root: chunk_root(&small_raw).unwrap(),
+        };
+        let mut cp_wrong_h = base_cp;
+        cp_wrong_h.archivable_metadata_index = vec![(2, wrong_h_item)];
+        cp_wrong_h.active_auxiliary_payloads.active_case_evidence =
+            vec![(non_role5_tx, vec![(0, small_raw)])];
+        assert!(matches!(
+            verify_cp(&cp_wrong_h),
+            Err(SnapshotError::AuxiliaryHashMismatch(_))
+        ));
     }
 }

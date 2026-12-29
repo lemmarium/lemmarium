@@ -29,7 +29,7 @@ use lemmarium_protocol::types::{
     TAG_ARCHIVE_AUDIT_PROOF, TAG_COMMITTEE_CONFIRM, TAG_COMMITTEE_REJECT, TAG_DA_PUSH_SOURCE,
     TAG_DA_RECEIPT, TAG_SOURCE_RESPONSE, TAG_TX_RECORD_RESPONSE, TAG_WANT_SOURCE,
     TAG_WANT_TX_RECORD, TxExecutionRecord, TxPayloadHead, TxRecordResponse, WantSource,
-    WantTxRecord,
+    WantTxRecord, WireFrame,
 };
 
 use crate::archive::{
@@ -41,8 +41,9 @@ use crate::p2p::committee::CommitteeManager;
 use crate::p2p::rpc_bridge::NodeEvent;
 use crate::p2p::s2d::S2dAssembler;
 use crate::p2p::wire::{
-    read_frame, read_status, read_status_and_frame, write_status, write_status_and_frame,
-    write_status_and_frame_timeout, write_typed_frame, write_typed_frame_timeout,
+    WireIoError, read_frame_expected_tag, read_status, read_status_and_frame, write_status,
+    write_status_and_frame, write_status_and_frame_timeout, write_typed_frame,
+    write_typed_frame_timeout,
 };
 use crate::snapshot::{export_checkpoint_snapshot, import_checkpoint_snapshot_with_archive};
 use crate::storage::SqliteChainStore;
@@ -146,16 +147,9 @@ impl LiveP2pNode {
             return Ok(Err(status));
         }
         // Single-reply stream: either EOF immediately (single-byte `0x00` ack) OR `Frame(0x78)`.
-        match read_frame(&mut recv, Duration::from_secs(4)).await {
-            Ok((frame, val)) => {
-                if frame.msg_tag != TAG_DA_RECEIPT {
-                    return Err(format!("unexpected 0x77 response tag 0x{:02x}", frame.msg_tag));
-                }
-                let rcpt = DaReceipt::from_cbor(&val).map_err(|e| e.to_string())?;
-                Ok(Ok(Some(rcpt)))
-            }
-            Err(_) => Ok(Ok(None)),
-        }
+        // Enforce `TAG_DA_RECEIPT` on the 5-byte header BEFORE allocating/reading payload (`R3A-01`).
+        let res = read_frame_expected_tag(&mut recv, TAG_DA_RECEIPT, Duration::from_secs(4)).await;
+        decode_0x77_receipt_read(res).map(Ok)
     }
 
     /// Pull a single source blob via `0x72 WANT_SOURCE` -> `0x73 SOURCE_RESPONSE`.
@@ -809,6 +803,7 @@ pub(super) async fn handle_gossip_tx_bytes(node: Arc<NodeInner>, bytes: &[u8]) {
 pub(super) async fn ingest_committee_record(node: Arc<NodeInner>, record: TxExecutionRecord) {
     let tx_cid = record.tx_header.tx_cid();
     let manifest_hash = record.tx_header.manifest_hash();
+    let tx_block_ref = record.tx_header.block_ref;
     let is_pass = record.outcome_cert.outcome.verdict_kind == CommitteeOutcome::VERDICT_PASS;
     let manifest = record.tx_header.payload_head.content_manifest().to_vec();
 
@@ -926,14 +921,18 @@ pub(super) async fn ingest_committee_record(node: Arc<NodeInner>, record: TxExec
     // the blobs locally (e.g. wasn't a direct `0x77` target), automatically pull via `0x72` from
     // peers and emit `0x78` (`SPEC-01 §3.4` automatic replica convergence)!
     if node.is_archive && is_pass && !manifest.is_empty() {
-        let missing: Vec<(u16, ContentBlobRef)> = {
+        let (missing, expire_after_height): (Vec<(u16, ContentBlobRef)>, Option<u64>) = {
             let core = node.core.lock().unwrap();
-            manifest
+            let missing = manifest
                 .iter()
                 .enumerate()
                 .filter(|(idx, _)| !core.archive.has_archived_blob(&tx_cid, *idx as u16))
                 .map(|(idx, r)| (idx as u16, r.clone()))
-                .collect()
+                .collect();
+            // R3D-04: Uncommitted `0x80` gossip-converged blobs MUST carry `expire_after_height`
+            // so `compact_tail_at_height` reclaims them if the tx is never included in a block!
+            let win = core.store.params_at(tx_block_ref).tx_inclusion_window_blocks;
+            (missing, Some(tx_block_ref.saturating_add(win)))
         };
         if !missing.is_empty() {
             let node_c = node.clone();
@@ -954,6 +953,7 @@ pub(super) async fn ingest_committee_record(node: Arc<NodeInner>, record: TxExec
                             &candidate_peers,
                             &item,
                             Some(blob_ref.cid),
+                            expire_after_height,
                         )
                         .await,
                         Ok(true)
@@ -1024,12 +1024,15 @@ async fn archive_candidate_peers(node: &NodeInner) -> Vec<NodeId> {
 
 /// Pull a single missing `ArchivableItem` blob via `0x72 WANT_SOURCE` from `peers` (pivoting cleanly
 /// past `0x01 NOT_FOUND` and `blob_zstd = None` evicted hot nodes), verify `raw_bytes`, optional
-/// `expected_cid`, and `chunk_root`, and persist into local `ArchiveDaStore`.
+/// `expected_cid`, and `chunk_root`, and persist into local `ArchiveDaStore` with `expire_after_height`
+/// (`None` ONLY for committed `ArchivableList` items; `Some(block_ref + window)` for uncommitted `0x80`
+/// gossip-converged items so unincluded orphans are GC'd by `compact_tail_at_height`, `R3D-04`).
 async fn fetch_and_store_archivable_blob(
     node: &Arc<NodeInner>,
     peers: &[NodeId],
     item: &ArchivableItem,
     expected_cid: Option<Hash32>,
+    expire_after_height: Option<u64>,
 ) -> Result<bool, String> {
     for &p in peers {
         let Ok(conn) = get_or_connect_peer(node.clone(), p, None).await else {
@@ -1047,7 +1050,7 @@ async fn fetch_and_store_archivable_blob(
                 .lock()
                 .unwrap()
                 .archive
-                .store_verified_archivable_blob(item, &raw)
+                .store_verified_archivable_blob_with_expiry(item, &raw, expire_after_height)
                 .map_err(|e| e.to_string())?;
             return Ok(true);
         }
@@ -1875,7 +1878,7 @@ async fn sync_archive_backfill(node: &Arc<NodeInner>, peers: &[NodeId]) -> Resul
         if already_have {
             continue;
         }
-        if !fetch_and_store_archivable_blob(node, peers, &item, None).await? {
+        if !fetch_and_store_archivable_blob(node, peers, &item, None, None).await? {
             return Err(format!(
                 "failed to backfill archivable item ({}, idx={}) from any peer",
                 hex::encode(&item.tx_cid[..4]),
@@ -1914,16 +1917,24 @@ pub(super) async fn run_archive_da_convergence_retry_tick(node: Arc<NodeInner>) 
     let candidate_peers = archive_candidate_peers(&node).await;
 
     for tx_cid in unconfirmed_cids {
-        let (items, maybe_mh) = {
+        let (items, maybe_mh, expire_after_height) = {
             let core = node.core.lock().unwrap();
-            let items = core
+            let committed_items = core
                 .store
                 .get_archivable_items_for_tx(&tx_cid)
                 .unwrap_or_default();
-            let items = if !items.is_empty() {
-                items
+            let (items, expire_after_height) = if !committed_items.is_empty() {
+                (committed_items, None)
             } else if let Some(rec) = core.pending_records.get(&tx_cid) {
-                rec.tx_header
+                // R3D-04: Uncommitted `pending_records` MUST carry `expire_after_height` so
+                // unincluded `0x80` blobs cannot bypass `R2D-09` tail orphan GC!
+                let win = core
+                    .store
+                    .params_at(rec.tx_header.block_ref)
+                    .tx_inclusion_window_blocks;
+                let exp = rec.tx_header.block_ref.saturating_add(win);
+                let pending_items = rec
+                    .tx_header
                     .payload_head
                     .content_manifest()
                     .iter()
@@ -1935,9 +1946,10 @@ pub(super) async fn run_archive_da_convergence_retry_tick(node: Arc<NodeInner>) 
                         raw_bytes: b.raw_bytes,
                         chunk_root: b.chunk_root,
                     })
-                    .collect()
+                    .collect();
+                (pending_items, Some(exp))
             } else {
-                Vec::new()
+                (Vec::new(), None)
             };
             let mh = lookup_manifest_hash(
                 &core.store,
@@ -1945,7 +1957,7 @@ pub(super) async fn run_archive_da_convergence_retry_tick(node: Arc<NodeInner>) 
                 &core.tx_manifest_hashes,
                 &tx_cid,
             );
-            (items, mh)
+            (items, mh, expire_after_height)
         };
         if items.is_empty() {
             continue;
@@ -1962,7 +1974,14 @@ pub(super) async fn run_archive_da_convergence_retry_tick(node: Arc<NodeInner>) 
                 continue;
             }
             if !matches!(
-                fetch_and_store_archivable_blob(&node, &candidate_peers, item, None).await,
+                fetch_and_store_archivable_blob(
+                    &node,
+                    &candidate_peers,
+                    item,
+                    None,
+                    expire_after_height,
+                )
+                .await,
                 Ok(true)
             ) {
                 all_present = false;
@@ -2153,6 +2172,37 @@ async fn maybe_send_seal_heartbeat(node: Arc<NodeInner>) {
     }
 }
 
+/// Classify the trailing `0x78 DA_RECEIPT` read after an `0x00 OK` status on `0x77 DA_PUSH_SOURCE`:
+/// - `Ok(Some(receipt))`: valid `TAG_DA_RECEIPT` frame from an Archive peer.
+/// - `Ok(None)`: clean stream EOF immediately after single-byte `0x00` ack (non-archive peer).
+/// - `Err(_)`: wrong 5-byte header tag (e.g. malicious `8 MiB` `0x61`/`0x75`), oversized frame,
+///   corrupt CBOR, truncated body, or timeout (`R3A-01`).
+fn decode_0x77_receipt_read(
+    res: Result<(WireFrame, CborValue), WireIoError>,
+) -> Result<Option<DaReceipt>, String> {
+    match res {
+        Ok((frame, val)) => {
+            if frame.msg_tag != TAG_DA_RECEIPT {
+                return Err(format!(
+                    "unexpected 0x77 response tag 0x{:02x}",
+                    frame.msg_tag
+                ));
+            }
+            let rcpt = DaReceipt::from_cbor(&val).map_err(|e| e.to_string())?;
+            Ok(Some(rcpt))
+        }
+        Err(WireIoError::StreamRead(msg))
+            if msg.contains("while reading wire frame header")
+                || msg.contains("finished too early")
+                || msg.contains("stream closed")
+                || msg.contains("closed stream") =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 pub(in crate::p2p) async fn maybe_seal_new_sectors_and_heartbeat(node: Arc<NodeInner>) {
     if !node.is_archive {
         return;
@@ -2306,5 +2356,83 @@ mod tests {
             !flag.load(Ordering::Acquire),
             "AtomicFlagGuard MUST reset flag to false on drop"
         );
+    }
+
+    #[test]
+    fn push_0x77_receipt_read_accepts_receipt_and_clean_eof_but_rejects_wrong_tag_and_errors() {
+        use lemmarium_protocol::types::{
+            DaReceipt, FrameError, StreamStatus, TAG_BLOCK_PROPOSE, TAG_BLOCK_RESPONSE,
+            TAG_DA_RECEIPT, WireFrame,
+        };
+
+        use crate::p2p::wire::WireIoError;
+
+        use super::decode_0x77_receipt_read;
+
+        let rcpt = DaReceipt {
+            tx_cid: [0x11; 32],
+            manifest_hash: [0x22; 32],
+            archive_node_id: [0x33; 32],
+            sig: AuthSig {
+                alg_id: SIG_ALG_ED25519,
+                sig_bytes: vec![0x44; 64],
+            },
+        };
+        let ok_frame = WireFrame {
+            msg_tag: TAG_DA_RECEIPT,
+            payload_cbor: rcpt.encode_canonical(),
+        };
+        assert_eq!(
+            decode_0x77_receipt_read(Ok((ok_frame, rcpt.to_cbor()))).unwrap(),
+            Some(rcpt)
+        );
+
+        // Single-byte `0x00` ack followed by clean stream FIN -> `Ok(None)`
+        assert_eq!(
+            decode_0x77_receipt_read(Err(WireIoError::StreamRead(
+                "unexpected EOF while reading wire frame header".into(),
+            )))
+            .unwrap(),
+            None
+        );
+
+        // Malicious peer replying with `0x61`/`0x75` header rejected BEFORE allocation MUST err!
+        assert!(
+            decode_0x77_receipt_read(Err(WireIoError::UnexpectedTag {
+                expected: TAG_DA_RECEIPT,
+                actual: TAG_BLOCK_PROPOSE,
+            }))
+            .is_err()
+        );
+        assert!(
+            decode_0x77_receipt_read(Err(WireIoError::UnexpectedTag {
+                expected: TAG_DA_RECEIPT,
+                actual: TAG_BLOCK_RESPONSE,
+            }))
+            .is_err()
+        );
+        assert!(
+            decode_0x77_receipt_read(Err(WireIoError::RejectedByHeader(
+                StreamStatus::InvalidMsg,
+            )))
+            .is_err()
+        );
+        assert!(
+            decode_0x77_receipt_read(Err(WireIoError::Frame(
+                FrameError::ExceedsMaxFrameBytes {
+                    tag: TAG_DA_RECEIPT,
+                    len: 8 * 1024 * 1024,
+                    max: 16 * 1024,
+                },
+            )))
+            .is_err()
+        );
+        assert!(
+            decode_0x77_receipt_read(Err(WireIoError::StreamRead(
+                "unexpected EOF before wire frame body complete".into(),
+            )))
+            .is_err()
+        );
+        assert!(decode_0x77_receipt_read(Err(WireIoError::Timeout)).is_err());
     }
 }

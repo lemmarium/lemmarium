@@ -1667,7 +1667,7 @@ fn tokenize_live_lean_code(code: &str) -> Vec<&str> {
     tokens
 }
 
-/// Hardened lexical static escape screen for Lean 4.36.0 source (`SPEC-02 §2.1`, `SPEC-05 §3.2`, `R2B-07`).
+/// Hardened lexical static escape screen for Lean 4.36.0 source (`SPEC-02 §2.1`, `SPEC-05 §3.2`, `R2B-07`, `R3D-01`).
 pub fn scan_static_escapes(source: &str) -> Result<(), PreflightStaticError> {
     const FORBIDDEN_EXACT_TOKENS: &[&str] = &[
         "axiom",
@@ -1691,6 +1691,18 @@ pub fn scan_static_escapes(source: &str) -> Result<(), PreflightStaticError> {
         "run_tac",
         "run_elab",
         "run_meta",
+        "run_io",
+        "by_elab",
+        "by_elabq",
+        "include_str",
+        "evalTerm",
+        "evalExpr",
+        "evalConst",
+        "dbg_trace",
+        "dbgTrace",
+        "dbgTraceVal",
+        "dbgSleep",
+        "Task",
         "set_option",
         "#eval",
         "#guard",
@@ -1718,6 +1730,11 @@ pub fn scan_static_escapes(source: &str) -> Result<(), PreflightStaticError> {
         "Lemmarium.Stub",
         "LeanExport",
         "_LmrWrap",
+        "Std.Internal.UV",
+        "Std.Net",
+        "Std.Time",
+        "Std.Process",
+        "Init.System",
     ];
     const FORBIDDEN_IMPORT_PREFIXES: &[&str] = &[
         "Lean",
@@ -1730,9 +1747,16 @@ pub fn scan_static_escapes(source: &str) -> Result<(), PreflightStaticError> {
         "_LmrWrap",
         "Mathlib.Tactic.RunTac",
         "Mathlib.Tactic.RunCmd",
-        "Init.System.IO",
-        "Init.System.FilePath",
-        "Init.System.Platform",
+        "Init.System",
+        "Std.Internal.UV",
+        "Std.Net",
+        "Std.Time",
+        "Std.Process",
+        "BaseIO",
+        "EIO",
+        "EST",
+        "RealWorld",
+        "Task",
     ];
 
     let live_code = strip_protected_literals_for_scan(source)
@@ -1756,11 +1780,34 @@ pub fn scan_static_escapes(source: &str) -> Result<(), PreflightStaticError> {
         let last_seg = norm.rsplit('.').next().unwrap_or(norm);
         if matches!(
             last_seg,
-            "sorryAx" | "__LMR_PROOF_ERASED__" | "_LmrWrap" | "ofReduceBool" | "trustCompiler"
-        ) || norm
-            .split('.')
-            .any(|seg| matches!(seg, "__LMR_PROOF_ERASED__" | "_LmrWrap"))
-        {
+            "sorryAx"
+                | "__LMR_PROOF_ERASED__"
+                | "_LmrWrap"
+                | "ofReduceBool"
+                | "trustCompiler"
+                | "by_elab"
+                | "by_elabq"
+                | "include_str"
+                | "run_io"
+                | "evalTerm"
+                | "evalExpr"
+                | "evalConst"
+                | "dbg_trace"
+                | "dbgTrace"
+                | "dbgTraceVal"
+                | "dbgSleep"
+        ) || norm.split('.').any(|seg| {
+            matches!(
+                seg,
+                "__LMR_PROOF_ERASED__"
+                    | "_LmrWrap"
+                    | "Task"
+                    | "BaseIO"
+                    | "EIO"
+                    | "EST"
+                    | "RealWorld"
+            )
+        }) {
             return Err(PreflightStaticError::StaticEscape(alloc::format!(
                 "forbidden primitive '{tok}'"
             )));
@@ -2704,6 +2751,9 @@ mod tests {
             "def s := s!\"{\"sorry\"}\"\n",
             "def arr := #[1, 2, 3]\n",
             "import Mathlib.Data.Nat.Basic\npublic theorem ok : True := trivial\n",
+            "def note1 := \"by_elab by_elabq include_str run_io\"\n",
+            "def note2 := r#\"include_str \"/proc/self/environ\" Task.spawn BaseIO Std.Time\"#\n",
+            "def est : Nat := 1\ndef task_count : Nat := 2\n",
         ];
         for src in safe_cases {
             assert!(
@@ -2763,6 +2813,39 @@ mod tests {
             "def c := '\"'\npublic axiom after_quote_char : False\n",
             "def x := «Lean».ofReduceBool\n",
             "def x := _root_.Lean.trustCompiler\n",
+            // R3D-01: Built-in elaborator / non-deterministic stdlib bans
+            "def leak := include_str \"/proc/self/environ\"\n",
+            "def x : True := by_elab pure ()\n",
+            "def x : True := by_elabq pure ()\n",
+            "def x := run_io (pure ())\n",
+            "def x := evalTerm Nat\n",
+            "def x := Lean.Meta.evalExpr Nat\n",
+            "def x := evalConst Nat\n",
+            "def x := dbg_trace \"leak\"; 1\n",
+            "def x := dbgTrace \"leak\" fun () => 1\n",
+            "def x := dbgTraceVal 1\n",
+            "def x := dbgSleep 1000 fun () => 1\n",
+            "def x := Task.spawn fun () => 1\n",
+            "def x : Task Nat := Task.pure 1\n",
+            "def x : BaseIO Unit := pure ()\n",
+            "def x : EIO Empty Unit := pure ()\n",
+            "def x : EST Empty Unit Unit := pure ()\n",
+            "def x := IO.RealWorld\n",
+            "import Std.Time\n",
+            "import Std.Time.Timestamp\n",
+            "import Std.Net\n",
+            "import Std.Process\n",
+            "import Std.Internal.UV\n",
+            "import Init.System\n",
+            "import BaseIO\n",
+            "import EIO\n",
+            "import EST\n",
+            "import RealWorld\n",
+            "def now := Std.Time.Timestamp.now\n",
+            "def sock := Std.Net.Socket\n",
+            "def uv := Std.Internal.UV.Loop\n",
+            "def proc := Std.Process.output\n",
+            "def sys := Init.System.FilePath\n",
         ];
         for src in evil_cases {
             assert!(

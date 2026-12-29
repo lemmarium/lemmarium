@@ -942,6 +942,9 @@ async fn test_m3_03_global_4continent_wan_40mbps_lossy_16node_4mib_rs_fec_and_tx
     let mut total_pulls = 0u64;
     let mut total_fallbacks = 0u64;
     let mut total_busy = 0u64;
+    let mut total_hs_rej = 0u64;
+    let mut total_pull_to = 0u64;
+    let mut total_peers = 0usize;
     for &i in &survivors {
         assert_eq!(
             nodes_arc[i].state_roots(),
@@ -955,6 +958,9 @@ async fn test_m3_03_global_4continent_wan_40mbps_lossy_16node_4mib_rs_fec_and_tx
         total_pulls += m.shard_pulls_sent;
         total_fallbacks += m.block_fallbacks_0x74;
         total_busy += m.shard_upload_busy_replies;
+        total_hs_rej += m.handshakes_rejected;
+        total_pull_to += m.shard_pulls_timeout;
+        total_peers += m.connected_peers;
     }
 
     let mut remote_latencies: Vec<f64> = arrived
@@ -977,7 +983,8 @@ async fn test_m3_03_global_4continent_wan_40mbps_lossy_16node_4mib_rs_fec_and_tx
     assert_eq!(total_lagged_tx, 0, "TopicId_tx must have ZERO Event::Lagged!");
     assert!(
         p99 < 8_000.0,
-        "4-continent 40Mbps lossy P99 ({p99:.1} ms) must stay under 8s BFT round budget!"
+        "4-continent 40Mbps lossy P99 ({p99:.1} ms) must stay under 8s BFT round budget! P50={p50:.0}ms P95={p95:.0}ms MAX={max_ms:.0}ms pulls={total_pulls} busy={total_busy} pull_to={total_pull_to} fb74={total_fallbacks} hs_rej={total_hs_rej} avg_peers={:.1} arrived={arrived:?}",
+        total_peers as f64 / survivors.len() as f64
     );
 
     println!(

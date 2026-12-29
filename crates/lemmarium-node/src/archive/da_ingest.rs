@@ -400,24 +400,39 @@ impl ArchiveDaStore {
         item: &ArchivableItem,
         raw: &[u8],
     ) -> Result<(), ArchiveError> {
-        if raw.len() != item.raw_bytes as usize {
+        self.store_verified_archivable_blob_with_expiry(item, raw, None)
+    }
+
+    /// Persist a single verified raw blob directly into `tail_<gen:06>.zst` with an optional
+    /// orphan expiry height (`R2D-09`, `R3D-04`):
+    /// - `None`: committed `ArchivableList` item (clears any prior `expire_after_height` in SQLite
+    ///   when `(tx_cid, blob_index)` is already present).
+    /// - `Some(exp)`: uncommitted `0x80` gossip-converged item reclaimed by `compact_tail_at_height`
+    ///   once `local_head > exp` if never included in `ArchivableList`.
+    pub fn store_verified_archivable_blob_with_expiry(
+        &mut self,
+        item: &ArchivableItem,
+        raw_bytes: &[u8],
+        expire_after_height: Option<u64>,
+    ) -> Result<(), ArchiveError> {
+        if raw_bytes.len() != item.raw_bytes as usize {
             return Err(ArchiveError::IntegrityMismatch("backfill raw_bytes mismatch"));
         }
-        let computed_root = chunk_root(raw)
+        let computed_root = chunk_root(raw_bytes)
             .map_err(|_| ArchiveError::IntegrityMismatch("backfill chunk_root failed"))?;
         if computed_root != item.chunk_root {
             return Err(ArchiveError::IntegrityMismatch("backfill chunk_root mismatch"));
         }
         let blob_ref = ContentBlobRef {
             role: item.content_role,
-            cid: sha256(raw),
+            cid: sha256(raw_bytes),
             raw_bytes: item.raw_bytes,
             chunk_root: item.chunk_root,
         };
         self.persist_blobs_to_tail_atomic(
             item.tx_cid,
-            &[(item.blob_index, blob_ref, raw.to_vec())],
-            None,
+            &[(item.blob_index, blob_ref, raw_bytes.to_vec())],
+            expire_after_height,
         )
     }
 
@@ -1365,5 +1380,123 @@ mod tests {
 
         drop(arch);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn gossip_converged_uncommitted_blob_expires_while_committed_and_promoted_survive() {
+        let mut arch = ArchiveDaStore::open_in_memory(true, DEFAULT_HOT_CACHE_MAX_BYTES).unwrap();
+
+        let make_item = |label: &[u8], fill: u8, len: usize| -> (ArchivableItem, Vec<u8>) {
+            let mut raw = vec![fill; len];
+            raw[..label.len().min(len)].copy_from_slice(&label[..label.len().min(len)]);
+            let item = ArchivableItem {
+                tx_cid: sha256(label),
+                blob_index: 0,
+                content_role: 1,
+                raw_bytes: raw.len() as u32,
+                chunk_root: chunk_root(&raw).unwrap(),
+            };
+            (item, raw)
+        };
+
+        let (orphan_item, orphan_raw) = make_item(b"r3d04-uncommitted-orphan", 0xA1, 4096);
+        let (committed_item, committed_raw) = make_item(b"r3d04-committed-backfill", 0xB2, 2048);
+        let (later_included_item, later_included_raw) =
+            make_item(b"r3d04-later-included", 0xC3, 2048);
+        let (backfill_promoted_item, backfill_promoted_raw) =
+            make_item(b"r3d04-backfill-promoted", 0xD4, 2048);
+
+        // 1. Store uncommitted gossip-converged orphan with `expire_after_height = Some(25)`
+        arch.store_verified_archivable_blob_with_expiry(&orphan_item, &orphan_raw, Some(25))
+            .unwrap();
+        // 2. Store committed backfill blob with `None` (permanent)
+        arch.store_verified_archivable_blob(&committed_item, &committed_raw)
+            .unwrap();
+        // 3. Store uncommitted gossip-converged blob that will later be included in ArchivableList
+        arch.store_verified_archivable_blob_with_expiry(
+            &later_included_item,
+            &later_included_raw,
+            Some(25),
+        )
+        .unwrap();
+        // 4. Store uncommitted gossip-converged blob later backfilled with `expire_after_height = None`
+        arch.store_verified_archivable_blob_with_expiry(
+            &backfill_promoted_item,
+            &backfill_promoted_raw,
+            Some(25),
+        )
+        .unwrap();
+        let tail_before_gc = arch.tail_zst_bytes();
+
+        // At height 25 (`local_head == expire_after_height`), nothing has expired yet!
+        assert!(!arch.has_expired_tail_orphans(25));
+        assert_eq!(
+            arch.compact_tail_at_height(25, 0, |_, _| None).unwrap(),
+            (0, 0)
+        );
+        assert!(arch.has_archived_blob(&orphan_item.tx_cid, 0));
+
+        // Calling `store_verified_archivable_blob_with_expiry(..., None)` on an already-present
+        // expiring row MUST clear `expire_after_height = NULL` without duplicating tail bytes!
+        arch.store_verified_archivable_blob_with_expiry(
+            &backfill_promoted_item,
+            &backfill_promoted_raw,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            arch.tail_zst_bytes(),
+            tail_before_gc,
+            "promoting existing row to permanent MUST NOT append duplicate tail bytes"
+        );
+
+        // At height 26 (`local_head > 25`), `orphan_item` is unincluded and MUST be reclaimed,
+        // while `later_included_item` (present in lookup_span), `committed_item` (`None`), and
+        // `backfill_promoted_item` (expiry cleared to `NULL`) MUST ALL survive!
+        assert!(arch.has_expired_tail_orphans(26));
+        let (promoted, dropped) = arch
+            .compact_tail_at_height(26, 0, |cid, bi| {
+                (*cid == later_included_item.tx_cid && bi == 0).then_some((0, 1))
+            })
+            .unwrap();
+        assert_eq!(promoted, 0);
+        assert_eq!(
+            dropped, 1,
+            "ONLY the unincluded expired gossip-converged orphan MUST be dropped!"
+        );
+        assert!(
+            !arch.has_archived_blob(&orphan_item.tx_cid, 0),
+            "expired gossip-converged orphan MUST be deleted from archive_blobs"
+        );
+        assert_eq!(
+            arch.read_archived_blob(&orphan_item.tx_cid, 0).unwrap(),
+            None
+        );
+        assert!(
+            arch.tail_zst_bytes() < tail_before_gc,
+            "tail bytes MUST shrink after reclaiming expired gossip-converged orphan"
+        );
+
+        // All 3 permanent/committed items MUST remain intact with `expire_after_height = NULL`
+        assert!(!arch.has_expired_tail_orphans(100));
+        assert_eq!(
+            arch.compact_tail_at_height(100, 0, |_, _| None).unwrap(),
+            (0, 0),
+            "committed, lookup_span-cleared, and backfill-promoted blobs MUST survive future GC"
+        );
+        assert_eq!(
+            arch.read_archived_blob(&committed_item.tx_cid, 0).unwrap(),
+            Some(committed_raw)
+        );
+        assert_eq!(
+            arch.read_archived_blob(&later_included_item.tx_cid, 0)
+                .unwrap(),
+            Some(later_included_raw)
+        );
+        assert_eq!(
+            arch.read_archived_blob(&backfill_promoted_item.tx_cid, 0)
+                .unwrap(),
+            Some(backfill_promoted_raw)
+        );
     }
 }

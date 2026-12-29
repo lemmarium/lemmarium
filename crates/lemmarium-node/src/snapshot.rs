@@ -328,11 +328,30 @@ pub fn import_checkpoint_snapshot_with_archive(
     store.import_verified_snapshot(manifest, &payload)?;
 
     if let Some(arch) = archive_store {
-        for (ev_id, blobs) in &payload.active_auxiliary_payloads.active_case_evidence {
-            for (bidx, raw) in blobs {
-                if arch.is_archive()
-                    && let Ok(Some(item)) = store.get_archivable_item_by_key(ev_id, *bidx)
-                {
+        seed_verified_case_evidence(
+            store,
+            arch,
+            &payload.active_auxiliary_payloads.active_case_evidence,
+        );
+    }
+    Ok(())
+}
+
+/// Seed `ArchiveDaStore` ONLY for `active_case_evidence` entries matching a committed
+/// `role == 5` `ArchivableItem` with verified `raw_bytes` and `chunk_root` (`R3B-02`).
+fn seed_verified_case_evidence(
+    store: &SqliteChainStore,
+    arch: &mut ArchiveDaStore,
+    active_case_evidence: &[(Hash32, Vec<ActiveCaseBlob>)],
+) {
+    for (ev_id, blobs) in active_case_evidence {
+        for (bidx, raw) in blobs {
+            if let Ok(Some(item)) = store.get_archivable_item_by_key(ev_id, *bidx)
+                && item.content_role == 5
+                && raw.len() == item.raw_bytes as usize
+                && chunk_root(raw).ok() == Some(item.chunk_root)
+            {
+                if arch.is_archive() {
                     let _ = arch.store_verified_archivable_blob(&item, raw);
                 } else {
                     arch.insert_hot_cache(*ev_id, *bidx, raw.clone());
@@ -340,7 +359,6 @@ pub fn import_checkpoint_snapshot_with_archive(
             }
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -733,6 +751,200 @@ mod tests {
             dst_arch.read_raw_blob_any_tier(&challenge_tx_cid, 0).unwrap(),
             Some(ev_raw),
             "active_case_evidence role=5 blob MUST be seeded into destination archive/hot cache!"
+        );
+    }
+
+    #[test]
+    fn seed_verified_case_evidence_rejects_unknown_non_role5_and_tampered_blobs() {
+        use lemmarium_crypto::sha256;
+        use lemmarium_protocol::merkle::chunk_root;
+        use lemmarium_protocol::types::ArchivableItem;
+
+        use crate::archive::{ArchiveDaStore, DEFAULT_HOT_CACHE_MAX_BYTES};
+        use crate::snapshot::seed_verified_case_evidence;
+
+        let kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x81; 32]).unwrap();
+        let bls = BlsSecretKey::keygen_ietf(&[0x82; 32], b"snap-r3b02-seed").unwrap();
+        let nid = kp.public_key().derive_node_id();
+
+        let mut params = ProtocolParams::devnet_v1();
+        params.allow_single_node_bootstrap = true;
+        params.lease_expiry_blocks = 300;
+        let lips = LipRegistry::new();
+
+        let g_entry = GenesisGoalEntry {
+            goal_id: "g-r3b02-0".into(),
+            title: "R3B02 Goal 0".into(),
+            foundation: "mathlib-v4.36.0".into(),
+            deps_lock: BTreeMap::new(),
+            escrow_lemma: 1_000_000_000,
+            statement_raw_bytes: b"def R3B02Goal : Prop := True\n".to_vec(),
+        };
+        let enc = g_entry.encode_canonical();
+        let groot = merkle_root(&[(b"g-r3b02-0".as_slice(), enc.as_slice())]);
+        let genesis = GenesisConfig {
+            version: 1,
+            network: Network::Devnet,
+            genesis_seed: [0x19; 32],
+            initial_foundation: "mathlib-v4.36.0".into(),
+            mathlib_manifest_sha256: [0x29; 32],
+            genesis_seeds: vec![GenesisSeed {
+                auth_pubkey: kp.public_key(),
+                seed_pubkey: bls.public_key(),
+                reward_wallet: [0x39; 32],
+                is_archive: true,
+            }],
+            genesis_goals_merkle_root: groot,
+        };
+
+        let mut store = SqliteChainStore::open_in_memory(
+            &genesis,
+            std::slice::from_ref(&g_entry),
+            params,
+            lips.clone(),
+        )
+        .unwrap();
+
+        let role5_tx_cid = sha256(b"r3b02-role5-tx");
+        let role5_raw = b"theorem valid_counterexample : False := by sorry\n".to_vec();
+        let role5_item = ArchivableItem {
+            tx_cid: role5_tx_cid,
+            blob_index: 0,
+            content_role: 5,
+            raw_bytes: role5_raw.len() as u32,
+            chunk_root: chunk_root(&role5_raw).unwrap(),
+        };
+
+        let role1_tx_cid = sha256(b"r3b02-role1-tx");
+        let role1_raw = b"theorem regular_proof : True := trivial\n".to_vec();
+        let role1_item = ArchivableItem {
+            tx_cid: role1_tx_cid,
+            blob_index: 0,
+            content_role: 1,
+            raw_bytes: role1_raw.len() as u32,
+            chunk_root: chunk_root(&role1_raw).unwrap(),
+        };
+
+        // Commit block 1 registering both `role5_item` (role == 5) and `role1_item` (role == 1)
+        {
+            let h = 1u64;
+            let prev_meta = store.block_meta(0).unwrap();
+            let ctx = store.active_chain_hash(h);
+            let reveal = bls.sign_pop(&bls_seed_reveal_digest(
+                Network::Devnet,
+                &ctx,
+                h,
+                &prev_meta.next_block_seed,
+            ));
+            let empty_recs = BTreeMap::new();
+            let (hdr, built_body, _) = build_candidate_block(
+                &store,
+                &store,
+                &lips,
+                h,
+                nid,
+                0,
+                1_700_000_000 + h * 60,
+                reveal,
+                BlockBody::default(),
+                &empty_recs,
+                false,
+            )
+            .unwrap();
+            let mut apply_res =
+                apply_block(&store, &store, &lips, &hdr, &built_body, &empty_recs).unwrap();
+            apply_res.new_archivable_items.push(role5_item);
+            apply_res.new_archivable_items.push(role1_item);
+            let hh = hdr.header_hash();
+            let vote = Vote {
+                block_height: h,
+                round: 0,
+                header_hash_opt: Some(hh),
+                witness_id: nid,
+                sig: kp.sign_deterministic(&[0u8; 32]).unwrap(),
+            };
+            let sig = kp
+                .sign_deterministic(&vote.precommit_digest(Network::Devnet, &ctx))
+                .unwrap();
+            let block = Block {
+                header: hdr,
+                body: built_body,
+                finality_cert: FinalityCert {
+                    round: 0,
+                    precommits: vec![(nid, sig)],
+                },
+            };
+            store
+                .commit_block_atomic(&block, &empty_recs, &apply_res)
+                .unwrap();
+        }
+
+        let unknown_tx_cid = sha256(b"r3b02-unknown-tx");
+        let unknown_raw = b"uncommitted garbage bytes".to_vec();
+        let mut tampered_same_len = role5_raw.clone();
+        tampered_same_len[0] ^= 0x01;
+        let wrong_len = b"short".to_vec();
+
+        let bad_evidence = vec![
+            (unknown_tx_cid, vec![(0u16, unknown_raw)]),
+            (role1_tx_cid, vec![(0u16, role1_raw)]),
+            (role5_tx_cid, vec![(0u16, tampered_same_len)]),
+            (role5_tx_cid, vec![(0u16, wrong_len)]),
+        ];
+
+        // 1. Non-archive hot cache MUST reject ALL 4 unverified/non-role5/tampered entries!
+        let mut non_archive =
+            ArchiveDaStore::open_in_memory(false, DEFAULT_HOT_CACHE_MAX_BYTES).unwrap();
+        seed_verified_case_evidence(&store, &mut non_archive, &bad_evidence);
+        assert_eq!(
+            non_archive.hot_cache_bytes(),
+            0,
+            "hot cache MUST NOT accept unknown, non-role5, or tampered evidence blobs!"
+        );
+        assert_eq!(
+            non_archive
+                .read_raw_blob_any_tier(&unknown_tx_cid, 0)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            non_archive
+                .read_raw_blob_any_tier(&role1_tx_cid, 0)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            non_archive
+                .read_raw_blob_any_tier(&role5_tx_cid, 0)
+                .unwrap(),
+            None
+        );
+
+        // 2. Archive node MUST also reject ALL 4 bad entries (neither tail nor hot cache seeded)!
+        let mut archive =
+            ArchiveDaStore::open_in_memory(true, DEFAULT_HOT_CACHE_MAX_BYTES).unwrap();
+        seed_verified_case_evidence(&store, &mut archive, &bad_evidence);
+        assert_eq!(archive.archived_blob_count(), 0);
+        assert_eq!(archive.hot_cache_bytes(), 0);
+
+        // 3. Valid committed `role == 5` entry with exact `raw_bytes` and `chunk_root` MUST seed
+        //    both non-archive hot cache AND archive permanent store!
+        let good_evidence = vec![(role5_tx_cid, vec![(0u16, role5_raw.clone())])];
+        seed_verified_case_evidence(&store, &mut non_archive, &good_evidence);
+        assert_eq!(non_archive.hot_cache_bytes(), role5_raw.len());
+        assert_eq!(
+            non_archive
+                .read_raw_blob_any_tier(&role5_tx_cid, 0)
+                .unwrap(),
+            Some(role5_raw.clone())
+        );
+
+        seed_verified_case_evidence(&store, &mut archive, &good_evidence);
+        assert!(archive.has_archived_blob(&role5_tx_cid, 0));
+        assert_eq!(archive.hot_cache_bytes(), 0);
+        assert_eq!(
+            archive.read_archived_blob(&role5_tx_cid, 0).unwrap(),
+            Some(role5_raw)
         );
     }
 }
