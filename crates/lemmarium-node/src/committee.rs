@@ -145,6 +145,22 @@ type OutcomeBucket = (CommitteeOutcome, Option<Vec<u8>>, Vec<(NodeId, u64, u64)>
                 }
 
                 let is_pass = outcome.verdict_kind == CommitteeOutcome::VERDICT_PASS;
+                let stub_lean_zstd = if is_pass {
+                    match stub_opt {
+                        Some(raw) => Some(crate::archive::encode_wire_zstd(&raw).ok()?),
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                let goal_statements_zstd = if is_pass {
+                    goal_statements_raw
+                        .iter()
+                        .map(|raw| crate::archive::encode_wire_zstd(raw).ok())
+                        .collect::<Option<Vec<_>>>()?
+                } else {
+                    Vec::new()
+                };
                 let record = TxExecutionRecord {
                     tx_header,
                     outcome_cert: CommitteeOutcomeCert {
@@ -152,12 +168,8 @@ type OutcomeBucket = (CommitteeOutcome, Option<Vec<u8>>, Vec<(NodeId, u64, u64)>
                         outcome,
                         attestations,
                     },
-                    stub_lean_zstd: if is_pass { stub_opt } else { None },
-                    goal_statements_zstd: if is_pass {
-                        goal_statements_raw
-                    } else {
-                        Vec::new()
-                    },
+                    stub_lean_zstd,
+                    goal_statements_zstd,
                 };
                 return Some(CommitteeRunOutcome {
                     attempt_used: attempt,

@@ -321,6 +321,13 @@ impl ArchiveDaStore {
         self.staging.len()
     }
 
+    /// Immediately evict a staged `0x77` entry when `0x81 COMMITTEE_REJECT` confirms the tx failed.
+    pub fn discard_staging(&mut self, tx_cid: &Hash32) {
+        if let Some(staged) = self.staging.remove(tx_cid) {
+            self.staging_bytes = self.staging_bytes.saturating_sub(staged.raw_bytes_total);
+        }
+    }
+
     pub fn hot_cache_count(&self) -> usize {
         self.hot_cache.len()
     }

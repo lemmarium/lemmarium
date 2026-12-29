@@ -1,0 +1,928 @@
+//! M3 P2P Consensus, Fast-Path Committee (`0x50/0x51/0x53 -> 0x80/0x81`), Signed `PeerDirectory`,
+//! Channel 2 `0x32` Heartbeats, Automatic `0x66` Double-Sign Slashing, and Archive DA Hardening
+//! over REAL `iroh 1.7.0` QUIC BBRv3 UDP networking!
+//!
+//! 1. `test_m3_harden_01_live_committee_0x50_0x51_0x53_forged_mempool_rejection_and_da_retry`
+//! 2. `test_m3_harden_02_sparse_peer_directory_0x32_heartbeat_0x66_auto_slash_and_restart_manifest`
+
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use iroh::SecretKey;
+use iroh::address_lookup::memory::MemoryLookup;
+use lemmarium_crypto::{AuthKeypair, BlsSecretKey, NodeId, SIG_ALG_ED25519, sha256};
+use lemmarium_node::archive::{encode_wire_zstd, sign_da_receipt};
+use lemmarium_node::committee::run_committee_verification;
+use lemmarium_node::p2p::node::{ByzantineMode, LiveNodeConfig, LiveP2pNode, P2pTransportMode};
+use lemmarium_protocol::LEMMA_PER_QED;
+use lemmarium_protocol::cbor::CanonicalCbor;
+use lemmarium_protocol::executor::LipRegistry;
+use lemmarium_protocol::merkle::merkle_root;
+use lemmarium_protocol::params::{GenesisConfig, GenesisGoalEntry, GenesisSeed, ProtocolParams};
+use lemmarium_protocol::state_leaves::RosterNodeLeaf;
+use lemmarium_protocol::types::{
+    DaPushSource, DoubleSignReport, LedgerTxForward, Network, StreamStatus,
+    TAG_COMMITTEE_CONFIRM, TAG_DA_RECEIPT, TAG_DOUBLE_SIGN_REPORT, TAG_LEDGER_TX_FORWARD,
+    TxEnvelope, TxPayloadHead, Vote,
+};
+use lemmarium_simnet::{SimWallet, build_proof_submit_tx};
+use lemmarium_verifier::{MockRule, MockVerifier};
+
+fn temp_test_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "lemmarium_m3_harden_{tag}_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+struct NodeSecrets {
+    auth: AuthKeypair,
+    bls: BlsSecretKey,
+    iroh_sk: SecretKey,
+    node_id: NodeId,
+    is_archive: bool,
+}
+
+fn make_node_secrets(idx: u8, salt: u8, is_archive: bool) -> NodeSecrets {
+    let mut s = [0u8; 32];
+    s[0] = idx.wrapping_add(1);
+    s[1] = salt;
+    let auth = AuthKeypair::from_seed(SIG_ALG_ED25519, &s).unwrap();
+    let bls = BlsSecretKey::keygen_ietf(&s, b"m3-harden-bls").unwrap();
+    let iroh_sk = SecretKey::from_bytes(&sha256(&[b"m3-harden-iroh-".as_slice(), &s].concat()));
+    let node_id = auth.public_key().derive_node_id();
+    NodeSecrets {
+        auth,
+        bls,
+        iroh_sk,
+        node_id,
+        is_archive,
+    }
+}
+
+fn make_genesis(
+    salt: u8,
+    archive_flags: &[bool],
+) -> (GenesisConfig, Vec<GenesisGoalEntry>, ProtocolParams, Vec<NodeSecrets>) {
+    let mut params = ProtocolParams::devnet_v1();
+    params.steady_witness_count = archive_flags.len().min(5);
+    params.archive_audit_interval_blocks = 10;
+    params.da_required_copies = 2;
+    params.tx_inclusion_window_blocks = 24;
+    params.lease_expiry_blocks = 60;
+
+    let mut nodes = Vec::with_capacity(archive_flags.len());
+    let mut seeds = Vec::with_capacity(archive_flags.len());
+    for (i, &is_arch) in archive_flags.iter().enumerate() {
+        let ns = make_node_secrets(i as u8, salt, is_arch);
+        seeds.push(GenesisSeed {
+            auth_pubkey: ns.auth.public_key(),
+            seed_pubkey: ns.bls.public_key(),
+            reward_wallet: sha256(&[i as u8, salt, 0x99]),
+            is_archive: is_arch,
+        });
+        nodes.push(ns);
+    }
+    seeds.sort_by_key(GenesisSeed::node_id);
+
+    let goals = vec![GenesisGoalEntry {
+        goal_id: "g-harden-seed".into(),
+        title: "Hardening Seed Goal".into(),
+        foundation: "mathlib-v4.36.0".into(),
+        deps_lock: BTreeMap::new(),
+        escrow_lemma: 15 * LEMMA_PER_QED,
+        statement_raw_bytes: b"def HardenSeedGoal : Prop := True\n".to_vec(),
+    }];
+    let goal_entries: Vec<(Vec<u8>, Vec<u8>)> = goals
+        .iter()
+        .map(|g| (g.goal_id.as_bytes().to_vec(), g.encode_canonical()))
+        .collect();
+    let goal_refs: Vec<(&[u8], &[u8])> = goal_entries
+        .iter()
+        .map(|(k, v)| (k.as_slice(), v.as_slice()))
+        .collect();
+
+    let genesis = GenesisConfig {
+        version: 1,
+        network: Network::Devnet,
+        genesis_seed: sha256(&[b"m3-harden-gen-".as_slice(), &[salt]].concat()),
+        initial_foundation: "mathlib-v4.36.0".into(),
+        mathlib_manifest_sha256: [0x66; 32],
+        genesis_seeds: seeds,
+        genesis_goals_merkle_root: merkle_root(&goal_refs),
+    };
+    (genesis, goals, params, nodes)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn spawn_node_with_verifier(
+    genesis: &GenesisConfig,
+    goals: &[GenesisGoalEntry],
+    params: &ProtocolParams,
+    sec: NodeSecrets,
+    data_dir: PathBuf,
+    auto_produce_blocks: bool,
+    max_auto_height: u64,
+    block_interval: Duration,
+    byzantine: ByzantineMode,
+    lookup: MemoryLookup,
+    bootstrap_gossip: Vec<iroh::EndpointId>,
+    verifier: Arc<MockVerifier>,
+) -> LiveP2pNode {
+    LiveP2pNode::start_with_verifier(
+        LiveNodeConfig {
+            genesis: genesis.clone(),
+            genesis_goals: goals.to_vec(),
+            params: params.clone(),
+            lips: LipRegistry::new(),
+            auth_keypair: sec.auth,
+            bls_secret: sec.bls,
+            iroh_secret: sec.iroh_sk,
+            is_archive: sec.is_archive,
+            data_dir: Some(data_dir),
+            round_timeout: Duration::from_secs(5),
+            block_interval,
+            auto_produce_blocks,
+            max_auto_height,
+            byzantine,
+            transport: P2pTransportMode::Udp {
+                bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                static_lookup: lookup,
+            },
+        },
+        bootstrap_gossip,
+        verifier,
+    )
+    .await
+    .expect("spawn LiveP2pNode")
+}
+
+async fn connect_full_mesh(nodes: &[LiveP2pNode], lookups: &[MemoryLookup]) {
+    let addrs: Vec<_> = nodes.iter().map(LiveP2pNode::endpoint_addr).collect();
+    for lk in lookups {
+        for a in &addrs {
+            lk.add_endpoint_info(a.clone());
+        }
+    }
+    for i in 0..nodes.len() {
+        for j in (i + 1)..nodes.len() {
+            nodes[i]
+                .connect_peer(nodes[j].node_id(), nodes[j].endpoint_id())
+                .await
+                .expect("connect_peer");
+        }
+    }
+}
+
+async fn wait_all_height(nodes: &[LiveP2pNode], target_h: u64, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if nodes.iter().all(|n| n.latest_height() >= target_h) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for height {target_h}; heights={:?}",
+            nodes.iter().map(LiveP2pNode::latest_height).collect::<Vec<_>>()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn genesis_roster_map(
+    genesis: &GenesisConfig,
+    params: &ProtocolParams,
+) -> BTreeMap<NodeId, RosterNodeLeaf> {
+    genesis
+        .genesis_seeds
+        .iter()
+        .map(|s| {
+            (
+                s.node_id(),
+                RosterNodeLeaf {
+                    auth_pubkey: s.auth_pubkey.clone(),
+                    seed_pubkey: s.seed_pubkey.clone(),
+                    reward_wallet: s.reward_wallet,
+                    is_archive: s.is_archive,
+                    joined_block: 0,
+                    lease_until_block: params.lease_expiry_blocks,
+                    kernel_stack: "lean-cpp-4.36.0".into(),
+                    supported_foundations_sorted: vec![genesis.initial_foundation.clone()],
+                    supported_features_sorted: Vec::new(),
+                    leave_deferred: false,
+                },
+            )
+        })
+        .collect()
+}
+
+/// Test 1: Full live `0x50 -> ProofVerifier -> 0x51 -> 0x53 -> 0x80/0x81` committee pipeline,
+/// forged mempool poisoning rejection (`0x80`, `0x64`, `0x66`, `0x77`), AND periodic Archive DA
+/// convergence retry loop!
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_m3_harden_01_live_committee_0x50_0x51_0x53_forged_mempool_rejection_and_da_retry() {
+    let salt = 0x71;
+    let (genesis, goals, params, secrets) = make_genesis(salt, &[true, true, false, false]);
+    let gh = genesis.genesis_hash();
+    let root_dir = temp_test_dir("t1");
+    let shared_verifier = Arc::new(MockVerifier::new());
+
+    let lookups: Vec<MemoryLookup> = (0..4).map(|_| MemoryLookup::new()).collect();
+    let mut nodes: Vec<LiveP2pNode> = Vec::new();
+    for (i, sec) in secrets.into_iter().enumerate() {
+        let dir = root_dir.join(format!("node_{i}"));
+        let bootstrap = if i == 0 {
+            vec![]
+        } else {
+            lookups[i].add_endpoint_info(nodes[0].endpoint_addr());
+            vec![nodes[0].endpoint_id()]
+        };
+        let n = spawn_node_with_verifier(
+            &genesis,
+            &goals,
+            &params,
+            sec,
+            dir,
+            true,
+            40,
+            Duration::from_millis(450),
+            ByzantineMode::Honest,
+            lookups[i].clone(),
+            bootstrap,
+            shared_verifier.clone(),
+        )
+        .await;
+        nodes.push(n);
+    }
+    connect_full_mesh(&nodes, &lookups).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    // 1. Fund prover via `submit_tx_envelope` (direct ledger `0xF0` forwarded over `0x64`!)
+    // Keep `sender_pubkey_opt = Some(pk)` until Block 1 commits faucet's pubkey on-chain!
+    let mut faucet = SimWallet::from_seed(SIG_ALG_ED25519, 101);
+    let mut prover = SimWallet::from_seed(SIG_ALG_ED25519, 102);
+    for _ in 0..3 {
+        let fund_hdr = faucet.sign_tx(
+            Network::Devnet,
+            gh,
+            0,
+            None,
+            None,
+            TxPayloadHead::DevnetAirdrop {
+                recipient: prover.wallet_id,
+            },
+        );
+        let fund_env = TxEnvelope {
+            header: fund_hdr,
+            blobs: Vec::new(),
+        };
+        nodes[2].submit_tx_envelope(fund_env).await.expect("submit 0xF0");
+    }
+    wait_all_height(&nodes, 1, Duration::from_secs(15)).await;
+    faucet.pubkey_cached = true;
+
+    // 2. Submit a REAL `0x01 PROOF_SUBMIT` `TxEnvelope` via `submit_tx_envelope` -> drives
+    //    `0x50 -> MockVerifier -> 0x51 -> 0x53 -> 0x80` + `0x77` DA push end-to-end!
+    let src_pass = "theorem live_committee_pass : True := trivial\n";
+    let hdr_pass = build_proof_submit_tx(
+        &mut prover,
+        Network::Devnet,
+        gh,
+        1,
+        "Lemmarium.LivePass",
+        "mathlib-v4.36.0",
+        5,
+        BTreeMap::new(),
+        None,
+        src_pass,
+    );
+    let cid_pass = hdr_pass.tx_cid();
+    let env_pass = TxEnvelope {
+        header: hdr_pass,
+        blobs: vec![encode_wire_zstd(src_pass.as_bytes()).unwrap()],
+    };
+    nodes[2]
+        .submit_tx_envelope(env_pass)
+        .await
+        .expect("submit live PASS compile tx");
+
+    // 3. Submit a scripted-REJECT `0x01 PROOF_SUBMIT` -> drives `0x50 -> MockVerifier -> 0x51 -> 0x53 -> 0x81`!
+    let src_rej = "theorem live_committee_reject : False := by sorry\n";
+    let hdr_rej = build_proof_submit_tx(
+        &mut prover,
+        Network::Devnet,
+        gh,
+        1,
+        "Lemmarium.LiveReject",
+        "mathlib-v4.36.0",
+        5,
+        BTreeMap::new(),
+        None,
+        src_rej,
+    );
+    let cid_rej = hdr_rej.tx_cid();
+    shared_verifier.set_rule(
+        None,
+        Some(cid_rej),
+        MockRule {
+            verdict_kind: Some(2),
+            reject_kind: Some(2),
+            error: Some("scripted type error".into()),
+            ..Default::default()
+        },
+    );
+    let env_rej = TxEnvelope {
+        header: hdr_rej,
+        blobs: vec![encode_wire_zstd(src_rej.as_bytes()).unwrap()],
+    };
+    nodes[2]
+        .submit_tx_envelope(env_rej)
+        .await
+        .expect("submit live REJECT compile tx");
+
+    // Wait for both `cid_pass` (`0x11` + `0x14 DA_CONFIRMED`) and `cid_rej` (`0x15`) to commit on ALL 4 nodes!
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        let pass_ok = nodes
+            .iter()
+            .all(|n| n.has_stub_leaf(&cid_pass) && n.is_da_confirmed(&cid_pass).is_some());
+        let rej_ok = nodes
+            .iter()
+            .all(|n| n.has_reject_leaf(&cid_rej) && !n.has_stub_leaf(&cid_rej));
+        if pass_ok && rej_ok {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let mut diag = Vec::new();
+            for n in &nodes {
+                let m = n.metrics_snapshot().await;
+                let b1_txs = n.get_block(1).map(|b| b.body.ledger_txs.len()).unwrap_or(99);
+                diag.push((
+                    m.latest_height,
+                    b1_txs,
+                    m.committee_proposes_handled,
+                    m.committee_commits_sent,
+                    m.committee_reveals_sent,
+                    m.committee_records_sealed,
+                    m.invalid_tx_records_rejected,
+                    m.invalid_ledger_txs_rejected,
+                    m.gossip_tx_received,
+                ));
+            }
+            panic!(
+                "timed out waiting for live committee 0x80 PASS + 0x81 REJECT to commit; pass={:?}, rej={:?}, diag={diag:?}",
+                nodes
+                    .iter()
+                    .map(|n| (n.has_stub_leaf(&cid_pass), n.is_da_confirmed(&cid_pass)))
+                    .collect::<Vec<_>>(),
+                nodes.iter().map(|n| n.has_reject_leaf(&cid_rej)).collect::<Vec<_>>()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Verify genuine `0x50 -> 0x51 -> 0x53 -> 0x80/0x81` telemetry fired across the cluster!
+    let mut total_proposes = 0u64;
+    let mut total_commits = 0u64;
+    let mut total_reveals = 0u64;
+    let mut total_sealed = 0u64;
+    for n in &nodes {
+        let m = n.metrics_snapshot().await;
+        total_proposes += m.committee_proposes_handled;
+        total_commits += m.committee_commits_sent;
+        total_reveals += m.committee_reveals_sent;
+        total_sealed += m.committee_records_sealed;
+    }
+    assert!(total_proposes >= 6, "expected >=6 0x50 handled (2 txs * 3 checkers), got {total_proposes}");
+    assert!(total_commits >= 6, "expected >=6 0x51 commits sent, got {total_commits}");
+    assert!(total_reveals >= 4, "expected >=4 0x53 reveals sent, got {total_reveals}");
+    assert!(total_sealed >= 2, "expected >=2 committee records sealed, got {total_sealed}");
+
+    // 4. Adversarial forged-frame injection tests (`0x80`, `0x64`, `0x66`, `0x77`)
+    // 4a. Forged `0x80` on `TopicId_tx` Gossip (tampered wallet signature!)
+    let mut forged_hdr = build_proof_submit_tx(
+        &mut prover,
+        Network::Devnet,
+        gh,
+        1,
+        "Lemmarium.Forged",
+        "mathlib-v4.36.0",
+        5,
+        BTreeMap::new(),
+        None,
+        "theorem forged_tx : True := trivial\n",
+    );
+    let blk1 = nodes[0].get_block(1).unwrap();
+    let roster_ref = genesis_roster_map(&genesis, &params);
+    let auth_copies: Vec<AuthKeypair> = (0..4)
+        .map(|i| make_node_secrets(i as u8, salt, i < 2).auth)
+        .collect();
+    let key_map: BTreeMap<NodeId, &AuthKeypair> = auth_copies
+        .iter()
+        .map(|k| (k.public_key().derive_node_id(), k))
+        .collect();
+    let mut forged_rec = run_committee_verification(
+        &MockVerifier::new(),
+        Network::Devnet,
+        gh,
+        gh,
+        &roster_ref,
+        &blk1.header.next_block_seed,
+        &params,
+        &key_map,
+        forged_hdr.clone(),
+        "theorem forged_tx : True := trivial\n".into(),
+        Vec::new(),
+        &[],
+        5_000,
+    )
+    .expect("build base rec")
+    .record;
+    // Flip a byte in the first attestation signature!
+    forged_rec.outcome_cert.attestations[0].sig.sig_bytes[0] ^= 0xFF;
+    let mut bad_gossip = vec![TAG_COMMITTEE_CONFIRM];
+    bad_gossip.extend_from_slice(&forged_rec.encode_canonical());
+    nodes[2].broadcast_tx_gossip(bad_gossip).await.unwrap();
+
+    // 4b. Forged `0x64 LEDGER_TX_FORWARD` over wire `/lemmarium/wire/1`
+    let mut bad_ledger = faucet.sign_tx(
+        Network::Devnet,
+        gh,
+        1,
+        None,
+        None,
+        TxPayloadHead::DevnetAirdrop {
+            recipient: prover.wallet_id,
+        },
+    );
+    bad_ledger.sig.sig_bytes[0] ^= 0xAA;
+    let st_64 = nodes[2]
+        .send_raw_wire_frame_to_peer(
+            nodes[0].node_id(),
+            TAG_LEDGER_TX_FORWARD,
+            LedgerTxForward {
+                tx_header: bad_ledger,
+            }
+            .encode_canonical(),
+        )
+        .await
+        .expect("wire 0x64 IO");
+    assert_eq!(st_64, StreamStatus::InvalidMsg, "forged 0x64 must return InvalidMsg");
+
+    // 4c. Forged `0x66 DOUBLE_SIGN_REPORT` over wire `/lemmarium/wire/1`
+    let bad_vote = Vote {
+        block_height: 1,
+        round: 0,
+        header_hash_opt: Some([0x11; 32]),
+        witness_id: nodes[0].node_id(),
+        sig: lemmarium_crypto::AuthSig {
+            alg_id: SIG_ALG_ED25519,
+            sig_bytes: vec![0u8; 64],
+        },
+    };
+    let mut bad_vote_b = bad_vote.clone();
+    bad_vote_b.header_hash_opt = Some([0x22; 32]);
+    let bad_ds = DoubleSignReport {
+        block_height: 1,
+        round: 0,
+        step: 1,
+        witness_id: nodes[0].node_id(),
+        vote_a: bad_vote,
+        vote_b: bad_vote_b,
+        whistleblower_node_id: nodes[2].node_id(),
+        whistleblower_sig: lemmarium_crypto::AuthSig {
+            alg_id: SIG_ALG_ED25519,
+            sig_bytes: vec![0u8; 64],
+        },
+    };
+    let st_66 = nodes[2]
+        .send_raw_wire_frame_to_peer(
+            nodes[0].node_id(),
+            TAG_DOUBLE_SIGN_REPORT,
+            bad_ds.encode_canonical(),
+        )
+        .await
+        .expect("wire 0x66 IO");
+    assert_eq!(st_66, StreamStatus::InvalidMsg, "forged 0x66 must return InvalidMsg");
+
+    // 4d. Forged `0x77 DA_PUSH_SOURCE` (tampered TxHeader signature!) must be rejected before staging!
+    forged_hdr.sig.sig_bytes[0] ^= 0x55;
+    let bad_push = DaPushSource {
+        tx_header: forged_hdr,
+        blobs: vec![(0, encode_wire_zstd(b"theorem forged_tx : True := trivial\n").unwrap())],
+    };
+    let st_77 = nodes[2]
+        .push_source_da_to_peer(nodes[0].node_id(), bad_push)
+        .await
+        .expect("wire 0x77 IO");
+    assert_eq!(st_77, Err(StreamStatus::InvalidMsg), "forged 0x77 must return InvalidMsg");
+    assert_eq!(nodes[0].staging_count(), 0, "forged 0x77 must NOT enter staging");
+
+    // Wait briefly for forged `0x80` gossip to hit Node 0 and verify rejection counters incremented!
+    let reject_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let m0 = nodes[0].metrics_snapshot().await;
+        if m0.invalid_tx_records_rejected >= 1
+            && m0.invalid_ledger_txs_rejected >= 1
+            && m0.invalid_double_signs_rejected >= 1
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < reject_deadline,
+            "expected all 3 invalid rejection counters >= 1 on node 0, got {:?}",
+            (
+                m0.invalid_tx_records_rejected,
+                m0.invalid_ledger_txs_rejected,
+                m0.invalid_double_signs_rejected
+            )
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // 5. Periodic Archive DA Convergence Retry Loop:
+    //    Commit a PASS `0x80` (`cid_retry`) WITHOUT pushing `0x77` to ANY archive yet!
+    let src_retry = "theorem da_retry_converge : True := trivial\n";
+    let ref_h_now = nodes[0].latest_height();
+    let ref_blk = nodes[0].get_block(ref_h_now).unwrap();
+    let hdr_retry = build_proof_submit_tx(
+        &mut prover,
+        Network::Devnet,
+        gh,
+        ref_h_now,
+        "Lemmarium.DaRetry",
+        "mathlib-v4.36.0",
+        5,
+        BTreeMap::new(),
+        None,
+        src_retry,
+    );
+    let cid_retry = hdr_retry.tx_cid();
+    let rec_retry = run_committee_verification(
+        &MockVerifier::new(),
+        Network::Devnet,
+        gh,
+        gh,
+        &roster_ref,
+        &ref_blk.header.next_block_seed,
+        &params,
+        &key_map,
+        hdr_retry.clone(),
+        src_retry.into(),
+        Vec::new(),
+        &[],
+        5_000,
+    )
+    .expect("build retry rec")
+    .record;
+    nodes[2]
+        .submit_confirmed_tx_record(rec_retry)
+        .await
+        .expect("broadcast retry 0x80");
+
+    // Wait until `cid_retry` commits as `0x11` StubLeaf WITHOUT `0x14` DA confirmation
+    let stub_deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if nodes.iter().all(|n| n.has_stub_leaf(&cid_retry)) {
+            break;
+        }
+        assert!(Instant::now() < stub_deadline, "cid_retry never landed as 0x11 stub");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert!(
+        nodes[0].is_da_confirmed(&cid_retry).is_none(),
+        "cid_retry must NOT yet be DA confirmed before source exists on any archive"
+    );
+
+    // Now push `0x77` ONLY to Archive #0 (Archive #1 has NEVER seen the blob!).
+    // Archive #1's periodic `2s` DA retry loop MUST discover the unconfirmed `0x11` stub in SQLite,
+    // pull the blob via `0x72` from Archive #0, sign `0x78`, and converge `0x14` across all 4 nodes!
+    let push_retry = DaPushSource {
+        tx_header: hdr_retry,
+        blobs: vec![(0, encode_wire_zstd(src_retry.as_bytes()).unwrap())],
+    };
+    let r0 = nodes[2]
+        .push_source_da_to_peer(nodes[0].node_id(), push_retry)
+        .await
+        .expect("0x77 retry IO")
+        .expect("0x77 retry Ok");
+    assert!(r0.is_some(), "Archive #0 should sign 0x78 immediately for committed stub");
+
+    let retry_deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if nodes.iter().all(|n| n.is_da_confirmed(&cid_retry).is_some())
+            && nodes[1].has_archived_blob(&cid_retry, 0)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < retry_deadline,
+            "Archive #1 periodic DA retry failed to converge 0x14; arch1_has_blob={}, da_states={:?}",
+            nodes[1].has_archived_blob(&cid_retry, 0),
+            nodes.iter().map(|n| n.is_da_confirmed(&cid_retry)).collect::<Vec<_>>()
+        );
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+
+    for n in nodes {
+        n.shutdown().await;
+    }
+    let _ = std::fs::remove_dir_all(&root_dir);
+}
+
+/// Test 2: Sparse line-topology signed `PeerDirectory` (`/lemmarium/peerdir/1`) multi-hop discovery,
+/// Channel 2 `0x32 NODE_HEARTBEAT` + `ProposeEvidence.node_controls` verification, automatic
+/// `0x66 DOUBLE_SIGN_REPORT` on-chain slashing, AND persistent `manifest_hash` lookup across witness restart!
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_m3_harden_02_sparse_peer_directory_0x32_heartbeat_0x66_auto_slash_and_restart_manifest()
+{
+    let salt = 0x72;
+    let (genesis, goals, params, secrets) =
+        make_genesis(salt, &[true, true, false, false, false]);
+    let gh = genesis.genesis_hash();
+    let root_dir = temp_test_dir("t2");
+    let shared_verifier = Arc::new(MockVerifier::new());
+
+    // Sparse LINE topology: `N0 -- N1 -- N2 -- N3 -- N4`!
+    // Each node's `MemoryLookup` ONLY knows its immediate predecessor (NO full-mesh pre-seeding!).
+    let lookups: Vec<MemoryLookup> = (0..5).map(|_| MemoryLookup::new()).collect();
+    let mut nodes: Vec<LiveP2pNode> = Vec::new();
+    for (i, sec) in secrets.into_iter().enumerate() {
+        let dir = root_dir.join(format!("node_{i}"));
+        let bootstrap = if i == 0 {
+            vec![]
+        } else {
+            lookups[i].add_endpoint_info(nodes[i - 1].endpoint_addr());
+            vec![nodes[i - 1].endpoint_id()]
+        };
+        let n = spawn_node_with_verifier(
+            &genesis,
+            &goals,
+            &params,
+            sec,
+            dir,
+            true,
+            50,
+            Duration::from_millis(500),
+            ByzantineMode::Honest,
+            lookups[i].clone(),
+            bootstrap,
+            shared_verifier.clone(),
+        )
+        .await;
+        nodes.push(n);
+    }
+
+    // Connect ONLY adjacent pairs `(i, i + 1)` — NO direct edge between N0 and N2/N3/N4!
+    for i in 0..4 {
+        lookups[i].add_endpoint_info(nodes[i + 1].endpoint_addr());
+        lookups[i + 1].add_endpoint_info(nodes[i].endpoint_addr());
+        nodes[i]
+            .connect_peer(nodes[i + 1].node_id(), nodes[i + 1].endpoint_id())
+            .await
+            .expect("sparse line neighbor connect");
+    }
+
+    // 1. Multi-hop signed PeerDirectory convergence across 4 hops (`N0 <-> N1 <-> N2 <-> N3 <-> N4`)
+    //    AND real BFT consensus over dynamically discovered remote witnesses!
+    let n4_id = nodes[4].node_id();
+    let n4_ep = nodes[4].endpoint_id();
+    let pd_deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        for n in &nodes {
+            n.sync_peer_directory_now().await;
+        }
+        let n0_learned_n4 = nodes[0].resolved_endpoint_id(&n4_id).await == Some(n4_ep);
+        let all_discovered = nodes.iter().all(|n| n.peer_directory_len() >= 5);
+        let consensus_ok = nodes.iter().all(|n| n.latest_height() >= 2);
+        if n0_learned_n4 && all_discovered && consensus_ok {
+            break;
+        }
+        assert!(
+            Instant::now() < pd_deadline,
+            "sparse PeerDirectory / BFT failed to converge; n0_learned_n4={n0_learned_n4}, pd_lens={:?}, heights={:?}",
+            nodes.iter().map(LiveP2pNode::peer_directory_len).collect::<Vec<_>>(),
+            nodes.iter().map(LiveP2pNode::latest_height).collect::<Vec<_>>()
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+
+    // 2. Submit a real `0x01` compile tx (so SQLite persists its `manifest_hash` for Step 5 restart check!)
+    let mut faucet = SimWallet::from_seed(SIG_ALG_ED25519, 151);
+    let mut prover = SimWallet::from_seed(SIG_ALG_ED25519, 152);
+    let fund_ref_h = nodes[0].latest_height();
+    for _ in 0..3 {
+        let fund_hdr = faucet.sign_tx(
+            Network::Devnet,
+            gh,
+            fund_ref_h,
+            None,
+            None,
+            TxPayloadHead::DevnetAirdrop {
+                recipient: prover.wallet_id,
+            },
+        );
+        nodes[0]
+            .submit_tx_envelope(TxEnvelope {
+                header: fund_hdr,
+                blobs: Vec::new(),
+            })
+            .await
+            .expect("fund prover");
+    }
+    let funded_h = fund_ref_h + 2;
+    wait_all_height(&nodes, funded_h, Duration::from_secs(15)).await;
+
+    let src_persist = "theorem persistent_manifest_check : True := trivial\n";
+    let hdr_persist = build_proof_submit_tx(
+        &mut prover,
+        Network::Devnet,
+        gh,
+        funded_h,
+        "Lemmarium.PersistManifest",
+        "mathlib-v4.36.0",
+        5,
+        BTreeMap::new(),
+        None,
+        src_persist,
+    );
+    let cid_persist = hdr_persist.tx_cid();
+    let expected_mh = hdr_persist.manifest_hash();
+    nodes[0]
+        .submit_tx_envelope(TxEnvelope {
+            header: hdr_persist,
+            blobs: vec![encode_wire_zstd(src_persist.as_bytes()).unwrap()],
+        })
+        .await
+        .expect("submit persist tx");
+
+    let stub_dl = Instant::now() + Duration::from_secs(15);
+    loop {
+        if nodes.iter().all(|n| n.has_stub_leaf(&cid_persist)) {
+            break;
+        }
+        if Instant::now() >= stub_dl {
+            let mut diag = Vec::new();
+            for n in &nodes {
+                let m = n.metrics_snapshot().await;
+                diag.push((
+                    m.latest_height,
+                    m.committee_proposes_handled,
+                    m.committee_commits_sent,
+                    m.committee_reveals_sent,
+                    m.committee_records_sealed,
+                    m.invalid_tx_records_rejected,
+                ));
+            }
+            panic!("cid_persist failed to commit; diag={diag:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    // 3. Channel 2 `0x32 NODE_HEARTBEAT` + `ProposeEvidence.node_controls` verification:
+    //    Advance 2 blocks first, check `N2`'s lease, send `0x32`, verify lease extends!
+    let target_h = nodes[0].latest_height() + 2;
+    wait_all_height(&nodes, target_h, Duration::from_secs(15)).await;
+    let n2_id = nodes[2].node_id();
+    let lease_before = nodes[0].roster_lease_until(&n2_id).expect("N2 in roster");
+    nodes[2]
+        .submit_node_heartbeat_now()
+        .await
+        .expect("submit 0x32 heartbeat");
+    let hb_deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let cur_lease = nodes[0].roster_lease_until(&n2_id).unwrap_or(0);
+        if cur_lease > lease_before {
+            break;
+        }
+        assert!(
+            Instant::now() < hb_deadline,
+            "0x32 heartbeat never extended lease for N2 (before={lease_before}, cur={cur_lease})"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // 4. Automatic `0x66 DOUBLE_SIGN_REPORT` packing & on-chain slashing:
+    //    Restart `N4` in `ByzantineMode::EquivocateVotes`!
+    let n4 = nodes.pop().unwrap();
+    n4.shutdown().await;
+    let n4_sec = make_node_secrets(4, salt, false);
+    let n4_lk = MemoryLookup::new();
+    for n in &nodes {
+        n4_lk.add_endpoint_info(n.endpoint_addr());
+    }
+    let n4_byz = spawn_node_with_verifier(
+        &genesis,
+        &goals,
+        &params,
+        n4_sec,
+        root_dir.join("node_4"),
+        true,
+        50,
+        Duration::from_millis(450),
+        ByzantineMode::EquivocateVotes,
+        n4_lk,
+        vec![nodes[3].endpoint_id()],
+        shared_verifier.clone(),
+    )
+    .await;
+    for (idx, n) in nodes.iter().enumerate() {
+        lookups[idx].add_endpoint_info(n4_byz.endpoint_addr());
+        let _ = n4_byz.connect_peer(n.node_id(), n.endpoint_id()).await;
+    }
+
+    // Wait until all 4 honest nodes slash `N4` on-chain (`is_node_revoked(&n4_id) == true`)
+    // AND advance at least 2 more heights cleanly with the remaining 4 honest witnesses (`W=4, Q=3`)!
+    let slash_deadline = Instant::now() + Duration::from_secs(20);
+    let slashed_at_h = loop {
+        if nodes.iter().all(|n| n.is_node_revoked(&n4_id)) {
+            break nodes[0].latest_height();
+        }
+        assert!(
+            Instant::now() < slash_deadline,
+            "N4 was not automatically slashed on-chain via 0x66; reports={:?}, heights={:?}",
+            nodes.iter().map(|n| n.double_sign_reports().len()).collect::<Vec<_>>(),
+            nodes.iter().map(LiveP2pNode::latest_height).collect::<Vec<_>>()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    wait_all_height(&nodes, slashed_at_h + 2, Duration::from_secs(15)).await;
+    n4_byz.shutdown().await;
+
+    // 5. Persistent `manifest_hash` lookup across witness restart:
+    //    Restart `N0` from disk (wiping all in-memory `pending_records` & `tx_manifest_hashes`!),
+    //    verify `stored_manifest_hash(&cid_persist) == Some(expected_mh)`, AND verify `N0` rejects
+    //    a forged `0x78 DaReceipt` carrying a bogus `manifest_hash`!
+    let n0_old = nodes.remove(0);
+    n0_old.shutdown().await;
+    let n0_sec = make_node_secrets(0, salt, true);
+    let n0_lk = MemoryLookup::new();
+    for n in &nodes {
+        n0_lk.add_endpoint_info(n.endpoint_addr());
+    }
+    let n0_restarted = spawn_node_with_verifier(
+        &genesis,
+        &goals,
+        &params,
+        n0_sec,
+        root_dir.join("node_0"),
+        true,
+        50,
+        Duration::from_millis(500),
+        ByzantineMode::Honest,
+        n0_lk,
+        vec![nodes[0].endpoint_id()],
+        shared_verifier.clone(),
+    )
+    .await;
+    lookups[1].add_endpoint_info(n0_restarted.endpoint_addr());
+    n0_restarted
+        .connect_peer(nodes[0].node_id(), nodes[0].endpoint_id())
+        .await
+        .expect("restarted N0 reconnects to N1");
+
+    assert_eq!(
+        n0_restarted.stored_manifest_hash(&cid_persist),
+        Some(expected_mh),
+        "restarted witness MUST recover manifest_hash from SQLite tx_records"
+    );
+
+    // Send a `0x78 DaReceipt` signed by valid Archive #1 (`nodes[0]`) but with a BOGUS `manifest_hash`!
+    let arch1_sec = make_node_secrets(1, salt, true);
+    let bogus_mh = sha256(b"bogus-manifest-hash");
+    let bad_rcpt = sign_da_receipt(
+        cid_persist,
+        bogus_mh,
+        arch1_sec.node_id,
+        &arch1_sec.auth,
+        Network::Devnet,
+        &gh,
+    );
+    let st_78 = nodes[0]
+        .send_raw_wire_frame_to_peer(
+            n0_restarted.node_id(),
+            TAG_DA_RECEIPT,
+            bad_rcpt.encode_canonical(),
+        )
+        .await
+        .expect("wire 0x78 IO");
+    assert_eq!(
+        st_78,
+        StreamStatus::InvalidMsg,
+        "restarted witness MUST reject 0x78 DaReceipt with mismatched manifest_hash using SQLite lookup!"
+    );
+
+    n0_restarted.shutdown().await;
+    for n in nodes {
+        n.shutdown().await;
+    }
+    let _ = std::fs::remove_dir_all(&root_dir);
+}

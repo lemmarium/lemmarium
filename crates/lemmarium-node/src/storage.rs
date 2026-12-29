@@ -532,6 +532,28 @@ impl SqliteChainStore {
         Ok(count > 0)
     }
 
+    pub fn get_archivable_items_for_tx(&self, tx_cid: &Hash32) -> Result<Vec<ArchivableItem>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT tx_cid, blob_index, content_role, raw_bytes, chunk_root
+             FROM archivable_items WHERE tx_cid = ?1 ORDER BY blob_index ASC",
+        )?;
+        let rows = stmt.query_map(params![tx_cid.as_slice()], |r| {
+            let cid: Vec<u8> = r.get(0)?;
+            let blob_index: i64 = r.get(1)?;
+            let content_role: i64 = r.get(2)?;
+            let raw_bytes: i64 = r.get(3)?;
+            let chunk_root: Vec<u8> = r.get(4)?;
+            Ok(ArchivableItem {
+                tx_cid: cid.try_into().unwrap_or([0u8; 32]),
+                blob_index: blob_index as u16,
+                content_role: content_role as u8,
+                raw_bytes: raw_bytes as u32,
+                chunk_root: chunk_root.try_into().unwrap_or([0u8; 32]),
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
     pub fn get_tx_record(&self, tx_cid: &Hash32) -> Result<Option<TxExecutionRecord>, StorageError> {
         let raw: Option<Vec<u8>> = self
             .conn
@@ -547,6 +569,42 @@ impl SqliteChainStore {
         let rec = TxExecutionRecord::decode_canonical(&bytes)
             .map_err(|e| StorageError::Protocol(e.to_string()))?;
         Ok(Some(rec))
+    }
+
+    /// Persistent `manifest_hash` lookup across witness restarts (`SPEC-01 §3.4`).
+    pub fn get_tx_manifest_hash(&self, tx_cid: &Hash32) -> Option<Hash32> {
+        self.get_tx_record(tx_cid)
+            .ok()
+            .flatten()
+            .map(|rec| rec.tx_header.manifest_hash())
+    }
+
+    /// Return confirmed `0x11` stub `tx_cid`s that still lack `0x14` DA confirmation (bounded to `limit`).
+    pub fn get_unconfirmed_da_tx_cids(&self, limit: usize) -> Vec<Hash32> {
+        let mut out = Vec::new();
+        for (k, _) in self.scan_prefix(
+            StateTreeId::Stubs,
+            &[lemmarium_protocol::state_leaves::PREFIX_STUB],
+        ) {
+            if k.len() != 33 {
+                continue;
+            }
+            let mut cid = [0u8; 32];
+            cid.copy_from_slice(&k[1..33]);
+            let da_key = lemmarium_protocol::state_leaves::key_hash32(
+                lemmarium_protocol::state_leaves::PREFIX_DA_CONFIRMED,
+                &cid,
+            );
+            if self.get_leaf(StateTreeId::Stubs, &da_key).is_none()
+                && self.has_archivable_item(&cid, 0).unwrap_or(false)
+            {
+                out.push(cid);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        out
     }
 
     pub fn get_header_and_cert(

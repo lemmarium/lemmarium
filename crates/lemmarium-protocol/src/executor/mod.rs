@@ -2001,14 +2001,17 @@ pub fn verify_da_receipt(
 /// 2. On audit blocks with `ArchivableList[h-1].len() > 0`, every `nid` in
 ///    `body.passed_archive_nodes` is backed by a valid `0x76 ARCHIVE_AUDIT_PROOF` in `evidence`.
 #[allow(clippy::too_many_arguments)]
-pub fn verify_propose_evidence(
+pub fn verify_propose_evidence<F>(
     base_view: &dyn StateView,
     history: &dyn BlockHistoryView,
     header: &BlockHeader,
     body: &BlockBody,
     evidence: &ProposeEvidence,
-    manifest_hashes: &BTreeMap<Hash32, Hash32>,
-) -> Result<(), BlockError> {
+    manifest_hash_lookup: F,
+) -> Result<(), BlockError>
+where
+    F: Fn(&Hash32) -> Option<Hash32>,
+{
     let h = header.block_height;
     let params_h = history.params_at(h);
 
@@ -2041,8 +2044,8 @@ pub fn verify_propose_evidence(
             if !body.da_confirmed_txs.contains(&rcpt.tx_cid) {
                 continue;
             }
-            let exp_mh = manifest_hashes.get(&rcpt.tx_cid);
-            verify_da_receipt(history, rcpt, h, exp_mh, &valid_archives)?;
+            let exp_mh = manifest_hash_lookup(&rcpt.tx_cid);
+            verify_da_receipt(history, rcpt, h, exp_mh.as_ref(), &valid_archives)?;
             by_tx
                 .entry(rcpt.tx_cid)
                 .or_default()
@@ -2081,6 +2084,316 @@ pub fn verify_propose_evidence(
         }
     }
 
+    // 3. Verify `body.node_updates` and non-deferred `GRACEFUL_LEAVE` (`reason == 1`) in
+    //    `body.dropped_nodes` are backed by valid `0x32/0x31` `NodeControlEnvelope`s in `evidence.node_controls`.
+    if !body.node_updates.is_empty() || body.dropped_nodes.iter().any(|&(_, r)| r == 1) {
+        let mut verified_hb: BTreeMap<NodeId, &crate::types::NodeControl> = BTreeMap::new();
+        let mut verified_leave: BTreeSet<NodeId> = BTreeSet::new();
+        for env in &evidence.node_controls {
+            verify_node_control_envelope(history, env, h)?;
+            match &env.control {
+                crate::types::NodeControl::Heartbeat { .. } => {
+                    verified_hb.insert(env.node_id, &env.control);
+                }
+                crate::types::NodeControl::Leave => {
+                    verified_leave.insert(env.node_id);
+                }
+            }
+        }
+        for upd in &body.node_updates {
+            let Some(crate::types::NodeControl::Heartbeat {
+                is_archive,
+                supported_foundations,
+                supported_features,
+            }) = verified_hb.get(&upd.node_id)
+            else {
+                return Err(BlockError::ProtocolRule(
+                    "body.node_updates entry missing valid 0x32 NodeControlEnvelope in ProposeEvidence",
+                ));
+            };
+            if *is_archive != upd.is_archive
+                || supported_foundations != &upd.supported_foundations
+                || supported_features != &upd.supported_features
+            {
+                return Err(BlockError::ProtocolRule(
+                    "body.node_updates payload mismatches 0x32 NodeControlEnvelope",
+                ));
+            }
+        }
+        let roster_prev = history
+            .roster_at(h.saturating_sub(1))
+            .ok_or(BlockError::ProtocolRule("missing prev roster for dropped_nodes check"))?;
+        for &(nid, reason) in &body.dropped_nodes {
+            if reason == 1 {
+                let already_deferred = roster_prev
+                    .get(&nid)
+                    .is_some_and(|leaf| leaf.leave_deferred);
+                if !already_deferred && !verified_leave.contains(&nid) {
+                    return Err(BlockError::ProtocolRule(
+                        "GRACEFUL_LEAVE in body.dropped_nodes missing valid 0x31 NodeControlEnvelope",
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Standalone cryptographic admission check for `0x80 COMMITTEE_CONFIRM` / `0x81 COMMITTEE_REJECT`
+/// `TxExecutionRecord`s BEFORE entering node mempools or triggering Archive DA promotion (`SPEC-01 §3.2`).
+pub fn verify_tx_execution_record_for_pool(
+    base_view: &dyn StateView,
+    history: &dyn BlockHistoryView,
+    record: &TxExecutionRecord,
+    h_next: u64,
+) -> Result<(), BlockError> {
+    if h_next == 0 {
+        return Err(BlockError::ProtocolRule("h_next == 0"));
+    }
+    let hdr = &record.tx_header;
+    let cert = &record.outcome_cert;
+    let outcome = &cert.outcome;
+    if !hdr.payload_head.is_compile_tx() {
+        return Err(BlockError::ProtocolRule("non-compile tx in TxExecutionRecord"));
+    }
+    let tx_cid = hdr.tx_cid();
+    if outcome.tx_cid != tx_cid || outcome.block_ref != hdr.block_ref {
+        return Err(BlockError::ProtocolRule("TxExecutionRecord outcome tx_cid/block_ref mismatch"));
+    }
+    outcome
+        .validate_invariants()
+        .map_err(|_| BlockError::ProtocolRule("invalid CommitteeOutcome invariants"))?;
+
+    let params_ref = history.params_at(hdr.block_ref);
+    if h_next <= hdr.block_ref
+        || h_next > hdr.block_ref.saturating_add(params_ref.tx_inclusion_window_blocks)
+    {
+        return Err(BlockError::ProtocolRule("TxExecutionRecord outside inclusion window"));
+    }
+    let meta_ref = history
+        .block_meta(hdr.block_ref)
+        .ok_or(BlockError::ProtocolRule("missing block_ref metadata"))?;
+    let roster_ref = history
+        .roster_at(hdr.block_ref)
+        .ok_or(BlockError::ProtocolRule("missing block_ref roster"))?;
+    let chain_ctx_ref = history.active_chain_hash(hdr.block_ref);
+    let network = history.network();
+
+    // Verify TxHeader wallet signature (without mutating state)
+    let mut scratch = WorkingState::new(base_view);
+    let _ = verify_and_consume_wallet_tx(
+        &mut scratch,
+        hdr,
+        network,
+        &chain_ctx_ref,
+        h_next,
+        params_ref.tx_inclusion_window_blocks,
+        &params_ref,
+    )?;
+
+    let (foundation, cu_declared) = match &hdr.payload_head {
+        TxPayloadHead::ProofSubmit {
+            foundation,
+            compute_units,
+            ..
+        }
+        | TxPayloadHead::ProofPatch {
+            foundation,
+            compute_units,
+            ..
+        }
+        | TxPayloadHead::GoalCreate {
+            foundation,
+            compute_units,
+            ..
+        }
+        | TxPayloadHead::GoalDecompose {
+            foundation,
+            compute_units,
+            ..
+        } => (foundation.as_str(), *compute_units),
+        _ => unreachable!(),
+    };
+    if cu_declared == 0 || cu_declared > params_ref.max_tx_cu {
+        return Err(BlockError::ProtocolRule("compile tx cu_declared out of bounds"));
+    }
+    let expected_vh = outcome.calc_verdict_hash(network, &history.genesis_hash(), foundation);
+    if outcome.verdict_hash != expected_vh {
+        return Err(BlockError::ProtocolRule("TxExecutionRecord verdict_hash mismatch"));
+    }
+
+    let (valid_pool, required_votes) = select_committee(
+        &roster_ref,
+        &meta_ref.next_block_seed,
+        hdr.block_ref,
+        &hdr.sender,
+        hdr.seq_num,
+        foundation,
+        cert.attempt,
+        network,
+        &params_ref,
+    )
+    .ok_or(BlockError::ProtocolRule("no valid committee at block_ref"))?;
+
+    if cert.attestations.len() < required_votes {
+        return Err(BlockError::ProtocolRule("TxExecutionRecord insufficient attestations"));
+    }
+    let outcome_hash = outcome.outcome_hash();
+    let max_hb_raw = (cu_declared as u64).saturating_mul(params_ref.heartbeats_raw_per_cu);
+    let mut prev_checker: Option<NodeId> = None;
+    for att in &cert.attestations {
+        if let Some(p) = prev_checker
+            && p >= att.checker_node_id
+        {
+            return Err(BlockError::ProtocolRule("attestations not strictly ascending"));
+        }
+        prev_checker = Some(att.checker_node_id);
+        if !valid_pool.contains(&att.checker_node_id) {
+            return Err(BlockError::ProtocolRule("attestation signer not in committee pool"));
+        }
+        if outcome.verdict_kind == crate::types::CommitteeOutcome::VERDICT_PASS
+            && att.heartbeats_raw > max_hb_raw
+        {
+            return Err(BlockError::ProtocolRule("PASS attestation heartbeats_raw > budget"));
+        }
+        let checker_leaf = roster_ref
+            .get(&att.checker_node_id)
+            .ok_or(BlockError::ProtocolRule("attestation signer missing from roster"))?;
+        let digest = att.reveal_digest(network, &chain_ctx_ref, &tx_cid, cert.attempt, &outcome_hash);
+        verify_auth_sig(
+            &checker_leaf.auth_pubkey,
+            &digest,
+            &att.sig,
+            &params_ref.enabled_sig_algs,
+        )
+        .map_err(|_| BlockError::InvalidSignature("TxExecutionRecord attestation sig"))?;
+    }
+    Ok(())
+}
+
+/// Standalone cryptographic admission check for `0x64 LEDGER_TX_FORWARD` (`0x10/0x11/0x21/0x23/0xF0`).
+pub fn verify_ledger_tx_header_for_pool(
+    base_view: &dyn StateView,
+    history: &dyn BlockHistoryView,
+    tx: &TxHeader,
+    h_next: u64,
+) -> Result<(), BlockError> {
+    if h_next == 0 {
+        return Err(BlockError::ProtocolRule("h_next == 0"));
+    }
+    let tag = tx.payload_head.tag();
+    if !matches!(
+        tag,
+        crate::types::TAG_TX_QED_TRANSFER
+            | crate::types::TAG_TX_NODE_BOND
+            | crate::types::TAG_TX_GOAL_SPONSOR
+            | crate::types::TAG_TX_GOAL_COMMIT
+            | crate::types::TAG_TX_DEVNET_AIRDROP
+    ) {
+        return Err(BlockError::ProtocolRule("non-ledger tx in 0x64"));
+    }
+    if tag == TAG_TX_DEVNET_AIRDROP && history.network().is_production() {
+        return Err(BlockError::ProductionDevnetAirdropForbidden);
+    }
+    let params_h = history.params_at(h_next);
+    let chain_ctx = history.active_chain_hash(h_next);
+    let mut scratch = WorkingState::new(base_view);
+    let _ = verify_and_consume_wallet_tx(
+        &mut scratch,
+        tx,
+        history.network(),
+        &chain_ctx,
+        h_next,
+        params_h.tx_inclusion_window_blocks,
+        &params_h,
+    )?;
+    Ok(())
+}
+
+/// Standalone cryptographic admission check for `0x66 DOUBLE_SIGN_REPORT` before queuing into mempool.
+pub fn verify_double_sign_report_for_pool(
+    base_view: &dyn StateView,
+    history: &dyn BlockHistoryView,
+    report: &DoubleSignReport,
+    h_next: u64,
+) -> Result<(), BlockError> {
+    if h_next == 0 || report.block_height == 0 || report.block_height > h_next {
+        return Err(BlockError::ProtocolRule("0x66 invalid block_height"));
+    }
+    let mut scratch = WorkingState::new(base_view);
+    let pre_roster = load_roster_map(base_view);
+    let pre_unbonds = load_unbond_map(base_view);
+    let params_h = history.params_at(h_next);
+    let mut burned = 0u64;
+    let mut slashed = BTreeSet::new();
+    validate_and_apply_double_sign(
+        &mut scratch,
+        history,
+        report,
+        &pre_roster,
+        &pre_unbonds,
+        h_next,
+        &params_h,
+        &mut burned,
+        &mut slashed,
+    )
+}
+
+/// Standalone cryptographic verification of `0x31 NODE_LEAVE` / `0x32 NODE_HEARTBEAT` (`SPEC-01 §2`).
+pub fn verify_node_control_envelope(
+    history: &dyn BlockHistoryView,
+    env: &crate::types::NodeControlEnvelope,
+    h_next: u64,
+) -> Result<(), BlockError> {
+    if h_next == 0 || env.version != 1 {
+        return Err(BlockError::ProtocolRule("invalid NodeControlEnvelope version/height"));
+    }
+    // SPEC-01 §2.0: `h ∈ [block_ref + 1, block_ref + 2]`
+    if h_next < env.block_ref.saturating_add(1) || h_next > env.block_ref.saturating_add(2) {
+        return Err(BlockError::ProtocolRule("NodeControlEnvelope block_ref out of [h-2, h-1]"));
+    }
+    let roster_prev = history
+        .roster_at(h_next - 1)
+        .ok_or(BlockError::ProtocolRule("missing prev roster for NodeControlEnvelope"))?;
+    let leaf = roster_prev
+        .get(&env.node_id)
+        .ok_or(BlockError::ProtocolRule("NodeControlEnvelope signer not in Roster[h-1]"))?;
+    if let crate::types::NodeControl::Heartbeat {
+        supported_foundations,
+        supported_features,
+        ..
+    } = &env.control
+    {
+        if supported_foundations.is_empty() || supported_foundations.len() > 4 {
+            return Err(BlockError::ProtocolRule("0x32 supported_foundations must be 1..=4"));
+        }
+        for w in supported_foundations.windows(2) {
+            if w[0] >= w[1] {
+                return Err(BlockError::ProtocolRule(
+                    "0x32 supported_foundations not strictly ascending",
+                ));
+            }
+        }
+        if supported_features.len() > 32 {
+            return Err(BlockError::ProtocolRule("0x32 supported_features > 32"));
+        }
+        for (idx, &fid) in supported_features.iter().enumerate() {
+            if fid == 0 {
+                return Err(BlockError::ProtocolRule("0x32 lip_id == 0"));
+            }
+            if idx > 0 && supported_features[idx - 1] >= fid {
+                return Err(BlockError::ProtocolRule(
+                    "0x32 supported_features not strictly ascending",
+                ));
+            }
+        }
+    }
+    let params_h = history.params_at(h_next);
+    let ctx = history.active_chain_hash(h_next);
+    let digest = env.sign_digest(history.network(), &ctx);
+    verify_auth_sig(&leaf.auth_pubkey, &digest, &env.sig, &params_h.enabled_sig_algs)
+        .map_err(|_| BlockError::InvalidSignature("0x31/0x32 NodeControlEnvelope sig"))?;
     Ok(())
 }
 

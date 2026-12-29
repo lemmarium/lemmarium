@@ -17,33 +17,39 @@ use iroh::endpoint::{Connection, presets};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey};
 use iroh_gossip::{Event, Gossip, GossipSender, JoinOptions, TopicId};
-use lemmarium_crypto::{AuthKeypair, AuthPubKey, BlsSecretKey, Hash32, NodeId, sha256};
+use lemmarium_crypto::{AuthKeypair, AuthPubKey, BlsSecretKey, Hash32, NodeId, sha256, verify_auth_sig};
 use lemmarium_protocol::cbor::{CanonicalCbor, CborValue, encode_cbor};
 use lemmarium_protocol::executor::{
     BlockHistoryView, LipRegistry, apply_block, bls_seed_reveal_digest, build_candidate_block,
-    compute_archive_audit_slice, select_witnesses, verify_archive_audit_proof, verify_da_receipt,
-    verify_propose_evidence,
+    compute_archive_audit_slice, select_committee, select_witnesses, verify_archive_audit_proof,
+    verify_da_receipt, verify_double_sign_report_for_pool, verify_ledger_tx_header_for_pool,
+    verify_node_control_envelope, verify_propose_evidence, verify_tx_execution_record_for_pool,
 };
+use lemmarium_protocol::merkle::chunk_root;
 use lemmarium_protocol::params::{GenesisConfig, GenesisGoalEntry, ProtocolParams};
 use lemmarium_protocol::snapshot::StateSnapshotManifest;
 use lemmarium_protocol::state_leaves::{
     GasSingletonLeaf, PREFIX_DA_CONFIRMED, PREFIX_REJECT, PREFIX_ROSTER_NODE, PREFIX_STUB,
-    key_gas_singleton, key_hash32,
+    WalletLeaf, key_gas_singleton, key_hash32,
 };
 use lemmarium_protocol::state_view::{StateTreeId, StateView};
 use lemmarium_protocol::types::{
     ArchivableItem, ArchiveAuditProof, Block, BlockBody, BlockFinalizedAnnounce, BlockPropose,
-    BlockResponse, BlockShardPush, BlockShardSync, CommitteeOutcome, DaPushSource, DaReceipt,
-    DoubleSignReport, GOSSIP_BLK_MAX_MESSAGE_BYTES, GOSSIP_MIN_SUBSCRIPTION_CAPACITY,
-    GOSSIP_TX_MAX_MESSAGE_BYTES, LedgerTxForward, Network, ProposeEvidence, SourceResponse,
-    StreamStatus, TAG_ARCHIVE_AUDIT_PROOF, TAG_BLOCK_FINALIZED_ANNOUNCE, TAG_BLOCK_PRECOMMIT,
-    TAG_BLOCK_PREVOTE, TAG_BLOCK_PROPOSE, TAG_BLOCK_RESPONSE, TAG_BLOCK_SHARD_PUSH,
-    TAG_BLOCK_SHARD_SYNC, TAG_COMMITTEE_CONFIRM, TAG_COMMITTEE_REJECT, TAG_DA_PUSH_SOURCE,
-    TAG_DA_RECEIPT, TAG_DOUBLE_SIGN_REPORT, TAG_LEDGER_TX_FORWARD, TAG_SOURCE_RESPONSE,
-    TAG_TX_RECORD_RESPONSE, TAG_WANT_BLOCK, TAG_WANT_PROPOSAL, TAG_WANT_SOURCE,
-    TAG_WANT_TX_RECORD, TxExecutionRecord, TxHeader, TxRecordResponse, Vote, WIRE_ALPN, WantBlock,
+    BlockResponse, BlockShardPush, BlockShardSync, CommitteeCommit, CommitteeOutcome,
+    CommitteePropose, CommitteeReveal, DaPushSource, DaReceipt, DoubleSignReport,
+    GOSSIP_BLK_MAX_MESSAGE_BYTES, GOSSIP_MIN_SUBSCRIPTION_CAPACITY, GOSSIP_TX_MAX_MESSAGE_BYTES,
+    LedgerTxForward, Network, NodeControl, NodeControlEnvelope, NodeHeartbeatUpdate,
+    ProposeEvidence, SourceResponse, StreamStatus, TAG_ARCHIVE_AUDIT_PROOF,
+    TAG_BLOCK_FINALIZED_ANNOUNCE, TAG_BLOCK_PRECOMMIT, TAG_BLOCK_PREVOTE, TAG_BLOCK_PROPOSE,
+    TAG_BLOCK_RESPONSE, TAG_BLOCK_SHARD_PUSH, TAG_BLOCK_SHARD_SYNC, TAG_COMMITTEE_COMMIT,
+    TAG_COMMITTEE_CONFIRM, TAG_COMMITTEE_PROPOSE, TAG_COMMITTEE_REJECT, TAG_COMMITTEE_REVEAL,
+    TAG_DA_PUSH_SOURCE, TAG_DA_RECEIPT, TAG_DOUBLE_SIGN_REPORT, TAG_LEDGER_TX_FORWARD,
+    TAG_NODE_HEARTBEAT, TAG_NODE_LEAVE, TAG_SOURCE_RESPONSE, TAG_TX_RECORD_RESPONSE,
+    TAG_WANT_BLOCK, TAG_WANT_PROPOSAL, TAG_WANT_SOURCE, TAG_WANT_TX_RECORD, TxEnvelope,
+    TxExecutionRecord, TxHeader, TxPayloadHead, TxRecordResponse, Vote, WIRE_ALPN, WantBlock,
     WantProposal, WantSource, WantTxRecord, gossip_blk_topic_id, gossip_tx_topic_id,
 };
+use lemmarium_verifier::{MockVerifier, ProofVerifier, VerifyRequest};
 use tokio::sync::{Notify, RwLock, Semaphore};
 
 use crate::archive::{
@@ -51,9 +57,12 @@ use crate::archive::{
     decode_wire_zstd, encode_wire_zstd, sign_da_receipt,
 };
 use crate::bft::{BftAction, BftEngine, BftHeightConfig, BftStep};
-use crate::snapshot::{export_checkpoint_snapshot, import_checkpoint_snapshot};
+use crate::p2p::committee::CommitteeManager;
 use crate::p2p::handshake::{
     build_peer_hello, perform_inbound_handshake, perform_outbound_handshake,
+};
+use crate::p2p::peer_dir::{
+    MAX_PEER_DIR_FRAME_BYTES, PEER_DIR_ALPN, PeerDirectory, SignedEndpointRecord,
 };
 use crate::p2p::s2d::{
     AnnounceOutcome, GeoRttSelector, MAX_SHARD_PUSH_CONCURRENCY, MAX_SHARD_UPLOAD_PER_PEER,
@@ -67,8 +76,15 @@ use crate::p2p::wire::{
     write_typed_frame_timeout,
 };
 use crate::p2p::{GOSSIP_BLK_ALPN, GOSSIP_TX_ALPN};
+use crate::snapshot::{export_checkpoint_snapshot, import_checkpoint_snapshot};
 use crate::storage::SqliteChainStore;
 use crate::wal::ConsensusWal;
+
+const MAX_PENDING_RECORDS: usize = 4096;
+const MAX_PENDING_LEDGER_TXS: usize = 4096;
+const MAX_PENDING_DA_RECEIPTS: usize = 4096;
+const MAX_PENDING_DOUBLE_SIGNS: usize = 256;
+const MAX_STUB_LEAN_RAW_BYTES: usize = 65_536;
 
 /// Optional adversarial behavior for live-QUIC Byzantine torture testing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -142,6 +158,15 @@ pub struct NodeMetrics {
     pub archive_audits_verified: AtomicU64,
     pub source_pulls_0x72: AtomicU64,
     pub tx_record_pulls_0x70: AtomicU64,
+    pub invalid_tx_records_rejected: AtomicU64,
+    pub invalid_ledger_txs_rejected: AtomicU64,
+    pub invalid_double_signs_rejected: AtomicU64,
+    pub committee_proposes_handled: AtomicU64,
+    pub committee_commits_sent: AtomicU64,
+    pub committee_reveals_sent: AtomicU64,
+    pub committee_records_sealed: AtomicU64,
+    pub heartbeats_sent: AtomicU64,
+    pub peer_dir_records_learned: AtomicU64,
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
@@ -172,6 +197,15 @@ pub struct NodeMetricsSnapshot {
     pub archive_audits_verified: u64,
     pub source_pulls_0x72: u64,
     pub tx_record_pulls_0x70: u64,
+    pub invalid_tx_records_rejected: u64,
+    pub invalid_ledger_txs_rejected: u64,
+    pub invalid_double_signs_rejected: u64,
+    pub committee_proposes_handled: u64,
+    pub committee_commits_sent: u64,
+    pub committee_reveals_sent: u64,
+    pub committee_records_sealed: u64,
+    pub heartbeats_sent: u64,
+    pub peer_dir_records_learned: u64,
     pub connected_peers: usize,
 }
 
@@ -189,8 +223,13 @@ struct NodeCore {
     bft: BftEngine,
     s2d: S2dAssembler,
     geo: GeoRttSelector,
+    committee: CommitteeManager,
+    peer_dir: PeerDirectory,
     pending_ledger_txs: Vec<TxHeader>,
     pending_records: BTreeMap<Hash32, TxExecutionRecord>,
+    /// Multi-quorum certificate cache keyed by `(tx_cid, cert_hash)` so honest proposers
+    /// choosing different valid `k`-of-`m` subsets of the same committee never stall BFT!
+    records_by_cert: BTreeMap<(Hash32, Hash32), TxExecutionRecord>,
     tx_manifest_hashes: BTreeMap<Hash32, Hash32>,
     pending_da_receipts: BTreeMap<Hash32, BTreeMap<NodeId, DaReceipt>>,
     /// Recently promoted `0x78` receipts so an open `0x77` stream waiting on `confirm_notify` can reply once!
@@ -198,9 +237,16 @@ struct NodeCore {
     pending_archive_audits: BTreeMap<u64, BTreeMap<NodeId, ArchiveAuditProof>>,
     emitted_audit_heights: BTreeSet<u64>,
     archive_peers: BTreeSet<NodeId>,
+    /// Verified `0x32 NODE_HEARTBEAT` & `0x31 NODE_LEAVE` envelopes queued for next proposal (`NODE_LEAVE > NODE_HEARTBEAT`).
+    pending_node_updates: BTreeMap<NodeId, (NodeControlEnvelope, NodeHeartbeatUpdate)>,
+    pending_node_leaves: BTreeMap<NodeId, NodeControlEnvelope>,
+    last_heartbeat_sent_height: u64,
     /// Optional explicit bodies queued for specific heights (used by stress tests to inject 4 MiB blocks!).
     queued_bodies: BTreeMap<u64, BlockBody>,
+    /// Historical double-sign reports detected/received (retained for metrics/diagnostics).
     double_signs: Vec<DoubleSignReport>,
+    /// Active verified `0x66` reports waiting to be packed into `body.double_sign_slashes`.
+    pending_double_signs: Vec<DoubleSignReport>,
     proposed_rounds: BTreeSet<(u64, u32)>,
     round_started_at: Instant,
     last_block_committed_at: Instant,
@@ -217,6 +263,8 @@ struct NodeInner {
     auth_keypair: AuthKeypair,
     bls_secret: BlsSecretKey,
     byzantine: ByzantineMode,
+    verifier: Arc<dyn ProofVerifier>,
+    udp_lookup: Option<MemoryLookup>,
     round_timeout: Duration,
     block_interval: Duration,
     auto_produce_blocks: bool,
@@ -234,10 +282,12 @@ struct NodeInner {
     shard_push_sem: Arc<Semaphore>,
     block_sync_sem: Arc<Semaphore>,
     sync_in_flight: AtomicBool,
+    da_retry_in_flight: AtomicBool,
     confirm_notify: Arc<Notify>,
     metrics: NodeMetrics,
     stopped: AtomicBool,
     nonce_counter: AtomicU64,
+    peer_dir_seq: AtomicU64,
 }
 
 /// Handle to a running async `LiveP2pNode` over real `iroh 1.7.0` QUIC BBRv3.
@@ -253,6 +303,16 @@ impl LiveP2pNode {
     pub async fn start(
         cfg: LiveNodeConfig,
         bootstrap_gossip_peers: Vec<EndpointId>,
+    ) -> Result<Self, String> {
+        Self::start_with_verifier(cfg, bootstrap_gossip_peers, Arc::new(MockVerifier::new())).await
+    }
+
+    /// Start a live QUIC P2P node with a caller-supplied pluggable `ProofVerifier`
+    /// (`MockVerifier` on Windows/SimNet or `LinuxSandboxVerifier` on Linux Devnet/Mainnet).
+    pub async fn start_with_verifier(
+        cfg: LiveNodeConfig,
+        bootstrap_gossip_peers: Vec<EndpointId>,
+        verifier: Arc<dyn ProofVerifier>,
     ) -> Result<Self, String> {
         let genesis_hash = cfg.genesis.genesis_hash();
         let genesis_cbor = cfg.genesis.encode_canonical();
@@ -299,25 +359,32 @@ impl LiveP2pNode {
         let bft_cfg = make_bft_config_for_height(&store, next_h);
         let bft = BftEngine::new(node_id, bft_cfg, &wal);
 
-        let endpoint = match cfg.transport {
+        let (endpoint, udp_lookup) = match cfg.transport {
             P2pTransportMode::Udp {
                 bind_addr,
                 static_lookup,
-            } => Endpoint::builder(presets::Minimal)
-                .secret_key(cfg.iroh_secret)
-                .relay_mode(RelayMode::Disabled)
-                .transport_config(lemmarium_bbr3_quic_config())
-                .clear_ip_transports()
-                .bind_addr(bind_addr)
-                .map_err(|e| e.to_string())?
-                .address_lookup(static_lookup)
-                .bind()
-                .await
-                .map_err(|e| e.to_string())?,
-            P2pTransportMode::WanFault { network, region } => network
-                .spawn_endpoint(cfg.iroh_secret, region)
-                .await
-                .map_err(|e| e.to_string())?,
+            } => {
+                let lookup_clone = static_lookup.clone();
+                let ep = Endpoint::builder(presets::Minimal)
+                    .secret_key(cfg.iroh_secret)
+                    .relay_mode(RelayMode::Disabled)
+                    .transport_config(lemmarium_bbr3_quic_config())
+                    .clear_ip_transports()
+                    .bind_addr(bind_addr)
+                    .map_err(|e| e.to_string())?
+                    .address_lookup(static_lookup)
+                    .bind()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                (ep, Some(lookup_clone))
+            }
+            P2pTransportMode::WanFault { network, region } => {
+                let ep = network
+                    .spawn_endpoint(cfg.iroh_secret, region)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                (ep, None)
+            }
         };
 
         // Dual isolated `iroh-gossip` instances on the same Endpoint (`SPEC-01 §0.4`):
@@ -356,6 +423,17 @@ impl LiveP2pNode {
         let (gossip_tx_tx, gossip_tx_rx) = tx_topic.split();
 
         let now = Instant::now();
+        let mut peer_dir = PeerDirectory::new();
+        let self_dir_rec = SignedEndpointRecord::build_signed(
+            cfg.genesis.network,
+            &genesis_hash,
+            &cfg.auth_keypair,
+            &endpoint.addr(),
+            1,
+            true,
+        );
+        peer_dir.insert_verified(self_dir_rec);
+
         let inner = Arc::new(NodeInner {
             node_id,
             endpoint_id,
@@ -365,6 +443,8 @@ impl LiveP2pNode {
             auth_keypair: cfg.auth_keypair,
             bls_secret: cfg.bls_secret,
             byzantine: cfg.byzantine,
+            verifier,
+            udp_lookup,
             round_timeout: cfg.round_timeout,
             block_interval: cfg.block_interval,
             auto_produce_blocks: cfg.auto_produce_blocks,
@@ -382,16 +462,23 @@ impl LiveP2pNode {
                 bft,
                 s2d: S2dAssembler::new(64),
                 geo: GeoRttSelector::default(),
+                committee: CommitteeManager::new(),
+                peer_dir,
                 pending_ledger_txs: Vec::new(),
                 pending_records: BTreeMap::new(),
+                records_by_cert: BTreeMap::new(),
                 tx_manifest_hashes: BTreeMap::new(),
                 pending_da_receipts: BTreeMap::new(),
                 local_promoted_receipts: BTreeMap::new(),
                 pending_archive_audits: BTreeMap::new(),
                 emitted_audit_heights: BTreeSet::new(),
                 archive_peers: BTreeSet::new(),
+                pending_node_updates: BTreeMap::new(),
+                pending_node_leaves: BTreeMap::new(),
+                last_heartbeat_sent_height: 0,
                 queued_bodies: BTreeMap::new(),
                 double_signs: Vec::new(),
+                pending_double_signs: Vec::new(),
                 proposed_rounds: BTreeSet::new(),
                 round_started_at: now,
                 last_block_committed_at: now,
@@ -405,17 +492,23 @@ impl LiveP2pNode {
             shard_push_sem: Arc::new(Semaphore::new(MAX_SHARD_PUSH_CONCURRENCY)),
             block_sync_sem: Arc::new(Semaphore::new(1)),
             sync_in_flight: AtomicBool::new(false),
+            da_retry_in_flight: AtomicBool::new(false),
             confirm_notify: Arc::new(Notify::new()),
             metrics: NodeMetrics::default(),
             stopped: AtomicBool::new(false),
             nonce_counter: AtomicU64::new(1),
+            peer_dir_seq: AtomicU64::new(2),
         });
 
         let wire_handler = WireHandler {
             node: inner.clone(),
         };
+        let peer_dir_handler = PeerDirHandler {
+            node: inner.clone(),
+        };
         let router = Router::builder(endpoint.clone())
             .accept(WIRE_ALPN, wire_handler)
+            .accept(PEER_DIR_ALPN, peer_dir_handler)
             .accept(GOSSIP_BLK_ALPN, gossip_blk.clone())
             .accept(GOSSIP_TX_ALPN, gossip_tx.clone())
             .spawn();
@@ -467,12 +560,14 @@ impl LiveP2pNode {
             }));
         }
 
-        // 3. Consensus + S2d pull + `0x74` fallback periodic driver
+        // 3. Consensus + S2d pull + `0x74` fallback + PeerDirectory + Archive DA retry + Auto-Heartbeat driver
         {
             let node = inner.clone();
             tasks.push(tokio::spawn(async move {
                 let mut last_pull = Instant::now();
                 let mut last_sync = Instant::now();
+                let mut last_peer_dir_sync = Instant::now();
+                let mut last_da_retry = Instant::now();
                 let mut replayed_wal = false;
                 while !node.stopped.load(Ordering::Acquire) {
                     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -592,6 +687,33 @@ impl LiveP2pNode {
                             });
                         }
                     }
+
+                    // Periodic off-chain signed PeerDirectory sync (`/lemmarium/peerdir/1`) + auto `0x32` heartbeat
+                    if last_peer_dir_sync.elapsed() >= Duration::from_millis(1_200) {
+                        last_peer_dir_sync = Instant::now();
+                        let node_pd = node.clone();
+                        tokio::spawn(async move {
+                            sync_peer_directory_with_peers(node_pd.clone()).await;
+                            maybe_emit_auto_heartbeat(node_pd).await;
+                        });
+                    }
+
+                    // Periodic Archive DA convergence retry loop (`SPEC-03 §2.2`): retries `0x72` & re-emits `0x78`
+                    // for any committed `0x11` stub or pending `PASS` record not yet `0x14` DA-confirmed!
+                    if node.is_archive
+                        && last_da_retry.elapsed() >= Duration::from_millis(2_000)
+                        && node
+                            .da_retry_in_flight
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                    {
+                        last_da_retry = Instant::now();
+                        let node_da = node.clone();
+                        tokio::spawn(async move {
+                            run_archive_da_convergence_retry_tick(node_da.clone()).await;
+                            node_da.da_retry_in_flight.store(false, Ordering::Release);
+                        });
+                    }
                 }
             }));
         }
@@ -669,7 +791,208 @@ impl LiveP2pNode {
     }
 
     pub fn submit_ledger_tx(&self, tx: TxHeader) {
-        self.inner.core.lock().unwrap().pending_ledger_txs.push(tx);
+        let mut core = self.inner.core.lock().unwrap();
+        let cid = tx.tx_cid();
+        if !core.pending_ledger_txs.iter().any(|t| t.tx_cid() == cid)
+            && core.pending_ledger_txs.len() < MAX_PENDING_LEDGER_TXS
+        {
+            core.pending_ledger_txs.push(tx);
+        }
+    }
+
+    /// Submit a complete wallet-signed `TxEnvelope` through the full live P2P network:
+    /// - Direct ledger tx (`0x10 / 0x11 / 0x21 / 0x23 / 0xF0`): verifies and broadcasts `0x64 LEDGER_TX_FORWARD`
+    ///   to all current height `W` witnesses.
+    /// - Compiled tx (`0x01 / 0x03 / 0x20 / 0x22`): verifies envelope & blobs, selects committee at `block_ref`,
+    ///   dispatches `0x50 COMMITTEE_PROPOSE` to every committee member (driving `0x51 -> 0x53 -> 0x80/0x81`),
+    ///   and pushes `0x77 DA_PUSH_SOURCE` to active Archive peers!
+    pub async fn submit_tx_envelope(&self, env: TxEnvelope) -> Result<Hash32, String> {
+        let tx_cid = env.header.tx_cid();
+        if !env.header.payload_head.is_compile_tx() {
+            let witnesses = {
+                let mut core = self.inner.core.lock().unwrap();
+                let h_next = core.store.latest_height() + 1;
+                verify_ledger_tx_header_for_pool(&core.store, &core.store, &env.header, h_next)
+                    .map_err(|e| e.to_string())?;
+                if !core.pending_ledger_txs.iter().any(|t| t.tx_cid() == tx_cid)
+                    && core.pending_ledger_txs.len() < MAX_PENDING_LEDGER_TXS
+                {
+                    core.pending_ledger_txs.push(env.header.clone());
+                }
+                core.bft.cfg.witnesses.clone()
+            };
+            let fwd = LedgerTxForward {
+                tx_header: env.header,
+            };
+            for w in witnesses {
+                if w == self.inner.node_id {
+                    continue;
+                }
+                let node_c = self.inner.clone();
+                let fwd_c = fwd.clone();
+                tokio::spawn(async move {
+                    if let Ok(conn) = get_or_connect_peer(node_c, w, None).await {
+                        let _ = send_one_way_typed_timeout(
+                            &conn,
+                            TAG_LEDGER_TX_FORWARD,
+                            &fwd_c,
+                            Duration::from_secs(3),
+                        )
+                        .await;
+                    }
+                });
+            }
+            return Ok(tx_cid);
+        }
+
+        // Compile tx (`0x01 / 0x03 / 0x20 / 0x22`): verify header + blobs, then dispatch `0x50` + `0x77`
+        verify_tx_envelope_basic(&self.inner, &env)?;
+        let (pool, active_archives) = {
+            let core = self.inner.core.lock().unwrap();
+            let (pool, _) = select_committee_for_tx(&core.store, &env.header, 0)?;
+            let archives = core
+                .store
+                .get_leaf(StateTreeId::Gas, &key_gas_singleton())
+                .and_then(|raw| GasSingletonLeaf::decode_canonical(&raw).ok())
+                .map(|g| g.active_archives_sorted)
+                .unwrap_or_default();
+            (pool, archives)
+        };
+
+        let prop = CommitteePropose {
+            tx_envelope: env.clone(),
+            attempt: 0,
+        };
+        for member in pool {
+            if member == self.inner.node_id {
+                let node_c = self.inner.clone();
+                let prop_c = prop.clone();
+                tokio::spawn(async move {
+                    let _ = handle_committee_propose(node_c, None, prop_c).await;
+                });
+            } else {
+                let node_c = self.inner.clone();
+                let prop_c = prop.clone();
+                tokio::spawn(async move {
+                    if let Ok(conn) = get_or_connect_peer(node_c, member, None).await {
+                        let _ = send_one_way_typed_timeout(
+                            &conn,
+                            TAG_COMMITTEE_PROPOSE,
+                            &prop_c,
+                            Duration::from_secs(5),
+                        )
+                        .await;
+                    }
+                });
+            }
+        }
+
+        // Concurrently push `0x77 DA_PUSH_SOURCE` to active Archive nodes (out-of-order staging handles `0x77` before `0x80`!)
+        let da_push = DaPushSource {
+            tx_header: env.header,
+            blobs: env
+                .blobs
+                .into_iter()
+                .enumerate()
+                .map(|(i, b)| (i as u16, b))
+                .collect(),
+        };
+        for arch in active_archives {
+            if arch == self.inner.node_id {
+                let node_c = self.inner.clone();
+                let push_c = da_push.clone();
+                tokio::spawn(async move {
+                    let outcome = {
+                        let mut core = node_c.core.lock().unwrap();
+                        let h_next = core.store.latest_height() + 1;
+                        let ctx = core.store.active_chain_hash(h_next);
+                        let bpe = core.store.params_at(h_next).blocks_per_epoch.max(1);
+                        let epoch = core.store.latest_height() / bpe;
+                        core.archive.ingest_da_push(
+                            &push_c,
+                            epoch,
+                            node_c.network,
+                            &ctx,
+                            node_c.node_id,
+                            &node_c.auth_keypair,
+                            Instant::now(),
+                        )
+                    };
+                    if let Ok(DaPushOutcome::SignedReceipt(rcpt)) = outcome {
+                        node_c
+                            .metrics
+                            .da_receipts_signed
+                            .fetch_add(1, Ordering::Relaxed);
+                        let _ = verify_and_store_da_receipt(&node_c, rcpt.clone());
+                        broadcast_da_receipt_to_witnesses(node_c, rcpt).await;
+                    }
+                });
+            } else {
+                let node_c = self.inner.clone();
+                let push_c = da_push.clone();
+                tokio::spawn(async move {
+                    if let Ok(conn) = get_or_connect_peer(node_c.clone(), arch, None).await
+                        && let Ok((mut send, mut recv)) = conn.open_bi().await
+                        && write_typed_frame_timeout(
+                            &mut send,
+                            TAG_DA_PUSH_SOURCE,
+                            &push_c,
+                            Duration::from_secs(8),
+                        )
+                        .await
+                        .is_ok()
+                    {
+                        let _ = send.finish();
+                        let _ = read_status(&mut recv, Duration::from_secs(4)).await;
+                    }
+                });
+            }
+        }
+        Ok(tx_cid)
+    }
+
+    /// Manually trigger a signed `0x32 NODE_HEARTBEAT` to all current height witnesses.
+    pub async fn submit_node_heartbeat_now(&self) -> Result<(), String> {
+        emit_node_control_now(self.inner.clone(), false).await
+    }
+
+    /// Manually trigger a signed `0x31 NODE_LEAVE` graceful exit request to all current height witnesses.
+    pub async fn submit_node_leave_now(&self) -> Result<(), String> {
+        emit_node_control_now(self.inner.clone(), true).await
+    }
+
+    /// Trigger an immediate off-chain signed `PeerDirectory` sync with connected peers.
+    pub async fn sync_peer_directory_now(&self) {
+        sync_peer_directory_with_peers(self.inner.clone()).await;
+    }
+
+    pub fn peer_directory_len(&self) -> usize {
+        self.inner.core.lock().unwrap().peer_dir.len()
+    }
+
+    pub async fn resolved_endpoint_id(&self, nid: &NodeId) -> Option<EndpointId> {
+        self.inner.known_endpoints.read().await.get(nid).copied()
+    }
+
+    pub fn roster_lease_until(&self, nid: &NodeId) -> Option<u64> {
+        let core = self.inner.core.lock().unwrap();
+        let h = core.store.latest_height();
+        core.store
+            .roster_at(h)
+            .and_then(|r| r.get(nid).map(|leaf| leaf.lease_until_block))
+    }
+
+    pub fn is_node_revoked(&self, nid: &NodeId) -> bool {
+        self.inner
+            .core
+            .lock()
+            .unwrap()
+            .store
+            .get_leaf(
+                StateTreeId::Roster,
+                &key_hash32(lemmarium_protocol::state_leaves::PREFIX_REVOKED, nid),
+            )
+            .is_some()
     }
 
     /// Submit a verified `0x80 COMMITTEE_CONFIRM` / `0x81 COMMITTEE_REJECT` `TxExecutionRecord`:
@@ -960,6 +1283,41 @@ impl LiveP2pNode {
             .is_some()
     }
 
+    pub fn has_reject_leaf(&self, tx_cid: &Hash32) -> bool {
+        let core = self.inner.core.lock().unwrap();
+        core.store
+            .get_leaf(StateTreeId::Stubs, &key_hash32(PREFIX_REJECT, tx_cid))
+            .is_some()
+    }
+
+    pub fn stored_manifest_hash(&self, tx_cid: &Hash32) -> Option<Hash32> {
+        self.inner
+            .core
+            .lock()
+            .unwrap()
+            .store
+            .get_tx_manifest_hash(tx_cid)
+    }
+
+    /// Send an arbitrary raw frame (`msg_tag`, canonical CBOR bytes) over `/lemmarium/wire/1`
+    /// and read back the single-byte `StreamStatus` (used by adversarial wire hardening tests).
+    pub async fn send_raw_wire_frame_to_peer(
+        &self,
+        peer_node_id: NodeId,
+        msg_tag: u8,
+        cbor_payload: Vec<u8>,
+    ) -> Result<StreamStatus, String> {
+        let conn = get_or_connect_peer(self.inner.clone(), peer_node_id, None).await?;
+        let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
+        crate::p2p::wire::write_frame_timeout(&mut send, msg_tag, cbor_payload, Duration::from_secs(5))
+            .await
+            .map_err(|e| e.to_string())?;
+        send.finish().map_err(|e| e.to_string())?;
+        read_status(&mut recv, Duration::from_secs(5))
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     pub fn archived_blob_count(&self) -> usize {
         self.inner.core.lock().unwrap().archive.archived_blob_count()
     }
@@ -1051,23 +1409,24 @@ impl LiveP2pNode {
         {
             let mut core = self.inner.core.lock().unwrap();
             if h == core.store.latest_height() + 1 {
+                let block_recs = resolve_records_for_body(
+                    &core.store,
+                    &core.pending_records,
+                    &core.records_by_cert,
+                    &block.body,
+                );
                 let res = apply_block(
                     &core.store,
                     &core.store,
                     &core.lips,
                     &block.header,
                     &block.body,
-                    &core.pending_records,
+                    &block_recs,
                 )
                 .map_err(|e| e.to_string())?;
-                let NodeCore {
-                    store,
-                    wal,
-                    pending_records,
-                    ..
-                } = &mut *core;
+                let NodeCore { store, wal, .. } = &mut *core;
                 store
-                    .commit_block_and_clean_wal(wal, &block, pending_records, &res)
+                    .commit_block_and_clean_wal(wal, &block, &block_recs, &res)
                     .map_err(|e| e.to_string())?;
                 let next_cfg = make_bft_config_for_height(&core.store, h + 1);
                 core.bft = BftEngine::new(self.inner.node_id, next_cfg, &core.wal);
@@ -1168,6 +1527,15 @@ impl LiveP2pNode {
             archive_audits_verified: m.archive_audits_verified.load(Ordering::Relaxed),
             source_pulls_0x72: m.source_pulls_0x72.load(Ordering::Relaxed),
             tx_record_pulls_0x70: m.tx_record_pulls_0x70.load(Ordering::Relaxed),
+            invalid_tx_records_rejected: m.invalid_tx_records_rejected.load(Ordering::Relaxed),
+            invalid_ledger_txs_rejected: m.invalid_ledger_txs_rejected.load(Ordering::Relaxed),
+            invalid_double_signs_rejected: m.invalid_double_signs_rejected.load(Ordering::Relaxed),
+            committee_proposes_handled: m.committee_proposes_handled.load(Ordering::Relaxed),
+            committee_commits_sent: m.committee_commits_sent.load(Ordering::Relaxed),
+            committee_reveals_sent: m.committee_reveals_sent.load(Ordering::Relaxed),
+            committee_records_sealed: m.committee_records_sealed.load(Ordering::Relaxed),
+            heartbeats_sent: m.heartbeats_sent.load(Ordering::Relaxed),
+            peer_dir_records_learned: m.peer_dir_records_learned.load(Ordering::Relaxed),
             connected_peers,
         }
     }
@@ -1260,6 +1628,44 @@ impl ProtocolHandler for WireHandler {
     }
 }
 
+#[derive(Clone)]
+struct PeerDirHandler {
+    node: Arc<NodeInner>,
+}
+
+impl std::fmt::Debug for PeerDirHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PeerDirHandler")
+            .field("node_id", &hex::encode(&self.node.node_id[..4]))
+            .finish()
+    }
+}
+
+impl ProtocolHandler for PeerDirHandler {
+    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        let node = self.node.clone();
+        if let Ok((mut send, mut recv)) = conn.accept_bi().await {
+            if let Ok(Ok(raw)) = tokio::time::timeout(
+                Duration::from_secs(3),
+                recv.read_to_end(MAX_PEER_DIR_FRAME_BYTES),
+            )
+            .await
+            {
+                ingest_peer_dir_batch(&node, &raw).await;
+            }
+            let reply = node
+                .core
+                .lock()
+                .unwrap()
+                .peer_dir
+                .encode_batch(MAX_PEER_DIR_FRAME_BYTES);
+            let _ = tokio::time::timeout(Duration::from_secs(3), send.write_all(&reply)).await;
+            let _ = send.finish();
+        }
+        Ok(())
+    }
+}
+
 fn run_authenticated_connection_loop(
     node: Arc<NodeInner>,
     peer_node_id: NodeId,
@@ -1327,11 +1733,14 @@ async fn handle_wire_stream(
                         wal,
                         bft,
                         pending_records,
+                        records_by_cert,
                         tx_manifest_hashes,
                         ..
                     } = &mut *core;
                     bft.on_propose(prop, &node.auth_keypair, wal, |hdr, body| {
-                        if apply_block(store, store, lips, hdr, body, pending_records).is_err() {
+                        let block_recs =
+                            resolve_records_for_body(store, pending_records, records_by_cert, body);
+                        if apply_block(store, store, lips, hdr, body, &block_recs).is_err() {
                             return false;
                         }
                         if is_fresh
@@ -1341,7 +1750,7 @@ async fn handle_wire_stream(
                                 hdr,
                                 body,
                                 &evidence,
-                                tx_manifest_hashes,
+                                |cid| lookup_manifest_hash(store, pending_records, tx_manifest_hashes, cid),
                             )
                             .is_err()
                         {
@@ -1416,8 +1825,137 @@ async fn handle_wire_stream(
         }
         TAG_LEDGER_TX_FORWARD => {
             if let Ok(fwd) = LedgerTxForward::from_cbor(&val) {
-                node.core.lock().unwrap().pending_ledger_txs.push(fwd.tx_header);
+                let accepted = {
+                    let mut core = node.core.lock().unwrap();
+                    let h_next = core.store.latest_height() + 1;
+                    let cid = fwd.tx_header.tx_cid();
+                    if core.pending_ledger_txs.iter().any(|t| t.tx_cid() == cid) {
+                        true
+                    } else if core.pending_ledger_txs.len() >= MAX_PENDING_LEDGER_TXS {
+                        false
+                    } else if verify_ledger_tx_header_for_pool(
+                        &core.store,
+                        &core.store,
+                        &fwd.tx_header,
+                        h_next,
+                    )
+                    .is_ok()
+                    {
+                        core.pending_ledger_txs.push(fwd.tx_header);
+                        true
+                    } else {
+                        node.metrics
+                            .invalid_ledger_txs_rejected
+                            .fetch_add(1, Ordering::Relaxed);
+                        false
+                    }
+                };
+                let _ = write_status(
+                    &mut send,
+                    if accepted {
+                        StreamStatus::Ok
+                    } else {
+                        StreamStatus::InvalidMsg
+                    },
+                )
+                .await;
+            } else {
+                node.metrics
+                    .invalid_ledger_txs_rejected
+                    .fetch_add(1, Ordering::Relaxed);
+                let _ = write_status(&mut send, StreamStatus::InvalidMsg).await;
+            }
+            let _ = send.finish();
+        }
+        TAG_NODE_HEARTBEAT | TAG_NODE_LEAVE => {
+            if let Ok(env) = NodeControlEnvelope::from_cbor(&val)
+                && env.control.tag() == frame.msg_tag
+            {
+                let accepted = {
+                    let mut core = node.core.lock().unwrap();
+                    let h_next = core.store.latest_height() + 1;
+                    if verify_node_control_envelope(&core.store, &env, h_next).is_ok() {
+                        match &env.control {
+                            NodeControl::Leave => {
+                                // SPEC-01 §2.0: NODE_LEAVE > NODE_HEARTBEAT
+                                core.pending_node_updates.remove(&env.node_id);
+                                core.pending_node_leaves.insert(env.node_id, env);
+                            }
+                            NodeControl::Heartbeat {
+                                is_archive,
+                                supported_foundations,
+                                supported_features,
+                            } => {
+                                if !core.pending_node_leaves.contains_key(&env.node_id) {
+                                    let upd = NodeHeartbeatUpdate {
+                                        node_id: env.node_id,
+                                        is_archive: *is_archive,
+                                        supported_foundations: supported_foundations.clone(),
+                                        supported_features: supported_features.clone(),
+                                    };
+                                    core.pending_node_updates
+                                        .insert(env.node_id, (env, upd));
+                                }
+                            }
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                };
+                let _ = write_status(
+                    &mut send,
+                    if accepted {
+                        StreamStatus::Ok
+                    } else {
+                        StreamStatus::InvalidMsg
+                    },
+                )
+                .await;
+            } else {
+                let _ = write_status(&mut send, StreamStatus::InvalidMsg).await;
+            }
+            let _ = send.finish();
+        }
+        TAG_COMMITTEE_PROPOSE => {
+            if let Ok(prop) = CommitteePropose::from_cbor(&val) {
                 let _ = write_status(&mut send, StreamStatus::Ok).await;
+                let _ = send.finish();
+                let _ = handle_committee_propose(node, Some(peer_node_id), prop).await;
+                return;
+            }
+            let _ = write_status(&mut send, StreamStatus::InvalidMsg).await;
+            let _ = send.finish();
+        }
+        TAG_COMMITTEE_COMMIT => {
+            if let Ok(commit) = CommitteeCommit::from_cbor(&val) {
+                let ok = handle_committee_commit(node, commit).await;
+                let _ = write_status(
+                    &mut send,
+                    if ok {
+                        StreamStatus::Ok
+                    } else {
+                        StreamStatus::InvalidMsg
+                    },
+                )
+                .await;
+            } else {
+                let _ = write_status(&mut send, StreamStatus::InvalidMsg).await;
+            }
+            let _ = send.finish();
+        }
+        TAG_COMMITTEE_REVEAL => {
+            if let Ok(reveal) = CommitteeReveal::from_cbor(&val) {
+                let ok = handle_committee_reveal(node, reveal).await;
+                let _ = write_status(
+                    &mut send,
+                    if ok {
+                        StreamStatus::Ok
+                    } else {
+                        StreamStatus::InvalidMsg
+                    },
+                )
+                .await;
             } else {
                 let _ = write_status(&mut send, StreamStatus::InvalidMsg).await;
             }
@@ -1448,12 +1986,53 @@ async fn handle_wire_stream(
         }
         TAG_DOUBLE_SIGN_REPORT => {
             if let Ok(ds) = DoubleSignReport::from_cbor(&val) {
-                node.metrics
-                    .double_signs_detected
-                    .fetch_add(1, Ordering::Relaxed);
-                node.core.lock().unwrap().double_signs.push(ds);
-                let _ = write_status(&mut send, StreamStatus::Ok).await;
+                let accepted = {
+                    let mut core = node.core.lock().unwrap();
+                    let h_next = core.store.latest_height() + 1;
+                    let dup = core.pending_double_signs.iter().any(|x| {
+                        x.witness_id == ds.witness_id
+                            && x.block_height == ds.block_height
+                            && x.round == ds.round
+                            && x.step == ds.step
+                    });
+                    if dup {
+                        true
+                    } else if core.pending_double_signs.len() >= MAX_PENDING_DOUBLE_SIGNS {
+                        false
+                    } else if verify_double_sign_report_for_pool(
+                        &core.store,
+                        &core.store,
+                        &ds,
+                        h_next,
+                    )
+                    .is_ok()
+                    {
+                        node.metrics
+                            .double_signs_detected
+                            .fetch_add(1, Ordering::Relaxed);
+                        core.double_signs.push(ds.clone());
+                        core.pending_double_signs.push(ds);
+                        true
+                    } else {
+                        node.metrics
+                            .invalid_double_signs_rejected
+                            .fetch_add(1, Ordering::Relaxed);
+                        false
+                    }
+                };
+                let _ = write_status(
+                    &mut send,
+                    if accepted {
+                        StreamStatus::Ok
+                    } else {
+                        StreamStatus::InvalidMsg
+                    },
+                )
+                .await;
             } else {
+                node.metrics
+                    .invalid_double_signs_rejected
+                    .fetch_add(1, Ordering::Relaxed);
                 let _ = write_status(&mut send, StreamStatus::InvalidMsg).await;
             }
             let _ = send.finish();
@@ -1534,6 +2113,11 @@ async fn handle_wire_stream(
             node.metrics
                 .da_pushes_received
                 .fetch_add(1, Ordering::Relaxed);
+            if verify_tx_header_signature_only(&node, &push.tx_header).is_err() {
+                let _ = write_status(&mut send, StreamStatus::InvalidMsg).await;
+                let _ = send.finish();
+                return;
+            }
             let tx_cid = push.tx_header.tx_cid();
             let is_challenge = matches!(
                 push.tx_header.payload_head,
@@ -1985,16 +2569,47 @@ fn try_propose_current_round(node: &NodeInner) -> Vec<BftAction> {
         &prev_meta.next_block_seed,
     ));
 
+    let params_h = core.store.params_at(h);
+
+    let body_was_queued = core.queued_bodies.contains_key(&h);
     let mut body = if let Some(queued) = core.queued_bodies.get(&h).cloned() {
         queued
     } else {
+        // Pre-filter `pending_ledger_txs` so stale/expired/duplicate-(sender,seq) entries never fail candidate build.
+        let mut front = Vec::new();
+        let mut commits = Vec::new();
+        let mut seen_sender_seq: BTreeSet<(lemmarium_crypto::WalletId, u64)> = BTreeSet::new();
+        for tx in &core.pending_ledger_txs {
+            if seen_sender_seq.contains(&(tx.sender, tx.seq_num)) {
+                continue;
+            }
+            if verify_ledger_tx_header_for_pool(&core.store, &core.store, tx, h).is_ok() {
+                seen_sender_seq.insert((tx.sender, tx.seq_num));
+                if tx.payload_head.tag() == lemmarium_protocol::types::TAG_TX_GOAL_COMMIT {
+                    commits.push(tx.clone());
+                } else {
+                    front.push(tx.clone());
+                }
+            }
+        }
+        front.extend(commits);
+        // Pack valid pending `0x66 DOUBLE_SIGN_REPORT` slashes
+        let mut slashes = Vec::new();
+        let mut slash_seen = BTreeSet::new();
+        for ds in &core.pending_double_signs {
+            let k = (ds.witness_id, ds.block_height, ds.round, ds.step);
+            if slash_seen.insert(k)
+                && verify_double_sign_report_for_pool(&core.store, &core.store, ds, h).is_ok()
+            {
+                slashes.push(ds.clone());
+            }
+        }
         BlockBody {
-            ledger_txs: core.pending_ledger_txs.clone(),
+            double_sign_slashes: slashes,
+            ledger_txs: front,
             ..Default::default()
         }
     };
-
-    let params_h = core.store.params_at(h);
 
     // 1. Pack ready confirmed `TxExecutionRecord`s into `body.executed_tx_refs` (strictly ascending, in-window)
     if body.executed_tx_refs.is_empty() && !core.pending_records.is_empty() {
@@ -2075,11 +2690,17 @@ fn try_propose_current_round(node: &NodeInner) -> Vec<BftAction> {
                 if !in_stubs || already_da {
                     continue;
                 }
-                let exp_mh = core.tx_manifest_hashes.get(&tx_cid);
+                let exp_mh = lookup_manifest_hash(
+                    &core.store,
+                    &core.pending_records,
+                    &core.tx_manifest_hashes,
+                    &tx_cid,
+                );
                 let mut valid_rcpts = Vec::new();
                 for (arch_id, rcpt) in by_arch {
                     if valid_archives.contains(arch_id)
-                        && verify_da_receipt(&core.store, rcpt, h, exp_mh, &valid_archives).is_ok()
+                        && verify_da_receipt(&core.store, rcpt, h, exp_mh.as_ref(), &valid_archives)
+                            .is_ok()
                     {
                         valid_rcpts.push(rcpt.clone());
                     }
@@ -2093,6 +2714,36 @@ fn try_propose_current_round(node: &NodeInner) -> Vec<BftAction> {
             body.da_confirmed_txs = confirmed;
             evidence.da_receipts = supporting;
         }
+    }
+
+    // 2b. Pack verified `0x32 NODE_HEARTBEAT` & `0x31 NODE_LEAVE` (`NODE_LEAVE > NODE_HEARTBEAT`)
+    if body.dropped_nodes.is_empty() && !core.pending_node_leaves.is_empty() {
+        let mut drops = Vec::new();
+        for (&nid, env) in &core.pending_node_leaves {
+            if !slashed_phase2.contains(&nid)
+                && verify_node_control_envelope(&core.store, env, h).is_ok()
+            {
+                drops.push((nid, 1u8)); // 1 = GRACEFUL_LEAVE
+                evidence.node_controls.push(env.clone());
+            }
+        }
+        drops.sort_by_key(|x| x.0);
+        body.dropped_nodes = drops;
+    }
+    if body.node_updates.is_empty() && !core.pending_node_updates.is_empty() {
+        let leaving_ids: BTreeSet<NodeId> = body.dropped_nodes.iter().map(|(id, _)| *id).collect();
+        let mut upds = Vec::new();
+        for (&nid, (env, upd)) in &core.pending_node_updates {
+            if !slashed_phase2.contains(&nid)
+                && !leaving_ids.contains(&nid)
+                && verify_node_control_envelope(&core.store, env, h).is_ok()
+            {
+                upds.push(upd.clone());
+                evidence.node_controls.push(env.clone());
+            }
+        }
+        upds.sort_by_key(|u| u.node_id);
+        body.node_updates = upds;
     }
 
     // 3. SPEC-01 §6.1 Phase 6a: archive audit slice (`h % archive_audit_interval_blocks == 0`)
@@ -2123,6 +2774,7 @@ fn try_propose_current_round(node: &NodeInner) -> Vec<BftAction> {
     }
 
     let NodeCore {
+        lips,
         store,
         wal,
         bft,
@@ -2134,7 +2786,7 @@ fn try_propose_current_round(node: &NodeInner) -> Vec<BftAction> {
         let (hdr, body_built, _) = build_candidate_block(
             store,
             store,
-            &LipRegistry::new(),
+            lips,
             h,
             node.node_id,
             round,
@@ -2142,7 +2794,7 @@ fn try_propose_current_round(node: &NodeInner) -> Vec<BftAction> {
             reveal.clone(),
             body.clone(),
             pending_records,
-            false,
+            !body_was_queued,
         )
         .ok()?;
         Some((hdr, body_built, evidence))
@@ -2309,19 +2961,61 @@ fn dispatch_bft_actions(
                         .await
                             && let Ok(prop) = BlockPropose::from_cbor(&val)
                         {
+                            if !prop.body.executed_tx_refs.is_empty() {
+                                ensure_missing_tx_records(
+                                    node_c.clone(),
+                                    &prop.body.executed_tx_refs,
+                                    vec![t],
+                                )
+                                .await;
+                            }
                             let acts = {
                                 let mut core = node_c.core.lock().unwrap();
+                                let is_fresh = prop.locked_qc.is_none();
+                                let evidence = prop.evidence.clone();
                                 let NodeCore {
                                     lips,
                                     store,
                                     wal,
                                     bft,
                                     pending_records,
+                                    records_by_cert,
+                                    tx_manifest_hashes,
                                     ..
                                 } = &mut *core;
                                 bft.on_propose(prop, &node_c.auth_keypair, wal, |hdr, body| {
-                                    apply_block(store, store, lips, hdr, body, pending_records)
-                                        .is_ok()
+                                    let block_recs = resolve_records_for_body(
+                                        store,
+                                        pending_records,
+                                        records_by_cert,
+                                        body,
+                                    );
+                                    if apply_block(store, store, lips, hdr, body, &block_recs)
+                                        .is_err()
+                                    {
+                                        return false;
+                                    }
+                                    if is_fresh
+                                        && verify_propose_evidence(
+                                            store,
+                                            store,
+                                            hdr,
+                                            body,
+                                            &evidence,
+                                            |cid| {
+                                                lookup_manifest_hash(
+                                                    store,
+                                                    pending_records,
+                                                    tx_manifest_hashes,
+                                                    cid,
+                                                )
+                                            },
+                                        )
+                                        .is_err()
+                                    {
+                                        return false;
+                                    }
+                                    true
                                 })
                                 .unwrap_or_default()
                             };
@@ -2338,7 +3032,19 @@ fn dispatch_bft_actions(
                 node.metrics
                     .double_signs_detected
                     .fetch_add(1, Ordering::Relaxed);
-                node.core.lock().unwrap().double_signs.push(ds.clone());
+                {
+                    let mut core = node.core.lock().unwrap();
+                    core.double_signs.push(ds.clone());
+                    let dup = core.pending_double_signs.iter().any(|x| {
+                        x.witness_id == ds.witness_id
+                            && x.block_height == ds.block_height
+                            && x.round == ds.round
+                            && x.step == ds.step
+                    });
+                    if !dup && core.pending_double_signs.len() < MAX_PENDING_DOUBLE_SIGNS {
+                        core.pending_double_signs.push(ds.clone());
+                    }
+                }
                 let peers: Vec<NodeId> = node.peers.read().await.keys().copied().collect();
                 for t in peers {
                     let node_c = node.clone();
@@ -2377,45 +3083,84 @@ fn try_commit_block_and_advance(node: &NodeInner, block: &Block) -> bool {
     if h != cur_h + 1 {
         return false;
     }
+    let block_recs = resolve_records_for_body(
+        &core.store,
+        &core.pending_records,
+        &core.records_by_cert,
+        &block.body,
+    );
     let res = match apply_block(
         &core.store,
         &core.store,
         &core.lips,
         &block.header,
         &block.body,
-        &core.pending_records,
+        &block_recs,
     ) {
         Ok(r) => r,
         Err(_) => return false,
     };
-    let NodeCore {
-        store,
-        wal,
-        pending_records,
-        ..
-    } = &mut *core;
+    let NodeCore { store, wal, .. } = &mut *core;
     if store
-        .commit_block_and_clean_wal(wal, block, pending_records, &res)
+        .commit_block_and_clean_wal(wal, block, &block_recs, &res)
         .is_err()
     {
         return false;
     }
     core.queued_bodies.remove(&h);
-    // Remove included ledger txs from pending pool & update Archive DA state
+    // Remove included & expired entries across all bounded mempools!
+    let params_h = core.store.params_at(h);
     let included_cids: BTreeSet<Hash32> = block
         .body
         .ledger_txs
         .iter()
         .map(TxHeader::tx_cid)
         .collect();
-    core.pending_ledger_txs
-        .retain(|tx| !included_cids.contains(&tx.tx_cid()));
+    core.pending_ledger_txs.retain(|tx| {
+        !included_cids.contains(&tx.tx_cid())
+            && h < tx.block_ref.saturating_add(params_h.tx_inclusion_window_blocks)
+    });
     for (tx_cid, _) in &block.body.executed_tx_refs {
         core.archive.mark_confirmed(*tx_cid);
+        core.committee.mark_tx_sealed(*tx_cid);
+        core.pending_records.remove(tx_cid);
+        core.records_by_cert.retain(|(cid, _), _| cid != tx_cid);
     }
+    core.pending_records.retain(|_, rec| {
+        h < rec
+            .tx_header
+            .block_ref
+            .saturating_add(params_h.tx_inclusion_window_blocks)
+    });
+    core.records_by_cert.retain(|_, rec| {
+        h < rec
+            .tx_header
+            .block_ref
+            .saturating_add(params_h.tx_inclusion_window_blocks)
+    });
     for da_cid in &block.body.da_confirmed_txs {
         core.pending_da_receipts.remove(da_cid);
     }
+    for ds in &block.body.double_sign_slashes {
+        core.pending_double_signs.retain(|p| {
+            !(p.witness_id == ds.witness_id
+                && p.block_height == ds.block_height
+                && p.round == ds.round
+                && p.step == ds.step)
+        });
+    }
+    core.pending_node_updates
+        .retain(|_, (env, _)| h < env.block_ref.saturating_add(2));
+    core.pending_node_leaves
+        .retain(|_, env| h < env.block_ref.saturating_add(2));
+    for upd in &block.body.node_updates {
+        core.pending_node_updates.remove(&upd.node_id);
+    }
+    for (nid, _) in &block.body.dropped_nodes {
+        core.pending_node_leaves.remove(nid);
+    }
+    core.committee
+        .prune_expired(h, params_h.tx_inclusion_window_blocks);
     core.pending_archive_audits.retain(|&ah, _| ah > h);
     let filed_dispute_cids: Vec<Hash32> = block
         .body
@@ -2423,7 +3168,6 @@ fn try_commit_block_and_advance(node: &NodeInner, block: &Block) -> bool {
         .iter()
         .map(TxHeader::tx_cid)
         .collect();
-    let params_h = core.store.params_at(h);
     let _ = core.archive.on_block_committed(
         h,
         params_h.blocks_per_epoch,
@@ -3245,12 +3989,60 @@ async fn ingest_committee_record(node: Arc<NodeInner>, record: TxExecutionRecord
     let is_pass = record.outcome_cert.outcome.verdict_kind == CommitteeOutcome::VERDICT_PASS;
     let manifest = record.tx_header.payload_head.content_manifest().to_vec();
 
+    // Cryptographic admission gate BEFORE mutating `pending_records` or promoting `0x77` staging!
+    if is_pass
+        && let Some(expected_stub_cid) = record.outcome_cert.outcome.stub_cid
+    {
+        let Some(ref z) = record.stub_lean_zstd else {
+            node.metrics
+                .invalid_tx_records_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let Ok(raw) = decode_wire_zstd(z, MAX_STUB_LEAN_RAW_BYTES) else {
+            node.metrics
+                .invalid_tx_records_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        if sha256(&raw) != expected_stub_cid {
+            node.metrics
+                .invalid_tx_records_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
+
+    let cert_hash = record.outcome_cert.cert_hash();
     let promoted_rcpt = {
         let mut core = node.core.lock().unwrap();
+        let h_next = core.store.latest_height() + 1;
+        if core.records_by_cert.contains_key(&(tx_cid, cert_hash)) {
+            return;
+        }
+        if verify_tx_execution_record_for_pool(&core.store, &core.store, &record, h_next).is_err() {
+            node.metrics
+                .invalid_tx_records_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if core.records_by_cert.len() < MAX_PENDING_RECORDS * 2 {
+            core.records_by_cert
+                .insert((tx_cid, cert_hash), record.clone());
+        }
+        // First-seen-immutable (`SPEC-01 §3.2`) for proposer default selection:
+        // alternate valid quorum subsets stay cached in `records_by_cert` for BFT verification,
+        // without replacing our first-seen record in `pending_records`!
+        if core.pending_records.contains_key(&tx_cid) {
+            return;
+        }
+        if core.pending_records.len() >= MAX_PENDING_RECORDS {
+            return;
+        }
         core.tx_manifest_hashes.insert(tx_cid, manifest_hash);
-        core.pending_records.entry(tx_cid).or_insert(record);
+        core.pending_records.insert(tx_cid, record);
+        core.committee.mark_tx_sealed(tx_cid);
         if is_pass {
-            let h_next = core.store.latest_height() + 1;
             let ctx = core.store.active_chain_hash(h_next);
             let bpe = core.store.params_at(h_next).blocks_per_epoch.max(1);
             let epoch = core.store.latest_height() / bpe;
@@ -3274,6 +4066,7 @@ async fn ingest_committee_record(node: Arc<NodeInner>, record: TxExecutionRecord
                 _ => None,
             }
         } else {
+            core.archive.discard_staging(&tx_cid);
             None
         }
     };
@@ -3491,8 +4284,18 @@ fn verify_and_store_da_receipt(node: &NodeInner, rcpt: DaReceipt) -> bool {
         .filter(|(_, v)| v.is_archive)
         .map(|(&nid, _)| nid)
         .collect();
-    let exp_mh = core.tx_manifest_hashes.get(&rcpt.tx_cid).copied();
+    let exp_mh = lookup_manifest_hash(
+        &core.store,
+        &core.pending_records,
+        &core.tx_manifest_hashes,
+        &rcpt.tx_cid,
+    );
     if verify_da_receipt(&core.store, &rcpt, h_next, exp_mh.as_ref(), &all_archives).is_err() {
+        return false;
+    }
+    if !core.pending_da_receipts.contains_key(&rcpt.tx_cid)
+        && core.pending_da_receipts.len() >= MAX_PENDING_DA_RECEIPTS
+    {
         return false;
     }
     node.metrics
@@ -3544,10 +4347,9 @@ fn build_tx_record_response(node: &NodeInner, req: &WantTxRecord) -> TxRecordRes
     let mut consumed = 0usize;
 
     for &(tx_cid, cert_hash_opt) in &req.refs {
-        let found = core
-            .pending_records
-            .get(&tx_cid)
-            .cloned()
+        let found = cert_hash_opt
+            .and_then(|ch| core.records_by_cert.get(&(tx_cid, ch)).cloned())
+            .or_else(|| core.pending_records.get(&tx_cid).cloned())
             .or_else(|| core.store.get_tx_record(&tx_cid).ok().flatten());
         match found {
             Some(rec)
@@ -3627,7 +4429,44 @@ async fn send_want_source(
     }
 }
 
-/// Pull any `TxExecutionRecord`s referenced by `refs` that are missing from `core.pending_records`
+fn has_record_for_cert(core: &NodeCore, cid: &Hash32, cert_hash: &Hash32) -> bool {
+    core.records_by_cert.contains_key(&(*cid, *cert_hash))
+        || core
+            .pending_records
+            .get(cid)
+            .is_some_and(|r| r.outcome_cert.cert_hash() == *cert_hash)
+        || core
+            .store
+            .get_tx_record(cid)
+            .ok()
+            .flatten()
+            .is_some_and(|r| r.outcome_cert.cert_hash() == *cert_hash)
+}
+
+fn resolve_records_for_body(
+    store: &SqliteChainStore,
+    pending_records: &BTreeMap<Hash32, TxExecutionRecord>,
+    records_by_cert: &BTreeMap<(Hash32, Hash32), TxExecutionRecord>,
+    body: &BlockBody,
+) -> BTreeMap<Hash32, TxExecutionRecord> {
+    let mut map = BTreeMap::new();
+    for &(cid, ch) in &body.executed_tx_refs {
+        if let Some(rec) = records_by_cert.get(&(cid, ch)) {
+            map.insert(cid, rec.clone());
+        } else if let Some(rec) = pending_records.get(&cid)
+            && rec.outcome_cert.cert_hash() == ch
+        {
+            map.insert(cid, rec.clone());
+        } else if let Ok(Some(rec)) = store.get_tx_record(&cid)
+            && rec.outcome_cert.cert_hash() == ch
+        {
+            map.insert(cid, rec);
+        }
+    }
+    map
+}
+
+/// Pull any `TxExecutionRecord`s referenced by `refs` (matching exact `(tx_cid, cert_hash)`!)
 /// via paginated `0x70 WANT_TX_RECORD` / `0x71 TX_RECORD_RESPONSE` (`SPEC-03 §2.4`).
 async fn ensure_missing_tx_records(
     node: Arc<NodeInner>,
@@ -3637,7 +4476,7 @@ async fn ensure_missing_tx_records(
     let mut remaining: Vec<(Hash32, Option<Hash32>)> = {
         let core = node.core.lock().unwrap();
         refs.iter()
-            .filter(|(cid, _)| !core.pending_records.contains_key(cid))
+            .filter(|(cid, ch)| !has_record_for_cert(&core, cid, ch))
             .map(|&(cid, ch)| (cid, Some(ch)))
             .collect()
     };
@@ -3672,15 +4511,839 @@ async fn ensure_missing_tx_records(
                 let mut core = node.core.lock().unwrap();
                 for rec in resp.records {
                     let cid = rec.tx_header.tx_cid();
+                    let ch = rec.outcome_cert.cert_hash();
                     let mh = rec.tx_header.manifest_hash();
                     core.tx_manifest_hashes.insert(cid, mh);
+                    if core.records_by_cert.len() < MAX_PENDING_RECORDS * 2 {
+                        core.records_by_cert.insert((cid, ch), rec.clone());
+                    }
                     core.pending_records.entry(cid).or_insert(rec);
                 }
             }
             cursor += resp.consumed_count as usize;
         }
-        remaining.retain(|(cid, _)| !node.core.lock().unwrap().pending_records.contains_key(cid));
+        remaining.retain(|(cid, ch_opt)| {
+            let core = node.core.lock().unwrap();
+            match ch_opt {
+                Some(ch) => !has_record_for_cert(&core, cid, ch),
+                None => !core.pending_records.contains_key(cid),
+            }
+        });
     }
+}
+
+/// Persistent `manifest_hash` lookup across witness restarts:
+/// checks in-memory `pending_records` -> disk SQLite `tx_records` -> volatile cache.
+fn lookup_manifest_hash(
+    store: &SqliteChainStore,
+    pending_records: &BTreeMap<Hash32, TxExecutionRecord>,
+    tx_manifest_hashes: &BTreeMap<Hash32, Hash32>,
+    tx_cid: &Hash32,
+) -> Option<Hash32> {
+    if let Some(rec) = pending_records.get(tx_cid) {
+        return Some(rec.tx_header.manifest_hash());
+    }
+    if let Some(mh) = store.get_tx_manifest_hash(tx_cid) {
+        return Some(mh);
+    }
+    tx_manifest_hashes.get(tx_cid).copied()
+}
+
+fn verify_tx_header_signature_only(node: &NodeInner, hdr: &TxHeader) -> Result<(), String> {
+    let core = node.core.lock().unwrap();
+    let h_next = core.store.latest_height() + 1;
+    let params = core.store.params_at(h_next);
+    if hdr.network != node.network {
+        return Err("TxHeader network mismatch".into());
+    }
+    let wallet_leaf = core
+        .store
+        .get_leaf(
+            StateTreeId::Gas,
+            &key_hash32(lemmarium_protocol::state_leaves::PREFIX_WALLET, &hdr.sender),
+        )
+        .and_then(|raw| WalletLeaf::decode_canonical(&raw).ok())
+        .unwrap_or_default();
+    let pk = lemmarium_protocol::consensus::resolve_wallet_pubkey(
+        &hdr.sender,
+        wallet_leaf.auth_pubkey_opt.as_ref(),
+        hdr.sender_pubkey_opt.as_ref(),
+    )
+    .map_err(|_| "wallet pubkey resolution failed".to_string())?;
+    let cid = hdr.tx_cid();
+    verify_auth_sig(&pk, &cid, &hdr.sig, &params.enabled_sig_algs)
+        .map_err(|_| "invalid TxHeader signature".to_string())
+}
+
+fn verify_tx_envelope_basic(node: &NodeInner, env: &TxEnvelope) -> Result<String, String> {
+    verify_tx_header_signature_only(node, &env.header)?;
+    let manifest = env.header.payload_head.content_manifest();
+    if env.blobs.len() != manifest.len() {
+        return Err("TxEnvelope blobs count != content_manifest len".into());
+    }
+    let mut primary_source_utf8 = String::new();
+    for (idx, (bref, blob_zstd)) in manifest.iter().zip(env.blobs.iter()).enumerate() {
+        let raw = decode_wire_zstd(blob_zstd, bref.raw_bytes as usize)
+            .map_err(|e| format!("blob {idx} wire Zstd decode failed: {e}"))?;
+        if raw.len() != bref.raw_bytes as usize {
+            return Err(format!("blob {idx} raw_bytes mismatch"));
+        }
+        if sha256(&raw) != bref.cid {
+            return Err(format!("blob {idx} sha256 cid mismatch"));
+        }
+        if chunk_root(&raw).ok() != Some(bref.chunk_root) {
+            return Err(format!("blob {idx} chunk_root mismatch"));
+        }
+        if idx == 0 {
+            primary_source_utf8 =
+                String::from_utf8(raw).map_err(|_| "primary source is not UTF-8".to_string())?;
+        }
+    }
+    Ok(primary_source_utf8)
+}
+
+fn select_committee_for_tx(
+    store: &SqliteChainStore,
+    hdr: &TxHeader,
+    attempt: u8,
+) -> Result<(Vec<NodeId>, usize), String> {
+    let foundation = match &hdr.payload_head {
+        TxPayloadHead::ProofSubmit { foundation, .. }
+        | TxPayloadHead::ProofPatch { foundation, .. }
+        | TxPayloadHead::GoalCreate { foundation, .. }
+        | TxPayloadHead::GoalDecompose { foundation, .. } => foundation.as_str(),
+        _ => return Err("not a compile tx".into()),
+    };
+    let roster_ref = store
+        .roster_at(hdr.block_ref)
+        .ok_or_else(|| "missing Roster[block_ref]".to_string())?;
+    let meta_ref = store
+        .block_meta(hdr.block_ref)
+        .ok_or_else(|| "missing block_meta[block_ref]".to_string())?;
+    let params_ref = store.params_at(hdr.block_ref);
+    select_committee(
+        &roster_ref,
+        &meta_ref.next_block_seed,
+        hdr.block_ref,
+        &hdr.sender,
+        hdr.seq_num,
+        foundation,
+        attempt,
+        store.network(),
+        &params_ref,
+    )
+    .ok_or_else(|| "no valid committee for block_ref".to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Fast-Path Committee (`0x50 -> ProofVerifier -> 0x51 -> 0x53 -> 0x80/0x81`)
+// ---------------------------------------------------------------------------
+
+async fn handle_committee_propose(
+    node: Arc<NodeInner>,
+    from_peer: Option<NodeId>,
+    prop: CommitteePropose,
+) -> Result<(), String> {
+    let source_utf8 = verify_tx_envelope_basic(&node, &prop.tx_envelope)?;
+    let tx_cid = prop.tx_envelope.header.tx_cid();
+    let attempt = prop.attempt;
+    let block_ref = prop.tx_envelope.header.block_ref;
+
+    let (pool, required_votes, params_ref, ctx_ref) = {
+        let mut core = node.core.lock().unwrap();
+        let h_next = core.store.latest_height() + 1;
+        let params_ref = core.store.params_at(block_ref);
+        if h_next <= block_ref
+            || h_next > block_ref.saturating_add(params_ref.tx_inclusion_window_blocks)
+        {
+            return Err("0x50 outside inclusion window".into());
+        }
+        let (pool, req) = select_committee_for_tx(&core.store, &prop.tx_envelope.header, attempt)?;
+        if !pool.contains(&node.node_id) {
+            return Err("local node not in committee pool".into());
+        }
+        if core.committee.is_tx_sealed(&tx_cid) || core.pending_records.contains_key(&tx_cid) {
+            return Ok(());
+        }
+        // Cache source blobs in bounded hot cache so this Checker can serve `0x72` fallback!
+        for (idx, (bref, bz)) in prop
+            .tx_envelope
+            .header
+            .payload_head
+            .content_manifest()
+            .iter()
+            .zip(prop.tx_envelope.blobs.iter())
+            .enumerate()
+        {
+            if let Ok(raw) = decode_wire_zstd(bz, bref.raw_bytes as usize) {
+                core.archive.insert_hot_cache(tx_cid, idx as u16, raw);
+            }
+        }
+        let Some(sess) =
+            core.committee
+                .get_or_create(tx_cid, attempt, block_ref, pool.clone(), req)
+        else {
+            return Ok(());
+        };
+        if sess.tx_envelope.is_some() {
+            // Already running verification for this `(tx_cid, attempt)`
+            return Ok(());
+        }
+        sess.tx_envelope = Some(prop.tx_envelope.clone());
+        sess.submitter_peer = from_peer;
+        let ctx_ref = core.store.active_chain_hash(block_ref);
+        // Drain any early `0x51 COMMITTEE_COMMIT` messages that raced ahead of `0x50`!
+        let early = core.committee.drain_early_commits(&tx_cid, attempt);
+        if !early.is_empty()
+            && let Some(roster_ref) = core.store.roster_at(block_ref)
+        {
+            for cm in early {
+                if pool.contains(&cm.checker_node_id)
+                    && let Some(leaf) = roster_ref.get(&cm.checker_node_id)
+                {
+                    let d = cm.sign_digest(node.network, &ctx_ref);
+                    if verify_auth_sig(&leaf.auth_pubkey, &d, &cm.sig, &params_ref.enabled_sig_algs)
+                        .is_ok()
+                        && let Some(s) = core.committee.get_mut(&tx_cid, attempt)
+                    {
+                        s.commits.entry(cm.checker_node_id).or_insert(cm);
+                    }
+                }
+            }
+        }
+        (pool, req, params_ref, ctx_ref)
+    };
+
+    node.metrics
+        .committee_proposes_handled
+        .fetch_add(1, Ordering::Relaxed);
+
+    // Run `ProofVerifier::verify` on blocking threadpool so Tokio QUIC/BFT loops never block!
+    let verify_req = VerifyRequest::from_tx(
+        node.network,
+        node.genesis_hash,
+        prop.tx_envelope.header.clone(),
+        source_utf8,
+        node.node_id,
+        &params_ref,
+    );
+    let verifier = node.verifier.clone();
+    let vres = tokio::task::spawn_blocking(move || verifier.verify(&verify_req))
+        .await
+        .map_err(|e| format!("verifier join error: {e}"))?
+        .map_err(|e| format!("verifier infra error (Priority 0): {e}"))?;
+
+    if vres.simulated_delay_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(vres.simulated_delay_ms)).await;
+    }
+
+    let outcome_hash = vres.outcome.outcome_hash();
+    let n_ctr = node.nonce_counter.fetch_add(1, Ordering::Relaxed);
+    let nonce = sha256(&[&node.node_id[..], &tx_cid[..], &n_ctr.to_be_bytes()].concat());
+    let commit_hash = CommitteeCommit::calc_commit_hash(&outcome_hash, &nonce, &node.node_id);
+
+    let mut commit = CommitteeCommit {
+        tx_cid,
+        attempt,
+        checker_node_id: node.node_id,
+        commit_hash,
+        sig: lemmarium_crypto::AuthSig {
+            alg_id: node.auth_keypair.alg_id(),
+            sig_bytes: Vec::new(),
+        },
+    };
+    let c_dig = commit.sign_digest(node.network, &ctx_ref);
+    commit.sig = node
+        .auth_keypair
+        .sign_deterministic(&c_dig)
+        .map_err(|e| e.to_string())?;
+
+    let mut reveal = CommitteeReveal {
+        tx_cid,
+        attempt,
+        outcome: vres.outcome,
+        checker_node_id: node.node_id,
+        nonce,
+        heartbeats_raw: vres.heartbeats_raw,
+        sig: lemmarium_crypto::AuthSig {
+            alg_id: node.auth_keypair.alg_id(),
+            sig_bytes: Vec::new(),
+        },
+    };
+    let r_dig = reveal.sign_digest(node.network, &ctx_ref);
+    reveal.sig = node
+        .auth_keypair
+        .sign_deterministic(&r_dig)
+        .map_err(|e| e.to_string())?;
+
+    let (reveal_dispatch, sealed_record) = {
+        let mut core = node.core.lock().unwrap();
+        let Some(sess) =
+            core.committee
+                .get_or_create(tx_cid, attempt, block_ref, pool.clone(), required_votes)
+        else {
+            return Ok(());
+        };
+        sess.commits.insert(node.node_id, commit.clone());
+        sess.reveals.insert(node.node_id, reveal.clone());
+        sess.local_commit = Some(commit.clone());
+        sess.local_reveal = Some(reveal);
+        sess.local_stub_raw = vres.stub_lean_raw;
+        let rev_disp = sess.take_new_reveal_targets(node.node_id);
+        let sealed = sess.try_seal_record();
+        (rev_disp, sealed)
+    };
+
+    // Broadcast `0x51 COMMITTEE_COMMIT` to all other committee pool members!
+    node.metrics
+        .committee_commits_sent
+        .fetch_add(1, Ordering::Relaxed);
+    for &peer in &pool {
+        if peer == node.node_id {
+            continue;
+        }
+        let node_c = node.clone();
+        let cm = commit.clone();
+        tokio::spawn(async move {
+            if let Ok(conn) = get_or_connect_peer(node_c, peer, None).await {
+                let _ = send_one_way_typed_timeout(
+                    &conn,
+                    TAG_COMMITTEE_COMMIT,
+                    &cm,
+                    Duration::from_secs(3),
+                )
+                .await;
+            }
+        });
+    }
+
+    if let Some((rev, targets)) = reveal_dispatch {
+        dispatch_committee_reveals(node.clone(), rev, targets).await;
+    }
+    if let Some(rec) = sealed_record {
+        publish_sealed_committee_record(node, rec).await;
+    }
+    Ok(())
+}
+
+async fn handle_committee_commit(node: Arc<NodeInner>, commit: CommitteeCommit) -> bool {
+    let (reveal_dispatch, sealed_record) = {
+        let mut core = node.core.lock().unwrap();
+        if core.committee.is_tx_sealed(&commit.tx_cid) {
+            return true;
+        }
+        let Some(sess) = core.committee.get_mut(&commit.tx_cid, commit.attempt) else {
+            // Buffer early `0x51 COMMITTEE_COMMIT` in bounded map until `0x50` arrives!
+            return core.committee.buffer_early_commit(commit);
+        };
+        if !sess.pool.contains(&commit.checker_node_id) {
+            return false;
+        }
+        let block_ref = sess.block_ref;
+        let Some(roster_ref) = core.store.roster_at(block_ref) else {
+            return false;
+        };
+        let Some(leaf) = roster_ref.get(&commit.checker_node_id) else {
+            return false;
+        };
+        let params_ref = core.store.params_at(block_ref);
+        let ctx_ref = core.store.active_chain_hash(block_ref);
+        let digest = commit.sign_digest(node.network, &ctx_ref);
+        if verify_auth_sig(&leaf.auth_pubkey, &digest, &commit.sig, &params_ref.enabled_sig_algs)
+            .is_err()
+        {
+            return false;
+        }
+        let checker_id = commit.checker_node_id;
+        let expected_ch = commit.commit_hash;
+        let sess = core.committee.get_mut(&commit.tx_cid, commit.attempt).unwrap();
+        sess.commits.entry(checker_id).or_insert(commit);
+        // If this checker's `0x53 REVEAL` raced ahead of its `0x51 COMMIT` over a concurrent QUIC stream,
+        // verify commit-reveal binding & signature now and promote it!
+        if let Some(early_rev) = sess.early_reveals.remove(&checker_id) {
+            let outcome_hash = early_rev.outcome.outcome_hash();
+            let calc_ch = CommitteeCommit::calc_commit_hash(
+                &outcome_hash,
+                &early_rev.nonce,
+                &early_rev.checker_node_id,
+            );
+            let rev_dig = early_rev.sign_digest(node.network, &ctx_ref);
+            if calc_ch == expected_ch
+                && verify_auth_sig(
+                    &leaf.auth_pubkey,
+                    &rev_dig,
+                    &early_rev.sig,
+                    &params_ref.enabled_sig_algs,
+                )
+                .is_ok()
+            {
+                sess.reveals.entry(checker_id).or_insert(early_rev);
+            }
+        }
+        let rev_disp = sess.take_new_reveal_targets(node.node_id);
+        let sealed = sess.try_seal_record();
+        (rev_disp, sealed)
+    };
+
+    if let Some((rev, targets)) = reveal_dispatch {
+        dispatch_committee_reveals(node.clone(), rev, targets).await;
+    }
+    if let Some(rec) = sealed_record {
+        publish_sealed_committee_record(node, rec).await;
+    }
+    true
+}
+
+async fn handle_committee_reveal(node: Arc<NodeInner>, reveal: CommitteeReveal) -> bool {
+    let sealed_record = {
+        let mut core = node.core.lock().unwrap();
+        if core.committee.is_tx_sealed(&reveal.tx_cid) {
+            return true;
+        }
+        let Some(sess) = core.committee.get_mut(&reveal.tx_cid, reveal.attempt) else {
+            return false;
+        };
+        if !sess.pool.contains(&reveal.checker_node_id) {
+            return false;
+        }
+        // Strict commit-reveal binding (`SPEC-01 §3.2`): if `0x53` raced ahead of `0x51` over
+        // concurrent QUIC streams, stage in bounded `early_reveals` until `0x51` arrives & binds!
+        let Some(prior_commit) = sess.commits.get(&reveal.checker_node_id) else {
+            if sess.early_reveals.len() < sess.pool.len() {
+                sess.early_reveals
+                    .entry(reveal.checker_node_id)
+                    .or_insert(reveal);
+            }
+            return true;
+        };
+        let outcome_hash = reveal.outcome.outcome_hash();
+        let expected_commit_hash = CommitteeCommit::calc_commit_hash(
+            &outcome_hash,
+            &reveal.nonce,
+            &reveal.checker_node_id,
+        );
+        if prior_commit.commit_hash != expected_commit_hash {
+            return false;
+        }
+        let block_ref = sess.block_ref;
+        let Some(roster_ref) = core.store.roster_at(block_ref) else {
+            return false;
+        };
+        let Some(leaf) = roster_ref.get(&reveal.checker_node_id) else {
+            return false;
+        };
+        let params_ref = core.store.params_at(block_ref);
+        let ctx_ref = core.store.active_chain_hash(block_ref);
+        let digest = reveal.sign_digest(node.network, &ctx_ref);
+        if verify_auth_sig(&leaf.auth_pubkey, &digest, &reveal.sig, &params_ref.enabled_sig_algs)
+            .is_err()
+        {
+            return false;
+        }
+        let sess = core.committee.get_mut(&reveal.tx_cid, reveal.attempt).unwrap();
+        sess.reveals
+            .entry(reveal.checker_node_id)
+            .or_insert(reveal);
+        sess.try_seal_record()
+    };
+
+    if let Some(rec) = sealed_record {
+        publish_sealed_committee_record(node, rec).await;
+    }
+    true
+}
+
+async fn dispatch_committee_reveals(
+    node: Arc<NodeInner>,
+    rev: CommitteeReveal,
+    targets: Vec<NodeId>,
+) {
+    node.metrics
+        .committee_reveals_sent
+        .fetch_add(targets.len() as u64, Ordering::Relaxed);
+    for peer in targets {
+        let node_c = node.clone();
+        let rc = rev.clone();
+        tokio::spawn(async move {
+            if let Ok(conn) = get_or_connect_peer(node_c, peer, None).await {
+                let _ = send_one_way_typed_timeout(
+                    &conn,
+                    TAG_COMMITTEE_REVEAL,
+                    &rc,
+                    Duration::from_secs(5),
+                )
+                .await;
+            }
+        });
+    }
+}
+
+async fn publish_sealed_committee_record(node: Arc<NodeInner>, rec: TxExecutionRecord) {
+    node.metrics
+        .committee_records_sealed
+        .fetch_add(1, Ordering::Relaxed);
+    let tag = if rec.outcome_cert.outcome.verdict_kind == CommitteeOutcome::VERDICT_PASS {
+        TAG_COMMITTEE_CONFIRM
+    } else {
+        TAG_COMMITTEE_REJECT
+    };
+    let mut raw = Vec::new();
+    raw.push(tag);
+    raw.extend_from_slice(&rec.encode_canonical());
+    ingest_committee_record(node.clone(), rec).await;
+    let _ = node.gossip_tx_tx.broadcast(Bytes::from(raw)).await;
+}
+
+// ---------------------------------------------------------------------------
+// Off-chain Signed PeerDirectory (`/lemmarium/peerdir/1`)
+// ---------------------------------------------------------------------------
+
+async fn ingest_peer_dir_batch(node: &NodeInner, raw: &[u8]) {
+    let Ok(records) = PeerDirectory::decode_batch(raw) else {
+        return;
+    };
+    let enabled_algs = {
+        let core = node.core.lock().unwrap();
+        let h = core.store.latest_height() + 1;
+        core.store.params_at(h).enabled_sig_algs
+    };
+    let mut newly_learned: Vec<(NodeId, EndpointId, Option<EndpointAddr>)> = Vec::new();
+    for rec in records {
+        if rec.node_id == node.node_id {
+            continue;
+        }
+        if rec
+            .verify(node.network, &node.genesis_hash, &enabled_algs, |nid| {
+                lookup_roster_pk(node, nid)
+            })
+            .is_err()
+        {
+            continue;
+        }
+        let Ok(ep_id) = EndpointId::from_bytes(&rec.iroh_endpoint_id) else {
+            continue;
+        };
+        let ep_addr = rec.to_endpoint_addr();
+        let nid = rec.node_id;
+        let inserted = node.core.lock().unwrap().peer_dir.insert_verified(rec);
+        if inserted {
+            newly_learned.push((nid, ep_id, ep_addr));
+        }
+    }
+    if !newly_learned.is_empty() {
+        let mut known = node.known_endpoints.write().await;
+        for (nid, ep_id, ep_addr) in newly_learned {
+            known.insert(nid, ep_id);
+            if let (Some(lk), Some(addr)) = (&node.udp_lookup, ep_addr) {
+                lk.add_endpoint_info(addr);
+            }
+            node.metrics
+                .peer_dir_records_learned
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+async fn sync_peer_directory_with_peers(node: Arc<NodeInner>) {
+    // Refresh own signed record with current bound addresses
+    let self_addr = node.endpoint.addr();
+    let seq = node.peer_dir_seq.fetch_add(1, Ordering::Relaxed);
+    let self_rec = SignedEndpointRecord::build_signed(
+        node.network,
+        &node.genesis_hash,
+        &node.auth_keypair,
+        &self_addr,
+        seq,
+        true,
+    );
+    let batch = {
+        let mut core = node.core.lock().unwrap();
+        core.peer_dir.insert_verified(self_rec);
+        core.peer_dir.encode_batch(MAX_PEER_DIR_FRAME_BYTES)
+    };
+    let peer_eps: Vec<EndpointId> = {
+        let peers_guard = node.peers.read().await;
+        let known_guard = node.known_endpoints.read().await;
+        peers_guard
+            .keys()
+            .filter_map(|nid| known_guard.get(nid).copied())
+            .take(8)
+            .collect()
+    };
+    for ep in peer_eps {
+        let node_c = node.clone();
+        let batch_c = batch.clone();
+        tokio::spawn(async move {
+            let Ok(Ok(conn)) = tokio::time::timeout(
+                Duration::from_secs(2),
+                node_c.endpoint.connect(ep, PEER_DIR_ALPN),
+            )
+            .await
+            else {
+                return;
+            };
+            let Ok(Ok((mut send, mut recv))) =
+                tokio::time::timeout(Duration::from_secs(2), conn.open_bi()).await
+            else {
+                return;
+            };
+            if tokio::time::timeout(Duration::from_secs(2), send.write_all(&batch_c))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let _ = send.finish();
+            if let Ok(Ok(reply)) = tokio::time::timeout(
+                Duration::from_secs(2),
+                recv.read_to_end(MAX_PEER_DIR_FRAME_BYTES),
+            )
+            .await
+            {
+                ingest_peer_dir_batch(&node_c, &reply).await;
+            }
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Periodic Archive DA Convergence Retry Loop (`SPEC-03 §2.2`)
+// ---------------------------------------------------------------------------
+
+async fn run_archive_da_convergence_retry_tick(node: Arc<NodeInner>) {
+    if !node.is_archive {
+        return;
+    }
+    let unconfirmed_cids: Vec<Hash32> = {
+        let core = node.core.lock().unwrap();
+        let mut cids = core.store.get_unconfirmed_da_tx_cids(32);
+        for (&cid, rec) in &core.pending_records {
+            if rec.outcome_cert.outcome.verdict_kind == CommitteeOutcome::VERDICT_PASS
+                && !rec.tx_header.payload_head.content_manifest().is_empty()
+                && !cids.contains(&cid)
+            {
+                cids.push(cid);
+            }
+        }
+        cids
+    };
+    if unconfirmed_cids.is_empty() {
+        return;
+    }
+    let mut candidate_peers: Vec<NodeId> = {
+        let core = node.core.lock().unwrap();
+        core.archive_peers.iter().copied().collect()
+    };
+    for p in node.peers.read().await.keys().copied() {
+        if !candidate_peers.contains(&p) {
+            candidate_peers.push(p);
+        }
+    }
+
+    for tx_cid in unconfirmed_cids {
+        let (items, maybe_mh) = {
+            let core = node.core.lock().unwrap();
+            let items = core
+                .store
+                .get_archivable_items_for_tx(&tx_cid)
+                .unwrap_or_default();
+            let items = if !items.is_empty() {
+                items
+            } else if let Some(rec) = core.pending_records.get(&tx_cid) {
+                rec.tx_header
+                    .payload_head
+                    .content_manifest()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| ArchivableItem {
+                        tx_cid,
+                        blob_index: i as u16,
+                        content_role: b.role,
+                        raw_bytes: b.raw_bytes,
+                        chunk_root: b.chunk_root,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let mh = lookup_manifest_hash(
+                &core.store,
+                &core.pending_records,
+                &core.tx_manifest_hashes,
+                &tx_cid,
+            );
+            (items, mh)
+        };
+        if items.is_empty() {
+            continue;
+        }
+        let mut all_present = true;
+        for item in &items {
+            let already = node
+                .core
+                .lock()
+                .unwrap()
+                .archive
+                .has_archived_blob(&tx_cid, item.blob_index);
+            if already {
+                continue;
+            }
+            let mut fetched = false;
+            for &p in &candidate_peers {
+                let Ok(conn) = get_or_connect_peer(node.clone(), p, None).await else {
+                    continue;
+                };
+                if let Ok(Ok(SourceResponse {
+                    blob_zstd: Some(z), ..
+                })) = send_want_source(&node, &conn, tx_cid, item.blob_index).await
+                    && let Ok(raw) = decode_wire_zstd(&z, item.raw_bytes as usize)
+                    && raw.len() == item.raw_bytes as usize
+                    && chunk_root(&raw).ok() == Some(item.chunk_root)
+                {
+                    let mut core = node.core.lock().unwrap();
+                    let h_cur = core.store.latest_height();
+                    let bpe = core.store.params_at(h_cur.max(1)).blocks_per_epoch.max(1);
+                    if core
+                        .archive
+                        .store_verified_archivable_blob(item, &raw, h_cur / bpe)
+                        .is_ok()
+                    {
+                        fetched = true;
+                        break;
+                    }
+                }
+            }
+            if !fetched {
+                all_present = false;
+                break;
+            }
+        }
+        if all_present && let Some(mh) = maybe_mh {
+            let rcpt = {
+                let core = node.core.lock().unwrap();
+                let h_next = core.store.latest_height() + 1;
+                let ctx = core.store.active_chain_hash(h_next);
+                sign_da_receipt(
+                    tx_cid,
+                    mh,
+                    node.node_id,
+                    &node.auth_keypair,
+                    node.network,
+                    &ctx,
+                )
+            };
+            let _ = verify_and_store_da_receipt(&node, rcpt.clone());
+            broadcast_da_receipt_to_witnesses(node.clone(), rcpt).await;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Channel 2 Auto `0x32 NODE_HEARTBEAT` & `0x31 NODE_LEAVE` (`SPEC-01 §2`)
+// ---------------------------------------------------------------------------
+
+async fn maybe_emit_auto_heartbeat(node: Arc<NodeInner>) {
+    let should_send = {
+        let core = node.core.lock().unwrap();
+        let h = core.store.latest_height();
+        if h <= core.last_heartbeat_sent_height {
+            false
+        } else if let Some(roster) = core.store.roster_at(h)
+            && let Some(me) = roster.get(&node.node_id)
+        {
+            let lease_window = core.store.params_at(h + 1).lease_expiry_blocks;
+            !me.leave_deferred && me.lease_until_block <= h.saturating_add(lease_window / 2)
+        } else {
+            false
+        }
+    };
+    if should_send {
+        let _ = emit_node_control_now(node, false).await;
+    }
+}
+
+async fn emit_node_control_now(node: Arc<NodeInner>, is_leave: bool) -> Result<(), String> {
+    let (env, msg_tag, witnesses) = {
+        let mut core = node.core.lock().unwrap();
+        let h = core.store.latest_height();
+        let roster = core
+            .store
+            .roster_at(h)
+            .ok_or_else(|| "missing Roster[h]".to_string())?;
+        let me = roster
+            .get(&node.node_id)
+            .ok_or_else(|| "local node not in Roster[h]".to_string())?;
+        let control = if is_leave {
+            NodeControl::Leave
+        } else {
+            NodeControl::Heartbeat {
+                is_archive: node.is_archive,
+                supported_foundations: me.supported_foundations_sorted.clone(),
+                supported_features: me.supported_features_sorted.clone(),
+            }
+        };
+        let msg_tag = control.tag();
+        let ctx = core.store.active_chain_hash(h + 1);
+        let mut env = NodeControlEnvelope {
+            version: 1,
+            node_id: node.node_id,
+            block_ref: h,
+            control,
+            sig: lemmarium_crypto::AuthSig {
+                alg_id: node.auth_keypair.alg_id(),
+                sig_bytes: Vec::new(),
+            },
+        };
+        let dig = env.sign_digest(node.network, &ctx);
+        env.sig = node
+            .auth_keypair
+            .sign_deterministic(&dig)
+            .map_err(|e| e.to_string())?;
+
+        // Also store locally so if we are the proposer we pack our own control immediately
+        match &env.control {
+            NodeControl::Leave => {
+                core.pending_node_updates.remove(&node.node_id);
+                core.pending_node_leaves.insert(node.node_id, env.clone());
+            }
+            NodeControl::Heartbeat {
+                is_archive,
+                supported_foundations,
+                supported_features,
+            } => {
+                core.last_heartbeat_sent_height = h;
+                if !core.pending_node_leaves.contains_key(&node.node_id) {
+                    let upd = NodeHeartbeatUpdate {
+                        node_id: node.node_id,
+                        is_archive: *is_archive,
+                        supported_foundations: supported_foundations.clone(),
+                        supported_features: supported_features.clone(),
+                    };
+                    core.pending_node_updates
+                        .insert(node.node_id, (env.clone(), upd));
+                }
+            }
+        }
+        (env, msg_tag, core.bft.cfg.witnesses.clone())
+    };
+
+    if !is_leave {
+        node.metrics.heartbeats_sent.fetch_add(1, Ordering::Relaxed);
+    }
+    for w in witnesses {
+        if w == node.node_id {
+            continue;
+        }
+        let node_c = node.clone();
+        let ec = env.clone();
+        tokio::spawn(async move {
+            if let Ok(conn) = get_or_connect_peer(node_c, w, None).await {
+                let _ = send_one_way_typed_timeout(&conn, msg_tag, &ec, Duration::from_secs(3))
+                    .await;
+            }
+        });
+    }
+    Ok(())
 }
 
 /// Silence unused import lint when `PREFIX_ROSTER_NODE` is kept for protocol consistency.

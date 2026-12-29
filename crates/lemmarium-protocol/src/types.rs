@@ -1253,6 +1253,228 @@ impl CanonicalCbor for NodeControl {
     }
 }
 
+/// 5-slot signed node control envelope (`0x31 NODE_LEAVE` / `0x32 NODE_HEARTBEAT`, `SPEC-01 §2.0`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeControlEnvelope {
+    pub version: u8,
+    pub node_id: NodeId,
+    pub block_ref: u64,
+    pub control: NodeControl,
+    pub sig: AuthSig,
+}
+
+impl NodeControlEnvelope {
+    /// `LMR_NODE_CTRL_V1` signing digest over `[version, node_id, block_ref, control]`.
+    pub fn sign_digest(&self, network: Network, chain_context_hash: &Hash32) -> Hash32 {
+        sign_digest(
+            DOMAIN_NODE_CTRL_V1,
+            network,
+            chain_context_hash,
+            CborValue::Array(vec![
+                CborValue::uint(self.version as u64),
+                CborValue::hash32(&self.node_id),
+                CborValue::uint(self.block_ref),
+                self.control.to_cbor(),
+            ]),
+        )
+    }
+}
+
+impl CanonicalCbor for NodeControlEnvelope {
+    fn to_cbor(&self) -> CborValue {
+        CborValue::Array(vec![
+            CborValue::uint(self.version as u64),
+            CborValue::hash32(&self.node_id),
+            CborValue::uint(self.block_ref),
+            self.control.to_cbor(),
+            self.sig.to_cbor(),
+        ])
+    }
+
+    fn from_cbor(v: &CborValue) -> Result<Self, CborError> {
+        let a = v.as_array_exact(5)?;
+        let version = a[0].as_u8()?;
+        if version != 1 {
+            return Err(CborError::ConstraintViolation("NodeControlEnvelope version != 1"));
+        }
+        Ok(Self {
+            version,
+            node_id: a[1].as_hash32()?,
+            block_ref: a[2].as_u64()?,
+            control: NodeControl::from_cbor(&a[3])?,
+            sig: AuthSig::from_cbor(&a[4])?,
+        })
+    }
+}
+
+/// 2-slot `0x50 COMMITTEE_PROPOSE` (`SPEC-01 §3.2`, `<= 256 KiB`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitteePropose {
+    pub tx_envelope: TxEnvelope,
+    pub attempt: u8,
+}
+
+impl CanonicalCbor for CommitteePropose {
+    fn to_cbor(&self) -> CborValue {
+        CborValue::Array(vec![
+            self.tx_envelope.to_cbor(),
+            CborValue::uint(self.attempt as u64),
+        ])
+    }
+
+    fn from_cbor(v: &CborValue) -> Result<Self, CborError> {
+        let a = v.as_array_exact(2)?;
+        let attempt = a[1].as_u8()?;
+        if attempt > 2 {
+            return Err(CborError::InvalidVariant(attempt as u64));
+        }
+        Ok(Self {
+            tx_envelope: TxEnvelope::from_cbor(&a[0])?,
+            attempt,
+        })
+    }
+}
+
+/// 5-slot `0x51 COMMITTEE_COMMIT` (`SPEC-01 §3.2`, `<= 8 KiB`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitteeCommit {
+    pub tx_cid: Hash32,
+    pub attempt: u8,
+    pub checker_node_id: NodeId,
+    pub commit_hash: Hash32,
+    pub sig: AuthSig,
+}
+
+impl CommitteeCommit {
+    /// `SHA256(CanonicalCBOR(["LMR_COMMITTEE_COMMIT_V1", outcome_hash, nonce, checker_node_id]))`.
+    pub fn calc_commit_hash(
+        outcome_hash: &Hash32,
+        nonce: &Hash32,
+        checker_node_id: &NodeId,
+    ) -> Hash32 {
+        sha256(&encode_cbor(&CborValue::Array(vec![
+            CborValue::text("LMR_COMMITTEE_COMMIT_V1"),
+            CborValue::hash32(outcome_hash),
+            CborValue::hash32(nonce),
+            CborValue::hash32(checker_node_id),
+        ])))
+    }
+
+    /// `LMR_COMMIT_V1` signing digest over `[tx_cid, attempt, checker_node_id, commit_hash]`.
+    pub fn sign_digest(&self, network: Network, chain_context_hash: &Hash32) -> Hash32 {
+        sign_digest(
+            DOMAIN_COMMIT_V1,
+            network,
+            chain_context_hash,
+            CborValue::Array(vec![
+                CborValue::hash32(&self.tx_cid),
+                CborValue::uint(self.attempt as u64),
+                CborValue::hash32(&self.checker_node_id),
+                CborValue::hash32(&self.commit_hash),
+            ]),
+        )
+    }
+}
+
+impl CanonicalCbor for CommitteeCommit {
+    fn to_cbor(&self) -> CborValue {
+        CborValue::Array(vec![
+            CborValue::hash32(&self.tx_cid),
+            CborValue::uint(self.attempt as u64),
+            CborValue::hash32(&self.checker_node_id),
+            CborValue::hash32(&self.commit_hash),
+            self.sig.to_cbor(),
+        ])
+    }
+
+    fn from_cbor(v: &CborValue) -> Result<Self, CborError> {
+        let a = v.as_array_exact(5)?;
+        let attempt = a[1].as_u8()?;
+        if attempt > 2 {
+            return Err(CborError::InvalidVariant(attempt as u64));
+        }
+        Ok(Self {
+            tx_cid: a[0].as_hash32()?,
+            attempt,
+            checker_node_id: a[2].as_hash32()?,
+            commit_hash: a[3].as_hash32()?,
+            sig: AuthSig::from_cbor(&a[4])?,
+        })
+    }
+}
+
+/// 7-slot `0x53 COMMITTEE_REVEAL` (`SPEC-01 §3.2`, `<= 64 KiB`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitteeReveal {
+    pub tx_cid: Hash32,
+    pub attempt: u8,
+    pub outcome: CommitteeOutcome,
+    pub checker_node_id: NodeId,
+    pub nonce: Hash32,
+    pub heartbeats_raw: u64,
+    pub sig: AuthSig,
+}
+
+impl CommitteeReveal {
+    /// `LMR_REVEAL_V1` signing digest over `[tx_cid, attempt, outcome_hash, checker_node_id, nonce, heartbeats_raw]`.
+    pub fn sign_digest(&self, network: Network, chain_context_hash: &Hash32) -> Hash32 {
+        let outcome_hash = self.outcome.outcome_hash();
+        sign_digest(
+            DOMAIN_REVEAL_V1,
+            network,
+            chain_context_hash,
+            CborValue::Array(vec![
+                CborValue::hash32(&self.tx_cid),
+                CborValue::uint(self.attempt as u64),
+                CborValue::hash32(&outcome_hash),
+                CborValue::hash32(&self.checker_node_id),
+                CborValue::hash32(&self.nonce),
+                CborValue::uint(self.heartbeats_raw),
+            ]),
+        )
+    }
+
+    pub fn to_attestation(&self) -> CommitteeAttestation {
+        CommitteeAttestation {
+            checker_node_id: self.checker_node_id,
+            nonce: self.nonce,
+            heartbeats_raw: self.heartbeats_raw,
+            sig: self.sig.clone(),
+        }
+    }
+}
+
+impl CanonicalCbor for CommitteeReveal {
+    fn to_cbor(&self) -> CborValue {
+        CborValue::Array(vec![
+            CborValue::hash32(&self.tx_cid),
+            CborValue::uint(self.attempt as u64),
+            self.outcome.to_cbor(),
+            CborValue::hash32(&self.checker_node_id),
+            CborValue::hash32(&self.nonce),
+            CborValue::uint(self.heartbeats_raw),
+            self.sig.to_cbor(),
+        ])
+    }
+
+    fn from_cbor(v: &CborValue) -> Result<Self, CborError> {
+        let a = v.as_array_exact(7)?;
+        let attempt = a[1].as_u8()?;
+        if attempt > 2 {
+            return Err(CborError::InvalidVariant(attempt as u64));
+        }
+        Ok(Self {
+            tx_cid: a[0].as_hash32()?,
+            attempt,
+            outcome: CommitteeOutcome::from_cbor(&a[2])?,
+            checker_node_id: a[3].as_hash32()?,
+            nonce: a[4].as_hash32()?,
+            heartbeats_raw: a[5].as_u64()?,
+            sig: AuthSig::from_cbor(&a[6])?,
+        })
+    }
+}
+
 /// 12-slot `0x40 PEER_HELLO` binding `iroh::EndpointId` to `NodeId` (`SPEC-01 §3.1`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PeerHello {
@@ -2414,51 +2636,6 @@ impl CanonicalCbor for TxExecutionRecord {
             outcome_cert: CommitteeOutcomeCert::from_cbor(&a[1])?,
             stub_lean_zstd: a[2].as_opt(|b| Ok(b.as_bytes()?.to_vec()))?,
             goal_statements_zstd,
-        })
-    }
-}
-
-/// Signed Channel-2 node control envelope (`0x31 NODE_LEAVE` / `0x32 NODE_HEARTBEAT`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NodeControlEnvelope {
-    pub node_id: NodeId,
-    pub block_ref: u64,
-    pub control: NodeControl,
-    pub sig: AuthSig,
-}
-
-impl NodeControlEnvelope {
-    pub fn sign_digest(&self, network: Network, chain_context_hash: &Hash32) -> Hash32 {
-        sign_digest(
-            DOMAIN_NODE_CTRL_V1,
-            network,
-            chain_context_hash,
-            CborValue::Array(vec![
-                CborValue::hash32(&self.node_id),
-                CborValue::uint(self.block_ref),
-                self.control.to_cbor(),
-            ]),
-        )
-    }
-}
-
-impl CanonicalCbor for NodeControlEnvelope {
-    fn to_cbor(&self) -> CborValue {
-        CborValue::Array(vec![
-            CborValue::hash32(&self.node_id),
-            CborValue::uint(self.block_ref),
-            self.control.to_cbor(),
-            self.sig.to_cbor(),
-        ])
-    }
-
-    fn from_cbor(v: &CborValue) -> Result<Self, CborError> {
-        let a = v.as_array_exact(4)?;
-        Ok(Self {
-            node_id: a[0].as_hash32()?,
-            block_ref: a[1].as_u64()?,
-            control: NodeControl::from_cbor(&a[2])?,
-            sig: AuthSig::from_cbor(&a[3])?,
         })
     }
 }
