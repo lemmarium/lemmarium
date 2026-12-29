@@ -28,6 +28,7 @@ pub const PREFIX_UNBOND: u8 = 0x02;
 pub const PREFIX_REVOKED: u8 = 0x03;
 pub const PREFIX_LIP_STATE: u8 = 0x04;
 pub const PREFIX_DOUBLE_SIGN_FACT: u8 = 0x06;
+pub const PREFIX_ARCHIVE_SEAL: u8 = 0x07;
 
 // Stubs tree (`stubs_merkle_root`)
 pub const PREFIX_STUB: u8 = 0x11;
@@ -169,6 +170,34 @@ impl CanonicalCbor for RosterNodeLeaf {
                 .map(CborValue::as_u32)
                 .collect::<Result<_, CborError>>()?,
             leave_deferred: a[9].as_bool()?,
+        })
+    }
+}
+
+/// 2-slot `0x07 || node_id` per-node Archive DRG+Sloth seal commitment (`SPEC-01 §6.4 rc17`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArchiveSealLeaf {
+    pub sealed_sectors: u64,
+    pub replica_super_root: Hash32,
+}
+
+impl CanonicalCbor for ArchiveSealLeaf {
+    fn to_cbor(&self) -> CborValue {
+        CborValue::Array(vec![
+            CborValue::uint(self.sealed_sectors),
+            CborValue::hash32(&self.replica_super_root),
+        ])
+    }
+
+    fn from_cbor(v: &CborValue) -> Result<Self, CborError> {
+        let a = v.as_array_exact(2)?;
+        let sealed_sectors = a[0].as_u64()?;
+        if sealed_sectors == 0 {
+            return Err(CborError::ConstraintViolation("0x07 sealed_sectors must be >= 1"));
+        }
+        Ok(Self {
+            sealed_sectors,
+            replica_super_root: a[1].as_hash32()?,
         })
     }
 }

@@ -174,7 +174,7 @@ pub const fn max_frame_bytes(msg_tag: u8) -> Option<usize> {
         | TAG_SOURCE_RESPONSE
         | TAG_WANT_BLOCK
         | TAG_BLOCK_RESPONSE => Some(8 * M),
-        TAG_ARCHIVE_AUDIT_PROOF => Some(8 * K),
+        TAG_ARCHIVE_AUDIT_PROOF => Some(16 * K),
         TAG_DA_PUSH_SOURCE => Some(256 * K),
         TAG_DA_RECEIPT => Some(8 * K),
         TAG_BLOCK_SHARD_PUSH => Some(320 * K),
@@ -1182,6 +1182,34 @@ impl CanonicalCbor for TxEnvelope {
 // Channel 2: Node Control (`0x31 NODE_LEAVE`, `0x32 NODE_HEARTBEAT`) & `0x40 PEER_HELLO`
 // ---------------------------------------------------------------------------
 
+/// 2-slot per-node Archive DRG+Sloth seal commitment (`[sealed_sectors, replica_super_root]`, `rc17`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArchiveSealCommitment {
+    pub sealed_sectors: u64,
+    pub replica_super_root: Hash32,
+}
+
+impl CanonicalCbor for ArchiveSealCommitment {
+    fn to_cbor(&self) -> CborValue {
+        CborValue::Array(vec![
+            CborValue::uint(self.sealed_sectors),
+            CborValue::hash32(&self.replica_super_root),
+        ])
+    }
+
+    fn from_cbor(v: &CborValue) -> Result<Self, CborError> {
+        let a = v.as_array_exact(2)?;
+        let sealed_sectors = a[0].as_u64()?;
+        if sealed_sectors == 0 {
+            return Err(CborError::ConstraintViolation("seal_commitment sealed_sectors == 0"));
+        }
+        Ok(Self {
+            sealed_sectors,
+            replica_super_root: a[1].as_hash32()?,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NodeControl {
     Leave,
@@ -1189,6 +1217,7 @@ pub enum NodeControl {
         is_archive: bool,
         supported_foundations: Vec<String>,
         supported_features: Vec<u32>,
+        seal_commitment_opt: Option<ArchiveSealCommitment>,
     },
 }
 
@@ -1211,6 +1240,7 @@ impl CanonicalCbor for NodeControl {
                 is_archive,
                 supported_foundations,
                 supported_features,
+                seal_commitment_opt,
             } => CborValue::Array(vec![
                 CborValue::uint(TAG_NODE_HEARTBEAT as u64),
                 CborValue::Array(vec![
@@ -1228,6 +1258,7 @@ impl CanonicalCbor for NodeControl {
                             .map(|&x| CborValue::uint(x as u64))
                             .collect(),
                     ),
+                    CborValue::opt(seal_commitment_opt.as_ref(), CanonicalCbor::to_cbor),
                 ]),
             ]),
         }
@@ -1241,11 +1272,19 @@ impl CanonicalCbor for NodeControl {
                 Ok(Self::Leave)
             }
             TAG_NODE_HEARTBEAT => {
-                let a = pair[1].as_array_exact(3)?;
+                let a = pair[1].as_array_exact(4)?;
+                let is_archive = a[0].as_bool()?;
+                let seal_commitment_opt = a[3].as_opt(ArchiveSealCommitment::from_cbor)?;
+                if !is_archive && seal_commitment_opt.is_some() {
+                    return Err(CborError::ConstraintViolation(
+                        "0x32 non-archive must have seal_commitment_opt == null",
+                    ));
+                }
                 Ok(Self::Heartbeat {
-                    is_archive: a[0].as_bool()?,
+                    is_archive,
                     supported_foundations: decode_vec_string(&a[1])?,
                     supported_features: decode_vec_u32(&a[2])?,
+                    seal_commitment_opt,
                 })
             }
             other => Err(CborError::InvalidVariant(other as u64)),
@@ -1924,6 +1963,7 @@ pub struct NodeHeartbeatUpdate {
     pub is_archive: bool,
     pub supported_foundations: Vec<String>,
     pub supported_features: Vec<u32>,
+    pub seal_commitment_opt: Option<ArchiveSealCommitment>,
 }
 
 impl CanonicalCbor for NodeHeartbeatUpdate {
@@ -1944,16 +1984,25 @@ impl CanonicalCbor for NodeHeartbeatUpdate {
                     .map(|&x| CborValue::uint(x as u64))
                     .collect(),
             ),
+            CborValue::opt(self.seal_commitment_opt.as_ref(), CanonicalCbor::to_cbor),
         ])
     }
 
     fn from_cbor(v: &CborValue) -> Result<Self, CborError> {
-        let a = v.as_array_exact(4)?;
+        let a = v.as_array_exact(5)?;
+        let is_archive = a[1].as_bool()?;
+        let seal_commitment_opt = a[4].as_opt(ArchiveSealCommitment::from_cbor)?;
+        if !is_archive && seal_commitment_opt.is_some() {
+            return Err(CborError::ConstraintViolation(
+                "NodeHeartbeatUpdate non-archive must have seal_commitment_opt == null",
+            ));
+        }
         Ok(Self {
             node_id: a[0].as_hash32()?,
-            is_archive: a[1].as_bool()?,
+            is_archive,
             supported_foundations: decode_vec_string(&a[2])?,
             supported_features: decode_vec_u32(&a[3])?,
+            seal_commitment_opt,
         })
     }
 }
@@ -2640,7 +2689,81 @@ impl CanonicalCbor for TxExecutionRecord {
     }
 }
 
-/// 9-slot `0x76 ARCHIVE_AUDIT_PROOF` (`SPEC-01 §3.4`, `<= 8 KiB`).
+/// 7-slot Zero-ZK DRG + Sloth-256 PoRep audit attachment (`SPEC-01 §3.4 rc17`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SealAuditProof {
+    pub sector_id: u64,
+    pub node_index: u32,
+    pub sector_root: Hash32,
+    pub sector_super_proof: Vec<Hash32>,
+    pub sealed_node: Hash32,
+    pub sealed_node_proof: Vec<Hash32>,
+    /// Empty when `node_index == 0`; 4 items `[X_{p_j}, merkle_proof_{p_j}]` for `[p0..p3]` when `node_index >= 1`.
+    pub parent_nodes: Vec<(Hash32, Vec<Hash32>)>,
+}
+
+impl CanonicalCbor for SealAuditProof {
+    fn to_cbor(&self) -> CborValue {
+        CborValue::Array(vec![
+            CborValue::uint(self.sector_id),
+            CborValue::uint(self.node_index as u64),
+            CborValue::hash32(&self.sector_root),
+            CborValue::Array(self.sector_super_proof.iter().map(CborValue::hash32).collect()),
+            CborValue::hash32(&self.sealed_node),
+            CborValue::Array(self.sealed_node_proof.iter().map(CborValue::hash32).collect()),
+            CborValue::Array(
+                self.parent_nodes
+                    .iter()
+                    .map(|(val, prf)| {
+                        CborValue::Array(vec![
+                            CborValue::hash32(val),
+                            CborValue::Array(prf.iter().map(CborValue::hash32).collect()),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ])
+    }
+
+    fn from_cbor(v: &CborValue) -> Result<Self, CborError> {
+        let a = v.as_array_exact(7)?;
+        let node_index = a[1].as_u32()?;
+        let sector_super_proof = decode_vec_hash32(&a[3])?;
+        if sector_super_proof.len() > 24 {
+            return Err(CborError::ConstraintViolation("sector_super_proof > 24"));
+        }
+        let sealed_node_proof = decode_vec_hash32(&a[5])?;
+        if sealed_node_proof.len() > 24 {
+            return Err(CborError::ConstraintViolation("sealed_node_proof > 24"));
+        }
+        let mut parent_nodes = Vec::new();
+        for item in a[6].as_array()? {
+            let pair = item.as_array_exact(2)?;
+            let val = pair[0].as_hash32()?;
+            let prf = decode_vec_hash32(&pair[1])?;
+            if prf.len() > 24 {
+                return Err(CborError::ConstraintViolation("parent merkle_proof > 24"));
+            }
+            parent_nodes.push((val, prf));
+        }
+        if (node_index == 0 && !parent_nodes.is_empty())
+            || (node_index >= 1 && parent_nodes.len() != 4)
+        {
+            return Err(CborError::ConstraintViolation("SealAuditProof parent_nodes count mismatch"));
+        }
+        Ok(Self {
+            sector_id: a[0].as_u64()?,
+            node_index,
+            sector_root: a[2].as_hash32()?,
+            sector_super_proof,
+            sealed_node: a[4].as_hash32()?,
+            sealed_node_proof,
+            parent_nodes,
+        })
+    }
+}
+
+/// 10-slot `0x76 ARCHIVE_AUDIT_PROOF` (`SPEC-01 §3.4 rc17`, `<= 16 KiB`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArchiveAuditProof {
     pub block_height: u64,
@@ -2651,15 +2774,20 @@ pub struct ArchiveAuditProof {
     pub chunk_index: u32,
     pub chunk_bytes: Vec<u8>,
     pub merkle_proof: Vec<Hash32>,
+    pub seal_proof_opt: Option<SealAuditProof>,
     pub sig: AuthSig,
 }
 
 impl ArchiveAuditProof {
-    /// `LMR_AUDIT_PROOF_V1` signing digest over 7-tuple
-    /// `[block_height, archive_node_id, target_tx_cid, blob_index, content_role, chunk_index, chunk_hash]`
-    /// where `chunk_hash = SHA256(chunk_bytes)` (`SPEC-01 §0.4`).
+    /// `LMR_AUDIT_PROOF_V1` signing digest over 8-tuple
+    /// `[block_height, archive_node_id, target_tx_cid, blob_index, content_role, chunk_index, chunk_hash, seal_proof_hash_opt]`
+    /// (`SPEC-01 §0.4 rc17`).
     pub fn sign_digest(&self, network: Network, chain_context_hash: &Hash32) -> Hash32 {
         let chunk_hash = sha256(&self.chunk_bytes);
+        let seal_hash_opt = self
+            .seal_proof_opt
+            .as_ref()
+            .map(|sp| sha256(&sp.encode_canonical()));
         sign_digest(
             DOMAIN_AUDIT_PROOF_V1,
             network,
@@ -2672,6 +2800,7 @@ impl ArchiveAuditProof {
                 CborValue::uint(self.content_role as u64),
                 CborValue::uint(self.chunk_index as u64),
                 CborValue::hash32(&chunk_hash),
+                CborValue::opt(seal_hash_opt, |h| CborValue::hash32(&h)),
             ]),
         )
     }
@@ -2688,12 +2817,13 @@ impl CanonicalCbor for ArchiveAuditProof {
             CborValue::uint(self.chunk_index as u64),
             CborValue::bytes(self.chunk_bytes.clone()),
             CborValue::Array(self.merkle_proof.iter().map(CborValue::hash32).collect()),
+            CborValue::opt(self.seal_proof_opt.as_ref(), CanonicalCbor::to_cbor),
             self.sig.to_cbor(),
         ])
     }
 
     fn from_cbor(v: &CborValue) -> Result<Self, CborError> {
-        let a = v.as_array_exact(9)?;
+        let a = v.as_array_exact(10)?;
         let chunk_bytes = a[6].as_bytes()?.to_vec();
         if chunk_bytes.is_empty() || chunk_bytes.len() > 4096 {
             return Err(CborError::ConstraintViolation("audit chunk_bytes length"));
@@ -2711,7 +2841,8 @@ impl CanonicalCbor for ArchiveAuditProof {
             chunk_index: a[5].as_u32()?,
             chunk_bytes,
             merkle_proof,
-            sig: AuthSig::from_cbor(&a[8])?,
+            seal_proof_opt: a[8].as_opt(SealAuditProof::from_cbor)?,
+            sig: AuthSig::from_cbor(&a[9])?,
         })
     }
 }

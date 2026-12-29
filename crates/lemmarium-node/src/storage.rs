@@ -148,8 +148,11 @@ impl SqliteChainStore {
                 blob_index INTEGER NOT NULL,
                 content_role INTEGER NOT NULL,
                 raw_bytes INTEGER NOT NULL,
-                chunk_root BLOB NOT NULL
+                chunk_root BLOB NOT NULL,
+                chunk_start INTEGER NOT NULL DEFAULT 0,
+                chunk_end INTEGER NOT NULL DEFAULT 0
             );
+            CREATE INDEX IF NOT EXISTS idx_archivable_chunk_end ON archivable_items (chunk_end);
             CREATE TABLE IF NOT EXISTS active_lips_history (
                 height INTEGER NOT NULL,
                 lip_id INTEGER NOT NULL,
@@ -453,20 +456,36 @@ impl SqliteChainStore {
             }
         }
 
-        // 5. Append ArchivableList[h] entries
-        for item in &apply_res.new_archivable_items {
-            tx.execute(
-                "INSERT INTO archivable_items (included_height, tx_cid, blob_index, content_role, raw_bytes, chunk_root)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    h as i64,
-                    item.tx_cid.as_slice(),
-                    item.blob_index as i64,
-                    item.content_role as i64,
-                    item.raw_bytes as i64,
-                    item.chunk_root.as_slice(),
-                ],
-            )?;
+        // 5. Append ArchivableList[h] entries with monotonic cumulative `4 KiB` chunk slots (`rc17`)
+        if !apply_res.new_archivable_items.is_empty() {
+            let mut cur_chunk: u64 = tx
+                .query_row(
+                    "SELECT COALESCE(MAX(chunk_end), 0) FROM archivable_items",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )? as u64;
+            for item in &apply_res.new_archivable_items {
+                let n_chunks = (item.raw_bytes as u64).div_ceil(4096).max(1);
+                let c_start = cur_chunk;
+                let c_end = cur_chunk + n_chunks;
+                cur_chunk = c_end;
+                tx.execute(
+                    "INSERT INTO archivable_items (
+                        included_height, tx_cid, blob_index, content_role, raw_bytes, chunk_root,
+                        chunk_start, chunk_end
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        h as i64,
+                        item.tx_cid.as_slice(),
+                        item.blob_index as i64,
+                        item.content_role as i64,
+                        item.raw_bytes as i64,
+                        item.chunk_root.as_slice(),
+                        c_start as i64,
+                        c_end as i64,
+                    ],
+                )?;
+            }
         }
 
         // 6. Advance latest_height
@@ -499,6 +518,25 @@ impl SqliteChainStore {
         self.commit_block_atomic(block, records, apply_res)?;
         wal.truncate_committed_through(block.header.block_height)?;
         Ok(())
+    }
+
+    /// Look up the deterministic `(chunk_start, chunk_end)` global `4 KiB` slot span for a committed
+    /// `ArchivableList` entry (`rc17` Sector sealing alignment).
+    pub fn get_archivable_chunk_span(
+        &self,
+        tx_cid: &Hash32,
+        blob_index: u16,
+    ) -> Option<(u64, u64)> {
+        self.conn
+            .query_row(
+                "SELECT chunk_start, chunk_end FROM archivable_items
+                 WHERE tx_cid = ?1 AND blob_index = ?2 ORDER BY seq_id ASC LIMIT 1",
+                params![tx_cid.as_slice(), blob_index as i64],
+                |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
+            )
+            .optional()
+            .ok()
+            .flatten()
     }
 
     pub fn get_archivable_items_through(&self, height: u64) -> Result<Vec<ArchivableItem>, StorageError> {
@@ -795,19 +833,28 @@ impl SqliteChainStore {
             }
         }
 
-        // 5. Replace `archivable_items` in exact deterministic sequence order
+        // 5. Replace `archivable_items` in exact deterministic sequence order (with cumulative `4 KiB` slots)
         tx.execute("DELETE FROM archivable_items", [])?;
+        let mut cur_chunk = 0u64;
         for item in &payload.archivable_metadata_index {
+            let n_chunks = (item.raw_bytes as u64).div_ceil(4096).max(1);
+            let c_start = cur_chunk;
+            let c_end = cur_chunk + n_chunks;
+            cur_chunk = c_end;
             tx.execute(
-                "INSERT INTO archivable_items (included_height, tx_cid, blob_index, content_role, raw_bytes, chunk_root)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO archivable_items (
+                    included_height, tx_cid, blob_index, content_role, raw_bytes, chunk_root,
+                    chunk_start, chunk_end
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
-                    h_cp as i64,
+                    0i64,
                     item.tx_cid.as_slice(),
                     item.blob_index as i64,
                     item.content_role as i64,
                     item.raw_bytes as i64,
                     item.chunk_root.as_slice(),
+                    c_start as i64,
+                    c_end as i64,
                 ],
             )?;
         }
@@ -1019,6 +1066,58 @@ impl BlockHistoryView for SqliteChainStore {
             raw_bytes: rb as u32,
             chunk_root: cr.try_into().ok()?,
         })
+    }
+
+    fn archivable_total_chunks(&self, height: u64) -> u64 {
+        self.conn
+            .query_row(
+                "SELECT COALESCE(MAX(chunk_end), 0) FROM archivable_items WHERE included_height <= ?1",
+                params![height as i64],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0) as u64
+    }
+
+    fn archivable_item_by_global_chunk(
+        &self,
+        height: u64,
+        global_chunk_idx: u64,
+    ) -> Option<(ArchivableItem, u32)> {
+        type Row = (Vec<u8>, i64, i64, i64, Vec<u8>, i64);
+        let row: Option<Row> = self
+            .conn
+            .query_row(
+                "SELECT tx_cid, blob_index, content_role, raw_bytes, chunk_root, chunk_start
+                 FROM archivable_items
+                 WHERE included_height <= ?1 AND chunk_end > ?2
+                 ORDER BY seq_id ASC LIMIT 1",
+                params![height as i64, global_chunk_idx as i64],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let (cid, bi, role, rb, cr, c_start) = row?;
+        let local_chunk = global_chunk_idx.checked_sub(c_start as u64)? as u32;
+        Some((
+            ArchivableItem {
+                tx_cid: cid.try_into().ok()?,
+                blob_index: bi as u16,
+                content_role: role as u8,
+                raw_bytes: rb as u32,
+                chunk_root: cr.try_into().ok()?,
+            },
+            local_chunk,
+        ))
     }
 
     fn recovery_for_block(&self, height: u64) -> Option<&RecoveryTuple> {

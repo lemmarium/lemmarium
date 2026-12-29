@@ -21,20 +21,22 @@ use lemmarium_crypto::{AuthKeypair, AuthPubKey, BlsSecretKey, Hash32, NodeId, sh
 use lemmarium_protocol::cbor::{CanonicalCbor, CborValue, encode_cbor};
 use lemmarium_protocol::executor::{
     BlockHistoryView, LipRegistry, apply_block, bls_seed_reveal_digest, build_candidate_block,
-    compute_archive_audit_slice, select_committee, select_witnesses, verify_archive_audit_proof,
-    verify_da_receipt, verify_double_sign_report_for_pool, verify_ledger_tx_header_for_pool,
-    verify_node_control_envelope, verify_propose_evidence, verify_tx_execution_record_for_pool,
+    compute_archive_audit_slice, required_sealed_sectors, select_committee, select_witnesses,
+    verify_archive_audit_proof, verify_da_receipt, verify_double_sign_report_for_pool,
+    verify_ledger_tx_header_for_pool, verify_node_control_envelope, verify_propose_evidence,
+    verify_tx_execution_record_for_pool,
 };
 use lemmarium_protocol::merkle::chunk_root;
 use lemmarium_protocol::params::{GenesisConfig, GenesisGoalEntry, ProtocolParams};
 use lemmarium_protocol::snapshot::StateSnapshotManifest;
 use lemmarium_protocol::state_leaves::{
-    GasSingletonLeaf, PREFIX_DA_CONFIRMED, PREFIX_REJECT, PREFIX_ROSTER_NODE, PREFIX_STUB,
-    WalletLeaf, key_gas_singleton, key_hash32,
+    ArchiveSealLeaf, GasSingletonLeaf, PREFIX_ARCHIVE_SEAL, PREFIX_DA_CONFIRMED, PREFIX_REJECT,
+    PREFIX_ROSTER_NODE, PREFIX_STUB, WalletLeaf, key_gas_singleton, key_hash32,
 };
 use lemmarium_protocol::state_view::{StateTreeId, StateView};
 use lemmarium_protocol::types::{
-    ArchivableItem, ArchiveAuditProof, Block, BlockBody, BlockFinalizedAnnounce, BlockPropose,
+    ArchivableItem, ArchiveAuditProof, ArchiveSealCommitment, Block, BlockBody,
+    BlockFinalizedAnnounce, BlockPropose,
     BlockResponse, BlockShardPush, BlockShardSync, CommitteeCommit, CommitteeOutcome,
     CommitteePropose, CommitteeReveal, DaPushSource, DaReceipt, DoubleSignReport,
     GOSSIP_BLK_MAX_MESSAGE_BYTES, GOSSIP_MIN_SUBSCRIPTION_CAPACITY, GOSSIP_TX_MAX_MESSAGE_BYTES,
@@ -589,6 +591,7 @@ impl LiveP2pNode {
 
                     // Auto-propose & BFT round timeout tick
                     if node.is_archive {
+                        maybe_seal_new_sectors_and_heartbeat(node.clone()).await;
                         let next_h = node.core.lock().unwrap().store.latest_height() + 1;
                         maybe_emit_archive_audit_for_height(node.clone(), next_h).await;
                     }
@@ -688,12 +691,16 @@ impl LiveP2pNode {
                         }
                     }
 
-                    // Periodic off-chain signed PeerDirectory sync (`/lemmarium/peerdir/1`) + auto `0x32` heartbeat
-                    if last_peer_dir_sync.elapsed() >= Duration::from_millis(1_200) {
+                    // Periodic off-chain signed PeerDirectory sync (`/lemmarium/peerdir/1`) + auto `0x32` heartbeat.
+                    // Strictly yields to Lane 0 active tip block S2d shard transfers (`SPEC-01 §0.4 / SPEC-03 §1`)!
+                    if last_peer_dir_sync.elapsed() >= Duration::from_secs(4) {
                         last_peer_dir_sync = Instant::now();
+                        let s2d_busy = node.core.lock().unwrap().s2d.has_active_inflight();
                         let node_pd = node.clone();
                         tokio::spawn(async move {
-                            sync_peer_directory_with_peers(node_pd.clone()).await;
+                            if !s2d_busy {
+                                sync_peer_directory_with_peers(node_pd.clone(), 3).await;
+                            }
                             maybe_emit_auto_heartbeat(node_pd).await;
                         });
                     }
@@ -906,11 +913,8 @@ impl LiveP2pNode {
                         let mut core = node_c.core.lock().unwrap();
                         let h_next = core.store.latest_height() + 1;
                         let ctx = core.store.active_chain_hash(h_next);
-                        let bpe = core.store.params_at(h_next).blocks_per_epoch.max(1);
-                        let epoch = core.store.latest_height() / bpe;
                         core.archive.ingest_da_push(
                             &push_c,
-                            epoch,
                             node_c.network,
                             &ctx,
                             node_c.node_id,
@@ -963,7 +967,7 @@ impl LiveP2pNode {
 
     /// Trigger an immediate off-chain signed `PeerDirectory` sync with connected peers.
     pub async fn sync_peer_directory_now(&self) {
-        sync_peer_directory_with_peers(self.inner.clone()).await;
+        sync_peer_directory_with_peers(self.inner.clone(), 8).await;
     }
 
     pub fn peer_directory_len(&self) -> usize {
@@ -1150,24 +1154,20 @@ impl LiveP2pNode {
         Ok(self.latest_height())
     }
 
-    /// Late-joining Archive node full historical source backfill (`SPEC-03 §2.3 & §4.1`):
+    /// Late-joining Archive node full historical source backfill (`SPEC-03 §2.3 & §4.1 rc17`):
     /// walks `ArchivableList[latest_height]`, pulls every missing `(tx_cid, blob_index)` via
     /// `0x72/0x73` from `peers` (pivoting cleanly past `0x01 NOT_FOUND` and `blob_zstd = None`
-    /// evicted hot nodes!), verifies `raw_bytes` + `chunk_root`, and persists into local Epoch
-    /// Zstd segment storage.
+    /// evicted hot nodes!), verifies `raw_bytes` + `chunk_root`, persists into `tail.zst`, and
+    /// immediately seals all completed historical Sectors into single-copy `pack_*.sealed`!
     pub async fn backfill_archive_sources_from_peers(&self, peers: &[NodeId]) -> Result<usize, String> {
-        let (items, blocks_per_epoch, latest_h) = {
+        let items = {
             let core = self.inner.core.lock().unwrap();
             let h = core.store.latest_height();
-            let items = core
-                .store
+            core.store
                 .get_archivable_items_through(h)
-                .map_err(|e| e.to_string())?;
-            let bpe = core.store.params_at(h.max(1)).blocks_per_epoch;
-            (items, bpe, h)
+                .map_err(|e| e.to_string())?
         };
         let mut fetched = 0usize;
-        let epoch = latest_h / blocks_per_epoch.max(1);
         for item in items {
             let already_have = self
                 .inner
@@ -1213,9 +1213,12 @@ impl LiveP2pNode {
                 .lock()
                 .unwrap()
                 .archive
-                .store_verified_archivable_blob(&item, &raw, epoch)
+                .store_verified_archivable_blob(&item, &raw)
                 .map_err(|e| e.to_string())?;
             fetched += 1;
+        }
+        if self.inner.is_archive {
+            maybe_seal_new_sectors_and_heartbeat(self.inner.clone()).await;
         }
         Ok(fetched)
     }
@@ -1353,14 +1356,135 @@ impl LiveP2pNode {
             .set_hot_cache_max_bytes(max_bytes);
     }
 
-    pub fn compact_archive_epoch(&self, epoch: u64, level: i32) -> Result<(usize, u64, u64), String> {
+    pub fn sealed_sector_count(&self) -> u64 {
         self.inner
             .core
             .lock()
             .unwrap()
             .archive
-            .compact_epoch(epoch, level)
+            .sealed_sector_count()
+    }
+
+    pub fn local_seal_commitment(&self) -> Option<ArchiveSealCommitment> {
+        self.inner.core.lock().unwrap().archive.seal_commitment()
+    }
+
+    pub fn on_chain_seal_commitment(&self, nid: &NodeId) -> Option<ArchiveSealLeaf> {
+        let core = self.inner.core.lock().unwrap();
+        core.store
+            .get_leaf(StateTreeId::Roster, &key_hash32(PREFIX_ARCHIVE_SEAL, nid))
+            .and_then(|raw| ArchiveSealLeaf::decode_canonical(&raw).ok())
+    }
+
+    pub fn tail_zst_bytes(&self) -> u64 {
+        self.inner.core.lock().unwrap().archive.tail_zst_bytes()
+    }
+
+    pub fn pack_file_count(&self) -> usize {
+        self.inner.core.lock().unwrap().archive.pack_file_count()
+    }
+
+    /// Synchronously seal any completed sectors currently ready on disk.
+    pub fn seal_pending_sectors_now(
+        &self,
+    ) -> Result<(u64, Option<ArchiveSealCommitment>), String> {
+        seal_pending_sectors_inner(&self.inner)
+    }
+
+    /// Test-only real disk bit-rot injection inside `pack_<P>.sealed`.
+    pub fn corrupt_sealed_pack_byte_for_test(
+        &self,
+        sector_id: u64,
+        byte_offset: usize,
+    ) -> Result<(), String> {
+        self.inner
+            .core
+            .lock()
+            .unwrap()
+            .archive
+            .corrupt_sealed_pack_byte_for_test(sector_id, byte_offset)
             .map_err(|e| e.to_string())
+    }
+
+    /// Test-only real disk bit-rot injection across ALL sealed sectors on disk.
+    pub fn corrupt_all_sealed_sectors_for_test(&self) -> Result<usize, String> {
+        self.inner
+            .core
+            .lock()
+            .unwrap()
+            .archive
+            .corrupt_all_sealed_sectors_for_test()
+            .map_err(|e| e.to_string())
+    }
+
+    /// Test-only helper: submit a `0x32 NODE_HEARTBEAT` with an explicit `seal_commitment_opt`
+    /// (e.g., to simulate a dishonest archive committing a bogus `replica_super_root`!).
+    pub async fn submit_custom_seal_heartbeat_for_test(
+        &self,
+        seal_commitment_opt: Option<ArchiveSealCommitment>,
+    ) -> Result<(), String> {
+        emit_node_control_with_seal_override(
+            self.inner.clone(),
+            false,
+            Some(seal_commitment_opt),
+        )
+        .await
+    }
+
+    /// Test-only helper: build this Archive node's `0x76 ARCHIVE_AUDIT_PROOF` for `audit_height`
+    /// without sending it (allows adversarial tamper / stolen-proof replay tests).
+    pub fn build_audit_proof_for_test(
+        &self,
+        audit_height: u64,
+    ) -> Result<Option<ArchiveAuditProof>, String> {
+        let core = self.inner.core.lock().unwrap();
+        let params_h = core.store.params_at(audit_height);
+        let arch_len = core.store.archivable_list_len(audit_height.saturating_sub(1));
+        let req_sectors = required_sealed_sectors(&core.store, audit_height);
+        let committed_sealed_sectors = core
+            .store
+            .get_leaf(
+                StateTreeId::Roster,
+                &key_hash32(PREFIX_ARCHIVE_SEAL, &self.inner.node_id),
+            )
+            .and_then(|raw| ArchiveSealLeaf::decode_canonical(&raw).ok())
+            .map(|l| l.sealed_sectors)
+            .unwrap_or(0);
+        let Some(prev_meta) = core.store.block_meta(audit_height.saturating_sub(1)) else {
+            return Err("missing prev block meta".into());
+        };
+        let ctx = core.store.active_chain_hash(audit_height);
+        core.archive
+            .build_audit_proof(
+                audit_height,
+                &prev_meta.next_block_seed,
+                arch_len,
+                req_sectors,
+                committed_sealed_sectors,
+                params_h.seal_sector_chunks,
+                |idx| core.store.archivable_item_at(audit_height - 1, idx),
+                |gc| core.store.archivable_item_by_global_chunk(audit_height - 1, gc),
+                self.inner.network,
+                &ctx,
+                self.inner.node_id,
+                &self.inner.auth_keypair,
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    /// Test-only helper: send a raw `0x76 ARCHIVE_AUDIT_PROOF` over `/lemmarium/wire/1` to `peer_node_id`
+    /// and return its exact `StreamStatus`.
+    pub async fn send_archive_audit_proof_to_peer(
+        &self,
+        peer_node_id: NodeId,
+        proof: ArchiveAuditProof,
+    ) -> Result<StreamStatus, String> {
+        self.send_raw_wire_frame_to_peer(
+            peer_node_id,
+            TAG_ARCHIVE_AUDIT_PROOF,
+            proof.encode_canonical(),
+        )
+        .await
     }
 
     pub fn insert_hot_source_for_test(&self, tx_cid: Hash32, blob_index: u16, raw: Vec<u8>) {
@@ -1885,6 +2009,7 @@ async fn handle_wire_stream(
                                 is_archive,
                                 supported_foundations,
                                 supported_features,
+                                seal_commitment_opt,
                             } => {
                                 if !core.pending_node_leaves.contains_key(&env.node_id) {
                                     let upd = NodeHeartbeatUpdate {
@@ -1892,6 +2017,7 @@ async fn handle_wire_stream(
                                         is_archive: *is_archive,
                                         supported_foundations: supported_foundations.clone(),
                                         supported_features: supported_features.clone(),
+                                        seal_commitment_opt: *seal_commitment_opt,
                                     };
                                     core.pending_node_updates
                                         .insert(env.node_id, (env, upd));
@@ -2127,11 +2253,8 @@ async fn handle_wire_stream(
                 let mut core = node.core.lock().unwrap();
                 let h_next = core.store.latest_height() + 1;
                 let ctx = core.store.active_chain_hash(h_next);
-                let bpe = core.store.params_at(h_next).blocks_per_epoch.max(1);
-                let epoch = core.store.latest_height() / bpe;
                 core.archive.ingest_da_push(
                     &push,
-                    epoch,
                     node.network,
                     &ctx,
                     node.node_id,
@@ -2760,7 +2883,8 @@ fn try_propose_current_round(node: &NodeInner) -> Vec<BftAction> {
                 let mut audit_ev = Vec::new();
                 for &nid in &slice {
                     if let Some(proof) = proofs_for_h.get(&nid)
-                        && verify_archive_audit_proof(&core.store, proof, h, &slice).is_ok()
+                        && verify_archive_audit_proof(&core.store, &core.store, proof, h, &slice)
+                            .is_ok()
                     {
                         passed.push(nid);
                         audit_ev.push(proof.clone());
@@ -3062,6 +3186,7 @@ fn dispatch_bft_actions(
                     if node.is_archive {
                         let node_a = node.clone();
                         tokio::spawn(async move {
+                            maybe_seal_new_sectors_and_heartbeat(node_a.clone()).await;
                             maybe_emit_archive_audit_for_height(node_a, next_h).await;
                         });
                     }
@@ -3170,7 +3295,6 @@ fn try_commit_block_and_advance(node: &NodeInner, block: &Block) -> bool {
         .collect();
     let _ = core.archive.on_block_committed(
         h,
-        params_h.blocks_per_epoch,
         params_h.tx_inclusion_window_blocks,
         &filed_dispute_cids,
     );
@@ -3350,6 +3474,7 @@ async fn handle_gossip_blk_bytes(node: Arc<NodeInner>, bytes: &[u8]) {
             if try_commit_block_and_advance(&node, &block) && node.is_archive {
                 let node_a = node.clone();
                 tokio::spawn(async move {
+                    maybe_seal_new_sectors_and_heartbeat(node_a.clone()).await;
                     maybe_emit_archive_audit_for_height(node_a, next_h).await;
                 });
             }
@@ -3534,6 +3659,7 @@ async fn post_process_shard_ingest(
             if try_commit_block_and_advance(&node, &block) && node.is_archive {
                 let node_a = node.clone();
                 tokio::spawn(async move {
+                    maybe_seal_new_sectors_and_heartbeat(node_a.clone()).await;
                     maybe_emit_archive_audit_for_height(node_a, next_h).await;
                 });
             }
@@ -3817,6 +3943,7 @@ async fn pull_blocks_via_0x74(
                                 let node_a = node.clone();
                                 let next_h = blk.header.block_height + 1;
                                 tokio::spawn(async move {
+                                    maybe_seal_new_sectors_and_heartbeat(node_a.clone()).await;
                                     maybe_emit_archive_audit_for_height(node_a, next_h).await;
                                 });
                             }
@@ -4044,11 +4171,8 @@ async fn ingest_committee_record(node: Arc<NodeInner>, record: TxExecutionRecord
         core.committee.mark_tx_sealed(tx_cid);
         if is_pass {
             let ctx = core.store.active_chain_hash(h_next);
-            let bpe = core.store.params_at(h_next).blocks_per_epoch.max(1);
-            let epoch = core.store.latest_height() / bpe;
             let res = core.archive.on_committee_confirm_arrived(
                 tx_cid,
-                epoch,
                 node.network,
                 &ctx,
                 node.node_id,
@@ -4129,11 +4253,9 @@ async fn ingest_committee_record(node: Arc<NodeInner>, record: TxExecutionRecord
                                 chunk_root: blob_ref.chunk_root,
                             };
                             let mut core = node_c.core.lock().unwrap();
-                            let h_cur = core.store.latest_height();
-                            let bpe = core.store.params_at(h_cur.max(1)).blocks_per_epoch.max(1);
                             if core
                                 .archive
-                                .store_verified_archivable_blob(&item, &raw, h_cur / bpe)
+                                .store_verified_archivable_blob(&item, &raw)
                                 .is_ok()
                             {
                                 fetched = true;
@@ -4224,12 +4346,26 @@ async fn maybe_emit_archive_audit_for_height(node: Arc<NodeInner>, audit_height:
         let Some(prev_meta) = core.store.block_meta(audit_height - 1) else {
             return;
         };
+        let req_sectors = required_sealed_sectors(&core.store, audit_height);
+        let committed_sealed_sectors = core
+            .store
+            .get_leaf(
+                StateTreeId::Roster,
+                &key_hash32(PREFIX_ARCHIVE_SEAL, &node.node_id),
+            )
+            .and_then(|raw| ArchiveSealLeaf::decode_canonical(&raw).ok())
+            .map(|l| l.sealed_sectors)
+            .unwrap_or(0);
         let ctx = core.store.active_chain_hash(audit_height);
         let proof_res = core.archive.build_audit_proof(
             audit_height,
             &prev_meta.next_block_seed,
             arch_len,
+            req_sectors,
+            committed_sealed_sectors,
+            params_h.seal_sector_chunks,
             |idx| core.store.archivable_item_at(audit_height - 1, idx),
+            |gc| core.store.archivable_item_by_global_chunk(audit_height - 1, gc),
             node.network,
             &ctx,
             node.node_id,
@@ -4315,7 +4451,7 @@ fn verify_and_store_archive_audit(node: &NodeInner, proof: ArchiveAuditProof) ->
         let empty_slashed = BTreeSet::new();
         let slice =
             compute_archive_audit_slice(&core.store, &core.store, h_next, &empty_slashed);
-        if verify_archive_audit_proof(&core.store, &proof, h_next, &slice).is_err() {
+        if verify_archive_audit_proof(&core.store, &core.store, &proof, h_next, &slice).is_err() {
             return false;
         }
         node.metrics
@@ -5044,21 +5180,34 @@ async fn ingest_peer_dir_batch(node: &NodeInner, raw: &[u8]) {
     }
 }
 
-async fn sync_peer_directory_with_peers(node: Arc<NodeInner>) {
-    // Refresh own signed record with current bound addresses
-    let self_addr = node.endpoint.addr();
-    let seq = node.peer_dir_seq.fetch_add(1, Ordering::Relaxed);
-    let self_rec = SignedEndpointRecord::build_signed(
-        node.network,
-        &node.genesis_hash,
-        &node.auth_keypair,
-        &self_addr,
-        seq,
-        true,
-    );
+async fn sync_peer_directory_with_peers(node: Arc<NodeInner>, max_peers: usize) {
     let batch = {
         let mut core = node.core.lock().unwrap();
-        core.peer_dir.insert_verified(self_rec);
+        // Only re-sign own endpoint record if addresses actually changed (avoids O(N^2) seq churn!)
+        let self_addr = node.endpoint.addr();
+        let mut cur_addrs: Vec<String> = self_addr
+            .ip_addrs()
+            .take(8)
+            .map(|a| a.to_string())
+            .collect();
+        cur_addrs.sort();
+        cur_addrs.dedup();
+        let needs_refresh = core
+            .peer_dir
+            .get(&node.node_id)
+            .is_none_or(|r| r.direct_addrs != cur_addrs);
+        if needs_refresh {
+            let seq = node.peer_dir_seq.fetch_add(1, Ordering::Relaxed);
+            let self_rec = SignedEndpointRecord::build_signed(
+                node.network,
+                &node.genesis_hash,
+                &node.auth_keypair,
+                &self_addr,
+                seq,
+                true,
+            );
+            core.peer_dir.insert_verified(self_rec);
+        }
         core.peer_dir.encode_batch(MAX_PEER_DIR_FRAME_BYTES)
     };
     let peer_eps: Vec<EndpointId> = {
@@ -5067,7 +5216,7 @@ async fn sync_peer_directory_with_peers(node: Arc<NodeInner>) {
         peers_guard
             .keys()
             .filter_map(|nid| known_guard.get(nid).copied())
-            .take(8)
+            .take(max_peers)
             .collect()
     };
     for ep in peer_eps {
@@ -5201,11 +5350,9 @@ async fn run_archive_da_convergence_retry_tick(node: Arc<NodeInner>) {
                     && chunk_root(&raw).ok() == Some(item.chunk_root)
                 {
                     let mut core = node.core.lock().unwrap();
-                    let h_cur = core.store.latest_height();
-                    let bpe = core.store.params_at(h_cur.max(1)).blocks_per_epoch.max(1);
                     if core
                         .archive
-                        .store_verified_archivable_blob(item, &raw, h_cur / bpe)
+                        .store_verified_archivable_blob(item, &raw)
                         .is_ok()
                     {
                         fetched = true;
@@ -5239,8 +5386,73 @@ async fn run_archive_da_convergence_retry_tick(node: Arc<NodeInner>) {
 }
 
 // ---------------------------------------------------------------------------
-// Channel 2 Auto `0x32 NODE_HEARTBEAT` & `0x31 NODE_LEAVE` (`SPEC-01 §2`)
+// Channel 2 Auto `0x32 NODE_HEARTBEAT` (`rc17` Sector Sealing) & `0x31 NODE_LEAVE` (`SPEC-01 §2`)
 // ---------------------------------------------------------------------------
+
+fn seal_pending_sectors_inner(
+    node: &NodeInner,
+) -> Result<(u64, Option<ArchiveSealCommitment>), String> {
+    if !node.is_archive {
+        return Ok((0, None));
+    }
+    let mut core = node.core.lock().unwrap();
+    let h = core.store.latest_height();
+    let params = core.store.params_at(h.max(1));
+    let sector_chunks = params.seal_sector_chunks;
+    if sector_chunks == 0 {
+        return Ok((0, core.archive.seal_commitment()));
+    }
+    let total_chunks = core.store.archivable_total_chunks(h);
+    let completed_sectors = total_chunks / (sector_chunks as u64);
+    if completed_sectors <= core.archive.sealed_sector_count() {
+        return Ok((0, core.archive.seal_commitment()));
+    }
+    let NodeCore { store, archive, .. } = &mut *core;
+    archive
+        .seal_available_sectors(
+            node.node_id,
+            sector_chunks,
+            params.seal_sloth_rounds,
+            completed_sectors,
+            |gc| store.archivable_item_by_global_chunk(h, gc),
+            |cid, bi| store.get_archivable_chunk_span(cid, bi),
+        )
+        .map_err(|e| e.to_string())
+}
+
+async fn maybe_seal_new_sectors_and_heartbeat(node: Arc<NodeInner>) {
+    if !node.is_archive {
+        return;
+    }
+    let _ = seal_pending_sectors_inner(&node);
+    let should_send_seal_hb = {
+        let core = node.core.lock().unwrap();
+        let h = core.store.latest_height();
+        if h <= core.last_heartbeat_sent_height {
+            false
+        } else if let Some(comm) = core.archive.seal_commitment()
+            && let Some(roster) = core.store.roster_at(h)
+            && let Some(me) = roster.get(&node.node_id)
+            && !me.leave_deferred
+        {
+            let on_chain = core
+                .store
+                .get_leaf(
+                    StateTreeId::Roster,
+                    &key_hash32(PREFIX_ARCHIVE_SEAL, &node.node_id),
+                )
+                .and_then(|raw| ArchiveSealLeaf::decode_canonical(&raw).ok())
+                .map(|l| l.sealed_sectors)
+                .unwrap_or(0);
+            comm.sealed_sectors > on_chain
+        } else {
+            false
+        }
+    };
+    if should_send_seal_hb {
+        let _ = emit_node_control_now(node, false).await;
+    }
+}
 
 async fn maybe_emit_auto_heartbeat(node: Arc<NodeInner>) {
     let should_send = {
@@ -5252,7 +5464,23 @@ async fn maybe_emit_auto_heartbeat(node: Arc<NodeInner>) {
             && let Some(me) = roster.get(&node.node_id)
         {
             let lease_window = core.store.params_at(h + 1).lease_expiry_blocks;
-            !me.leave_deferred && me.lease_until_block <= h.saturating_add(lease_window / 2)
+            let need_lease =
+                !me.leave_deferred && me.lease_until_block <= h.saturating_add(lease_window / 2);
+            let need_seal = node.is_archive
+                && !me.leave_deferred
+                && core.archive.seal_commitment().is_some_and(|c| {
+                    let on_chain = core
+                        .store
+                        .get_leaf(
+                            StateTreeId::Roster,
+                            &key_hash32(PREFIX_ARCHIVE_SEAL, &node.node_id),
+                        )
+                        .and_then(|raw| ArchiveSealLeaf::decode_canonical(&raw).ok())
+                        .map(|l| l.sealed_sectors)
+                        .unwrap_or(0);
+                    c.sealed_sectors > on_chain
+                });
+            need_lease || need_seal
         } else {
             false
         }
@@ -5263,6 +5491,14 @@ async fn maybe_emit_auto_heartbeat(node: Arc<NodeInner>) {
 }
 
 async fn emit_node_control_now(node: Arc<NodeInner>, is_leave: bool) -> Result<(), String> {
+    emit_node_control_with_seal_override(node, is_leave, None).await
+}
+
+async fn emit_node_control_with_seal_override(
+    node: Arc<NodeInner>,
+    is_leave: bool,
+    seal_override: Option<Option<ArchiveSealCommitment>>,
+) -> Result<(), String> {
     let (env, msg_tag, witnesses) = {
         let mut core = node.core.lock().unwrap();
         let h = core.store.latest_height();
@@ -5273,6 +5509,16 @@ async fn emit_node_control_now(node: Arc<NodeInner>, is_leave: bool) -> Result<(
         let me = roster
             .get(&node.node_id)
             .ok_or_else(|| "local node not in Roster[h]".to_string())?;
+        let seal_commitment_opt = match seal_override {
+            Some(ov) => ov,
+            None => {
+                if node.is_archive {
+                    core.archive.seal_commitment()
+                } else {
+                    None
+                }
+            }
+        };
         let control = if is_leave {
             NodeControl::Leave
         } else {
@@ -5280,6 +5526,7 @@ async fn emit_node_control_now(node: Arc<NodeInner>, is_leave: bool) -> Result<(
                 is_archive: node.is_archive,
                 supported_foundations: me.supported_foundations_sorted.clone(),
                 supported_features: me.supported_features_sorted.clone(),
+                seal_commitment_opt,
             }
         };
         let msg_tag = control.tag();
@@ -5310,6 +5557,7 @@ async fn emit_node_control_now(node: Arc<NodeInner>, is_leave: bool) -> Result<(
                 is_archive,
                 supported_foundations,
                 supported_features,
+                seal_commitment_opt,
             } => {
                 core.last_heartbeat_sent_height = h;
                 if !core.pending_node_leaves.contains_key(&node.node_id) {
@@ -5318,6 +5566,7 @@ async fn emit_node_control_now(node: Arc<NodeInner>, is_leave: bool) -> Result<(
                         is_archive: *is_archive,
                         supported_foundations: supported_foundations.clone(),
                         supported_features: supported_features.clone(),
+                        seal_commitment_opt: *seal_commitment_opt,
                     };
                     core.pending_node_updates
                         .insert(node.node_id, (env.clone(), upd));

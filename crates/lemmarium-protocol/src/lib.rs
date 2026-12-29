@@ -19,6 +19,7 @@ pub mod lean_canon;
 pub mod merkle;
 pub mod params;
 pub mod patch_dag;
+pub mod seal;
 pub mod settlement;
 pub mod snapshot;
 pub mod state_leaves;
@@ -26,14 +27,14 @@ pub mod state_view;
 pub mod types;
 
 /// Locked `lemmarium-specs` release tag.
-pub const LOCKED_SPEC_TAG: &str = "spec-v1.0.0-rc14";
+pub const LOCKED_SPEC_TAG: &str = "spec-v1.0.0-rc17";
 
 /// Locked `lemmarium-specs/spec-vectors/golden_vectors.json` `spec_version` string.
-pub const LOCKED_SPEC_VERSION: &str = "v1.0.0-rc14";
+pub const LOCKED_SPEC_VERSION: &str = "v1.0.0-rc17";
 
 /// Locked `lemmarium-specs/spec-vectors/golden_vectors.json` exact SHA-256 hex digest.
 pub const LOCKED_GOLDEN_VECTORS_SHA256: &str =
-    "34c73d4b4211300ea5476c25b0c54acd1eacf57649be6b3f5472e624c6e0c89b";
+    "f8fc163812f3f9392e2ea39b7c2b8b42585b10b41e01bc9463248d63781ba6b9";
 
 /// `1 QED = 1_000_000_000 lemma`.
 pub const LEMMA_PER_QED: u64 = 1_000_000_000;

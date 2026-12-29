@@ -897,3 +897,104 @@ fn golden_06_rc12_rc13_s2d_and_rc14_block_header_body() {
     assert_eq!(lb_q4.len(), rc14["snapshot_lookback_31_headers_q4_mldsa44_bytes"].as_u64().unwrap() as usize);
     assert_eq!(lb_w5.len(), rc14["snapshot_lookback_31_headers_w5_mldsa44_bytes"].as_u64().unwrap() as usize);
 }
+
+#[test]
+fn golden_07_rc17_sector_drg_sloth_porep() {
+    use lemmarium_protocol::seal::{
+        compute_replica_super_root, drg_parents, seal_mask, seal_sector_raw, sloth256_decode,
+        sloth256_encode, xor32,
+    };
+    use lemmarium_protocol::state_leaves::ArchiveSealLeaf;
+    use lemmarium_protocol::types::{ArchiveAuditProof, SealAuditProof, TAG_ARCHIVE_AUDIT_PROOF, max_frame_bytes};
+
+    let (_, g) = load_golden();
+    let v = &g["rc17_archive_sector_seal_vectors"];
+    assert_eq!(max_frame_bytes(TAG_ARCHIVE_AUDIT_PROOF), Some(16 * 1024));
+
+    // 1. Sloth-256 4-round & 20-round exact parity across QR, NQR, zero, p-1, and >= p tail
+    let mut p_minus_1 = [0xFFu8; 32];
+    p_minus_1[31] = 0x42; // 2^256 - 190
+    let mut one = [0u8; 32];
+    one[31] = 1;
+    let inputs = [
+        [0u8; 32],
+        one,
+        sha256(b"lemmarium-rc17-qr-nqr-sample-1"),
+        sha256(b"lemmarium-rc17-qr-nqr-sample-2"),
+        p_minus_1,
+        [0xFFu8; 32],
+    ];
+    let exp_r4 = v["sloth256_r4_outputs_hex"].as_array().unwrap();
+    for (inp, exp_hex) in inputs.iter().zip(exp_r4.iter()) {
+        let enc = sloth256_encode(inp, 4);
+        assert_eq!(hex::encode(enc), exp_hex.as_str().unwrap());
+        assert_eq!(sloth256_decode(&enc, 4), *inp);
+    }
+    let s20_in = sha256(b"lemmarium-rc17-mainnet-20r");
+    let s20_enc = sloth256_encode(&s20_in, 20);
+    assert_eq!(hex::encode(s20_enc), v["sloth256_r20_sample_hex"].as_str().unwrap());
+    assert_eq!(sloth256_decode(&s20_enc, 20), s20_in);
+
+    // 2. DRG parents exact parity
+    let to_u32_vec = |arr: &Value| -> Vec<u32> {
+        arr.as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as u32).collect()
+    };
+    assert_eq!(drg_parents(0, 1), to_u32_vec(&v["drg_parents_s0_k1"]));
+    assert_eq!(drg_parents(0, 7), to_u32_vec(&v["drg_parents_s0_k7"]));
+    assert_eq!(drg_parents(0, 173), to_u32_vec(&v["drg_parents_s0_k173"]));
+    assert_eq!(drg_parents(0, 100_000), to_u32_vec(&v["drg_parents_s0_k100000"]));
+
+    // 3. Full 2-chunk (256-node) sealed sector root, super_root, 0x07 leaf, and anti-theft check
+    let node_id = sha256(b"rc17-archive-node-0");
+    let mut raw_sector = Vec::with_capacity(256 * 32);
+    for k in 0..256 {
+        raw_sector.extend_from_slice(&sha256(format!("rc17-raw-node-{k}").as_bytes()));
+    }
+    let (sealed, sector_root) = seal_sector_raw(&node_id, 0, &raw_sector, 4).unwrap();
+    let super_root = compute_replica_super_root(&[sector_root]);
+    assert_eq!(hex::encode(sector_root), v["sample_2chunk_sector0_root_hex"].as_str().unwrap());
+    assert_eq!(hex::encode(super_root), v["sample_2chunk_super_root_hex"].as_str().unwrap());
+    assert_eq!(hex::encode(sealed[173]), v["sample_2chunk_node173_sealed_hex"].as_str().unwrap());
+
+    let leaf07 = ArchiveSealLeaf {
+        sealed_sectors: 1,
+        replica_super_root: super_root,
+    };
+    assert_eq!(hex::encode(leaf07.encode_canonical()), v["leaf_0x07_sample_cbor_hex"].as_str().unwrap());
+
+    // Wrong node_id fails Sloth decode check
+    let thief_id = sha256(b"rc17-thief-archive");
+    let pvals: Vec<[u8; 32]> = drg_parents(0, 173).into_iter().map(|p| sealed[p as usize]).collect();
+    let dec_honest = xor32(&sloth256_decode(&sealed[173], 4), &seal_mask(&node_id, 0, 173, &pvals));
+    let dec_thief = xor32(&sloth256_decode(&sealed[173], 4), &seal_mask(&thief_id, 0, 173, &pvals));
+    assert_eq!(dec_honest[..], raw_sector[173 * 32..174 * 32]);
+    assert_ne!(dec_thief, dec_honest);
+
+    // 4. Worst-case ML-DSA-44 0x76 Sealed ArchiveAuditProof byte parity (`<= 16 KiB`)
+    let worst = ArchiveAuditProof {
+        block_height: u64::MAX,
+        archive_node_id: node_id,
+        target_tx_cid: [0x22; 32],
+        blob_index: 32,
+        content_role: 1,
+        chunk_index: 63,
+        chunk_bytes: vec![0x33; 4096],
+        merkle_proof: vec![[0x44; 32]; 6],
+        seal_proof_opt: Some(SealAuditProof {
+            sector_id: 65_535,
+            node_index: (1 << 20) - 1,
+            sector_root: [0xAA; 32],
+            sector_super_proof: vec![[0xBB; 32]; 16],
+            sealed_node: [0xCC; 32],
+            sealed_node_proof: vec![[0xDD; 32]; 20],
+            parent_nodes: (0..4).map(|_| ([0xEE; 32], vec![[0x11; 32]; 20])).collect(),
+        }),
+        sig: AuthSig {
+            alg_id: lemmarium_crypto::SIG_ALG_ML_DSA_44,
+            sig_bytes: vec![0x55; 2420],
+        },
+    };
+    let worst_cbor = worst.encode_canonical();
+    assert_eq!(1 + worst_cbor.len(), v["worst_0x76_mldsa44_sealed_frame_bytes"].as_u64().unwrap() as usize);
+    assert_eq!(ArchiveAuditProof::decode_canonical(&worst_cbor).unwrap(), worst);
+}

@@ -1030,5 +1030,6 @@ pub fn hb_update(
         is_archive,
         supported_foundations: foundations.into_iter().map(ToString::to_string).collect(),
         supported_features: features,
+        seal_commitment_opt: None,
     }
 }

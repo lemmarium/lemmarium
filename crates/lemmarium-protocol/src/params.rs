@@ -61,6 +61,9 @@ pub struct ProtocolParams {
     pub wall_clock_base_ms_per_cu: u64,
     pub wall_clock_slack_bps: u16,
     pub archive_audit_interval_blocks: u64,
+    pub seal_sector_chunks: u32,
+    pub seal_sloth_rounds: u16,
+    pub seal_grace_blocks: u64,
     pub heartbeats_raw_per_cu: u64,
     pub max_lane_rss_mib: u32,
     pub max_top_level_decls: usize,
@@ -130,6 +133,9 @@ impl ProtocolParams {
             wall_clock_base_ms_per_cu: 2_041,
             wall_clock_slack_bps: 2_000,
             archive_audit_interval_blocks: 5,
+            seal_sector_chunks: 8_192, // 32 MiB = 1,048,576 × 32 B DRG nodes (`rc17`)
+            seal_sloth_rounds: 20,     // ~140s seal / ~0.5s decode / ~3µs verify (`rc17`)
+            seal_grace_blocks: 10,     // 10-block sealing grace window (`rc17`)
             heartbeats_raw_per_cu: 20_000_000,
             max_lane_rss_mib: 8_192,
             max_top_level_decls: 128,
@@ -163,10 +169,12 @@ impl ProtocolParams {
         }
     }
 
-    /// Devnet V1 defaults (same base as Mainnet except `export_profile = 1 [SLIM_ROUTE_C]`).
+    /// Devnet V1 defaults (same base as Mainnet except `export_profile = 1 [SLIM_ROUTE_C]`,
+    /// `seal_grace_blocks = 2`).
     pub fn devnet_v1() -> Self {
         let mut p = Self::mainnet_v1();
         p.export_profile = EXPORT_PROFILE_SLIM_ROUTE_C;
+        p.seal_grace_blocks = 2;
         p
     }
 

@@ -30,11 +30,15 @@ use crate::economics::{
 };
 use crate::merkle::verify_chunk_merkle_proof;
 use crate::params::{MIN_EARNED_BOND_FLOOR_LEMMA, ProtocolParams};
+use crate::seal::{
+    SEAL_NODES_PER_CHUNK, calc_sealed_audit_draw, drg_parents, seal_mask, sector_node_leaf_hash,
+    sloth256_decode, super_sector_leaf_hash, verify_flat_merkle_proof, xor32,
+};
 use crate::state_leaves::{
-    CaseLeaf, GasSingletonLeaf, GoalLeaf, LipStateLeaf, PREFIX_CASE, PREFIX_DOUBLE_SIGN_FACT,
-    PREFIX_GOAL, PREFIX_LIP_STATE, PREFIX_REJECT, PREFIX_REVOKED,
-    PREFIX_ROSTER_NODE, PREFIX_STUB, PREFIX_UNBOND, PREFIX_UNMATURED_REWARD, RejectLeaf,
-    RosterNodeLeaf, StubLeaf, U64Leaf, UnbondLeaf, WalletLeaf, WorkingState,
+    ArchiveSealLeaf, CaseLeaf, GasSingletonLeaf, GoalLeaf, LipStateLeaf, PREFIX_ARCHIVE_SEAL,
+    PREFIX_CASE, PREFIX_DOUBLE_SIGN_FACT, PREFIX_GOAL, PREFIX_LIP_STATE, PREFIX_REJECT,
+    PREFIX_REVOKED, PREFIX_ROSTER_NODE, PREFIX_STUB, PREFIX_UNBOND, PREFIX_UNMATURED_REWARD,
+    RejectLeaf, RosterNodeLeaf, StubLeaf, U64Leaf, UnbondLeaf, WalletLeaf, WorkingState,
     compute_total_assets, key_gas_singleton, key_hash32, key_lip, key_str,
     parse_unmatured_reward_key,
 };
@@ -80,6 +84,18 @@ pub trait BlockHistoryView {
     fn archivable_list_len(&self, height: u64) -> u64;
     /// Retrieve the deterministic `index`-th item (0-indexed) in `ArchivableList[height]`.
     fn archivable_item_at(&self, _height: u64, _index: u64) -> Option<ArchivableItem> {
+        None
+    }
+    /// Total cumulative `4 KiB` chunk slots across `ArchivableList[height]` (`rc17`).
+    fn archivable_total_chunks(&self, _height: u64) -> u64 {
+        0
+    }
+    /// Resolve `global_chunk_idx` (`0 .. archivable_total_chunks(height)`) to `(item, local_chunk_idx)` (`rc17`).
+    fn archivable_item_by_global_chunk(
+        &self,
+        _height: u64,
+        _global_chunk_idx: u64,
+    ) -> Option<(ArchivableItem, u32)> {
         None
     }
     fn recovery_for_block(&self, height: u64) -> Option<&RecoveryTuple>;
@@ -618,6 +634,7 @@ pub(crate) fn slash_node_balances(state: &mut WorkingState<'_>, node_id: &NodeId
     }
 
     state.delete(StateTreeId::Roster, key_hash32(PREFIX_ROSTER_NODE, node_id));
+    state.delete(StateTreeId::Roster, key_hash32(PREFIX_ARCHIVE_SEAL, node_id));
     let rev_key = key_hash32(PREFIX_REVOKED, node_id);
     if state.get_leaf(StateTreeId::Roster, &rev_key).is_none() {
         state.put_typed(StateTreeId::Roster, rev_key, &U64Leaf(h));
@@ -1450,6 +1467,24 @@ fn execute_phases_0_through_8(
             // Heartbeat clears `leave_deferred` when not leaving!
             leaf.leave_deferred = false;
             changed = true;
+            // `rc17`: write or clear `0x07 || node_id` ArchiveSealLeaf
+            if upd.is_archive {
+                if let Some(comm) = upd.seal_commitment_opt {
+                    if comm.sealed_sectors == 0 {
+                        return Err(BlockError::ProtocolRule("0x32 sealed_sectors == 0"));
+                    }
+                    state.put_typed(
+                        StateTreeId::Roster,
+                        key_hash32(PREFIX_ARCHIVE_SEAL, nid),
+                        &ArchiveSealLeaf {
+                            sealed_sectors: comm.sealed_sectors,
+                            replica_super_root: comm.replica_super_root,
+                        },
+                    );
+                }
+            } else {
+                state.delete(StateTreeId::Roster, key_hash32(PREFIX_ARCHIVE_SEAL, nid));
+            }
         }
         if changed {
             state.put_typed(StateTreeId::Roster, key_hash32(PREFIX_ROSTER_NODE, nid), leaf);
@@ -1479,8 +1514,9 @@ fn execute_phases_0_through_8(
 
     for (nid, mut leaf) in cur_roster {
         if !final_active_set.contains(&nid) {
-            // Officially leave 0x01: move 0x32 -> 0x02 (retaining 0x33 as-is!)
+            // Officially leave 0x01: move 0x32 -> 0x02 (retaining 0x33 as-is!) and delete 0x07 seal leaf
             state.delete(StateTreeId::Roster, key_hash32(PREFIX_ROSTER_NODE, &nid));
+            state.delete(StateTreeId::Roster, key_hash32(PREFIX_ARCHIVE_SEAL, &nid));
             let bond = state.get_earned_bond(&nid);
             if bond > 0 {
                 state.set_earned_bond(&nid, 0);
@@ -1886,9 +1922,26 @@ pub fn compute_archive_audit_slice(
     pre_archives[start..end].to_vec()
 }
 
-/// Verify a single `0x76 ARCHIVE_AUDIT_PROOF` against `ArchivableList[h - 1]` and `Roster[h - 1]`
-/// (`SPEC-01 §3.4`, hot witness `0.01 ms` independent verification without holding raw files!).
+/// Mandatory sealed Sector frontier `S_required(h)` at audit height `h` (`SPEC-01 §3.4 rc17`):
+/// `0` while `h <= 1 + seal_grace_blocks`; else `floor(C_total(h - 1 - seal_grace_blocks) / seal_sector_chunks)`.
+pub fn required_sealed_sectors(history: &dyn BlockHistoryView, height: u64) -> u64 {
+    if height == 0 {
+        return 0;
+    }
+    let params_h = history.params_at(height);
+    let grace = params_h.seal_grace_blocks;
+    if height <= 1u64.saturating_add(grace) {
+        return 0;
+    }
+    let ref_h = height - 1 - grace;
+    let total_chunks = history.archivable_total_chunks(ref_h);
+    total_chunks / (params_h.seal_sector_chunks.max(1) as u64)
+}
+
+/// Verify a single `0x76 ARCHIVE_AUDIT_PROOF` against `ArchivableList[h - 1]`, `Roster[h - 1]`,
+/// and (when `S_required(h) >= 1`) the per-node `0x07` DRG + Sloth-256 PoRep commitment (`SPEC-01 §3.4 rc17`).
 pub fn verify_archive_audit_proof(
+    base_view: &dyn StateView,
     history: &dyn BlockHistoryView,
     proof: &ArchiveAuditProof,
     expected_height: u64,
@@ -1911,19 +1964,140 @@ pub fn verify_archive_audit_proof(
         .ok_or(BlockError::ProtocolRule("0x76 archive_node_id not in roster"))?;
     let params_h = history.params_at(expected_height);
     let arch_len = history.archivable_list_len(expected_height - 1);
-    let item_idx =
-        calc_archive_audit_item_index(&prev_meta.next_block_seed, &proof.archive_node_id, arch_len)
-            .ok_or(BlockError::ProtocolRule("0x76 empty ArchivableList[h-1]"))?;
-    let item = history
-        .archivable_item_at(expected_height - 1, item_idx)
-        .ok_or(BlockError::ProtocolRule("0x76 missing ArchivableList item"))?;
-    let (_, expected_chunk_idx) = calc_archive_audit_draw(
-        &prev_meta.next_block_seed,
-        &proof.archive_node_id,
-        arch_len,
-        item.raw_bytes,
-    )
-    .ok_or(BlockError::ProtocolRule("0x76 invalid draw"))?;
+    if arch_len == 0 {
+        return Err(BlockError::ProtocolRule("0x76 empty ArchivableList[h-1]"));
+    }
+
+    let req_sectors = required_sealed_sectors(history, expected_height);
+    let (item, expected_chunk_idx) = if req_sectors == 0 {
+        // Mode 0: Tail Plaintext Audit (`seal_proof_opt` MUST be `None`)
+        if proof.seal_proof_opt.is_some() {
+            return Err(BlockError::ProtocolRule(
+                "0x76 unexpected seal_proof_opt when S_required == 0",
+            ));
+        }
+        let item_idx = calc_archive_audit_item_index(
+            &prev_meta.next_block_seed,
+            &proof.archive_node_id,
+            arch_len,
+        )
+        .ok_or(BlockError::ProtocolRule("0x76 empty ArchivableList[h-1]"))?;
+        let item = history
+            .archivable_item_at(expected_height - 1, item_idx)
+            .ok_or(BlockError::ProtocolRule("0x76 missing ArchivableList item"))?;
+        let (_, expected_chunk_idx) = calc_archive_audit_draw(
+            &prev_meta.next_block_seed,
+            &proof.archive_node_id,
+            arch_len,
+            item.raw_bytes,
+        )
+        .ok_or(BlockError::ProtocolRule("0x76 invalid draw"))?;
+        (item, expected_chunk_idx)
+    } else {
+        // Mode 1: Mandatory Zero-ZK DRG + Sloth-256 Sealed PoRep (`rc17`)
+        let Some(ref sp) = proof.seal_proof_opt else {
+            return Err(BlockError::ProtocolRule(
+                "0x76 missing mandatory SealAuditProof while S_required >= 1",
+            ));
+        };
+        let seal_leaf = base_view
+            .get_leaf(
+                StateTreeId::Roster,
+                &key_hash32(PREFIX_ARCHIVE_SEAL, &proof.archive_node_id),
+            )
+            .and_then(|raw| ArchiveSealLeaf::decode_canonical(&raw).ok())
+            .ok_or(BlockError::ProtocolRule(
+                "0x76 archive missing 0x07 ArchiveSealLeaf commitment",
+            ))?;
+        if seal_leaf.sealed_sectors < req_sectors {
+            return Err(BlockError::ProtocolRule(
+                "0x76 archive sealed_sectors < S_required(h)",
+            ));
+        }
+        let (exp_sector_id, exp_node_index) = calc_sealed_audit_draw(
+            &prev_meta.next_block_seed,
+            &proof.archive_node_id,
+            req_sectors,
+            params_h.seal_sector_chunks,
+        )
+        .ok_or(BlockError::ProtocolRule("0x76 invalid sealed draw"))?;
+        if sp.sector_id != exp_sector_id || sp.node_index != exp_node_index {
+            return Err(BlockError::ProtocolRule("0x76 seal draw sector/node mismatch"));
+        }
+        let global_chunk = exp_sector_id * (params_h.seal_sector_chunks as u64)
+            + (exp_node_index / SEAL_NODES_PER_CHUNK) as u64;
+        let (item, expected_chunk_idx) = history
+            .archivable_item_by_global_chunk(expected_height - 1, global_chunk)
+            .ok_or(BlockError::ProtocolRule(
+                "0x76 missing ArchivableList item for global_chunk",
+            ))?;
+
+        // 1. Verify `sector_root` inside `0x07.replica_super_root`
+        let super_leaf = super_sector_leaf_hash(sp.sector_id, &sp.sector_root);
+        if !verify_flat_merkle_proof(
+            &seal_leaf.replica_super_root,
+            seal_leaf.sealed_sectors as usize,
+            sp.sector_id as usize,
+            &super_leaf,
+            &sp.sector_super_proof,
+        ) {
+            return Err(BlockError::ProtocolRule(
+                "0x76 sector_root super-root Merkle proof invalid",
+            ));
+        }
+
+        // 2. Verify `X_k` and all DRG parents inside `sector_root`
+        let sector_nodes = (params_h.seal_sector_chunks as usize) * (SEAL_NODES_PER_CHUNK as usize);
+        let node_leaf = sector_node_leaf_hash(sp.node_index, &sp.sealed_node);
+        if !verify_flat_merkle_proof(
+            &sp.sector_root,
+            sector_nodes,
+            sp.node_index as usize,
+            &node_leaf,
+            &sp.sealed_node_proof,
+        ) {
+            return Err(BlockError::ProtocolRule(
+                "0x76 sealed_node Merkle proof invalid",
+            ));
+        }
+        let expected_parents = drg_parents(sp.sector_id, sp.node_index);
+        if sp.parent_nodes.len() != expected_parents.len() {
+            return Err(BlockError::ProtocolRule("0x76 parent_nodes count mismatch"));
+        }
+        let mut parent_vals = Vec::with_capacity(expected_parents.len());
+        for (&p_idx, (p_val, p_proof)) in expected_parents.iter().zip(sp.parent_nodes.iter()) {
+            let p_leaf = sector_node_leaf_hash(p_idx, p_val);
+            if !verify_flat_merkle_proof(
+                &sp.sector_root,
+                sector_nodes,
+                p_idx as usize,
+                &p_leaf,
+                p_proof,
+            ) {
+                return Err(BlockError::ProtocolRule(
+                    "0x76 DRG parent Merkle proof invalid",
+                ));
+            }
+            parent_vals.push(*p_val);
+        }
+
+        // 3. Fast `~3 µs` Sloth-256 decode check against right-zero-padded `chunk_bytes` slice!
+        let mut padded_chunk = [0u8; 4096];
+        padded_chunk[..proof.chunk_bytes.len()].copy_from_slice(&proof.chunk_bytes);
+        let sub_off = ((sp.node_index % SEAL_NODES_PER_CHUNK) as usize) * 32;
+        let raw_k: Hash32 = padded_chunk[sub_off..sub_off + 32].try_into().unwrap();
+        let mask_k = seal_mask(&proof.archive_node_id, sp.sector_id, sp.node_index, &parent_vals);
+        let expected_pre = xor32(&raw_k, &mask_k);
+        let decoded_pre = sloth256_decode(&sp.sealed_node, params_h.seal_sloth_rounds);
+        if decoded_pre != expected_pre {
+            return Err(BlockError::ProtocolRule(
+                "0x76 Sloth-256 DRG sealing relation invalid (fake seal or stolen replica!)",
+            ));
+        }
+
+        (item, expected_chunk_idx)
+    };
+
     if proof.target_tx_cid != item.tx_cid
         || proof.blob_index != item.blob_index
         || proof.content_role != item.content_role
@@ -2072,7 +2246,7 @@ where
             if !body.passed_archive_nodes.contains(&proof.archive_node_id) {
                 continue;
             }
-            verify_archive_audit_proof(history, proof, h, &audit_slice)?;
+            verify_archive_audit_proof(base_view, history, proof, h, &audit_slice)?;
             proven.insert(proof.archive_node_id);
         }
         for nid in &body.passed_archive_nodes {
@@ -2105,6 +2279,7 @@ where
                 is_archive,
                 supported_foundations,
                 supported_features,
+                seal_commitment_opt,
             }) = verified_hb.get(&upd.node_id)
             else {
                 return Err(BlockError::ProtocolRule(
@@ -2114,6 +2289,7 @@ where
             if *is_archive != upd.is_archive
                 || supported_foundations != &upd.supported_foundations
                 || supported_features != &upd.supported_features
+                || seal_commitment_opt != &upd.seal_commitment_opt
             {
                 return Err(BlockError::ProtocolRule(
                     "body.node_updates payload mismatches 0x32 NodeControlEnvelope",
@@ -2360,11 +2536,22 @@ pub fn verify_node_control_envelope(
         .get(&env.node_id)
         .ok_or(BlockError::ProtocolRule("NodeControlEnvelope signer not in Roster[h-1]"))?;
     if let crate::types::NodeControl::Heartbeat {
+        is_archive,
         supported_foundations,
         supported_features,
-        ..
+        seal_commitment_opt,
     } = &env.control
     {
+        if !*is_archive && seal_commitment_opt.is_some() {
+            return Err(BlockError::ProtocolRule(
+                "0x32 non-archive must have seal_commitment_opt == None",
+            ));
+        }
+        if let Some(c) = seal_commitment_opt
+            && c.sealed_sectors == 0
+        {
+            return Err(BlockError::ProtocolRule("0x32 sealed_sectors == 0"));
+        }
         if supported_foundations.is_empty() || supported_foundations.len() > 4 {
             return Err(BlockError::ProtocolRule("0x32 supported_foundations must be 1..=4"));
         }
