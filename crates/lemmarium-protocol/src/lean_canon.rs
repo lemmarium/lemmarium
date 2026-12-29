@@ -61,7 +61,7 @@ fn is_subscript_alnum(cp: u32) -> bool {
 }
 
 #[inline]
-fn is_ident_cont(c: char) -> bool {
+pub(crate) fn is_ident_cont(c: char) -> bool {
     let cp = c as u32;
     (c.is_ascii() && (c.is_ascii_alphanumeric() || matches!(c, '_' | '\'' | '?' | '!')))
         || cp == 0x00BB

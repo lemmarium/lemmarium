@@ -1,35 +1,45 @@
-//! `SPEC-05 §4.3`: Zero-Trust Local Catalog Synchronizer (`GoalBundle` + `StubBundle` cold boot
-//! -> `lmr_getBlocks(detail = "results")` intraday catch-up -> `WS lmr_subscribeHeaders` live merge),
-//! hardened with chain pinning, streaming chunk SHA-256 verification, contiguous hash-chain /
-//! `FinalityCert` verification, incremental 256-bit JMT verification, and content-hash binding
-//! (`P3C-01`, `P3C-07`).
+//! `SPEC-05 §4.3`: Zero-Trust Local Catalog Synchronizer (`--genesis` / `--trusted-checkpoint`
+//! anchored cold boot -> `lmr_getBlocks(detail = "results")` intraday catch-up -> hardened
+//! `WS lmr_subscribeHeaders` live merge), enforcing chain pinning, streaming chunk SHA-256
+//! verification, fail-closed `FinalityCert` Q(W) quorum & Tree 0/1/2 JMT root verification,
+//! completeness & revocation/closure pruning, and `active_stub_axioms_sorted` persistence
+//! (`P3C-01`, `P3C-07`, `R2C-01`, `R2C-02`, `R2C-03`, `R2C-09`, `R2D-08`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
 use lemmarium_crypto::{Hash32, NodeId, sha256};
 use lemmarium_node::bundles::decompress_bundle_zstd;
 use lemmarium_node::rpc::codec::{
-    network_to_str, parse_block_header, parse_goal_bundle_manifest, parse_network,
-    parse_stub_bundle_manifest, parse_tx_header,
+    block_header_to_json, network_to_str, parse_block_header, parse_network,
+    parse_state_snapshot_manifest, parse_stub_bundle_manifest, parse_tx_header,
 };
 use lemmarium_node::rpc::strict_json::{parse_hash32_hex, parse_hash32_str, parse_u64_dec_str};
-use lemmarium_protocol::bundles::{verify_goal_bundle, verify_stub_bundle};
+use lemmarium_protocol::bundles::verify_stub_bundle;
 use lemmarium_protocol::cbor::{CanonicalCbor, decode_strict_cbor};
-use lemmarium_protocol::merkle::JmtTree;
-use lemmarium_protocol::snapshot::MAX_SNAPSHOT_CHUNK_BYTES;
-use lemmarium_protocol::state_leaves::{
-    GoalLeaf, PREFIX_GOAL, PREFIX_STUB, RosterNodeLeaf, StubLeaf, key_hash32, key_str,
+use lemmarium_protocol::executor::LipRegistry;
+use lemmarium_protocol::merkle::{JmtTree, merkle_root};
+use lemmarium_protocol::snapshot::{
+    MAX_SNAPSHOT_CHUNK_BYTES, SnapshotAnchorHeader, verify_snapshot_payload,
 };
-use lemmarium_protocol::types::{BlockHeader, Network, TxPayloadHead};
+use lemmarium_protocol::state_leaves::{
+    GoalLeaf, MemStateStore, PREFIX_GOAL, PREFIX_STUB, RosterNodeLeaf, StubLeaf, key_hash32,
+    key_str,
+};
+use lemmarium_protocol::types::{
+    BlockHeader, Network, RecoveryTuple, TAG_TX_PROOF_PATCH, TAG_TX_PROOF_SUBMIT, TxPayloadHead,
+};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
-use tokio_tungstenite::tungstenite::Message;
 
-use crate::rpc_client::{MAX_WS_TEXT_FRAME_BYTES, RpcClient};
+use crate::rpc_client::{
+    RpcClient, WS_CONNECT_TIMEOUT_SECS, WS_READ_TIMEOUT_SECS, WS_SEND_TIMEOUT_SECS,
+    connect_hardened_ws, read_next_ws_json, send_ws_text_timeout,
+};
 use crate::verify_helpers::{
+    build_genesis_roster_leaves_and_root, load_genesis_file, load_genesis_goals_file,
     params_for_network_and_roster, parse_finality_cert, parse_roster_map_from_leaves,
     validate_chain_pin, verify_finality_cert_quorum, verify_finality_cert_structure,
 };
@@ -37,8 +47,21 @@ use crate::verify_helpers::{
 const MAX_DECOMPRESSED_BUNDLE_BYTES: usize = 64 * 1024 * 1024;
 /// Hard total compressed payload ceiling per bundle (`256 MiB`, `P3C-07`).
 pub(crate) const MAX_BUNDLE_TOTAL_PAYLOAD_BYTES: u64 = 256 * 1024 * 1024;
-/// Maximum height gap bridged between a mismatched `GoalBundle` and `StubBundle`.
+/// Maximum height gap bridged between a verified `StateSnapshot` and a lagging `StubBundle`.
 const MAX_BUNDLE_BRIDGE_GAP: u64 = 1_024;
+/// Minimum historical block snapshots retained in `roster_history` (covers `[tip - 64 ..= tip]`, `R2C-01`).
+pub(crate) const ROSTER_HISTORY_RETENTION_BLOCKS: u64 = 64;
+
+/// Configuration options for `run_catalog_sync` (`SPEC-05 §4.3`, `R2C-01`).
+#[derive(Clone, Debug, Default)]
+pub struct CatalogSyncOptions {
+    pub watch: bool,
+    pub expected_network: Option<Network>,
+    pub expected_genesis_hash: Option<Hash32>,
+    pub genesis_path: Option<PathBuf>,
+    pub genesis_goals_path: Option<PathBuf>,
+    pub trusted_checkpoint: Option<(u64, Hash32)>,
+}
 
 #[derive(Clone, Debug)]
 pub struct CatalogSyncReport {
@@ -49,12 +72,14 @@ pub struct CatalogSyncReport {
     pub synced_height: u64,
 }
 
-/// Read-only trust anchor loaded from an existing `catalog.sqlite` for `stub --verify --catalog`.
+/// Read-only trust anchor loaded from an existing `catalog.sqlite` for `stub --verify --catalog`
+/// and `submit-proof --catalog` (`R2C-01`, `R2C-05`).
 #[derive(Clone, Debug)]
 pub(crate) struct CatalogTrustContext {
     pub network: Network,
     pub genesis_hash: Hash32,
     pub header_hash_at_target: Option<Hash32>,
+    pub header_at_target: Option<BlockHeader>,
     pub prev_seed_at_target: Option<Hash32>,
     pub prev_roster_for_target: Option<BTreeMap<NodeId, RosterNodeLeaf>>,
     pub roster_and_seed_at_ref: Option<(BTreeMap<NodeId, RosterNodeLeaf>, Hash32)>,
@@ -73,12 +98,48 @@ struct CatalogTipState {
     roster_leaves: Option<BTreeMap<Vec<u8>, Vec<u8>>>,
 }
 
+#[derive(Clone, Debug)]
+struct VerifiedStubRecord {
+    tx_cid: Hash32,
+    tx_cid_hex: String,
+    stub_utf8: String,
+    transitive_axioms: Vec<String>,
+}
+
+type VerifiedRecordPayloads = (Vec<VerifiedStubRecord>, Vec<(String, String)>);
+type RosterHistoryEntry = (u64, BTreeMap<Vec<u8>, Vec<u8>>, Hash32, Hash32);
+type RosterHistoryLookup = (BTreeMap<NodeId, RosterNodeLeaf>, Hash32, Hash32);
+
 fn open_catalog_db(out_dir: &Path) -> Result<Connection, String> {
     fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
     let db_path = out_dir.join("catalog.sqlite");
     let conn = Connection::open(&db_path).map_err(|e| e.to_string())?;
     init_catalog_schema(&conn)?;
     Ok(conn)
+}
+
+fn ensure_column_exists(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    col_def: &str,
+) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|e| e.to_string())?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    if !cols.iter().any(|c| c == column) {
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {col_def}"),
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 fn init_catalog_schema(conn: &Connection) -> Result<(), String> {
@@ -95,6 +156,12 @@ fn init_catalog_schema(conn: &Connection) -> Result<(), String> {
             header_hash TEXT NOT NULL,
             header_json TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS roster_history (
+            height INTEGER PRIMARY KEY,
+            roster_leaves_json TEXT NOT NULL,
+            next_block_seed_hex TEXT NOT NULL,
+            header_hash_hex TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS tree1_leaves (
             key_hex TEXT PRIMARY KEY,
             val_cbor_hex TEXT NOT NULL
@@ -105,7 +172,8 @@ fn init_catalog_schema(conn: &Connection) -> Result<(), String> {
         );
         CREATE TABLE IF NOT EXISTS active_stubs (
             tx_cid TEXT PRIMARY KEY,
-            stub_lean_utf8 TEXT NOT NULL
+            stub_lean_utf8 TEXT NOT NULL,
+            transitive_axioms_json TEXT
         );
         CREATE TABLE IF NOT EXISTS open_goal_statements (
             goal_id TEXT PRIMARY KEY,
@@ -113,7 +181,11 @@ fn init_catalog_schema(conn: &Connection) -> Result<(), String> {
         );
         ",
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+
+    // Backward-compatible migration for existing catalog.sqlite databases (`R2D-08`)
+    ensure_column_exists(conn, "active_stubs", "transitive_axioms_json", "TEXT")?;
+    Ok(())
 }
 
 fn get_meta_str(conn: &Connection, key: &str) -> Result<Option<String>, String> {
@@ -122,6 +194,18 @@ fn get_meta_str(conn: &Connection, key: &str) -> Result<Option<String>, String> 
     })
     .optional()
     .map_err(|e| format!("failed to read meta['{key}']: {e}"))
+}
+
+fn table_exists(conn: &Connection, table_name: &str) -> Result<bool, String> {
+    let found: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            params![table_name],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    Ok(found.is_some())
 }
 
 fn encode_roster_leaves_json(leaves: &BTreeMap<Vec<u8>, Vec<u8>>) -> String {
@@ -134,7 +218,7 @@ fn encode_roster_leaves_json(leaves: &BTreeMap<Vec<u8>, Vec<u8>>) -> String {
 
 fn decode_roster_leaves_json(raw: &str) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, String> {
     let pairs: Vec<[String; 2]> = serde_json::from_str(raw)
-        .map_err(|e| format!("corrupt meta['synced_roster_leaves_json']: {e}"))?;
+        .map_err(|e| format!("corrupt roster_leaves_json: {e}"))?;
     let mut map = BTreeMap::new();
     for [k_hex, v_hex] in pairs {
         let k = hex::decode(&k_hex).map_err(|e| format!("corrupt roster leaf key hex: {e}"))?;
@@ -142,6 +226,69 @@ fn decode_roster_leaves_json(raw: &str) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, St
         map.insert(k, v);
     }
     Ok(map)
+}
+
+fn persist_roster_history_entry(
+    tx: &Transaction<'_>,
+    height: u64,
+    roster_leaves: &BTreeMap<Vec<u8>, Vec<u8>>,
+    next_block_seed_hex: &str,
+    header_hash_hex: &str,
+    prune_relative_to_tip: Option<u64>,
+) -> Result<(), String> {
+    tx.execute(
+        "INSERT OR REPLACE INTO roster_history (
+            height, roster_leaves_json, next_block_seed_hex, header_hash_hex
+         ) VALUES (?1, ?2, ?3, ?4)",
+        params![
+            height as i64,
+            encode_roster_leaves_json(roster_leaves),
+            next_block_seed_hex,
+            header_hash_hex,
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    if let Some(tip) = prune_relative_to_tip {
+        let min_keep = tip.saturating_sub(ROSTER_HISTORY_RETENTION_BLOCKS);
+        tx.execute(
+            "DELETE FROM roster_history WHERE height < ?1",
+            params![min_keep as i64],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn load_roster_history_row(
+    conn: &Connection,
+    has_table: bool,
+    height: u64,
+) -> Result<Option<RosterHistoryLookup>, String> {
+    if !has_table {
+        return Ok(None);
+    }
+    let row_opt: Option<(String, String, String)> = conn
+        .query_row(
+            "SELECT roster_leaves_json, next_block_seed_hex, header_hash_hex FROM roster_history WHERE height = ?1",
+            params![height as i64],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some((leaves_raw, seed_hex, hh_hex)) = row_opt else {
+        return Ok(None);
+    };
+    let leaves = decode_roster_leaves_json(&leaves_raw)?;
+    let rmap = parse_roster_map_from_leaves(&leaves)?;
+    if rmap.is_empty() {
+        return Ok(None);
+    }
+    let seed = parse_hash32_str(&seed_hex, "roster_history.next_block_seed_hex")?;
+    let hh = parse_hash32_str(&hh_hex, "roster_history.header_hash_hex")?;
+    if seed == [0u8; 32] {
+        return Ok(None);
+    }
+    Ok(Some((rmap, seed, hh)))
 }
 
 fn load_jmt_from_table(conn: &Connection, table: &str) -> Result<JmtTree, String> {
@@ -161,7 +308,8 @@ fn load_jmt_from_table(conn: &Connection, table: &str) -> Result<JmtTree, String
     Ok(jmt)
 }
 
-/// Load read-only pinned chain identity, headers, and optional tracked roster from `catalog.sqlite`.
+/// Load read-only pinned chain identity, verified headers, and anchored `roster_history` from
+/// `catalog.sqlite` (`R2C-01`, `R2C-05`).
 pub(crate) fn load_catalog_trust_context(
     catalog_dir: &Path,
     target_height: u64,
@@ -178,39 +326,49 @@ pub(crate) fn load_catalog_trust_context(
         .ok_or_else(|| "local catalog missing pinned 'genesis_hash' in meta".to_string())?;
     let genesis_hash = parse_hash32_str(&gh_str, "meta.genesis_hash")?;
 
-    let header_hash_at_target = conn
-        .query_row(
-            "SELECT header_hash FROM headers WHERE height = ?1",
-            params![target_height as i64],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?
-        .map(|s| parse_hash32_str(&s, "headers.header_hash"))
-        .transpose()?;
-
-    let prev_seed_at_target = if target_height > 1 {
-        conn.query_row(
-            "SELECT header_json FROM headers WHERE height = ?1",
-            params![(target_height - 1) as i64],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?
-        .map(|raw| {
-            let v: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-            parse_block_header(&v)
-                .map(|h| h.next_block_seed)
-                .map_err(|e| e.message)
-        })
-        .transpose()?
-    } else {
-        None
-    };
-
     let synced_height = get_meta_str(&conn, "synced_height")?
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
+    let verified_jmt = get_meta_str(&conn, "verified_jmt_trees")?.as_deref() == Some("1");
+    if synced_height > 0 && !verified_jmt {
+        return Err(format!(
+            "SECURITY VIOLATION: local catalog '{}' at synced_height={synced_height} lacks verified_jmt_trees='1'",
+            db_path.display()
+        ));
+    }
+
+    let has_roster_history = table_exists(&conn, "roster_history")?;
+
+    let (mut header_hash_at_target, header_at_target) = match conn
+        .query_row(
+            "SELECT header_hash, header_json FROM headers WHERE height = ?1",
+            params![target_height as i64],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+    {
+        Some((hh_str, hdr_raw)) => {
+            let hh = parse_hash32_str(&hh_str, "headers.header_hash")?;
+            let v: Value = serde_json::from_str(&hdr_raw)
+                .map_err(|e| format!("corrupt headers.header_json at #{target_height}: {e}"))?;
+            let hdr = parse_block_header(&v).map_err(|e| e.message)?;
+            if hdr.header_hash() != hh {
+                return Err(format!(
+                    "SECURITY VIOLATION: corrupt local catalog header at #{target_height} (header_hash mismatch)"
+                ));
+            }
+            (Some(hh), Some(hdr))
+        }
+        None => (None, None),
+    };
+    if header_hash_at_target.is_none()
+        && let Some((_, _, hh)) = load_roster_history_row(&conn, has_roster_history, target_height)?
+        && hh != [0u8; 32]
+    {
+        header_hash_at_target = Some(hh);
+    }
+
     let synced_roster_map = match get_meta_str(&conn, "synced_roster_leaves_json")? {
         Some(raw) if !raw.is_empty() => {
             let leaves = decode_roster_leaves_json(&raw)?;
@@ -219,21 +377,53 @@ pub(crate) fn load_catalog_trust_context(
         }
         _ => None,
     };
+    let synced_seed_opt = get_meta_str(&conn, "synced_next_block_seed")?
+        .and_then(|s| parse_hash32_str(&s, "meta.synced_next_block_seed").ok())
+        .filter(|s| *s != [0u8; 32]);
 
-    let prev_roster_for_target = if target_height > 0 && synced_height == target_height - 1 {
-        synced_roster_map.clone()
+    // Resolve `(prev_roster, prev_seed)` at `target_height - 1` (works across the 64-block rolling
+    // window AND at height 1 using `roster_history[0]`!)
+    let (prev_roster_for_target, prev_seed_at_target) = if target_height >= 1 {
+        let prev_h = target_height - 1;
+        if let Some((rmap, seed, _)) = load_roster_history_row(&conn, has_roster_history, prev_h)? {
+            (Some(rmap), Some(seed))
+        } else if synced_height == prev_h {
+            let fallback_seed = synced_seed_opt.or_else(|| {
+                if prev_h >= 1 {
+                    conn.query_row(
+                        "SELECT header_json FROM headers WHERE height = ?1",
+                        params![prev_h as i64],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    .and_then(|v| parse_block_header(&v).ok())
+                    .map(|h| h.next_block_seed)
+                } else {
+                    None
+                }
+            });
+            (synced_roster_map.clone(), fallback_seed)
+        } else {
+            (None, None)
+        }
     } else {
-        None
+        (None, None)
     };
 
-    let roster_and_seed_at_ref = if let Some(ref_h) = block_ref_opt
-        && ref_h == synced_height
-        && let Some(rmap) = synced_roster_map
-        && let Some(seed_hex) = get_meta_str(&conn, "synced_next_block_seed")?
-        && let Ok(seed) = parse_hash32_str(&seed_hex, "meta.synced_next_block_seed")
-        && seed != [0u8; 32]
-    {
-        Some((rmap, seed))
+    // Resolve `(roster_at_ref, seed_at_ref)` at `block_ref` for `PRECONFIRMED` `PreconfirmAnchor`!
+    let roster_and_seed_at_ref = if let Some(ref_h) = block_ref_opt {
+        if let Some((rmap, seed, _)) = load_roster_history_row(&conn, has_roster_history, ref_h)? {
+            Some((rmap, seed))
+        } else if ref_h == synced_height
+            && let (Some(rmap), Some(seed)) = (synced_roster_map, synced_seed_opt)
+        {
+            Some((rmap, seed))
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -242,13 +432,14 @@ pub(crate) fn load_catalog_trust_context(
         network,
         genesis_hash,
         header_hash_at_target,
+        header_at_target,
         prev_seed_at_target,
         prev_roster_for_target,
         roster_and_seed_at_ref,
     })
 }
 
-/// Load & verify persisted SQLite pins against CLI flags and RPC-reported chain identity.
+/// Load & verify persisted SQLite pins against CLI flags and RPC-reported chain identity (`R2C-01`, `R2C-02`).
 fn load_and_verify_tip_state(
     conn: &Connection,
     rpc_network: Network,
@@ -290,7 +481,19 @@ fn load_and_verify_tip_state(
         )?;
     }
 
-    let (header_hash, next_block_seed) = if stored_height > 0 {
+    let has_verified_trees = get_meta_str(conn, "verified_jmt_trees")?.as_deref() == Some("1");
+    if stored_height > 0 && !has_verified_trees {
+        return Err(format!(
+            "SECURITY VIOLATION: existing catalog.sqlite at synced_height={stored_height} lacks verified_jmt_trees='1'; refusing unverified incremental sync"
+        ));
+    }
+
+    let roster_leaves = match get_meta_str(conn, "synced_roster_leaves_json")? {
+        Some(raw) if !raw.is_empty() => Some(decode_roster_leaves_json(&raw)?),
+        _ => None,
+    };
+
+    if has_verified_trees {
         let hh_hex = match get_meta_str(conn, "synced_header_hash")? {
             Some(s) => s,
             None => conn
@@ -303,12 +506,17 @@ fn load_and_verify_tip_state(
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| {
                     format!(
-                        "catalog.sqlite missing trusted header_hash for synced_height={stored_height}"
+                        "SECURITY VIOLATION: catalog.sqlite missing trusted header_hash for synced_height={stored_height}"
                     )
                 })?,
         };
-        let hh = parse_hash32_str(&hh_hex, "meta.synced_header_hash")?;
-        let seed = match get_meta_str(conn, "synced_next_block_seed")? {
+        let header_hash = parse_hash32_str(&hh_hex, "meta.synced_header_hash")?;
+        if header_hash == [0u8; 32] {
+            return Err(format!(
+                "SECURITY VIOLATION: catalog.sqlite has zero synced_header_hash at synced_height={stored_height}"
+            ));
+        }
+        let next_block_seed = match get_meta_str(conn, "synced_next_block_seed")? {
             Some(s) => parse_hash32_str(&s, "meta.synced_next_block_seed")?,
             None => match conn
                 .query_row(
@@ -328,37 +536,42 @@ fn load_and_verify_tip_state(
                 None => [0u8; 32],
             },
         };
-        (hh, seed)
+        if next_block_seed == [0u8; 32] {
+            return Err(format!(
+                "SECURITY VIOLATION: catalog.sqlite missing anchored synced_next_block_seed at synced_height={stored_height}"
+            ));
+        }
+        if roster_leaves.is_none() {
+            return Err(format!(
+                "SECURITY VIOLATION: catalog.sqlite at synced_height={stored_height} missing anchored Tree 0 Roster; re-initialize with --genesis or --trusted-checkpoint"
+            ));
+        }
+        let tree1_jmt = load_jmt_from_table(conn, "tree1_leaves")?;
+        let tree2_jmt = load_jmt_from_table(conn, "tree2_leaves")?;
+        Ok(CatalogTipState {
+            network: rpc_network,
+            genesis_hash: rpc_genesis_hash,
+            chain_context_hash: rpc_chain_context_hash,
+            height: stored_height,
+            header_hash,
+            next_block_seed,
+            tree1_jmt: Some(tree1_jmt),
+            tree2_jmt: Some(tree2_jmt),
+            roster_leaves,
+        })
     } else {
-        ([0u8; 32], [0u8; 32])
-    };
-
-    let has_verified_trees = get_meta_str(conn, "verified_jmt_trees")?.as_deref() == Some("1");
-    let (tree1_jmt, tree2_jmt) = if stored_height > 0 && has_verified_trees {
-        (
-            Some(load_jmt_from_table(conn, "tree1_leaves")?),
-            Some(load_jmt_from_table(conn, "tree2_leaves")?),
-        )
-    } else {
-        (None, None)
-    };
-
-    let roster_leaves = match get_meta_str(conn, "synced_roster_leaves_json")? {
-        Some(raw) if !raw.is_empty() => Some(decode_roster_leaves_json(&raw)?),
-        _ => None,
-    };
-
-    Ok(CatalogTipState {
-        network: rpc_network,
-        genesis_hash: rpc_genesis_hash,
-        chain_context_hash: rpc_chain_context_hash,
-        height: stored_height,
-        header_hash,
-        next_block_seed,
-        tree1_jmt,
-        tree2_jmt,
-        roster_leaves,
-    })
+        Ok(CatalogTipState {
+            network: rpc_network,
+            genesis_hash: rpc_genesis_hash,
+            chain_context_hash: rpc_chain_context_hash,
+            height: 0,
+            header_hash: [0u8; 32],
+            next_block_seed: [0u8; 32],
+            tree1_jmt: None,
+            tree2_jmt: None,
+            roster_leaves: None,
+        })
+    }
 }
 
 /// Validate bundle manifest size & chunk bounds BEFORE downloading ANY chunk (`P3C-07`).
@@ -473,56 +686,6 @@ async fn download_and_verify_bundle_chunks(
     Ok(chunks)
 }
 
-async fn fetch_verified_header(
-    client: &RpcClient,
-    height: u64,
-    expected_genesis_hash: &Hash32,
-) -> Result<(Hash32, BlockHeader, Value), String> {
-    let page = client
-        .call(
-            "lmr_getBlocks",
-            json!({ "from_height": height.to_string(), "count": 1, "detail": "headers" }),
-        )
-        .await?;
-    let blk = page
-        .get("blocks")
-        .and_then(Value::as_array)
-        .and_then(|a| a.first())
-        .ok_or_else(|| format!("BlockHeader #{height} not returned by RPC"))?;
-    let hdr_json = blk.get("header").ok_or("missing header field")?;
-    let hdr = parse_block_header(hdr_json).map_err(|e| e.message)?;
-    if hdr.block_height != height {
-        return Err(format!(
-            "RPC returned header height {} != requested {height}",
-            hdr.block_height
-        ));
-    }
-    if &hdr.genesis_hash != expected_genesis_hash {
-        return Err(format!(
-            "SECURITY VIOLATION: BlockHeader #{height} genesis_hash {} != pinned {}",
-            hex::encode(hdr.genesis_hash),
-            hex::encode(expected_genesis_hash)
-        ));
-    }
-    let hh = hdr.header_hash();
-    if let Some(claimed_hh_val) = blk.get("header_hash") {
-        let claimed_hh = parse_hash32_hex(claimed_hh_val, "header_hash").map_err(|e| e.message)?;
-        if claimed_hh != hh {
-            return Err(format!(
-                "BlockHeader #{height} header_hash mismatch: RPC claimed {}, derived {}",
-                hex::encode(claimed_hh),
-                hex::encode(hh)
-            ));
-        }
-    }
-    let fc_val = blk
-        .get("finality_cert")
-        .ok_or_else(|| format!("Block #{height} missing finality_cert"))?;
-    let fc = parse_finality_cert(fc_val)?;
-    verify_finality_cert_structure(&hdr, &fc)?;
-    Ok((hh, hdr, hdr_json.clone()))
-}
-
 type LeafChange = (Vec<u8>, Option<Vec<u8>>);
 
 fn parse_leaf_changes(items: &[Value]) -> Result<Vec<LeafChange>, String> {
@@ -574,8 +737,45 @@ fn apply_tree_leaf_changes_sql(
     Ok(())
 }
 
-type VerifiedRecordPayloads = (Vec<(String, String)>, Vec<(String, String)>);
+fn parse_transitive_axioms_from_record(rec: &Value, idx: usize) -> Result<Vec<String>, String> {
+    let ax_arr = rec
+        .get("outcome_cert")
+        .and_then(|c| c.get("outcome"))
+        .and_then(|o| o.get("transitive_axioms"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            format!("executed_records[{idx}] missing outcome_cert.outcome.transitive_axioms array")
+        })?;
+    if ax_arr.len() > 16 {
+        return Err(format!(
+            "executed_records[{idx}] transitive_axioms exceeds 16 entries"
+        ));
+    }
+    let mut axioms: Vec<String> = Vec::with_capacity(ax_arr.len());
+    for ax_v in ax_arr {
+        let ax = ax_v.as_str().ok_or_else(|| {
+            format!("executed_records[{idx}] transitive_axioms entry must be string")
+        })?;
+        if ax.is_empty() || ax.len() > 128 {
+            return Err(format!(
+                "executed_records[{idx}] transitive_axioms name must be 1..=128 B"
+            ));
+        }
+        if let Some(prev) = axioms.last()
+            && prev.as_bytes() >= ax.as_bytes()
+        {
+            return Err(format!(
+                "executed_records[{idx}] transitive_axioms not strictly ascending deduplicated"
+            ));
+        }
+        axioms.push(ax.to_string());
+    }
+    Ok(axioms)
+}
 
+/// Strictly verify `executed_records` stubs & goal statements against committed Tree 1 / Tree 2
+/// leaves, rejecting tampered payloads, revoked/tainted/superseded stubs, unreferenced `0x03`
+/// patches, and non-open goals (`R2C-03`, `R2D-08`).
 fn verify_and_extract_block_records<FStub, FGoal>(
     recs: &[Value],
     verify_stubs: bool,
@@ -651,6 +851,7 @@ where
                     hex::encode(tx_cid)
                 ));
             }
+            let transitive_axioms = parse_transitive_axioms_from_record(rec, idx)?;
             let stub_leaf = lookup_stub_leaf(&tx_cid)?.ok_or_else(|| {
                 format!(
                     "SECURITY VIOLATION: stub_lean_utf8_opt for tx {} has no committed 0x11 StubLeaf",
@@ -663,7 +864,65 @@ where
                     hex::encode(tx_cid)
                 ));
             }
-            verified_stubs.push((hex::encode(tx_cid), stub_utf8.to_string()));
+            // R2C-03: Strictly reject unhealthy (REVOKED/TAINTED) or patch-superseded stubs!
+            if !stub_leaf.is_healthy() || stub_leaf.active_patch_cid_opt.is_some() {
+                return Err(format!(
+                    "SECURITY VIOLATION: executed_records[{idx}] attempts to inject unhealthy or patch-superseded stub {} (status={}, patched={})",
+                    hex::encode(tx_cid),
+                    stub_leaf.status,
+                    stub_leaf.active_patch_cid_opt.is_some()
+                ));
+            }
+            let tx_hdr = tx_hdr_opt
+                .as_ref()
+                .ok_or_else(|| format!("executed_records[{idx}] missing tx_header for stub"))?;
+            match stub_leaf.tx_kind {
+                TAG_TX_PROOF_SUBMIT => {
+                    if !matches!(tx_hdr.payload_head, TxPayloadHead::ProofSubmit { .. }) {
+                        return Err(format!(
+                            "SECURITY VIOLATION: executed_records[{idx}] tx_header kind mismatch with 0x01 StubLeaf {}",
+                            hex::encode(tx_cid)
+                        ));
+                    }
+                }
+                TAG_TX_PROOF_PATCH => {
+                    let TxPayloadHead::ProofPatch { target_tx_cid, .. } = &tx_hdr.payload_head
+                    else {
+                        return Err(format!(
+                            "SECURITY VIOLATION: executed_records[{idx}] tx_header kind mismatch with 0x03 StubLeaf {}",
+                            hex::encode(tx_cid)
+                        ));
+                    };
+                    let root_leaf = lookup_stub_leaf(target_tx_cid)?.ok_or_else(|| {
+                        format!(
+                            "SECURITY VIOLATION: executed_records[{idx}] 0x03 patch {} targets missing 0x01 root {}",
+                            hex::encode(tx_cid),
+                            hex::encode(target_tx_cid)
+                        )
+                    })?;
+                    if root_leaf.tx_kind != TAG_TX_PROOF_SUBMIT
+                        || !root_leaf.is_healthy()
+                        || root_leaf.active_patch_cid_opt != Some(tx_cid)
+                    {
+                        return Err(format!(
+                            "SECURITY VIOLATION: executed_records[{idx}] 0x03 patch {} is not actively referenced by healthy 0x01 root {}",
+                            hex::encode(tx_cid),
+                            hex::encode(target_tx_cid)
+                        ));
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "SECURITY VIOLATION: executed_records[{idx}] stub payload has non-proof tx_kind {other}"
+                    ));
+                }
+            }
+            verified_stubs.push(VerifiedStubRecord {
+                tx_cid,
+                tx_cid_hex: hex::encode(tx_cid),
+                stub_utf8: stub_utf8.to_string(),
+                transitive_axioms,
+            });
         }
 
         if verify_goals && !stmts_arr.is_empty() {
@@ -697,6 +956,12 @@ where
                             "SECURITY VIOLATION: goal_create statement for '{goal_id}' has no committed 0x21 GoalLeaf"
                         )
                     })?;
+                    if !gl.is_open() {
+                        return Err(format!(
+                            "SECURITY VIOLATION: executed_records[{idx}] attempts to inject statement for non-open goal '{goal_id}' (status={})",
+                            gl.status
+                        ));
+                    }
                     if gl.statement_cid != actual_cid {
                         return Err(format!(
                             "SECURITY VIOLATION: SHA256(goal_statement) != 0x21 GoalLeaf.statement_cid for goal '{goal_id}'"
@@ -737,6 +1002,12 @@ where
                                 sg.goal_id
                             )
                         })?;
+                        if !gl.is_open() {
+                            return Err(format!(
+                                "SECURITY VIOLATION: executed_records[{idx}] attempts to inject statement for non-open subgoal '{}' (status={})",
+                                sg.goal_id, gl.status
+                            ));
+                        }
                         if gl.statement_cid != actual_cid {
                             return Err(format!(
                                 "SECURITY VIOLATION: SHA256(subgoal_statement) != 0x21 GoalLeaf.statement_cid for goal '{}'",
@@ -758,11 +1029,240 @@ where
     Ok((verified_stubs, verified_goals))
 }
 
+/// Enforce Tree 1 active stub completeness (blocking RPC censorship/omission) and collect every
+/// unhealthy, deleted, or patch-superseded stub CID to prune AFTER inserts (`R2C-03`).
+fn verify_tree1_completeness_and_compute_prunes<FCurLeaf, FPrevLeaf, FActiveStub>(
+    tree1_changes: &[LeafChange],
+    verified_stubs: &[VerifiedStubRecord],
+    lookup_current_stub_leaf: FCurLeaf,
+    lookup_prev_stub_leaf: FPrevLeaf,
+    lookup_existing_active_stub: FActiveStub,
+) -> Result<Vec<String>, String>
+where
+    FCurLeaf: Fn(&Hash32) -> Result<Option<StubLeaf>, String>,
+    FPrevLeaf: Fn(&Hash32) -> Result<Option<StubLeaf>, String>,
+    FActiveStub: Fn(&str) -> Result<Option<String>, String>,
+{
+    let delivered: BTreeMap<Hash32, Hash32> = verified_stubs
+        .iter()
+        .map(|rec| (rec.tx_cid, sha256(rec.stub_utf8.as_bytes())))
+        .collect();
+
+    let ensure_stub_present =
+        |target_cid: &Hash32, expected_scid: &Hash32, label: &str| -> Result<(), String> {
+            if delivered.get(target_cid) == Some(expected_scid) {
+                return Ok(());
+            }
+            let cid_hex = hex::encode(target_cid);
+            if lookup_existing_active_stub(&cid_hex)?
+                .is_some_and(|existing| sha256(existing.as_bytes()) == *expected_scid)
+            {
+                return Ok(());
+            }
+            Err(format!(
+                "SECURITY VIOLATION: RPC omitted active Stub.lean payload for {label} {cid_hex} (expected stub_cid {})",
+                hex::encode(expected_scid)
+            ))
+        };
+
+    let mut pruned_cids: BTreeSet<String> = BTreeSet::new();
+    for (k, v_opt) in tree1_changes {
+        if k.len() != 33 || k[0] != PREFIX_STUB {
+            continue;
+        }
+        let mut cid = [0u8; 32];
+        cid.copy_from_slice(&k[1..33]);
+        let cid_hex = hex::encode(cid);
+
+        let prev_patch_opt = lookup_prev_stub_leaf(&cid)?.and_then(|l| l.active_patch_cid_opt);
+
+        match v_opt {
+            None => {
+                pruned_cids.insert(cid_hex);
+                if let Some(old_patch) = prev_patch_opt {
+                    pruned_cids.insert(hex::encode(old_patch));
+                }
+            }
+            Some(raw) => {
+                let cv = decode_strict_cbor(raw)
+                    .map_err(|e| format!("corrupt CBOR in 0x11 StubLeaf {cid_hex}: {e}"))?;
+                let leaf = StubLeaf::from_cbor(&cv)
+                    .map_err(|e| format!("invalid 0x11 StubLeaf {cid_hex}: {e}"))?;
+
+                // If a 0x01 root switched patches or became unhealthy, prune any previously active patch
+                if let Some(old_patch) = prev_patch_opt
+                    && (!leaf.is_healthy() || leaf.active_patch_cid_opt != Some(old_patch))
+                {
+                    pruned_cids.insert(hex::encode(old_patch));
+                }
+
+                if !leaf.is_healthy() || leaf.active_patch_cid_opt.is_some() {
+                    pruned_cids.insert(cid_hex.clone());
+                }
+
+                // Completeness check for healthy un-superseded 0x01 root
+                if leaf.tx_kind == TAG_TX_PROOF_SUBMIT
+                    && leaf.is_healthy()
+                    && leaf.active_patch_cid_opt.is_none()
+                    && let Some(scid) = leaf.stub_cid_opt
+                {
+                    ensure_stub_present(&cid, &scid, "healthy 0x01 stub")?;
+                }
+
+                // Completeness check for healthy 0x01 root with active 0x03 patch
+                if leaf.tx_kind == TAG_TX_PROOF_SUBMIT
+                    && leaf.is_healthy()
+                    && let Some(patch_cid) = leaf.active_patch_cid_opt
+                {
+                    let patch_leaf = lookup_current_stub_leaf(&patch_cid)?.ok_or_else(|| {
+                        format!(
+                            "SECURITY VIOLATION: healthy 0x01 root {cid_hex} references missing 0x03 patch {}",
+                            hex::encode(patch_cid)
+                        )
+                    })?;
+                    if !patch_leaf.is_healthy() {
+                        return Err(format!(
+                            "SECURITY VIOLATION: healthy 0x01 root {cid_hex} references unhealthy 0x03 patch {}",
+                            hex::encode(patch_cid)
+                        ));
+                    }
+                    if let Some(patch_scid) = patch_leaf.stub_cid_opt {
+                        ensure_stub_present(&patch_cid, &patch_scid, "active 0x03 patch")?;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(pruned_cids.into_iter().collect())
+}
+
+/// Enforce Tree 2 open goal completeness (blocking RPC censorship/omission) and collect every
+/// non-open or deleted goal ID to prune AFTER inserts (`R2C-03`).
+fn verify_tree2_completeness_and_compute_prunes<FOpenGoal>(
+    tree2_changes: &[LeafChange],
+    verified_goals: &[(String, String)],
+    lookup_existing_open_goal: FOpenGoal,
+) -> Result<Vec<String>, String>
+where
+    FOpenGoal: Fn(&str) -> Result<Option<String>, String>,
+{
+    let delivered: BTreeMap<&str, Hash32> = verified_goals
+        .iter()
+        .map(|(gid, stmt)| (gid.as_str(), sha256(stmt.as_bytes())))
+        .collect();
+
+    let mut pruned_gids: BTreeSet<String> = BTreeSet::new();
+    for (k, v_opt) in tree2_changes {
+        if k.len() <= 1 || k[0] != PREFIX_GOAL {
+            continue;
+        }
+        let gid = String::from_utf8(k[1..].to_vec())
+            .map_err(|e| format!("corrupt non-UTF8 0x21 goal key: {e}"))?;
+        match v_opt {
+            None => {
+                pruned_gids.insert(gid);
+            }
+            Some(raw) => {
+                let cv = decode_strict_cbor(raw)
+                    .map_err(|e| format!("corrupt CBOR in 0x21 GoalLeaf '{gid}': {e}"))?;
+                let gl = GoalLeaf::from_cbor(&cv)
+                    .map_err(|e| format!("invalid 0x21 GoalLeaf '{gid}': {e}"))?;
+                if gl.is_open() {
+                    let has_delivered = delivered.get(gid.as_str()) == Some(&gl.statement_cid);
+                    let has_existing = !has_delivered
+                        && lookup_existing_open_goal(&gid)?
+                            .is_some_and(|existing| sha256(existing.as_bytes()) == gl.statement_cid);
+                    if !has_delivered && !has_existing {
+                        return Err(format!(
+                            "SECURITY VIOLATION: RPC omitted open goal statement for goal '{gid}' (expected statement_cid {})",
+                            hex::encode(gl.statement_cid)
+                        ));
+                    }
+                } else {
+                    pruned_gids.insert(gid);
+                }
+            }
+        }
+    }
+
+    Ok(pruned_gids.into_iter().collect())
+}
+
+fn count_required_active_stubs(tree1_map: &BTreeMap<Vec<u8>, Vec<u8>>) -> Result<usize, String> {
+    let mut stubs: BTreeMap<Hash32, StubLeaf> = BTreeMap::new();
+    let mut referenced_patches: BTreeSet<Hash32> = BTreeSet::new();
+    for (k, v) in tree1_map {
+        if k.len() == 33 && k[0] == PREFIX_STUB {
+            let mut cid = [0u8; 32];
+            cid.copy_from_slice(&k[1..33]);
+            let cv = decode_strict_cbor(v).map_err(|e| e.to_string())?;
+            let leaf = StubLeaf::from_cbor(&cv).map_err(|e| e.to_string())?;
+            if leaf.tx_kind == TAG_TX_PROOF_SUBMIT
+                && leaf.is_healthy()
+                && let Some(patch_cid) = leaf.active_patch_cid_opt
+            {
+                referenced_patches.insert(patch_cid);
+            }
+            stubs.insert(cid, leaf);
+        }
+    }
+    let mut count = 0usize;
+    for (cid, leaf) in &stubs {
+        if !leaf.is_healthy() || leaf.active_patch_cid_opt.is_some() || leaf.stub_cid_opt.is_none()
+        {
+            continue;
+        }
+        match leaf.tx_kind {
+            TAG_TX_PROOF_SUBMIT => count += 1,
+            TAG_TX_PROOF_PATCH if referenced_patches.contains(cid) => count += 1,
+            _ => {}
+        }
+    }
+    Ok(count)
+}
+
+fn active_chain_hash_at(genesis_hash: &Hash32, recoveries: &[RecoveryTuple], height: u64) -> Hash32 {
+    let mut cur = *genesis_hash;
+    for rec in recoveries {
+        if height > rec.halt_block {
+            cur = rec.recovery_hash();
+        }
+    }
+    cur
+}
+
 fn apply_result_block_to_db(
     conn: &mut Connection,
     state: &mut CatalogTipState,
     blk: &Value,
 ) -> Result<u64, String> {
+    // R2C-01 & R2C-02: FAIL CLOSED if Tree 0 Roster or Tree 1/2 JMT state is uninitialized!
+    let Some(ref prev_leaves) = state.roster_leaves else {
+        return Err(
+            "SECURITY VIOLATION: cannot verify FinalityCert quorum without anchored Tree 0 Roster; initialize catalog with --genesis or --trusted-checkpoint"
+                .into(),
+        );
+    };
+    let (Some(prev_tree1), Some(prev_tree2)) = (&state.tree1_jmt, &state.tree2_jmt) else {
+        return Err(
+            "SECURITY VIOLATION: Tree 1/2 JMT state not initialized; refusing unverified incremental sync"
+                .into(),
+        );
+    };
+    if state.header_hash == [0u8; 32] {
+        return Err(format!(
+            "SECURITY VIOLATION: cannot verify hash chain without anchored prev_block_hash at height {}",
+            state.height
+        ));
+    }
+    if state.next_block_seed == [0u8; 32] {
+        return Err(format!(
+            "SECURITY VIOLATION: cannot verify FinalityCert quorum without anchored next_block_seed at height {}",
+            state.height
+        ));
+    }
+
     let height = parse_u64_dec_str(blk.get("height").ok_or("missing height")?, "height")
         .map_err(|e| e.message)?;
     let expected_height = state
@@ -790,7 +1290,7 @@ fn apply_result_block_to_db(
             hex::encode(state.genesis_hash)
         ));
     }
-    if state.height > 0 && hdr.prev_block_hash != state.header_hash {
+    if hdr.prev_block_hash != state.header_hash {
         return Err(format!(
             "SECURITY VIOLATION: broken hash chain at Block #{height}: prev_block_hash {} != trusted tip {}",
             hex::encode(hdr.prev_block_hash),
@@ -807,29 +1307,24 @@ fn apply_result_block_to_db(
         }
     }
 
-    // Verify FinalityCert structure ALWAYS, and full Q(W) quorum signatures whenever roster is tracked!
+    // R2C-01: ALWAYS verify full cryptographic `FinalityCert` Q(W) quorum against anchored Roster!
     let fc_val = blk
         .get("finality_cert")
         .ok_or_else(|| format!("Block #{height} missing finality_cert"))?;
     let fc = parse_finality_cert(fc_val)?;
     verify_finality_cert_structure(&hdr, &fc)?;
 
-    let mut next_roster_leaves = state.roster_leaves.clone();
-    if let Some(ref prev_leaves) = state.roster_leaves
-        && state.next_block_seed != [0u8; 32]
-    {
-        let prev_roster = parse_roster_map_from_leaves(prev_leaves)?;
-        let params = params_for_network_and_roster(state.network, prev_roster.len());
-        verify_finality_cert_quorum(
-            state.network,
-            &state.chain_context_hash,
-            &hdr,
-            &fc,
-            &prev_roster,
-            &state.next_block_seed,
-            &params,
-        )?;
-    }
+    let prev_roster = parse_roster_map_from_leaves(prev_leaves)?;
+    let params = params_for_network_and_roster(state.network, prev_roster.len());
+    verify_finality_cert_quorum(
+        state.network,
+        &state.chain_context_hash,
+        &hdr,
+        &fc,
+        &prev_roster,
+        &state.next_block_seed,
+        &params,
+    )?;
 
     // Parse 4-tree state deltas strictly
     let deltas_obj = blk.get("state_deltas").and_then(Value::as_object);
@@ -855,63 +1350,127 @@ fn apply_result_block_to_db(
         None => Vec::new(),
     };
 
-    // If Tree 0 roster leaves are tracked, apply deltas and verify `roster_merkle_root`!
-    if let Some(ref mut r_leaves) = next_roster_leaves {
-        for (k, v_opt) in &tree0_changes {
-            match v_opt {
-                Some(v) => {
-                    r_leaves.insert(k.clone(), v.clone());
-                }
-                None => {
-                    r_leaves.remove(k);
-                }
+    // R2C-01: ALWAYS apply Tree 0 deltas and verify exact `header.roster_merkle_root`!
+    let mut next_roster_leaves = prev_leaves.clone();
+    for (k, v_opt) in &tree0_changes {
+        match v_opt {
+            Some(v) => {
+                next_roster_leaves.insert(k.clone(), v.clone());
+            }
+            None => {
+                next_roster_leaves.remove(k);
             }
         }
-        let mut r_jmt = JmtTree::new();
-        for (k, v) in r_leaves.iter() {
-            r_jmt.insert_raw(k, v);
-        }
-        if r_jmt.root() != hdr.roster_merkle_root {
-            return Err(format!(
-                "SECURITY VIOLATION: Block #{height} Tree 0 JMT root mismatch with header.roster_merkle_root"
-            ));
-        }
+    }
+    let mut r_jmt = JmtTree::new();
+    for (k, v) in &next_roster_leaves {
+        r_jmt.insert_raw(k, v);
+    }
+    if r_jmt.root() != hdr.roster_merkle_root {
+        return Err(format!(
+            "SECURITY VIOLATION: Block #{height} Tree 0 JMT root mismatch with header.roster_merkle_root"
+        ));
     }
 
-    // Verify incremental Tree 1 & Tree 2 256-bit JMT roots against `BlockHeader` BEFORE touching SQLite!
-    let mut next_tree1_jmt = state.tree1_jmt.clone();
-    if let Some(ref mut jmt1) = next_tree1_jmt {
-        for (k, v_opt) in &tree1_changes {
-            match v_opt {
-                Some(v) => jmt1.insert_raw(k, v),
-                None => jmt1.remove_raw(k),
-            }
-        }
-        if jmt1.root() != hdr.stubs_merkle_root {
-            return Err(format!(
-                "SECURITY VIOLATION: Block #{height} Tree 1 JMT root mismatch with header.stubs_merkle_root"
-            ));
+    // R2C-02: ALWAYS verify incremental Tree 1 & Tree 2 256-bit JMT roots BEFORE touching SQLite!
+    let mut next_tree1_jmt = prev_tree1.clone();
+    for (k, v_opt) in &tree1_changes {
+        match v_opt {
+            Some(v) => next_tree1_jmt.insert_raw(k, v),
+            None => next_tree1_jmt.remove_raw(k),
         }
     }
-    let mut next_tree2_jmt = state.tree2_jmt.clone();
-    if let Some(ref mut jmt2) = next_tree2_jmt {
-        for (k, v_opt) in &tree2_changes {
-            match v_opt {
-                Some(v) => jmt2.insert_raw(k, v),
-                None => jmt2.remove_raw(k),
-            }
-        }
-        if jmt2.root() != hdr.goals_state_merkle_root {
-            return Err(format!(
-                "SECURITY VIOLATION: Block #{height} Tree 2 JMT root mismatch with header.goals_state_merkle_root"
-            ));
-        }
+    if next_tree1_jmt.root() != hdr.stubs_merkle_root {
+        return Err(format!(
+            "SECURITY VIOLATION: Block #{height} Tree 1 JMT root mismatch with header.stubs_merkle_root"
+        ));
     }
 
-    // Build lookup maps combining this block's delta with existing SQLite leaves so we can verify
-    // EVERY `stub_lean_utf8` against `0x11.stub_cid_opt` and EVERY `goal_statement` against `0x21.statement_cid`!
+    let mut next_tree2_jmt = prev_tree2.clone();
+    for (k, v_opt) in &tree2_changes {
+        match v_opt {
+            Some(v) => next_tree2_jmt.insert_raw(k, v),
+            None => next_tree2_jmt.remove_raw(k),
+        }
+    }
+    if next_tree2_jmt.root() != hdr.goals_state_merkle_root {
+        return Err(format!(
+            "SECURITY VIOLATION: Block #{height} Tree 2 JMT root mismatch with header.goals_state_merkle_root"
+        ));
+    }
+
+    // Build lookup maps combining this block's delta with existing SQLite leaves
     let tree1_overlay: BTreeMap<Vec<u8>, Option<Vec<u8>>> = tree1_changes.iter().cloned().collect();
     let tree2_overlay: BTreeMap<Vec<u8>, Option<Vec<u8>>> = tree2_changes.iter().cloned().collect();
+
+    let lookup_prev_stub_leaf = |tx_cid: &Hash32| -> Result<Option<StubLeaf>, String> {
+        let key = key_hash32(PREFIX_STUB, tx_cid);
+        let raw_opt = conn
+            .query_row(
+                "SELECT val_cbor_hex FROM tree1_leaves WHERE key_hex = ?1",
+                params![hex::encode(&key)],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .map(|vh| hex::decode(&vh).map_err(|e| e.to_string()))
+            .transpose()?;
+        match raw_opt {
+            None => Ok(None),
+            Some(raw) => {
+                let cv = decode_strict_cbor(&raw).map_err(|e| e.to_string())?;
+                Ok(Some(StubLeaf::from_cbor(&cv).map_err(|e| e.to_string())?))
+            }
+        }
+    };
+
+    let lookup_cur_stub_leaf = |tx_cid: &Hash32| -> Result<Option<StubLeaf>, String> {
+        let key = key_hash32(PREFIX_STUB, tx_cid);
+        let raw_opt = if let Some(ov) = tree1_overlay.get(&key) {
+            ov.clone()
+        } else {
+            conn.query_row(
+                "SELECT val_cbor_hex FROM tree1_leaves WHERE key_hex = ?1",
+                params![hex::encode(&key)],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .map(|vh| hex::decode(&vh).map_err(|e| e.to_string()))
+            .transpose()?
+        };
+        match raw_opt {
+            None => Ok(None),
+            Some(raw) => {
+                let cv = decode_strict_cbor(&raw).map_err(|e| e.to_string())?;
+                Ok(Some(StubLeaf::from_cbor(&cv).map_err(|e| e.to_string())?))
+            }
+        }
+    };
+
+    let lookup_cur_goal_leaf = |goal_id: &str| -> Result<Option<GoalLeaf>, String> {
+        let key = key_str(PREFIX_GOAL, goal_id);
+        let raw_opt = if let Some(ov) = tree2_overlay.get(&key) {
+            ov.clone()
+        } else {
+            conn.query_row(
+                "SELECT val_cbor_hex FROM tree2_leaves WHERE key_hex = ?1",
+                params![hex::encode(&key)],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .map(|vh| hex::decode(&vh).map_err(|e| e.to_string()))
+            .transpose()?
+        };
+        match raw_opt {
+            None => Ok(None),
+            Some(raw) => {
+                let cv = decode_strict_cbor(&raw).map_err(|e| e.to_string())?;
+                Ok(Some(GoalLeaf::from_cbor(&cv).map_err(|e| e.to_string())?))
+            }
+        }
+    };
 
     let recs = blk
         .get("executed_records")
@@ -919,74 +1478,45 @@ fn apply_result_block_to_db(
         .map(Vec::as_slice)
         .unwrap_or(&[]);
 
+    // R2C-03: Strictly verify extracted records (blocking unhealthy/superseded stubs & non-open goals)
     let (verified_stubs, verified_goals) = verify_and_extract_block_records(
         recs,
         true,
         true,
-        |tx_cid| {
-            let key = key_hash32(PREFIX_STUB, tx_cid);
-            let raw_opt = if let Some(ov) = tree1_overlay.get(&key) {
-                ov.clone()
-            } else {
-                conn.query_row(
-                    "SELECT val_cbor_hex FROM tree1_leaves WHERE key_hex = ?1",
-                    params![hex::encode(&key)],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()
-                .map_err(|e| e.to_string())?
-                .map(|vh| hex::decode(&vh).map_err(|e| e.to_string()))
-                .transpose()?
-            };
-            match raw_opt {
-                None => Ok(None),
-                Some(raw) => {
-                    let cv = decode_strict_cbor(&raw).map_err(|e| e.to_string())?;
-                    let leaf = StubLeaf::from_cbor(&cv).map_err(|e| e.to_string())?;
-                    Ok(Some(leaf))
-                }
-            }
-        },
-        |goal_id| {
-            let key = key_str(PREFIX_GOAL, goal_id);
-            let raw_opt = if let Some(ov) = tree2_overlay.get(&key) {
-                ov.clone()
-            } else {
-                conn.query_row(
-                    "SELECT val_cbor_hex FROM tree2_leaves WHERE key_hex = ?1",
-                    params![hex::encode(&key)],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()
-                .map_err(|e| e.to_string())?
-                .map(|vh| hex::decode(&vh).map_err(|e| e.to_string()))
-                .transpose()?
-            };
-            match raw_opt {
-                None => Ok(None),
-                Some(raw) => {
-                    let cv = decode_strict_cbor(&raw).map_err(|e| e.to_string())?;
-                    let leaf = GoalLeaf::from_cbor(&cv).map_err(|e| e.to_string())?;
-                    Ok(Some(leaf))
-                }
-            }
+        lookup_cur_stub_leaf,
+        lookup_cur_goal_leaf,
+    )?;
+
+    // R2C-03: Enforce completeness (blocking RPC censorship/omission) & compute post-insert prunes!
+    let pruned_stub_cids = verify_tree1_completeness_and_compute_prunes(
+        &tree1_changes,
+        &verified_stubs,
+        lookup_cur_stub_leaf,
+        lookup_prev_stub_leaf,
+        |cid_hex| {
+            conn.query_row(
+                "SELECT stub_lean_utf8 FROM active_stubs WHERE tx_cid = ?1",
+                params![cid_hex],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())
         },
     )?;
 
-    // Determine any revoked / patch-superseded `0x11` stubs to prune from `active_stubs`
-    let mut pruned_stub_cids: Vec<String> = Vec::new();
-    for (k, v_opt) in &tree1_changes {
-        if k.len() == 33
-            && k[0] == PREFIX_STUB
-            && let Some(raw) = v_opt
-            && let Ok(cv) = decode_strict_cbor(raw)
-            && let Ok(leaf) = StubLeaf::from_cbor(&cv)
-            && (leaf.status == StubLeaf::STATUS_REVOKED_UNSOUND
-                || leaf.active_patch_cid_opt.is_some())
-        {
-            pruned_stub_cids.push(hex::encode(&k[1..33]));
-        }
-    }
+    let pruned_goal_ids = verify_tree2_completeness_and_compute_prunes(
+        &tree2_changes,
+        &verified_goals,
+        |gid| {
+            conn.query_row(
+                "SELECT statement_utf8 FROM open_goal_statements WHERE goal_id = ?1",
+                params![gid],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())
+        },
+    )?;
 
     let hh_hex = hex::encode(hh);
     let seed_hex = hex::encode(hdr.next_block_seed);
@@ -1003,14 +1533,14 @@ fn apply_result_block_to_db(
     apply_tree_leaf_changes_sql(&tx, "tree1_leaves", &tree1_changes)?;
     apply_tree_leaf_changes_sql(&tx, "tree2_leaves", &tree2_changes)?;
 
-    for cid_hex in &pruned_stub_cids {
-        tx.execute("DELETE FROM active_stubs WHERE tx_cid = ?1", params![cid_hex])
-            .map_err(|e| e.to_string())?;
-    }
-    for (cid_hex, stub_utf8) in &verified_stubs {
+    // R2C-03 & R2D-08: Run INSERTs FIRST, then DELETEs AFTER so revoked/tainted/superseded stubs
+    // and closed goals can NEVER survive in the same block!
+    for rec in &verified_stubs {
+        let axioms_json =
+            serde_json::to_string(&rec.transitive_axioms).map_err(|e| e.to_string())?;
         tx.execute(
-            "INSERT OR REPLACE INTO active_stubs (tx_cid, stub_lean_utf8) VALUES (?1, ?2)",
-            params![cid_hex, stub_utf8],
+            "INSERT OR REPLACE INTO active_stubs (tx_cid, stub_lean_utf8, transitive_axioms_json) VALUES (?1, ?2, ?3)",
+            params![&rec.tx_cid_hex, &rec.stub_utf8, &axioms_json],
         )
         .map_err(|e| e.to_string())?;
     }
@@ -1021,6 +1551,27 @@ fn apply_result_block_to_db(
         )
         .map_err(|e| e.to_string())?;
     }
+    for cid_hex in &pruned_stub_cids {
+        tx.execute("DELETE FROM active_stubs WHERE tx_cid = ?1", params![cid_hex])
+            .map_err(|e| e.to_string())?;
+    }
+    for gid in &pruned_goal_ids {
+        tx.execute(
+            "DELETE FROM open_goal_statements WHERE goal_id = ?1",
+            params![gid],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+
+    // R2C-01: Maintain rolling 64-block + tip `roster_history`!
+    persist_roster_history_entry(
+        &tx,
+        height,
+        &next_roster_leaves,
+        &seed_hex,
+        &hh_hex,
+        Some(height),
+    )?;
 
     persist_tip_meta(
         &tx,
@@ -1029,17 +1580,17 @@ fn apply_result_block_to_db(
         height,
         &hh_hex,
         &seed_hex,
-        next_tree1_jmt.is_some() && next_tree2_jmt.is_some(),
-        next_roster_leaves.as_ref(),
+        true,
+        Some(&next_roster_leaves),
     )?;
     tx.commit().map_err(|e| e.to_string())?;
 
     state.height = height;
     state.header_hash = hh;
     state.next_block_seed = hdr.next_block_seed;
-    state.tree1_jmt = next_tree1_jmt;
-    state.tree2_jmt = next_tree2_jmt;
-    state.roster_leaves = next_roster_leaves;
+    state.tree1_jmt = Some(next_tree1_jmt);
+    state.tree2_jmt = Some(next_tree2_jmt);
+    state.roster_leaves = Some(next_roster_leaves);
     Ok(height)
 }
 
@@ -1142,21 +1693,28 @@ async fn catch_up_result_blocks(
     Ok(())
 }
 
-/// Bridge ONLY the lagging tree (`Tree 1` when `stubs` lags `goals`, or `Tree 2` when `goals` lags `stubs`)
-/// from `from_h + 1 ..= target_h` with full contiguous `prev_block_hash` chain, `FinalityCert` structure,
-/// `stub_cid`/`statement_cid`, and 256-bit JMT root verification so ZERO stale deltas are ever replayed!
+/// Bridge ONLY the lagging tree (`Tree 1` when `stubs` lags, or `Tree 2` when `goals` lags)
+/// from `from_h + 1 ..= target_h` with full contiguous `prev_block_hash` chain, `FinalityCert`
+/// Q(W) quorum against anchored `Tree 0` roster, `stub_cid`/`statement_cid`, completeness,
+/// post-insert pruning, `transitive_axioms`, and 256-bit JMT root verification
+/// (`R2C-01`, `R2C-03`, `R2D-08`).
 #[allow(clippy::too_many_arguments)]
 async fn bridge_lagging_bundle_tree(
     client: &RpcClient,
+    network: Network,
     genesis_hash: &Hash32,
+    chain_context_hash: &Hash32,
     from_h: u64,
     from_hh: Hash32,
+    from_seed: Hash32,
+    from_roster_leaves: BTreeMap<Vec<u8>, Vec<u8>>,
     target_h: u64,
     target_hh: Hash32,
     bridge_tree1: bool,
     tree1_map: &mut BTreeMap<Vec<u8>, Vec<u8>>,
     tree1_jmt: &mut JmtTree,
     stubs_map: &mut BTreeMap<String, String>,
+    stub_axioms_map: &mut BTreeMap<String, Vec<String>>,
     tree2_map: &mut BTreeMap<Vec<u8>, Vec<u8>>,
     tree2_jmt: &mut JmtTree,
     goals_map: &mut BTreeMap<String, String>,
@@ -1168,11 +1726,18 @@ async fn bridge_lagging_bundle_tree(
     let gap = target_h - from_h;
     if gap > MAX_BUNDLE_BRIDGE_GAP {
         return Err(format!(
-            "GoalBundle/StubBundle height mismatch gap {gap} exceeds maximum bridge cap {MAX_BUNDLE_BRIDGE_GAP}"
+            "bundle height mismatch gap {gap} exceeds maximum bridge cap {MAX_BUNDLE_BRIDGE_GAP}"
         ));
+    }
+    if from_seed == [0u8; 32] {
+        return Err(
+            "SECURITY VIOLATION: cannot bridge bundle without anchored prev next_block_seed".into(),
+        );
     }
     let mut cur_h = from_h;
     let mut cur_hh = from_hh;
+    let mut cur_seed = from_seed;
+    let mut cur_roster_leaves = from_roster_leaves;
 
     while cur_h < target_h {
         let remaining = (target_h - cur_h).min(32);
@@ -1225,7 +1790,47 @@ async fn bridge_lagging_bundle_tree(
             )?;
             verify_finality_cert_structure(&hdr, &fc)?;
 
+            // R2C-01: Verify full cryptographic FinalityCert Q(W) quorum & Tree 0 roster root!
+            let prev_roster = parse_roster_map_from_leaves(&cur_roster_leaves)?;
+            let params = params_for_network_and_roster(network, prev_roster.len());
+            verify_finality_cert_quorum(
+                network,
+                chain_context_hash,
+                &hdr,
+                &fc,
+                &prev_roster,
+                &cur_seed,
+                &params,
+            )?;
+
             let deltas = blk.get("state_deltas").and_then(Value::as_object);
+            let tree0_changes = match deltas
+                .and_then(|d| d.get("tree0_roster_changes"))
+                .and_then(Value::as_array)
+            {
+                Some(arr) => parse_leaf_changes(arr)?,
+                None => Vec::new(),
+            };
+            for (k, v_opt) in &tree0_changes {
+                match v_opt {
+                    Some(v) => {
+                        cur_roster_leaves.insert(k.clone(), v.clone());
+                    }
+                    None => {
+                        cur_roster_leaves.remove(k);
+                    }
+                }
+            }
+            let mut r_jmt = JmtTree::new();
+            for (k, v) in &cur_roster_leaves {
+                r_jmt.insert_raw(k, v);
+            }
+            if r_jmt.root() != hdr.roster_merkle_root {
+                return Err(format!(
+                    "SECURITY VIOLATION: bridged Tree 0 roster JMT root mismatch at Block #{h}"
+                ));
+            }
+
             let recs = blk
                 .get("executed_records")
                 .and_then(Value::as_array)
@@ -1240,20 +1845,12 @@ async fn bridge_lagging_bundle_tree(
                     Some(arr) => parse_leaf_changes(arr)?,
                     None => Vec::new(),
                 };
+                let prev_tree1_snapshot = tree1_map.clone();
                 for (k, v_opt) in &changes {
                     match v_opt {
                         Some(v) => {
                             tree1_map.insert(k.clone(), v.clone());
                             tree1_jmt.insert_raw(k, v);
-                            if k.len() == 33
-                                && k[0] == PREFIX_STUB
-                                && let Ok(cv) = decode_strict_cbor(v)
-                                && let Ok(leaf) = StubLeaf::from_cbor(&cv)
-                                && (leaf.status == StubLeaf::STATUS_REVOKED_UNSOUND
-                                    || leaf.active_patch_cid_opt.is_some())
-                            {
-                                stubs_map.remove(&hex::encode(&k[1..33]));
-                            }
                         }
                         None => {
                             tree1_map.remove(k);
@@ -1266,21 +1863,41 @@ async fn bridge_lagging_bundle_tree(
                         "SECURITY VIOLATION: bridged Tree 1 JMT root mismatch at Block #{h}"
                     ));
                 }
-                let (new_stubs, _) = verify_and_extract_block_records(
-                    recs,
-                    true,
-                    false,
-                    |tx_cid| match tree1_map.get(&key_hash32(PREFIX_STUB, tx_cid)) {
+                let lookup_cur = |tx_cid: &Hash32| -> Result<Option<StubLeaf>, String> {
+                    match tree1_map.get(&key_hash32(PREFIX_STUB, tx_cid)) {
                         None => Ok(None),
                         Some(raw) => {
                             let cv = decode_strict_cbor(raw).map_err(|e| e.to_string())?;
                             Ok(Some(StubLeaf::from_cbor(&cv).map_err(|e| e.to_string())?))
                         }
-                    },
-                    |_| Ok(None),
+                    }
+                };
+                let lookup_prev = |tx_cid: &Hash32| -> Result<Option<StubLeaf>, String> {
+                    match prev_tree1_snapshot.get(&key_hash32(PREFIX_STUB, tx_cid)) {
+                        None => Ok(None),
+                        Some(raw) => {
+                            let cv = decode_strict_cbor(raw).map_err(|e| e.to_string())?;
+                            Ok(Some(StubLeaf::from_cbor(&cv).map_err(|e| e.to_string())?))
+                        }
+                    }
+                };
+                let (new_stubs, _) =
+                    verify_and_extract_block_records(recs, true, false, lookup_cur, |_| Ok(None))?;
+                let pruned_stub_cids = verify_tree1_completeness_and_compute_prunes(
+                    &changes,
+                    &new_stubs,
+                    lookup_cur,
+                    lookup_prev,
+                    |cid_hex| Ok(stubs_map.get(cid_hex).cloned()),
                 )?;
-                for (cid_hex, body) in new_stubs {
-                    stubs_map.insert(cid_hex, body);
+                // INSERTs first, then DELETEs AFTER (`R2C-03`, `R2D-08`)
+                for rec in new_stubs {
+                    stubs_map.insert(rec.tx_cid_hex.clone(), rec.stub_utf8);
+                    stub_axioms_map.insert(rec.tx_cid_hex, rec.transitive_axioms);
+                }
+                for cid_hex in &pruned_stub_cids {
+                    stubs_map.remove(cid_hex);
+                    stub_axioms_map.remove(cid_hex);
                 }
             } else {
                 let changes = match deltas
@@ -1320,14 +1937,24 @@ async fn bridge_lagging_bundle_tree(
                         }
                     },
                 )?;
+                let pruned_goal_ids = verify_tree2_completeness_and_compute_prunes(
+                    &changes,
+                    &new_goals,
+                    |gid| Ok(goals_map.get(gid).cloned()),
+                )?;
+                // INSERTs first, then DELETEs AFTER (`R2C-03`)
                 for (gid, stmt) in new_goals {
                     goals_map.insert(gid, stmt);
+                }
+                for gid in &pruned_goal_ids {
+                    goals_map.remove(gid);
                 }
             }
 
             bridged_headers.push((h, hh, hdr_json.clone()));
             cur_h = h;
             cur_hh = hh;
+            cur_seed = hdr.next_block_seed;
         }
     }
 
@@ -1341,14 +1968,104 @@ async fn bridge_lagging_bundle_tree(
     Ok(())
 }
 
-/// Run the 3-step `SPEC-05 §4.3` Zero-Trust Catalog Sync pipeline (`cold bundles -> intraday results -> optional WS watch`).
+/// Extract target block height from a `WS lmr_subscribeHeaders` notification, handling BOTH
+/// `event == "header"` (`data.height`) AND `event == "lagged"` (`data.latest_height`) and
+/// failing closed on JSON-RPC `error` envelopes (`R2C-09`).
+pub(crate) fn extract_watch_notification_height(
+    val: &Value,
+    expected_sub_id: Option<&str>,
+) -> Result<Option<u64>, String> {
+    if let Some(err) = val.get("error") {
+        return Err(format!("WS lmr_subscribeHeaders error: {err}"));
+    }
+    if val.get("method").and_then(Value::as_str) != Some("lmr_subscription") {
+        return Ok(None);
+    }
+    let Some(p) = val.get("params") else {
+        return Ok(None);
+    };
+    if let Some(exp_sid) = expected_sub_id
+        && p.get("subscription_id").and_then(Value::as_str) != Some(exp_sid)
+    {
+        return Ok(None);
+    }
+    let Some(data) = p.get("data") else {
+        return Ok(None);
+    };
+    let event = p.get("event").and_then(Value::as_str);
+    let height_val_opt = match event {
+        Some("lagged") => data.get("latest_height").or_else(|| data.get("height")),
+        _ => data.get("height").or_else(|| data.get("latest_height")),
+    };
+    match height_val_opt {
+        Some(v) if !v.is_null() => {
+            let h = parse_u64_dec_str(v, "ws_notification.height").map_err(|e| e.message)?;
+            Ok(Some(h))
+        }
+        _ => Ok(None),
+    }
+}
+
+async fn watch_catalog_headers_with_timeouts(
+    client: &RpcClient,
+    conn: &mut Connection,
+    state: &mut CatalogTipState,
+    blocks_applied: &mut u64,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> Result<(), String> {
+    let ws_url = client.ws_url();
+    let mut ws = connect_hardened_ws(&ws_url, connect_timeout).await?;
+    let sub_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "lmr_subscribeHeaders",
+        "params": {},
+    });
+    send_ws_text_timeout(
+        &mut ws,
+        sub_req.to_string(),
+        Duration::from_secs(WS_SEND_TIMEOUT_SECS),
+    )
+    .await?;
+
+    let mut sub_id: Option<String> = None;
+    loop {
+        let val = read_next_ws_json(&mut ws, read_timeout).await?;
+        if let Some(err) = val.get("error") {
+            return Err(format!("WS lmr_subscribeHeaders error: {err}"));
+        }
+        if val.get("id").is_some() {
+            let sid = val
+                .get("result")
+                .and_then(|r| r.get("subscription_id"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    "WS lmr_subscribeHeaders response missing result.subscription_id".to_string()
+                })?;
+            sub_id = Some(sid.to_string());
+            continue;
+        }
+        if let Some(h) = extract_watch_notification_height(&val, sub_id.as_deref())?
+            && h > state.height
+        {
+            catch_up_result_blocks(client, conn, state, blocks_applied).await?;
+        }
+    }
+}
+
+/// Run the 3-step `SPEC-05 §4.3` Zero-Trust Catalog Sync pipeline (`--genesis` /
+/// `--trusted-checkpoint` anchored cold boot -> intraday `results` catch-up -> optional hardened
+/// WS `--watch`) (`R2C-01`, `R2C-02`, `R2C-03`, `R2C-09`, `R2D-08`).
 pub async fn run_catalog_sync(
     client: &RpcClient,
     out_dir: &Path,
-    watch: bool,
-    expected_network: Option<Network>,
-    expected_genesis_hash: Option<Hash32>,
+    opts: CatalogSyncOptions,
 ) -> Result<CatalogSyncReport, String> {
+    if opts.genesis_goals_path.is_some() && opts.genesis_path.is_none() {
+        return Err("--genesis-goals requires --genesis <path>".into());
+    }
+
     let mut conn = open_catalog_db(out_dir)?;
     let status = client.call("lmr_getStatus", json!({})).await?;
     let chain = status
@@ -1373,13 +2090,26 @@ pub async fn run_catalog_sync(
     )
     .map_err(|e| e.message)?;
 
+    let genesis_opt = match opts.genesis_path.as_deref() {
+        Some(p) => {
+            let g = load_genesis_file(p)?;
+            validate_chain_pin(g.network, &g.genesis_hash(), Some(network), Some(&genesis_hash))?;
+            Some(g)
+        }
+        None => None,
+    };
+    let genesis_goals_opt = match opts.genesis_goals_path.as_deref() {
+        Some(p) => Some(load_genesis_goals_file(p)?),
+        None => None,
+    };
+
     let mut state = load_and_verify_tip_state(
         &conn,
         network,
         genesis_hash,
         chain_context_hash,
-        expected_network,
-        expected_genesis_hash.as_ref(),
+        opts.expected_network,
+        opts.expected_genesis_hash.as_ref(),
     )?;
     if rpc_latest_height < state.height {
         return Err(format!(
@@ -1392,249 +2122,357 @@ pub async fn run_catalog_sync(
     let mut goals_verified = 0usize;
     let mut stubs_verified = 0usize;
 
-    // Step 1: Cold boot from zero-trust verified `GoalBundle` + `StubBundle` when DB is fresh!
-    // NEVER silently skip Step 1 when `rpc_latest_height > 0` (`P3C-01`)!
-    if state.height == 0 {
-        if rpc_latest_height == 0 {
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|e| e.to_string())?;
-            persist_tip_meta(
-                &tx,
+    let needs_cold_boot = state.height == 0
+        && (state.tree1_jmt.is_none()
+            || state.tree2_jmt.is_none()
+            || state.roster_leaves.is_none());
+
+    // Step 1: Anchored cold boot (`--trusted-checkpoint` OR `--genesis [--genesis-goals]`).
+    // NEVER bypass JMT or Tree 0 Roster anchoring (`R2C-01`, `R2C-02`)!
+    if needs_cold_boot {
+        if let Some((cp_height, cp_manifest_sha256)) = opts.trusted_checkpoint {
+            if rpc_latest_height < cp_height {
+                return Err(format!(
+                    "SECURITY VIOLATION: RPC latest_height {rpc_latest_height} < --trusted-checkpoint height {cp_height}"
+                ));
+            }
+            let snap_man_json = client
+                .call(
+                    "lmr_getBundleManifest",
+                    json!({ "kind": "state", "height": cp_height.to_string() }),
+                )
+                .await
+                .map_err(|e| {
+                    format!(
+                        "cold-boot StateSnapshot manifest unavailable at checkpoint height {cp_height}: {e}"
+                    )
+                })?;
+            let snap_man = parse_state_snapshot_manifest(&snap_man_json)?;
+            if snap_man.height != cp_height {
+                return Err(format!(
+                    "SECURITY VIOLATION: StateSnapshotManifest height {} != --trusted-checkpoint height {cp_height}",
+                    snap_man.height
+                ));
+            }
+            if snap_man.manifest_sha256() != cp_manifest_sha256 {
+                return Err(format!(
+                    "SECURITY VIOLATION: StateSnapshotManifest SHA-256 {} != --trusted-checkpoint {}",
+                    hex::encode(snap_man.manifest_sha256()),
+                    hex::encode(cp_manifest_sha256)
+                ));
+            }
+            validate_chain_pin(
+                snap_man.network,
+                &snap_man.genesis_hash,
+                Some(network),
+                Some(&genesis_hash),
+            )?;
+
+            let snap_chunks = download_and_verify_bundle_chunks(
+                client,
+                "state",
+                cp_height,
+                snap_man.chunk_size_bytes,
+                snap_man.total_payload_bytes,
+                &snap_man.chunk_hashes,
+            )
+            .await?;
+
+            let (genesis_seed, expected_genesis_roster_root, base_params) =
+                if let Some(ref g) = genesis_opt {
+                    let bp = params_for_network_and_roster(network, g.genesis_seeds.len());
+                    let (_, r0_root) = build_genesis_roster_leaves_and_root(g, &bp)?;
+                    (g.genesis_seed, r0_root, bp)
+                } else {
+                    (
+                        [0u8; 32],
+                        [0u8; 32],
+                        params_for_network_and_roster(network, 0),
+                    )
+                };
+
+            let snap_payload = verify_snapshot_payload(
+                &snap_man,
+                &cp_manifest_sha256,
                 network,
                 &genesis_hash,
-                0,
-                &hex::encode([0u8; 32]),
-                &hex::encode([0u8; 32]),
-                false,
-                None,
-            )?;
-            tx.commit().map_err(|e| e.to_string())?;
-        } else {
-            let g_man_json = client
-                .call("lmr_getBundleManifest", json!({ "kind": "goals" }))
-                .await
-                .map_err(|e| {
+                &genesis_seed,
+                &expected_genesis_roster_root,
+                &snap_chunks,
+                &base_params,
+                &LipRegistry::new(),
+            )
+            .map_err(|e| {
+                if genesis_opt.is_none() {
                     format!(
-                        "cold-boot GoalBundle manifest required at height {rpc_latest_height} (fail-closed): {e}"
+                        "SECURITY VIOLATION: StateSnapshot verification failed at height {cp_height}: {e} (if checkpoint lookback reaches height 0/1, supply --genesis <path>)"
                     )
-                })?;
-            let s_man_json = client
-                .call("lmr_getBundleManifest", json!({ "kind": "stubs" }))
-                .await
-                .map_err(|e| {
+                } else {
                     format!(
-                        "cold-boot StubBundle manifest required at height {rpc_latest_height} (fail-closed): {e}"
+                        "SECURITY VIOLATION: StateSnapshot verification failed at height {cp_height}: {e}"
                     )
-                })?;
-
-            let mut g_man = parse_goal_bundle_manifest(&g_man_json)?;
-            let mut s_man = parse_stub_bundle_manifest(&s_man_json)?;
-
-            // Attempt common-height alignment first when GoalBundle & StubBundle heights differ
-            if g_man.height != s_man.height {
-                if g_man.height > s_man.height {
-                    if let Ok(s2) = client
-                        .call(
-                            "lmr_getBundleManifest",
-                            json!({ "kind": "stubs", "height": g_man.height.to_string() }),
-                        )
-                        .await
-                    {
-                        s_man = parse_stub_bundle_manifest(&s2)?;
-                    } else if let Ok(g2) = client
-                        .call(
-                            "lmr_getBundleManifest",
-                            json!({ "kind": "goals", "height": s_man.height.to_string() }),
-                        )
-                        .await
-                    {
-                        g_man = parse_goal_bundle_manifest(&g2)?;
-                    }
-                } else if let Ok(g2) = client
-                    .call(
-                        "lmr_getBundleManifest",
-                        json!({ "kind": "goals", "height": s_man.height.to_string() }),
-                    )
-                    .await
-                {
-                    g_man = parse_goal_bundle_manifest(&g2)?;
-                } else if let Ok(s2) = client
-                    .call(
-                        "lmr_getBundleManifest",
-                        json!({ "kind": "stubs", "height": g_man.height.to_string() }),
-                    )
-                    .await
-                {
-                    s_man = parse_stub_bundle_manifest(&s2)?;
                 }
-            }
+            })?;
 
-            if g_man.height == 0 || s_man.height == 0 {
-                return Err("cold-boot bundle manifest height must be >= 1".into());
-            }
-            if g_man.height.abs_diff(s_man.height) > MAX_BUNDLE_BRIDGE_GAP {
+            let SnapshotAnchorHeader::Block {
+                header: cp_hdr,
+                recovery_bundle,
+                ..
+            } = snap_payload.anchor_header
+            else {
+                return Err(
+                    "SECURITY VIOLATION: checkpoint StateSnapshot at height >= 1 must carry Block anchor header"
+                        .into(),
+                );
+            };
+            let cp_hh = cp_hdr.header_hash();
+            let cp_chain_ctx = active_chain_hash_at(&genesis_hash, &recovery_bundle, cp_height);
+            if rpc_latest_height == cp_height && cp_chain_ctx != chain_context_hash {
                 return Err(format!(
-                    "GoalBundle height {} and StubBundle height {} diverge by > {MAX_BUNDLE_BRIDGE_GAP} blocks (fail-closed)",
-                    g_man.height, s_man.height
+                    "SECURITY VIOLATION: RPC chain_context_hash {} mismatches verified StateSnapshot chain context {}",
+                    hex::encode(chain_context_hash),
+                    hex::encode(cp_chain_ctx)
                 ));
             }
 
-            // Stream-verify EVERY chunk against manifest bounds + SHA-256 BEFORE assembling (`P3C-07`)
-            let g_chunks = download_and_verify_bundle_chunks(
-                client,
-                "goals",
-                g_man.height,
-                g_man.chunk_size_bytes,
-                g_man.total_payload_bytes,
-                &g_man.chunk_hashes,
-            )
-            .await?;
-            let (g_hh, g_hdr, g_hdr_json) =
-                fetch_verified_header(client, g_man.height, &genesis_hash).await?;
-            let g_payload = verify_goal_bundle(
-                &g_man,
-                network,
-                &genesis_hash,
-                g_man.height,
-                &g_hh,
-                &g_hdr.goals_state_merkle_root,
-                &g_chunks,
-                |z| decompress_bundle_zstd(z, MAX_DECOMPRESSED_BUNDLE_BYTES),
-            )
-            .map_err(|e| format!("ZERO-TRUST GoalBundle verification failed: {e}"))?;
-
-            let s_chunks = download_and_verify_bundle_chunks(
-                client,
-                "stubs",
-                s_man.height,
-                s_man.chunk_size_bytes,
-                s_man.total_payload_bytes,
-                &s_man.chunk_hashes,
-            )
-            .await?;
-            let (s_hh, s_hdr, s_hdr_json) = if s_man.height == g_man.height {
-                (g_hh, g_hdr.clone(), g_hdr_json.clone())
-            } else {
-                fetch_verified_header(client, s_man.height, &genesis_hash).await?
-            };
-            let s_payload = verify_stub_bundle(
-                &s_man,
-                network,
-                &genesis_hash,
-                s_man.height,
-                &s_hh,
-                &s_hdr.stubs_merkle_root,
-                &s_chunks,
-                |z| decompress_bundle_zstd(z, MAX_DECOMPRESSED_BUNDLE_BYTES),
-            )
-            .map_err(|e| format!("ZERO-TRUST StubBundle verification failed: {e}"))?;
-
-            goals_verified = g_payload.open_goal_statements_sorted.len();
-            stubs_verified = s_payload.active_stubs_sorted.len();
-
-            // Build verified in-memory Tree 1 & Tree 2 + JMTs at their verified heights
+            // Build verified Tree 0, Tree 1, Tree 2 + lookback `headers` & `roster_history`
+            let [t0_leaves, t1_leaves, t2_leaves, _t3_leaves] = snap_payload.state_trees.trees;
+            let cp_roster_leaves: BTreeMap<Vec<u8>, Vec<u8>> = t0_leaves.into_iter().collect();
             let mut tree1_map: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
             let mut tree1_jmt = JmtTree::new();
-            for (k, v) in s_payload.tree1_leaves_sorted {
+            for (k, v) in t1_leaves {
                 tree1_jmt.insert_raw(&k, &v);
                 tree1_map.insert(k, v);
             }
-            let mut stubs_map: BTreeMap<String, String> = s_payload
-                .active_stubs_sorted
-                .into_iter()
-                .map(|(cid, raw)| (hex::encode(cid), String::from_utf8_lossy(&raw).into_owned()))
-                .collect();
-
             let mut tree2_map: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
             let mut tree2_jmt = JmtTree::new();
-            for (k, v) in g_payload.tree2_leaves_sorted {
+            for (k, v) in t2_leaves {
                 tree2_jmt.insert_raw(&k, &v);
                 tree2_map.insert(k, v);
             }
-            let mut goals_map: BTreeMap<String, String> = g_payload
-                .open_goal_statements_sorted
+            let mut goals_map: BTreeMap<String, String> = snap_payload
+                .active_auxiliary_payloads
+                .open_goal_statements
                 .into_iter()
                 .map(|(gid, raw)| (gid, String::from_utf8_lossy(&raw).into_owned()))
                 .collect();
+            goals_verified = goals_map.len();
 
-            // If bundle heights still differ, bridge ONLY the lagging tree cleanly to `max(H_g, H_s)`
-            // verifying contiguous hash chain + JMT root at every step (NEVER replaying stale deltas!)
-            let mut bridged_headers: Vec<(u64, Hash32, Value)> = Vec::new();
-            let (boot_h, boot_hh, boot_hdr) = if g_man.height > s_man.height {
-                bridge_lagging_bundle_tree(
-                    client,
-                    &genesis_hash,
-                    s_man.height,
-                    s_hh,
-                    g_man.height,
-                    g_hh,
-                    true,
-                    &mut tree1_map,
-                    &mut tree1_jmt,
-                    &mut stubs_map,
-                    &mut tree2_map,
-                    &mut tree2_jmt,
-                    &mut goals_map,
-                    &mut bridged_headers,
-                )
-                .await?;
-                (g_man.height, g_hh, g_hdr)
-            } else if s_man.height > g_man.height {
-                bridge_lagging_bundle_tree(
-                    client,
-                    &genesis_hash,
-                    g_man.height,
-                    g_hh,
-                    s_man.height,
-                    s_hh,
-                    false,
-                    &mut tree1_map,
-                    &mut tree1_jmt,
-                    &mut stubs_map,
-                    &mut tree2_map,
-                    &mut tree2_jmt,
-                    &mut goals_map,
-                    &mut bridged_headers,
-                )
-                .await?;
-                (s_man.height, s_hh, s_hdr)
-            } else {
-                (g_man.height, g_hh, g_hdr)
-            };
+            let mut lookback_headers_by_h: BTreeMap<u64, BlockHeader> = BTreeMap::new();
+            for (lh, _) in &snap_payload.certified_lookback_window.headers_sorted {
+                lookback_headers_by_h.insert(lh.block_height, lh.clone());
+            }
+            let mut lookback_rosters_by_h: BTreeMap<u64, BTreeMap<Vec<u8>, Vec<u8>>> =
+                BTreeMap::new();
+            let mut roster_history_entries: Vec<RosterHistoryEntry> = Vec::new();
+            for (rh, raw_leaves) in snap_payload.certified_lookback_window.rosters_sorted {
+                let rmap: BTreeMap<Vec<u8>, Vec<u8>> = raw_leaves.into_iter().collect();
+                let (seed_at_rh, hh_at_rh) = if rh == 0 {
+                    let gsh = lookback_headers_by_h
+                        .get(&1)
+                        .map(|h1| h1.prev_block_hash)
+                        .unwrap_or([0u8; 32]);
+                    (genesis_seed, gsh)
+                } else if let Some(lh) = lookback_headers_by_h.get(&rh) {
+                    (lh.next_block_seed, lh.header_hash())
+                } else {
+                    continue;
+                };
+                lookback_rosters_by_h.insert(rh, rmap.clone());
+                if seed_at_rh != [0u8; 32] {
+                    roster_history_entries.push((rh, rmap, seed_at_rh, hh_at_rh));
+                }
+            }
 
-            if tree1_jmt.root() != boot_hdr.stubs_merkle_root
-                || tree2_jmt.root() != boot_hdr.goals_state_merkle_root
+            // Populate verified `active_stubs` + `transitive_axioms_json` from `StubBundle` (`R2D-08`)
+            let required_active_stubs = count_required_active_stubs(&tree1_map)?;
+            let mut stubs_map: BTreeMap<String, String> = BTreeMap::new();
+            let mut stub_axioms_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            let mut extra_bridged_headers: Vec<(u64, Hash32, Value)> = Vec::new();
+
+            let exact_stub_man_res = client
+                .call(
+                    "lmr_getBundleManifest",
+                    json!({ "kind": "stubs", "height": cp_height.to_string() }),
+                )
+                .await;
+            match exact_stub_man_res {
+                Ok(s_man_json) => {
+                    let s_man = parse_stub_bundle_manifest(&s_man_json)?;
+                    let s_chunks = download_and_verify_bundle_chunks(
+                        client,
+                        "stubs",
+                        s_man.height,
+                        s_man.chunk_size_bytes,
+                        s_man.total_payload_bytes,
+                        &s_man.chunk_hashes,
+                    )
+                    .await?;
+                    let s_payload = verify_stub_bundle(
+                        &s_man,
+                        network,
+                        &genesis_hash,
+                        cp_height,
+                        &cp_hh,
+                        &cp_hdr.stubs_merkle_root,
+                        &s_chunks,
+                        |z| decompress_bundle_zstd(z, MAX_DECOMPRESSED_BUNDLE_BYTES),
+                    )
+                    .map_err(|e| format!("ZERO-TRUST StubBundle verification failed: {e}"))?;
+                    for (cid, raw) in s_payload.active_stubs_sorted {
+                        stubs_map.insert(hex::encode(cid), String::from_utf8_lossy(&raw).into_owned());
+                    }
+                    for (cid, axioms) in s_payload.active_stub_axioms_sorted {
+                        stub_axioms_map.insert(hex::encode(cid), axioms);
+                    }
+                    stubs_verified = stubs_map.len();
+                }
+                Err(exact_err) if required_active_stubs > 0 => {
+                    // Fallback: check if latest StubBundle sits at a verified lookback height `H_s < cp_height`
+                    let latest_s_json = client
+                        .call("lmr_getBundleManifest", json!({ "kind": "stubs" }))
+                        .await
+                        .map_err(|e| {
+                            format!(
+                                "SECURITY VIOLATION: StateSnapshot at height {cp_height} has {required_active_stubs} active stub(s) but StubBundle is unavailable (at {cp_height}: {exact_err}; latest: {e})"
+                            )
+                        })?;
+                    let s_man = parse_stub_bundle_manifest(&latest_s_json)?;
+                    let Some(s_hdr) = lookback_headers_by_h.get(&s_man.height) else {
+                        return Err(format!(
+                            "SECURITY VIOLATION: StateSnapshot at height {cp_height} requires StubBundle at {cp_height} or within verified lookback window, got StubBundle height {}",
+                            s_man.height
+                        ));
+                    };
+                    let Some(s_roster_leaves) = lookback_rosters_by_h.get(&s_man.height) else {
+                        return Err(format!(
+                            "SECURITY VIOLATION: missing verified lookback roster at StubBundle height {}",
+                            s_man.height
+                        ));
+                    };
+                    let s_hh = s_hdr.header_hash();
+                    let s_chunks = download_and_verify_bundle_chunks(
+                        client,
+                        "stubs",
+                        s_man.height,
+                        s_man.chunk_size_bytes,
+                        s_man.total_payload_bytes,
+                        &s_man.chunk_hashes,
+                    )
+                    .await?;
+                    let s_payload = verify_stub_bundle(
+                        &s_man,
+                        network,
+                        &genesis_hash,
+                        s_man.height,
+                        &s_hh,
+                        &s_hdr.stubs_merkle_root,
+                        &s_chunks,
+                        |z| decompress_bundle_zstd(z, MAX_DECOMPRESSED_BUNDLE_BYTES),
+                    )
+                    .map_err(|e| format!("ZERO-TRUST StubBundle verification failed: {e}"))?;
+
+                    let mut bridge_t1_map: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+                    let mut bridge_t1_jmt = JmtTree::new();
+                    for (k, v) in s_payload.tree1_leaves_sorted {
+                        bridge_t1_jmt.insert_raw(&k, &v);
+                        bridge_t1_map.insert(k, v);
+                    }
+                    for (cid, raw) in s_payload.active_stubs_sorted {
+                        stubs_map.insert(hex::encode(cid), String::from_utf8_lossy(&raw).into_owned());
+                    }
+                    for (cid, axioms) in s_payload.active_stub_axioms_sorted {
+                        stub_axioms_map.insert(hex::encode(cid), axioms);
+                    }
+                    bridge_lagging_bundle_tree(
+                        client,
+                        network,
+                        &genesis_hash,
+                        &cp_chain_ctx,
+                        s_man.height,
+                        s_hh,
+                        s_hdr.next_block_seed,
+                        s_roster_leaves.clone(),
+                        cp_height,
+                        cp_hh,
+                        true,
+                        &mut bridge_t1_map,
+                        &mut bridge_t1_jmt,
+                        &mut stubs_map,
+                        &mut stub_axioms_map,
+                        &mut tree2_map,
+                        &mut tree2_jmt,
+                        &mut goals_map,
+                        &mut extra_bridged_headers,
+                    )
+                    .await?;
+                    if bridge_t1_jmt.root() != cp_hdr.stubs_merkle_root {
+                        return Err(
+                            "SECURITY VIOLATION: bridged StubBundle Tree 1 root mismatches StateSnapshot stubs_merkle_root"
+                                .into(),
+                        );
+                    }
+                    tree1_map = bridge_t1_map;
+                    tree1_jmt = bridge_t1_jmt;
+                    stubs_verified = stubs_map.len();
+                }
+                Err(_) => {
+                    // 0 required active stubs at cp_height: empty active_stubs is exact!
+                    stubs_verified = 0;
+                }
+            }
+
+            if tree1_jmt.root() != cp_hdr.stubs_merkle_root
+                || tree2_jmt.root() != cp_hdr.goals_state_merkle_root
             {
                 return Err(
-                    "SECURITY VIOLATION: cold-boot Tree 1 / Tree 2 roots mismatch aligned BlockHeader"
+                    "SECURITY VIOLATION: cold-boot Tree 1 / Tree 2 roots mismatch verified checkpoint header"
                         .into(),
                 );
             }
 
-            let boot_hh_hex = hex::encode(boot_hh);
-            let boot_seed_hex = hex::encode(boot_hdr.next_block_seed);
+            let cp_hh_hex = hex::encode(cp_hh);
+            let cp_seed_hex = hex::encode(cp_hdr.next_block_seed);
 
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| e.to_string())?;
-            tx.execute(
-                "INSERT OR REPLACE INTO headers (height, header_hash, header_json) VALUES (?1, ?2, ?3)",
-                params![g_man.height as i64, hex::encode(g_hh), g_hdr_json.to_string()],
-            )
-            .map_err(|e| e.to_string())?;
-            tx.execute(
-                "INSERT OR REPLACE INTO headers (height, header_hash, header_json) VALUES (?1, ?2, ?3)",
-                params![s_man.height as i64, hex::encode(s_hh), s_hdr_json.to_string()],
-            )
-            .map_err(|e| e.to_string())?;
-            for (h, hh, hdr_j) in &bridged_headers {
+            for lh in lookback_headers_by_h.values() {
+                tx.execute(
+                    "INSERT OR REPLACE INTO headers (height, header_hash, header_json) VALUES (?1, ?2, ?3)",
+                    params![
+                        lh.block_height as i64,
+                        hex::encode(lh.header_hash()),
+                        block_header_to_json(lh).to_string()
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            for (h, hh, hdr_j) in &extra_bridged_headers {
                 tx.execute(
                     "INSERT OR REPLACE INTO headers (height, header_hash, header_json) VALUES (?1, ?2, ?3)",
                     params![*h as i64, hex::encode(hh), hdr_j.to_string()],
                 )
                 .map_err(|e| e.to_string())?;
             }
+            for (rh, rleaves, rseed, rhh) in &roster_history_entries {
+                persist_roster_history_entry(
+                    &tx,
+                    *rh,
+                    rleaves,
+                    &hex::encode(rseed),
+                    &hex::encode(rhh),
+                    None,
+                )?;
+            }
+            persist_roster_history_entry(
+                &tx,
+                cp_height,
+                &cp_roster_leaves,
+                &cp_seed_hex,
+                &cp_hh_hex,
+                None,
+            )?;
             for (k, v) in &tree2_map {
                 tx.execute(
                     "INSERT OR REPLACE INTO tree2_leaves (key_hex, val_cbor_hex) VALUES (?1, ?2)",
@@ -1657,9 +2495,14 @@ pub async fn run_catalog_sync(
                 .map_err(|e| e.to_string())?;
             }
             for (cid_hex, stub_utf8) in &stubs_map {
+                let axioms_json = stub_axioms_map
+                    .get(cid_hex)
+                    .map(serde_json::to_string)
+                    .transpose()
+                    .map_err(|e| e.to_string())?;
                 tx.execute(
-                    "INSERT OR REPLACE INTO active_stubs (tx_cid, stub_lean_utf8) VALUES (?1, ?2)",
-                    params![cid_hex, stub_utf8],
+                    "INSERT OR REPLACE INTO active_stubs (tx_cid, stub_lean_utf8, transitive_axioms_json) VALUES (?1, ?2, ?3)",
+                    params![cid_hex, stub_utf8, axioms_json],
                 )
                 .map_err(|e| e.to_string())?;
             }
@@ -1667,20 +2510,127 @@ pub async fn run_catalog_sync(
                 &tx,
                 network,
                 &genesis_hash,
-                boot_h,
-                &boot_hh_hex,
-                &boot_seed_hex,
+                cp_height,
+                &cp_hh_hex,
+                &cp_seed_hex,
                 true,
-                None,
+                Some(&cp_roster_leaves),
             )?;
             tx.commit().map_err(|e| e.to_string())?;
 
-            cold_boot_height = Some(boot_h);
-            state.height = boot_h;
-            state.header_hash = boot_hh;
-            state.next_block_seed = boot_hdr.next_block_seed;
+            cold_boot_height = Some(cp_height);
+            state.height = cp_height;
+            state.header_hash = cp_hh;
+            state.next_block_seed = cp_hdr.next_block_seed;
             state.tree1_jmt = Some(tree1_jmt);
             state.tree2_jmt = Some(tree2_jmt);
+            state.roster_leaves = Some(cp_roster_leaves);
+        } else if let Some(genesis) = genesis_opt {
+            let goals_opt = match genesis_goals_opt {
+                Some(gg) => Some(gg),
+                None if genesis.genesis_goals_merkle_root == merkle_root(&[]) => Some(Vec::new()),
+                None => None,
+            };
+            if let Some(goals) = goals_opt {
+                let params0 = params_for_network_and_roster(network, genesis.genesis_seeds.len());
+                let (mem0, roots0) = MemStateStore::from_genesis(&genesis, &goals, &params0)
+                    .map_err(|e| {
+                        format!(
+                            "SECURITY VIOLATION: failed to derive State[0] from --genesis / --genesis-goals: {e}"
+                        )
+                    })?;
+                let roster0_leaves = mem0.trees()[0].clone();
+                let tree1_jmt = JmtTree::new();
+                let tree2_map = mem0.trees()[2].clone();
+                let mut tree2_jmt = JmtTree::new();
+                for (k, v) in &tree2_map {
+                    tree2_jmt.insert_raw(k, v);
+                }
+                let gsh_hex = hex::encode(roots0.genesis_state_hash);
+                let gseed_hex = hex::encode(genesis.genesis_seed);
+
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|e| e.to_string())?;
+                for (k, v) in &tree2_map {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO tree2_leaves (key_hex, val_cbor_hex) VALUES (?1, ?2)",
+                        params![hex::encode(k), hex::encode(v)],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                for g in &goals {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO open_goal_statements (goal_id, statement_utf8) VALUES (?1, ?2)",
+                        params![
+                            g.goal_id.as_str(),
+                            String::from_utf8_lossy(&g.statement_raw_bytes).into_owned()
+                        ],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                persist_roster_history_entry(&tx, 0, &roster0_leaves, &gseed_hex, &gsh_hex, None)?;
+                persist_tip_meta(
+                    &tx,
+                    network,
+                    &genesis_hash,
+                    0,
+                    &gsh_hex,
+                    &gseed_hex,
+                    true,
+                    Some(&roster0_leaves),
+                )?;
+                tx.commit().map_err(|e| e.to_string())?;
+
+                cold_boot_height = Some(0);
+                goals_verified = goals.len();
+                state.height = 0;
+                state.header_hash = roots0.genesis_state_hash;
+                state.next_block_seed = genesis.genesis_seed;
+                state.tree1_jmt = Some(tree1_jmt);
+                state.tree2_jmt = Some(tree2_jmt);
+                state.roster_leaves = Some(roster0_leaves);
+            } else if rpc_latest_height == 0 {
+                // R2C-02: Do NOT write `verified_jmt_trees = "0"` and do NOT enter Step 2!
+                if opts.watch {
+                    return Err(
+                        "SECURITY VIOLATION: cannot --watch at height 0 without --genesis-goals matching genesis_goals_merkle_root"
+                            .into(),
+                    );
+                }
+                return Ok(CatalogSyncReport {
+                    cold_boot_height: None,
+                    goals_verified: 0,
+                    stubs_verified: 0,
+                    blocks_applied: 0,
+                    synced_height: 0,
+                });
+            } else {
+                return Err(
+                    "SECURITY VIOLATION: --genesis has non-empty genesis_goals_merkle_root; pass --genesis-goals <path> for height-0 replay or --trusted-checkpoint <height>:<manifest_sha256>"
+                        .into(),
+                );
+            }
+        } else if rpc_latest_height == 0 {
+            // R2C-02: Never write `verified_jmt_trees = "0"` and never enter Step 2 without verified JMT/Roster!
+            if opts.watch {
+                return Err(
+                    "SECURITY VIOLATION: cannot --watch at height 0 without initialized genesis state (--genesis [--genesis-goals])"
+                        .into(),
+                );
+            }
+            return Ok(CatalogSyncReport {
+                cold_boot_height: None,
+                goals_verified: 0,
+                stubs_verified: 0,
+                blocks_applied: 0,
+                synced_height: 0,
+            });
+        } else {
+            // R2C-01: Fail closed when cold-booting at height > 0 without cryptographic anchor!
+            return Err(format!(
+                "SECURITY VIOLATION: cold-booting catalog at height {rpc_latest_height} requires a cryptographic trust anchor (--genesis <path> [--genesis-goals <path>] or --trusted-checkpoint <height>:<manifest_sha256>)"
+            ));
         }
     }
 
@@ -1688,45 +2638,17 @@ pub async fn run_catalog_sync(
     let mut blocks_applied = 0u64;
     catch_up_result_blocks(client, &mut conn, &mut state, &mut blocks_applied).await?;
 
-    // Step 3: Optional `--watch` live WebSocket incremental header merge
-    if watch {
-        let ws_url = client.ws_url();
-        let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
-            .await
-            .map_err(|e| format!("WS connect {ws_url} failed: {e}"))?;
-        let sub_req = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "lmr_subscribeHeaders",
-            "params": {},
-        });
-        ws.send(Message::Text(sub_req.to_string().into()))
-            .await
-            .map_err(|e| e.to_string())?;
-        while let Some(msg_res) = ws.next().await {
-            let Ok(Message::Text(txt)) = msg_res else {
-                continue;
-            };
-            if txt.len() > MAX_WS_TEXT_FRAME_BYTES {
-                return Err(format!(
-                    "WS lmr_subscribeHeaders frame exceeds {MAX_WS_TEXT_FRAME_BYTES} bytes"
-                ));
-            }
-            let Ok(val) = serde_json::from_str::<Value>(&txt) else {
-                continue;
-            };
-            if val.get("method").and_then(Value::as_str) == Some("lmr_subscription")
-                && let Some(h_str) = val
-                    .get("params")
-                    .and_then(|p| p.get("data"))
-                    .and_then(|d| d.get("height"))
-                    .and_then(Value::as_str)
-                && let Ok(h) = h_str.parse::<u64>()
-                && h > state.height
-            {
-                catch_up_result_blocks(client, &mut conn, &mut state, &mut blocks_applied).await?;
-            }
-        }
+    // Step 3: Optional `--watch` live hardened WebSocket incremental header merge (`R2C-09`)
+    if opts.watch {
+        watch_catalog_headers_with_timeouts(
+            client,
+            &mut conn,
+            &mut state,
+            &mut blocks_applied,
+            Duration::from_secs(WS_CONNECT_TIMEOUT_SECS),
+            Duration::from_secs(WS_READ_TIMEOUT_SECS),
+        )
+        .await?;
     }
 
     Ok(CatalogSyncReport {
@@ -1741,16 +2663,45 @@ pub async fn run_catalog_sync(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use futures_util::{SinkExt, StreamExt};
     use lemmarium_crypto::{AuthKeypair, AuthSig, BlsSecretKey, SIG_ALG_ED25519};
+    use lemmarium_node::archive::encode_wire_zstd;
+    use lemmarium_node::bundles::compress_bundle_zstd;
     use lemmarium_node::rpc::codec::{
-        block_header_to_json, finality_cert_to_json, tx_execution_record_to_json,
+        finality_cert_to_json, state_snapshot_manifest_to_json, stub_bundle_manifest_to_json,
+        tx_execution_record_to_json, tx_header_to_json,
     };
+    use lemmarium_protocol::bundles::{StubBundleManifest, StubBundlePayload};
     use lemmarium_protocol::merkle::chunk_root;
+    use lemmarium_protocol::params::{GenesisConfig, GenesisGoalEntry, GenesisSeed, ProtocolParams};
+    use lemmarium_protocol::snapshot::{
+        SNAPSHOT_VERSION_V1, SnapshotAuxiliaryPayloads, SnapshotLookbackWindow, SnapshotStateTrees,
+        StateSnapshotManifest, StateSnapshotPayload, split_snapshot_chunks,
+    };
     use lemmarium_protocol::state_leaves::PREFIX_ROSTER_NODE;
     use lemmarium_protocol::types::{
         CommitteeOutcome, CommitteeOutcomeCert, ContentBlobRef, ExportedDecl, FinalityCert,
-        TAG_TX_PROOF_SUBMIT, TxExecutionRecord, TxHeader, Vote,
+        TxExecutionRecord, TxHeader, Vote,
     };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::Message;
+
+    static CAT_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_cat_dir(tag: &str) -> PathBuf {
+        let n = CAT_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "lemmarium_cli_cat_{tag}_{}_{}",
+            std::process::id(),
+            n
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     type TestRosterAndKeys = (
         BTreeMap<Vec<u8>, Vec<u8>>,
@@ -1784,6 +2735,47 @@ mod tests {
         (leaves, kps)
     }
 
+    fn make_test_genesis_and_kps(
+        goals: &[GenesisGoalEntry],
+    ) -> (GenesisConfig, Vec<(NodeId, AuthKeypair, BlsSecretKey)>) {
+        let mut seeds = Vec::new();
+        let mut kps = Vec::new();
+        for i in 0..4u8 {
+            let mut s = [0u8; 32];
+            s[0] = i + 30;
+            let kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &s).unwrap();
+            let bls = BlsSecretKey::keygen_ietf(&s, b"cat-gen").unwrap();
+            let nid = kp.node_id();
+            seeds.push(GenesisSeed {
+                auth_pubkey: kp.public_key(),
+                seed_pubkey: bls.public_key(),
+                reward_wallet: sha256(&[i + 200]),
+                is_archive: true,
+            });
+            kps.push((nid, kp, bls));
+        }
+        seeds.sort_by_key(GenesisSeed::node_id);
+        kps.sort_by_key(|(nid, _, _)| *nid);
+        let g_encoded: Vec<(Vec<u8>, Vec<u8>)> = goals
+            .iter()
+            .map(|g| (g.goal_id.as_bytes().to_vec(), g.encode_canonical()))
+            .collect();
+        let g_refs: Vec<(&[u8], &[u8])> = g_encoded
+            .iter()
+            .map(|(k, v)| (k.as_slice(), v.as_slice()))
+            .collect();
+        let genesis = GenesisConfig {
+            version: 1,
+            network: Network::Devnet,
+            genesis_seed: sha256(b"test-genesis-seed"),
+            initial_foundation: "mathlib-v4.36.0".into(),
+            mathlib_manifest_sha256: sha256(b"mathlib-manifest"),
+            genesis_seeds: seeds,
+            genesis_goals_merkle_root: merkle_root(&g_refs),
+        };
+        (genesis, kps)
+    }
+
     fn sign_fc(
         network: Network,
         ctx: &Hash32,
@@ -1814,23 +2806,108 @@ mod tests {
         }
     }
 
+    fn make_proof_tx_and_record(
+        gh: Hash32,
+        wallet_kp: &AuthKeypair,
+        seq_num: u64,
+        module_name: &str,
+        stub_text: &str,
+        axioms: Vec<String>,
+        signer_id: NodeId,
+    ) -> (Hash32, StubLeaf, TxExecutionRecord) {
+        let src = format!("theorem t_{seq_num} : True := trivial\n");
+        let bref = ContentBlobRef {
+            role: 1,
+            cid: sha256(src.as_bytes()),
+            raw_bytes: src.len() as u32,
+            chunk_root: chunk_root(src.as_bytes()).unwrap(),
+        };
+        let mut tx_hdr = TxHeader {
+            version: 1,
+            network: Network::Devnet,
+            chain_context_hash: gh,
+            sender: wallet_kp.wallet_id(),
+            sender_pubkey_opt: Some(wallet_kp.public_key()),
+            seq_num,
+            block_ref: 1,
+            payload_head: TxPayloadHead::ProofSubmit {
+                module_name: module_name.into(),
+                foundation: "mathlib-v4.36.0".into(),
+                compute_units: 1,
+                priority_tip_lemma: 0,
+                deps_lock: BTreeMap::new(),
+                tags: vec![],
+                goal_close: None,
+                content_manifest: vec![bref],
+            },
+            sig: AuthSig {
+                alg_id: SIG_ALG_ED25519,
+                sig_bytes: vec![0u8; 64],
+            },
+        };
+        let tx_cid = tx_hdr.tx_cid();
+        tx_hdr.sig = wallet_kp.sign_deterministic(&tx_cid).unwrap();
+
+        let stub_cid = sha256(stub_text.as_bytes());
+        let stub_leaf = StubLeaf {
+            tx_kind: TAG_TX_PROOF_SUBMIT,
+            status: StubLeaf::STATUS_CONFIRMED,
+            foundation: "mathlib-v4.36.0".into(),
+            stub_cid_opt: Some(stub_cid),
+            exported_decls_hash: sha256(b"decls"),
+            used_dep_cids_sorted: vec![],
+            taint_reasons_sorted: vec![],
+            active_patch_cid_opt: None,
+            orig_revoked: false,
+            sender: wallet_kp.wallet_id(),
+            cu_declared: 1,
+            signers_sorted: vec![signer_id],
+        };
+        let mut outcome = CommitteeOutcome {
+            tx_cid,
+            block_ref: 1,
+            verdict_kind: CommitteeOutcome::VERDICT_PASS,
+            reject_kind: CommitteeOutcome::REJECT_NONE,
+            verdict_hash: [0u8; 32],
+            stub_cid: Some(stub_cid),
+            goal_match: CommitteeOutcome::GOAL_MATCH_NONE,
+            matched_decl: None,
+            used_dep_cids: vec![],
+            transitive_axioms: axioms,
+            exported_decls: vec![ExportedDecl {
+                name: format!("decl_{seq_num}"),
+                kind: 1,
+                type_hash: sha256(b"t"),
+            }],
+        };
+        outcome.verdict_hash = outcome.calc_verdict_hash(Network::Devnet, &gh, "mathlib-v4.36.0");
+        let rec = TxExecutionRecord {
+            tx_header: tx_hdr,
+            outcome_cert: CommitteeOutcomeCert {
+                attempt: 0,
+                outcome,
+                attestations: vec![],
+            },
+            stub_lean_zstd: Some(encode_wire_zstd(stub_text.as_bytes()).unwrap()),
+            goal_statements_zstd: vec![],
+        };
+        (tx_cid, stub_leaf, rec)
+    }
+
     #[test]
     fn stream_bundle_chunk_verifier_rejects_bad_sha256_oversized_chunk_and_oversized_total() {
         let good = vec![0x42u8; 1024];
         let good_hash = sha256(&good);
         assert!(verify_single_bundle_chunk(&good, 0, 1024, &good_hash).is_ok());
 
-        // 1-bit SHA-256 tamper rejected immediately!
         let mut bad = good.clone();
         bad[17] ^= 0x01;
         let err = verify_single_bundle_chunk(&bad, 0, 1024, &good_hash).unwrap_err();
         assert!(err.contains("SHA-256 mismatch"), "got: {err}");
 
-        // Wrong length rejected!
         let err = verify_single_bundle_chunk(&good[..512], 0, 1024, &good_hash).unwrap_err();
         assert!(err.contains("size mismatch"), "got: {err}");
 
-        // Manifest chunk_size > 1 MiB or total_payload > 256 MiB rejected BEFORE downloading!
         assert!(validate_bundle_manifest_limits(MAX_SNAPSHOT_CHUNK_BYTES + 1, 1024, 1).is_err());
         assert!(
             validate_bundle_manifest_limits(1024, MAX_BUNDLE_TOTAL_PAYLOAD_BYTES + 1, 262_145)
@@ -1866,90 +2943,22 @@ mod tests {
             roster_leaves: Some(roster_leaves.clone()),
         };
 
-        // Build a valid Block #2 containing 1 proof stub
         let wallet_kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x99; 32]).unwrap();
-        let src = b"theorem t : True := trivial\n";
-        let bref = ContentBlobRef {
-            role: 1,
-            cid: sha256(src),
-            raw_bytes: src.len() as u32,
-            chunk_root: chunk_root(src).unwrap(),
-        };
-        let mut tx_hdr = TxHeader {
-            version: 1,
-            network: Network::Devnet,
-            chain_context_hash: gh,
-            sender: wallet_kp.wallet_id(),
-            sender_pubkey_opt: Some(wallet_kp.public_key()),
-            seq_num: 1,
-            block_ref: 1,
-            payload_head: TxPayloadHead::ProofSubmit {
-                module_name: "Demo.Cat".into(),
-                foundation: "mathlib-v4.36.0".into(),
-                compute_units: 1,
-                priority_tip_lemma: 0,
-                deps_lock: BTreeMap::new(),
-                tags: vec![],
-                goal_close: None,
-                content_manifest: vec![bref],
-            },
-            sig: AuthSig {
-                alg_id: SIG_ALG_ED25519,
-                sig_bytes: vec![0u8; 64],
-            },
-        };
-        let tx_cid = tx_hdr.tx_cid();
-        tx_hdr.sig = wallet_kp.sign_deterministic(&tx_cid).unwrap();
-
         let stub_text = "-- stub\naxiom t : Prop\n";
-        let stub_cid = sha256(stub_text.as_bytes());
-        let stub_leaf = StubLeaf {
-            tx_kind: TAG_TX_PROOF_SUBMIT,
-            status: StubLeaf::STATUS_CONFIRMED,
-            foundation: "mathlib-v4.36.0".into(),
-            stub_cid_opt: Some(stub_cid),
-            exported_decls_hash: sha256(b"decls"),
-            used_dep_cids_sorted: vec![],
-            taint_reasons_sorted: vec![],
-            active_patch_cid_opt: None,
-            orig_revoked: false,
-            sender: wallet_kp.wallet_id(),
-            cu_declared: 1,
-            signers_sorted: vec![kps[0].0],
-        };
+        let axioms = vec!["Classical.choice".to_string(), "propext".to_string()];
+        let (tx_cid, stub_leaf, rec) = make_proof_tx_and_record(
+            gh,
+            &wallet_kp,
+            1,
+            "Demo.Cat",
+            stub_text,
+            axioms.clone(),
+            kps[0].0,
+        );
         let stub_key = key_hash32(PREFIX_STUB, &tx_cid);
         let stub_val = stub_leaf.encode_canonical();
         let mut t1 = JmtTree::new();
         t1.insert_raw(&stub_key, &stub_val);
-
-        let mut outcome = CommitteeOutcome {
-            tx_cid,
-            block_ref: 1,
-            verdict_kind: CommitteeOutcome::VERDICT_PASS,
-            reject_kind: CommitteeOutcome::REJECT_NONE,
-            verdict_hash: [0u8; 32],
-            stub_cid: Some(stub_cid),
-            goal_match: CommitteeOutcome::GOAL_MATCH_NONE,
-            matched_decl: None,
-            used_dep_cids: vec![],
-            transitive_axioms: vec![],
-            exported_decls: vec![ExportedDecl {
-                name: "t".into(),
-                kind: 1,
-                type_hash: sha256(b"t"),
-            }],
-        };
-        outcome.verdict_hash = outcome.calc_verdict_hash(Network::Devnet, &gh, "mathlib-v4.36.0");
-        let rec = TxExecutionRecord {
-            tx_header: tx_hdr,
-            outcome_cert: CommitteeOutcomeCert {
-                attempt: 0,
-                outcome,
-                attestations: vec![],
-            },
-            stub_lean_zstd: Some(lemmarium_node::archive::encode_wire_zstd(stub_text.as_bytes()).unwrap()),
-            goal_statements_zstd: vec![],
-        };
 
         let hdr2 = BlockHeader {
             genesis_hash: gh,
@@ -1986,7 +2995,7 @@ mod tests {
             "executed_records": [tx_execution_record_to_json(&rec)],
         });
 
-        // 1. Non-contiguous height jump (height=3 while at 1) MUST be rejected!
+        // 1. Non-contiguous height jump rejected
         let mut jump_blk = valid_blk.clone();
         jump_blk["height"] = json!("3");
         assert!(
@@ -1995,7 +3004,7 @@ mod tests {
                 .contains("non-contiguous")
         );
 
-        // 2. Broken prev_block_hash MUST be rejected!
+        // 2. Broken prev_block_hash rejected
         let mut bad_prev_hdr = hdr2.clone();
         bad_prev_hdr.prev_block_hash = sha256(b"wrong-prev");
         let bad_prev_fc = sign_fc(Network::Devnet, &gh, &bad_prev_hdr, &kps, 3);
@@ -2009,7 +3018,7 @@ mod tests {
                 .contains("broken hash chain")
         );
 
-        // 3. Insufficient FinalityCert quorum (2 of 4 < 3) MUST be rejected!
+        // 3. Insufficient FinalityCert quorum rejected
         let short_fc = sign_fc(Network::Devnet, &gh, &hdr2, &kps, 2);
         let mut bad_fc_blk = valid_blk.clone();
         bad_fc_blk["finality_cert"] = finality_cert_to_json(&short_fc);
@@ -2019,7 +3028,7 @@ mod tests {
                 .contains("quorum failure")
         );
 
-        // 4. Tampered stub_lean_utf8 (SHA-256 != stub_cid) MUST be rejected BEFORE writing to SQLite!
+        // 4. Tampered stub_lean_utf8 rejected BEFORE SQLite writes
         let mut bad_stub_blk = valid_blk.clone();
         bad_stub_blk["executed_records"][0]["stub_lean_utf8_opt"] =
             json!("-- maliciously altered stub\naxiom evil : False\n");
@@ -2031,9 +3040,9 @@ mod tests {
         let stub_rows: i64 = conn
             .query_row("SELECT COUNT(*) FROM active_stubs", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(stub_rows, 0, "tampered stub MUST NOT be written to SQLite");
+        assert_eq!(stub_rows, 0);
 
-        // 4b. Tampered goal_statement_utf8 (SHA-256 != statement_cid) MUST be rejected!
+        // 4b. Tampered goal_statement_utf8 rejected
         let goal_stmt = b"def GoalTest : Prop := True\n";
         let goal_cid_hash = sha256(goal_stmt);
         let goal_bref = ContentBlobRef {
@@ -2082,7 +3091,7 @@ mod tests {
         };
         let g_rec_json = json!({
             "tx_cid": hex::encode(g_tx_cid),
-            "tx_header": lemmarium_node::rpc::codec::tx_header_to_json(&g_tx_hdr),
+            "tx_header": tx_header_to_json(&g_tx_hdr),
             "outcome_cert": {},
             "stub_lean_utf8_opt": null,
             "goal_statements_utf8": ["def TamperedGoal : Prop := False\n"],
@@ -2097,22 +3106,32 @@ mod tests {
         .unwrap_err();
         assert!(g_err.contains("SHA256(goal_statement)"), "got: {g_err}");
 
-        // 5. Valid block commits cleanly and pins tip metadata!
+        // 5. Valid block commits cleanly, persists transitive_axioms_json (`R2D-08`) & roster_history (`R2C-01`)!
         let applied_h = apply_result_block_to_db(&mut conn, &mut state, &valid_blk).unwrap();
         assert_eq!(applied_h, 2);
         assert_eq!(state.height, 2);
-        assert_eq!(get_meta_str(&conn, "synced_height").unwrap().as_deref(), Some("2"));
-        assert_eq!(get_meta_str(&conn, "network").unwrap().as_deref(), Some("devnet"));
-        let gh_hex = hex::encode(gh);
+        let saved_axioms: Option<String> = conn
+            .query_row(
+                "SELECT transitive_axioms_json FROM active_stubs WHERE tx_cid = ?1",
+                params![hex::encode(tx_cid)],
+                |r| r.get(0),
+            )
+            .unwrap();
         assert_eq!(
-            get_meta_str(&conn, "genesis_hash").unwrap().as_deref(),
-            Some(gh_hex.as_str())
+            saved_axioms.as_deref(),
+            Some("[\"Classical.choice\",\"propext\"]")
         );
+        let rh_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM roster_history WHERE height = 2",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rh_count, 1);
 
-        // 6. Re-opening DB with mismatched network or genesis_hash MUST fail-closed!
-        assert!(
-            load_and_verify_tip_state(&conn, Network::Mainnet, gh, gh, None, None).is_err()
-        );
+        // 6. Re-opening DB with mismatched network or genesis_hash fails closed
+        assert!(load_and_verify_tip_state(&conn, Network::Mainnet, gh, gh, None, None).is_err());
         assert!(
             load_and_verify_tip_state(&conn, Network::Devnet, sha256(b"other-gen"), gh, None, None)
                 .is_err()
@@ -2121,5 +3140,1150 @@ mod tests {
             load_and_verify_tip_state(&conn, Network::Devnet, gh, gh, Some(Network::Devnet), Some(&gh))
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn r2c01_and_r2c02_fail_closed_without_roster_or_jmt_trees_and_on_unverified_reopen() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_catalog_schema(&conn).unwrap();
+        let (roster_leaves, _) = make_roster_and_kps();
+        let gh = sha256(b"fc-guard-gen");
+        let dummy_blk = json!({ "height": "2" });
+
+        // 1. Missing Tree 0 Roster MUST fail closed (`R2C-01`)
+        let mut no_roster_state = CatalogTipState {
+            network: Network::Devnet,
+            genesis_hash: gh,
+            chain_context_hash: gh,
+            height: 1,
+            header_hash: sha256(b"hh1"),
+            next_block_seed: sha256(b"s1"),
+            tree1_jmt: Some(JmtTree::new()),
+            tree2_jmt: Some(JmtTree::new()),
+            roster_leaves: None,
+        };
+        let err = apply_result_block_to_db(&mut conn, &mut no_roster_state, &dummy_blk).unwrap_err();
+        assert!(
+            err.contains("SECURITY VIOLATION") && err.contains("Tree 0 Roster"),
+            "got: {err}"
+        );
+
+        // 2. Missing Tree 1/2 JMT state MUST fail closed (`R2C-02`)
+        let mut no_jmt_state = CatalogTipState {
+            network: Network::Devnet,
+            genesis_hash: gh,
+            chain_context_hash: gh,
+            height: 1,
+            header_hash: sha256(b"hh1"),
+            next_block_seed: sha256(b"s1"),
+            tree1_jmt: None,
+            tree2_jmt: Some(JmtTree::new()),
+            roster_leaves: Some(roster_leaves.clone()),
+        };
+        let err = apply_result_block_to_db(&mut conn, &mut no_jmt_state, &dummy_blk).unwrap_err();
+        assert!(
+            err.contains("SECURITY VIOLATION") && err.contains("Tree 1/2 JMT"),
+            "got: {err}"
+        );
+
+        // 3. Reopening catalog.sqlite at synced_height > 0 with verified_jmt_trees='0' MUST fail closed (`R2C-02`)
+        let tx = conn.transaction().unwrap();
+        persist_tip_meta(
+            &tx,
+            Network::Devnet,
+            &gh,
+            5,
+            &hex::encode(sha256(b"hh5")),
+            &hex::encode(sha256(b"s5")),
+            false,
+            Some(&roster_leaves),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        let err = load_and_verify_tip_state(&conn, Network::Devnet, gh, gh, None, None)
+            .err()
+            .expect("reopen with verified_jmt_trees='0' at height 5 MUST fail closed");
+        assert!(
+            err.contains("SECURITY VIOLATION") && err.contains("verified_jmt_trees"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn r2c03_blocks_reinjection_censorship_omission_and_prunes_tainted_revoked_and_closed() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_catalog_schema(&conn).unwrap();
+
+        let (roster_leaves, kps) = make_roster_and_kps();
+        let gh = sha256(b"r2c03-gen");
+        let prev_hh = sha256(b"h1");
+        let prev_seed = sha256(b"s1");
+        let mut r_jmt = JmtTree::new();
+        for (k, v) in &roster_leaves {
+            r_jmt.insert_raw(k, v);
+        }
+        let roster_root = r_jmt.root();
+
+        let mut state = CatalogTipState {
+            network: Network::Devnet,
+            genesis_hash: gh,
+            chain_context_hash: gh,
+            height: 1,
+            header_hash: prev_hh,
+            next_block_seed: prev_seed,
+            tree1_jmt: Some(JmtTree::new()),
+            tree2_jmt: Some(JmtTree::new()),
+            roster_leaves: Some(roster_leaves.clone()),
+        };
+
+        let wallet_kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x55; 32]).unwrap();
+        let stub_text = "-- stub\naxiom a : Prop\n";
+        let (tx_cid, stub_leaf, rec) =
+            make_proof_tx_and_record(gh, &wallet_kp, 1, "Demo.A", stub_text, vec![], kps[0].0);
+        let stub_key = key_hash32(PREFIX_STUB, &tx_cid);
+        let stub_val = stub_leaf.encode_canonical();
+
+        // Goal creation in Block #2 as well
+        let goal_stmt = "def OpenGoal : Prop := True\n";
+        let goal_stmt_cid = sha256(goal_stmt.as_bytes());
+        let goal_bref = ContentBlobRef {
+            role: 2,
+            cid: goal_stmt_cid,
+            raw_bytes: goal_stmt.len() as u32,
+            chunk_root: chunk_root(goal_stmt.as_bytes()).unwrap(),
+        };
+        let mut g_hdr = TxHeader {
+            version: 1,
+            network: Network::Devnet,
+            chain_context_hash: gh,
+            sender: wallet_kp.wallet_id(),
+            sender_pubkey_opt: Some(wallet_kp.public_key()),
+            seq_num: 2,
+            block_ref: 1,
+            payload_head: TxPayloadHead::GoalCreate {
+                goal_id: "g/open".into(),
+                title: "Open Goal".into(),
+                foundation: "mathlib-v4.36.0".into(),
+                deps_lock: BTreeMap::new(),
+                compute_units: 1,
+                priority_tip_lemma: 0,
+                initial_escrow_lemma: 10_000_000_000,
+                content_manifest: vec![goal_bref],
+            },
+            sig: AuthSig {
+                alg_id: SIG_ALG_ED25519,
+                sig_bytes: vec![0u8; 64],
+            },
+        };
+        let g_cid = g_hdr.tx_cid();
+        g_hdr.sig = wallet_kp.sign_deterministic(&g_cid).unwrap();
+        let g_leaf = GoalLeaf {
+            parent_id_opt: None,
+            foundation: "mathlib-v4.36.0".into(),
+            statement_cid: goal_stmt_cid,
+            deps_lock: BTreeMap::new(),
+            status: GoalLeaf::STATUS_OPEN,
+            reopen_epoch: 0,
+            escrow_lemma: 10_000_000_000,
+            winning_route_opt: None,
+            closed_by_tx_opt: None,
+            blocking_case_ids_sorted: vec![],
+            deferred_direct_closes_sorted: vec![],
+        };
+        let g_key = key_str(PREFIX_GOAL, "g/open");
+        let g_val = g_leaf.encode_canonical();
+        let g_rec_json = json!({
+            "tx_cid": hex::encode(g_cid),
+            "tx_header": tx_header_to_json(&g_hdr),
+            "outcome_cert": {},
+            "stub_lean_utf8_opt": null,
+            "goal_statements_utf8": [goal_stmt],
+        });
+
+        let mut t1 = JmtTree::new();
+        t1.insert_raw(&stub_key, &stub_val);
+        let mut t2 = JmtTree::new();
+        t2.insert_raw(&g_key, &g_val);
+        let hdr2 = BlockHeader {
+            genesis_hash: gh,
+            block_height: 2,
+            prev_block_hash: prev_hh,
+            orig_proposer_id: kps[0].0,
+            orig_round: 0,
+            timestamp_utc: 1_700_000_120,
+            body_hash: sha256(b"b2"),
+            proposer_bls_reveal: kps[0].2.sign_pop(&prev_seed),
+            roster_merkle_root: roster_root,
+            stubs_merkle_root: t1.root(),
+            goals_state_merkle_root: t2.root(),
+            gas_state_merkle_root: sha256(b"gas2"),
+            next_block_seed: sha256(b"seed-2"),
+            next_base_rate: 1_000_000,
+            next_ema_base_rate: 1_000_000,
+            next_transfer_fee_lemma: 2_000_000,
+        };
+        let fc2 = sign_fc(Network::Devnet, &gh, &hdr2, &kps, 3);
+
+        // 1. Omitting active stub from executed_records (censorship) MUST fail closed!
+        let omitted_stub_blk = json!({
+            "height": "2",
+            "header_hash": hex::encode(hdr2.header_hash()),
+            "header": block_header_to_json(&hdr2),
+            "finality_cert": finality_cert_to_json(&fc2),
+            "state_deltas": {
+                "tree0_roster_changes": [],
+                "tree1_stub_and_name_changes": [{
+                    "leaf_key_hex": hex::encode(&stub_key),
+                    "leaf_value_cbor_hex": hex::encode(&stub_val),
+                }],
+                "tree2_goal_changes": [{
+                    "leaf_key_hex": hex::encode(&g_key),
+                    "leaf_value_cbor_hex": hex::encode(&g_val),
+                }],
+            },
+            "executed_records": [g_rec_json],
+        });
+        let err = apply_result_block_to_db(&mut conn, &mut state, &omitted_stub_blk).unwrap_err();
+        assert!(
+            err.contains("omitted active Stub.lean"),
+            "expected stub omission error, got: {err}"
+        );
+
+        // 2. Omitting open goal statement from executed_records MUST fail closed!
+        let omitted_goal_blk = json!({
+            "height": "2",
+            "header_hash": hex::encode(hdr2.header_hash()),
+            "header": block_header_to_json(&hdr2),
+            "finality_cert": finality_cert_to_json(&fc2),
+            "state_deltas": {
+                "tree0_roster_changes": [],
+                "tree1_stub_and_name_changes": [{
+                    "leaf_key_hex": hex::encode(&stub_key),
+                    "leaf_value_cbor_hex": hex::encode(&stub_val),
+                }],
+                "tree2_goal_changes": [{
+                    "leaf_key_hex": hex::encode(&g_key),
+                    "leaf_value_cbor_hex": hex::encode(&g_val),
+                }],
+            },
+            "executed_records": [tx_execution_record_to_json(&rec)],
+        });
+        let err = apply_result_block_to_db(&mut conn, &mut state, &omitted_goal_blk).unwrap_err();
+        assert!(
+            err.contains("omitted open goal statement"),
+            "expected goal omission error, got: {err}"
+        );
+
+        // 3. Valid Block #2 with both records commits cleanly!
+        let valid_blk2 = json!({
+            "height": "2",
+            "header_hash": hex::encode(hdr2.header_hash()),
+            "header": block_header_to_json(&hdr2),
+            "finality_cert": finality_cert_to_json(&fc2),
+            "state_deltas": {
+                "tree0_roster_changes": [],
+                "tree1_stub_and_name_changes": [{
+                    "leaf_key_hex": hex::encode(&stub_key),
+                    "leaf_value_cbor_hex": hex::encode(&stub_val),
+                }],
+                "tree2_goal_changes": [{
+                    "leaf_key_hex": hex::encode(&g_key),
+                    "leaf_value_cbor_hex": hex::encode(&g_val),
+                }],
+            },
+            "executed_records": [tx_execution_record_to_json(&rec), g_rec_json],
+        });
+        apply_result_block_to_db(&mut conn, &mut state, &valid_blk2).unwrap();
+
+        // 4. Block #3 taints the stub (STATUS_TAINTED) AND closes the goal (STATUS_PROVED)!
+        let mut tainted_leaf = stub_leaf.clone();
+        tainted_leaf.status = StubLeaf::STATUS_TAINTED;
+        tainted_leaf.taint_reasons_sorted = vec![sha256(b"upstream-bad")];
+        let tainted_val = tainted_leaf.encode_canonical();
+
+        let mut closed_goal = g_leaf.clone();
+        closed_goal.status = GoalLeaf::STATUS_PROVED;
+        let closed_goal_val = closed_goal.encode_canonical();
+
+        t1.insert_raw(&stub_key, &tainted_val);
+        t2.insert_raw(&g_key, &closed_goal_val);
+        let hdr3 = BlockHeader {
+            genesis_hash: gh,
+            block_height: 3,
+            prev_block_hash: hdr2.header_hash(),
+            orig_proposer_id: kps[0].0,
+            orig_round: 0,
+            timestamp_utc: 1_700_000_180,
+            body_hash: sha256(b"b3"),
+            proposer_bls_reveal: kps[0].2.sign_pop(&hdr2.next_block_seed),
+            roster_merkle_root: roster_root,
+            stubs_merkle_root: t1.root(),
+            goals_state_merkle_root: t2.root(),
+            gas_state_merkle_root: sha256(b"gas3"),
+            next_block_seed: sha256(b"seed-3"),
+            next_base_rate: 1_000_000,
+            next_ema_base_rate: 1_000_000,
+            next_transfer_fee_lemma: 2_000_000,
+        };
+        let fc3 = sign_fc(Network::Devnet, &gh, &hdr3, &kps, 3);
+
+        // 4a. Malicious RPC trying to re-inject the tainted stub in Block #3 MUST FAIL CLOSED!
+        let reinject_stub_blk3 = json!({
+            "height": "3",
+            "header_hash": hex::encode(hdr3.header_hash()),
+            "header": block_header_to_json(&hdr3),
+            "finality_cert": finality_cert_to_json(&fc3),
+            "state_deltas": {
+                "tree0_roster_changes": [],
+                "tree1_stub_and_name_changes": [{
+                    "leaf_key_hex": hex::encode(&stub_key),
+                    "leaf_value_cbor_hex": hex::encode(&tainted_val),
+                }],
+                "tree2_goal_changes": [{
+                    "leaf_key_hex": hex::encode(&g_key),
+                    "leaf_value_cbor_hex": hex::encode(&closed_goal_val),
+                }],
+            },
+            "executed_records": [tx_execution_record_to_json(&rec)],
+        });
+        let err = apply_result_block_to_db(&mut conn, &mut state, &reinject_stub_blk3).unwrap_err();
+        assert!(
+            err.contains("unhealthy or patch-superseded"),
+            "expected tainted stub re-injection error, got: {err}"
+        );
+
+        // 4b. Malicious RPC trying to re-inject the closed goal statement in Block #3 MUST FAIL CLOSED!
+        let reinject_goal_blk3 = json!({
+            "height": "3",
+            "header_hash": hex::encode(hdr3.header_hash()),
+            "header": block_header_to_json(&hdr3),
+            "finality_cert": finality_cert_to_json(&fc3),
+            "state_deltas": {
+                "tree0_roster_changes": [],
+                "tree1_stub_and_name_changes": [{
+                    "leaf_key_hex": hex::encode(&stub_key),
+                    "leaf_value_cbor_hex": hex::encode(&tainted_val),
+                }],
+                "tree2_goal_changes": [{
+                    "leaf_key_hex": hex::encode(&g_key),
+                    "leaf_value_cbor_hex": hex::encode(&closed_goal_val),
+                }],
+            },
+            "executed_records": [g_rec_json],
+        });
+        let err = apply_result_block_to_db(&mut conn, &mut state, &reinject_goal_blk3).unwrap_err();
+        assert!(
+            err.contains("non-open goal"),
+            "expected closed goal re-injection error, got: {err}"
+        );
+
+        // 4c. Clean Block #3 prunes BOTH the tainted stub AND the closed goal!
+        let valid_blk3 = json!({
+            "height": "3",
+            "header_hash": hex::encode(hdr3.header_hash()),
+            "header": block_header_to_json(&hdr3),
+            "finality_cert": finality_cert_to_json(&fc3),
+            "state_deltas": {
+                "tree0_roster_changes": [],
+                "tree1_stub_and_name_changes": [{
+                    "leaf_key_hex": hex::encode(&stub_key),
+                    "leaf_value_cbor_hex": hex::encode(&tainted_val),
+                }],
+                "tree2_goal_changes": [{
+                    "leaf_key_hex": hex::encode(&g_key),
+                    "leaf_value_cbor_hex": hex::encode(&closed_goal_val),
+                }],
+            },
+            "executed_records": [],
+        });
+        apply_result_block_to_db(&mut conn, &mut state, &valid_blk3).unwrap();
+        let active_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM active_stubs", [], |r| r.get(0))
+            .unwrap();
+        let goal_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM open_goal_statements", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(active_cnt, 0, "tainted stub MUST be pruned from active_stubs");
+        assert_eq!(goal_cnt, 0, "closed goal MUST be pruned from open_goal_statements");
+    }
+
+    #[test]
+    fn r2d08_legacy_active_stubs_table_migrates_transitive_axioms_column() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE active_stubs (tx_cid TEXT PRIMARY KEY, stub_lean_utf8 TEXT NOT NULL);
+             INSERT INTO active_stubs (tx_cid, stub_lean_utf8) VALUES ('aa', '-- legacy');",
+        )
+        .unwrap();
+        init_catalog_schema(&conn).unwrap();
+        let row: (String, Option<String>) = conn
+            .query_row(
+                "SELECT stub_lean_utf8, transitive_axioms_json FROM active_stubs WHERE tx_cid = 'aa'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(row.0, "-- legacy");
+        assert_eq!(row.1, None);
+    }
+
+    #[tokio::test]
+    async fn r2c01_and_r2d08_trusted_checkpoint_cold_boot_populates_roster_history_and_axioms() {
+        let dir = temp_cat_dir("checkpoint");
+        let goals = vec![GenesisGoalEntry {
+            goal_id: "g/init".into(),
+            title: "Init".into(),
+            foundation: "mathlib-v4.36.0".into(),
+            deps_lock: BTreeMap::new(),
+            escrow_lemma: 10_000_000_000,
+            statement_raw_bytes: b"def InitGoal : Prop := True\n".to_vec(),
+        }];
+        let (genesis, kps) = make_test_genesis_and_kps(&goals);
+        let gh = genesis.genesis_hash();
+        let params = ProtocolParams::devnet_v1();
+        let (mem0, roots0) = MemStateStore::from_genesis(&genesis, &goals, &params).unwrap();
+        let roster0_vec: Vec<(Vec<u8>, Vec<u8>)> =
+            mem0.trees()[0].iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+
+        // Write genesis CBOR file (needed since checkpoint height=1 lookback reaches height 0/1)
+        let gen_path = dir.join("genesis.cbor");
+        fs::write(&gen_path, genesis.encode_canonical()).unwrap();
+
+        // Build Block #1 with 1 active stub + transitive_axioms
+        let wallet_kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x88; 32]).unwrap();
+        let stub_body = "-- certified stub\naxiom cp_ok : Prop\n";
+        let axioms = vec![
+            "Classical.choice".to_string(),
+            "Quot.sound".to_string(),
+            "propext".to_string(),
+        ];
+        let (tx_cid, stub_leaf, _rec) = make_proof_tx_and_record(
+            gh,
+            &wallet_kp,
+            1,
+            "Demo.Cp",
+            stub_body,
+            axioms.clone(),
+            kps[0].0,
+        );
+        let stub_key = key_hash32(PREFIX_STUB, &tx_cid);
+        let stub_val = stub_leaf.encode_canonical();
+        let mut t1 = JmtTree::new();
+        t1.insert_raw(&stub_key, &stub_val);
+
+        let hdr1 = BlockHeader {
+            genesis_hash: gh,
+            block_height: 1,
+            prev_block_hash: roots0.genesis_state_hash,
+            orig_proposer_id: kps[0].0,
+            orig_round: 0,
+            timestamp_utc: 1_700_000_060,
+            body_hash: sha256(b"b1"),
+            proposer_bls_reveal: kps[0].2.sign_pop(&genesis.genesis_seed),
+            roster_merkle_root: roots0.roster_merkle_root_0,
+            stubs_merkle_root: t1.root(),
+            goals_state_merkle_root: roots0.goals_merkle_root_0,
+            gas_state_merkle_root: roots0.gas_merkle_root_0,
+            next_block_seed: sha256(b"seed-1"),
+            next_base_rate: 1_000_000,
+            next_ema_base_rate: 1_000_000,
+            next_transfer_fee_lemma: 2_000_000,
+        };
+        let fc1 = sign_fc(Network::Devnet, &gh, &hdr1, &kps, 3);
+
+        let snap_payload = StateSnapshotPayload {
+            anchor_header: SnapshotAnchorHeader::Block {
+                header: hdr1.clone(),
+                finality_cert: fc1.clone(),
+                recovery_bundle: vec![],
+            },
+            state_trees: SnapshotStateTrees {
+                trees: [
+                    roster0_vec.clone(),
+                    vec![(stub_key.clone(), stub_val.clone())],
+                    mem0.trees()[2]
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect(),
+                    mem0.trees()[3]
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect(),
+                ],
+            },
+            certified_lookback_window: SnapshotLookbackWindow {
+                headers_sorted: vec![(hdr1.clone(), fc1)],
+                rosters_sorted: vec![(0, roster0_vec.clone()), (1, roster0_vec)],
+            },
+            active_auxiliary_payloads: SnapshotAuxiliaryPayloads {
+                open_goal_statements: vec![(
+                    "g/init".into(),
+                    b"def InitGoal : Prop := True\n".to_vec(),
+                )],
+                active_case_evidence: vec![],
+            },
+            archivable_metadata_index: vec![],
+        };
+        let snap_cbor = snap_payload.encode_canonical();
+        let (snap_chunks, snap_hashes) = split_snapshot_chunks(&snap_cbor, 65_536);
+        let snap_manifest = StateSnapshotManifest {
+            version: SNAPSHOT_VERSION_V1,
+            network: Network::Devnet,
+            genesis_hash: gh,
+            height: 1,
+            block_header_hash: hdr1.header_hash(),
+            state_roots: [
+                hdr1.roster_merkle_root,
+                hdr1.stubs_merkle_root,
+                hdr1.goals_state_merkle_root,
+                hdr1.gas_state_merkle_root,
+            ],
+            chunk_size_bytes: 65_536,
+            total_payload_bytes: snap_cbor.len() as u64,
+            chunk_hashes: snap_hashes,
+        };
+        let snap_sha = snap_manifest.manifest_sha256();
+        let snap_man_json =
+            state_snapshot_manifest_to_json(&snap_manifest, &hex::encode(snap_sha));
+
+        let stub_bundle_payload = StubBundlePayload {
+            tree1_leaves_sorted: vec![(stub_key, stub_val)],
+            active_stubs_sorted: vec![(tx_cid, stub_body.as_bytes().to_vec())],
+            active_stub_axioms_sorted: vec![(tx_cid, axioms.clone())],
+        };
+        let stub_bundle_zstd =
+            compress_bundle_zstd(&stub_bundle_payload.encode_canonical()).unwrap();
+        let (stub_chunks, stub_hashes) = split_snapshot_chunks(&stub_bundle_zstd, 65_536);
+        let stub_manifest = StubBundleManifest {
+            version: SNAPSHOT_VERSION_V1,
+            network: Network::Devnet,
+            genesis_hash: gh,
+            height: 1,
+            block_header_hash: hdr1.header_hash(),
+            stubs_merkle_root: hdr1.stubs_merkle_root,
+            active_stub_count: 1,
+            chunk_size_bytes: 65_536,
+            total_payload_bytes: stub_bundle_zstd.len() as u64,
+            chunk_hashes: stub_hashes,
+        };
+        let stub_man_json = stub_bundle_manifest_to_json(
+            &stub_manifest,
+            &hex::encode(stub_manifest.manifest_sha256()),
+        );
+
+        // Spawn loopback HTTP mock serving status, manifests, chunks, and empty catch-up
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let gh_hex = hex::encode(gh);
+        let hh1_hex = hex::encode(hdr1.header_hash());
+        let snap_chunks_srv = snap_chunks.clone();
+        let stub_chunks_srv = stub_chunks.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 16_384];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req_txt = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req_txt.lines().next().unwrap_or("");
+                if first_line.starts_with("GET /bundles/state/1/chunk/0 ") {
+                    let body = &snap_chunks_srv[0];
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes()).await;
+                    let _ = s.write_all(body).await;
+                } else if first_line.starts_with("GET /bundles/stubs/1/chunk/0 ") {
+                    let body = &stub_chunks_srv[0];
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes()).await;
+                    let _ = s.write_all(body).await;
+                } else if let Some((_, body_str)) = req_txt.split_once("\r\n\r\n") {
+                    let req_v: Value = serde_json::from_str(body_str).unwrap_or(Value::Null);
+                    let method = req_v.get("method").and_then(Value::as_str).unwrap_or("");
+                    let result = match method {
+                        "lmr_getStatus" => json!({
+                            "chain": {
+                                "network": "devnet",
+                                "genesis_hash": gh_hex,
+                                "chain_context_hash": gh_hex,
+                                "latest_height": "1",
+                                "latest_header_hash": hh1_hex,
+                            }
+                        }),
+                        "lmr_getBundleManifest" => {
+                            match req_v["params"]["kind"].as_str().unwrap_or("") {
+                                "state" => snap_man_json.clone(),
+                                "stubs" => stub_man_json.clone(),
+                                _ => Value::Null,
+                            }
+                        }
+                        "lmr_getBlocks" => json!({ "blocks": [], "next_height_opt": null }),
+                        _ => Value::Null,
+                    };
+                    let resp_body = json!({ "jsonrpc": "2.0", "id": 1, "result": result }).to_string();
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = s.write_all(hdr.as_bytes()).await;
+                }
+                let _ = s.shutdown().await;
+            }
+        });
+
+        let client = RpcClient::new(&format!("http://{addr}"));
+        let cat_out = dir.join("cat_out");
+
+        // 1. Cold-boot WITHOUT --genesis or --trusted-checkpoint at height 1 MUST fail closed (`R2C-01`)!
+        let err = run_catalog_sync(&client, &cat_out, CatalogSyncOptions::default())
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("SECURITY VIOLATION") && err.contains("trust anchor"),
+            "expected unanchored cold-boot rejection, got: {err}"
+        );
+
+        // 2. Cold-boot WITH --trusted-checkpoint + --genesis SUCCEEDS and populates roster_history + axioms!
+        let rep = run_catalog_sync(
+            &client,
+            &cat_out,
+            CatalogSyncOptions {
+                genesis_path: Some(gen_path),
+                trusted_checkpoint: Some((1, snap_sha)),
+                ..CatalogSyncOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(rep.cold_boot_height, Some(1));
+        assert_eq!(rep.synced_height, 1);
+        assert_eq!(rep.stubs_verified, 1);
+        assert_eq!(rep.goals_verified, 1);
+
+        // Verify `transitive_axioms_json` persisted from `StubBundlePayload.active_stub_axioms_sorted` (`R2D-08`)!
+        let conn = Connection::open(cat_out.join("catalog.sqlite")).unwrap();
+        let saved_ax: String = conn
+            .query_row(
+                "SELECT transitive_axioms_json FROM active_stubs WHERE tx_cid = ?1",
+                params![hex::encode(tx_cid)],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            saved_ax,
+            "[\"Classical.choice\",\"Quot.sound\",\"propext\"]"
+        );
+
+        // Verify `load_catalog_trust_context` resolves `prev_roster_for_target` at height 1 AND `roster_and_seed_at_ref`!
+        let ctx = load_catalog_trust_context(&cat_out, 1, Some(1)).unwrap();
+        assert_eq!(ctx.header_hash_at_target, Some(hdr1.header_hash()));
+        assert!(ctx.prev_roster_for_target.is_some());
+        assert_eq!(ctx.prev_seed_at_target, Some(genesis.genesis_seed));
+        let (ref_roster, ref_seed) = ctx.roster_and_seed_at_ref.unwrap();
+        assert_eq!(ref_roster.len(), 4);
+        assert_eq!(ref_seed, hdr1.next_block_seed);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn r2c02_malicious_latest_height_zero_cannot_bypass_jmt_verification() {
+        let dir = temp_cat_dir("h0_bypass");
+        let gh = sha256(b"h0-bypass-gen");
+        let gh_hex = hex::encode(gh);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8_192];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req_txt = String::from_utf8_lossy(&buf[..n]);
+                if let Some((_, body_str)) = req_txt.split_once("\r\n\r\n") {
+                    let req_v: Value = serde_json::from_str(body_str).unwrap_or(Value::Null);
+                    let method = req_v.get("method").and_then(Value::as_str).unwrap_or("");
+                    let result = match method {
+                        "lmr_getStatus" => json!({
+                            "chain": {
+                                "network": "devnet",
+                                "genesis_hash": gh_hex,
+                                "chain_context_hash": gh_hex,
+                                "latest_height": "0",
+                                "latest_header_hash": hex::encode([0u8; 32]),
+                            }
+                        }),
+                        // Malicious RPC would try to serve forged block #1 if Step 2 ran!
+                        "lmr_getBlocks" => json!({
+                            "blocks": [{ "height": "1", "header": {} }],
+                            "next_height_opt": null,
+                        }),
+                        _ => Value::Null,
+                    };
+                    let resp_body =
+                        json!({ "jsonrpc": "2.0", "id": 1, "result": result }).to_string();
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = s.write_all(hdr.as_bytes()).await;
+                }
+                let _ = s.shutdown().await;
+            }
+        });
+
+        let client = RpcClient::new(&format!("http://{addr}"));
+        let rep = run_catalog_sync(&client, &dir, CatalogSyncOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(rep.synced_height, 0);
+        assert_eq!(rep.blocks_applied, 0);
+        let conn = Connection::open(dir.join("catalog.sqlite")).unwrap();
+        // Must NOT have poisoned meta with verified_jmt_trees='0'
+        assert_eq!(get_meta_str(&conn, "verified_jmt_trees").unwrap(), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn r2c09_watch_handles_lagged_latest_height_and_propagates_disconnect() {
+        // 1. Unit-check notification height extraction for BOTH `header` and `lagged` events
+        let hdr_ev = json!({
+            "jsonrpc": "2.0",
+            "method": "lmr_subscription",
+            "params": {
+                "subscription_id": "sub-1",
+                "event": "header",
+                "data": { "height": "42" }
+            }
+        });
+        assert_eq!(
+            extract_watch_notification_height(&hdr_ev, Some("sub-1")).unwrap(),
+            Some(42)
+        );
+        let lag_ev = json!({
+            "jsonrpc": "2.0",
+            "method": "lmr_subscription",
+            "params": {
+                "subscription_id": "sub-1",
+                "event": "lagged",
+                "data": { "skipped": "50", "from_height": "10", "latest_height": "99" }
+            }
+        });
+        assert_eq!(
+            extract_watch_notification_height(&lag_ev, Some("sub-1")).unwrap(),
+            Some(99)
+        );
+        let err_ev = json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "error": { "code": -32000, "message": "rate limited" }
+        });
+        assert!(extract_watch_notification_height(&err_ev, Some("sub-1")).is_err());
+
+        // 2. Disconnecting WS server MUST return Err (never Ok(()) / exit 0!)
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await
+                && let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await
+            {
+                let _ = ws.next().await;
+                let ack = json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": { "subscription_id": "sub-1" }
+                });
+                let _ = ws.send(Message::Text(ack.to_string().into())).await;
+                let _ = ws.close(None).await;
+            }
+        });
+        let client = RpcClient::new(&format!("http://{addr}"));
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_catalog_schema(&conn).unwrap();
+        let mut state = CatalogTipState {
+            network: Network::Devnet,
+            genesis_hash: sha256(b"w-gen"),
+            chain_context_hash: sha256(b"w-gen"),
+            height: 1,
+            header_hash: sha256(b"w-hh"),
+            next_block_seed: sha256(b"w-seed"),
+            tree1_jmt: Some(JmtTree::new()),
+            tree2_jmt: Some(JmtTree::new()),
+            roster_leaves: Some(BTreeMap::new()),
+        };
+        let mut applied = 0u64;
+        let err = watch_catalog_headers_with_timeouts(
+            &client,
+            &mut conn,
+            &mut state,
+            &mut applied,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.contains("WS closed") || err.contains("WS connection closed"),
+            "expected WS disconnect error propagation, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn r2c01_genesis_cold_boot_replays_block_one_with_quorum_and_jmt_and_rejects_bad_patch() {
+        let dir = temp_cat_dir("genesis_boot");
+        let goals = vec![GenesisGoalEntry {
+            goal_id: "g/genesis".into(),
+            title: "Genesis Goal".into(),
+            foundation: "mathlib-v4.36.0".into(),
+            deps_lock: BTreeMap::new(),
+            escrow_lemma: 10_000_000_000,
+            statement_raw_bytes: b"def GenGoal : Prop := True\n".to_vec(),
+        }];
+        let (genesis, kps) = make_test_genesis_and_kps(&goals);
+        let gh = genesis.genesis_hash();
+        let params = ProtocolParams::devnet_v1();
+        let (mem0, roots0) = MemStateStore::from_genesis(&genesis, &goals, &params).unwrap();
+
+        let gen_path = dir.join("genesis.cbor");
+        fs::write(&gen_path, genesis.encode_canonical()).unwrap();
+        let gg_cbor = lemmarium_protocol::cbor::encode_cbor(
+            &lemmarium_protocol::cbor::CborValue::Array(
+                goals.iter().map(CanonicalCbor::to_cbor).collect(),
+            ),
+        );
+        let gg_path = dir.join("genesis-goals.cbor.zst");
+        fs::write(&gg_path, encode_wire_zstd(&gg_cbor).unwrap()).unwrap();
+
+        // Build Block #1 linking to `roots0.genesis_state_hash` and signed by 3-of-4 genesis seeds!
+        let wallet_kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x66; 32]).unwrap();
+        let stub_body = "-- block 1 stub\naxiom b1 : Prop\n";
+        let (tx_cid, stub_leaf, rec) = make_proof_tx_and_record(
+            gh,
+            &wallet_kp,
+            1,
+            "Demo.B1",
+            stub_body,
+            vec!["propext".into()],
+            kps[0].0,
+        );
+        let stub_key = key_hash32(PREFIX_STUB, &tx_cid);
+        let stub_val = stub_leaf.encode_canonical();
+        let mut t1 = JmtTree::new();
+        t1.insert_raw(&stub_key, &stub_val);
+
+        let hdr1 = BlockHeader {
+            genesis_hash: gh,
+            block_height: 1,
+            prev_block_hash: roots0.genesis_state_hash,
+            orig_proposer_id: kps[0].0,
+            orig_round: 0,
+            timestamp_utc: 1_700_000_060,
+            body_hash: sha256(b"gb1"),
+            proposer_bls_reveal: kps[0].2.sign_pop(&genesis.genesis_seed),
+            roster_merkle_root: roots0.roster_merkle_root_0,
+            stubs_merkle_root: t1.root(),
+            goals_state_merkle_root: roots0.goals_merkle_root_0,
+            gas_state_merkle_root: roots0.gas_merkle_root_0,
+            next_block_seed: sha256(b"g-seed-1"),
+            next_base_rate: 1_000_000,
+            next_ema_base_rate: 1_000_000,
+            next_transfer_fee_lemma: 2_000_000,
+        };
+        let fc1 = sign_fc(Network::Devnet, &gh, &hdr1, &kps, 3);
+        let blk1_json = json!({
+            "height": "1",
+            "header_hash": hex::encode(hdr1.header_hash()),
+            "header": block_header_to_json(&hdr1),
+            "finality_cert": finality_cert_to_json(&fc1),
+            "state_deltas": {
+                "tree0_roster_changes": [],
+                "tree1_stub_and_name_changes": [{
+                    "leaf_key_hex": hex::encode(&stub_key),
+                    "leaf_value_cbor_hex": hex::encode(&stub_val),
+                }],
+                "tree2_goal_changes": [],
+            },
+            "executed_records": [tx_execution_record_to_json(&rec)],
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let gh_hex = hex::encode(gh);
+        let hh1_hex = hex::encode(hdr1.header_hash());
+        let blk1_srv = blk1_json.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 16_384];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req_txt = String::from_utf8_lossy(&buf[..n]);
+                if let Some((_, body_str)) = req_txt.split_once("\r\n\r\n") {
+                    let req_v: Value = serde_json::from_str(body_str).unwrap_or(Value::Null);
+                    let method = req_v.get("method").and_then(Value::as_str).unwrap_or("");
+                    let result = match method {
+                        "lmr_getStatus" => json!({
+                            "chain": {
+                                "network": "devnet",
+                                "genesis_hash": gh_hex,
+                                "chain_context_hash": gh_hex,
+                                "latest_height": "1",
+                                "latest_header_hash": hh1_hex,
+                            }
+                        }),
+                        "lmr_getBlocks" => {
+                            if req_v["params"]["from_height"].as_str() == Some("1") {
+                                json!({ "blocks": [blk1_srv], "next_height_opt": null })
+                            } else {
+                                json!({ "blocks": [], "next_height_opt": null })
+                            }
+                        }
+                        _ => Value::Null,
+                    };
+                    let resp_body =
+                        json!({ "jsonrpc": "2.0", "id": 1, "result": result }).to_string();
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = s.write_all(hdr.as_bytes()).await;
+                }
+                let _ = s.shutdown().await;
+            }
+        });
+
+        let client = RpcClient::new(&format!("http://{addr}"));
+        let cat_out = dir.join("cat");
+        let rep = run_catalog_sync(
+            &client,
+            &cat_out,
+            CatalogSyncOptions {
+                genesis_path: Some(gen_path),
+                genesis_goals_path: Some(gg_path),
+                ..CatalogSyncOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(rep.cold_boot_height, Some(0));
+        assert_eq!(rep.blocks_applied, 1);
+        assert_eq!(rep.synced_height, 1);
+        assert_eq!(rep.goals_verified, 1);
+
+        // Verify unreferenced `0x03 ProofPatch` injection is rejected by `verify_and_extract_block_records` (`R2C-03`)!
+        let patch_src = b"theorem patched : True := trivial\n";
+        let patch_bref = ContentBlobRef {
+            role: 1,
+            cid: sha256(patch_src),
+            raw_bytes: patch_src.len() as u32,
+            chunk_root: chunk_root(patch_src).unwrap(),
+        };
+        let mut p_hdr = TxHeader {
+            version: 1,
+            network: Network::Devnet,
+            chain_context_hash: gh,
+            sender: wallet_kp.wallet_id(),
+            sender_pubkey_opt: Some(wallet_kp.public_key()),
+            seq_num: 9,
+            block_ref: 1,
+            payload_head: TxPayloadHead::ProofPatch {
+                target_tx_cid: tx_cid,
+                foundation: "mathlib-v4.36.0".into(),
+                compute_units: 1,
+                priority_tip_lemma: 0,
+                deps_lock: BTreeMap::new(),
+                content_manifest: vec![patch_bref],
+            },
+            sig: AuthSig {
+                alg_id: SIG_ALG_ED25519,
+                sig_bytes: vec![0u8; 64],
+            },
+        };
+        let patch_cid = p_hdr.tx_cid();
+        p_hdr.sig = wallet_kp.sign_deterministic(&patch_cid).unwrap();
+        let patch_stub = "-- patch stub\naxiom b1 : Prop\n";
+        let patch_scid = sha256(patch_stub.as_bytes());
+        let patch_leaf = StubLeaf {
+            tx_kind: TAG_TX_PROOF_PATCH,
+            status: StubLeaf::STATUS_CONFIRMED,
+            foundation: "mathlib-v4.36.0".into(),
+            stub_cid_opt: Some(patch_scid),
+            exported_decls_hash: stub_leaf.exported_decls_hash,
+            used_dep_cids_sorted: vec![],
+            taint_reasons_sorted: vec![],
+            active_patch_cid_opt: None,
+            orig_revoked: false,
+            sender: wallet_kp.wallet_id(),
+            cu_declared: 1,
+            signers_sorted: vec![kps[0].0],
+        };
+        let mut p_outcome = CommitteeOutcome {
+            tx_cid: patch_cid,
+            block_ref: 1,
+            verdict_kind: CommitteeOutcome::VERDICT_PASS,
+            reject_kind: CommitteeOutcome::REJECT_NONE,
+            verdict_hash: [0u8; 32],
+            stub_cid: Some(patch_scid),
+            goal_match: CommitteeOutcome::GOAL_MATCH_NONE,
+            matched_decl: None,
+            used_dep_cids: vec![],
+            transitive_axioms: vec!["propext".into()],
+            exported_decls: vec![],
+        };
+        p_outcome.verdict_hash = p_outcome.calc_verdict_hash(Network::Devnet, &gh, "mathlib-v4.36.0");
+        let p_rec = TxExecutionRecord {
+            tx_header: p_hdr,
+            outcome_cert: CommitteeOutcomeCert {
+                attempt: 0,
+                outcome: p_outcome,
+                attestations: vec![],
+            },
+            stub_lean_zstd: Some(encode_wire_zstd(patch_stub.as_bytes()).unwrap()),
+            goal_statements_zstd: vec![],
+        };
+        let p_rec_json = tx_execution_record_to_json(&p_rec);
+
+        // Root does NOT point `active_patch_cid_opt` to `patch_cid` -> MUST REJECT!
+        let err = verify_and_extract_block_records(
+            std::slice::from_ref(&p_rec_json),
+            true,
+            false,
+            |cid| {
+                if *cid == patch_cid {
+                    Ok(Some(patch_leaf.clone()))
+                } else if *cid == tx_cid {
+                    Ok(Some(stub_leaf.clone()))
+                } else {
+                    Ok(None)
+                }
+            },
+            |_| Ok(None),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("not actively referenced"),
+            "expected unreferenced 0x03 patch rejection, got: {err}"
+        );
+
+        // When healthy 0x01 root points `active_patch_cid_opt = Some(patch_cid)` -> ACCEPTS!
+        let mut healed_root = stub_leaf.clone();
+        healed_root.status = StubLeaf::STATUS_HEALED;
+        healed_root.active_patch_cid_opt = Some(patch_cid);
+        let (v_stubs, _) = verify_and_extract_block_records(
+            &[p_rec_json],
+            true,
+            false,
+            |cid| {
+                if *cid == patch_cid {
+                    Ok(Some(patch_leaf.clone()))
+                } else if *cid == tx_cid {
+                    Ok(Some(healed_root.clone()))
+                } else {
+                    Ok(None)
+                }
+            },
+            |_| Ok(None),
+        )
+        .unwrap();
+        assert_eq!(v_stubs.len(), 1);
+        assert_eq!(v_stubs[0].tx_cid, patch_cid);
+
+        // Also test `bridge_lagging_bundle_tree` rejecting an omitted active stub (`R2C-03`)!
+        let omit_blk1 = json!({
+            "height": "1",
+            "header_hash": hex::encode(hdr1.header_hash()),
+            "header": block_header_to_json(&hdr1),
+            "finality_cert": finality_cert_to_json(&fc1),
+            "state_deltas": {
+                "tree0_roster_changes": [],
+                "tree1_stub_and_name_changes": [{
+                    "leaf_key_hex": hex::encode(&stub_key),
+                    "leaf_value_cbor_hex": hex::encode(&stub_val),
+                }],
+                "tree2_goal_changes": [],
+            },
+            "executed_records": [],
+        });
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener2.accept().await {
+                let mut buf = vec![0u8; 8_192];
+                let _ = s.read(&mut buf).await;
+                let resp_body = json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": { "blocks": [omit_blk1], "next_height_opt": null }
+                })
+                .to_string();
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = s.write_all(hdr.as_bytes()).await;
+                let _ = s.shutdown().await;
+            }
+        });
+        let client2 = RpcClient::new(&format!("http://{addr2}"));
+        let mut t1_map = BTreeMap::new();
+        let mut t1_jmt = JmtTree::new();
+        let mut s_map = BTreeMap::new();
+        let mut ax_map = BTreeMap::new();
+        let mut t2_map = BTreeMap::new();
+        let mut t2_jmt = JmtTree::new();
+        let mut g_map = BTreeMap::new();
+        let mut b_hdrs = Vec::new();
+        let err = bridge_lagging_bundle_tree(
+            &client2,
+            Network::Devnet,
+            &gh,
+            &gh,
+            0,
+            roots0.genesis_state_hash,
+            genesis.genesis_seed,
+            mem0.trees()[0].clone(),
+            1,
+            hdr1.header_hash(),
+            true,
+            &mut t1_map,
+            &mut t1_jmt,
+            &mut s_map,
+            &mut ax_map,
+            &mut t2_map,
+            &mut t2_jmt,
+            &mut g_map,
+            &mut b_hdrs,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.contains("omitted active Stub.lean"),
+            "expected bridge completeness rejection, got: {err}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

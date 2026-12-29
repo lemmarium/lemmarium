@@ -1099,4 +1099,70 @@ mod tests {
         asm.prune_committed_through(7);
         assert!(!asm.has_active_inflight());
     }
+
+    #[test]
+    fn s2d_inline_small_block_reconstructs_immediately_and_marks_completed_r2a06() {
+        let kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x04; 32]).unwrap();
+        let pid = kp.public_key().derive_node_id();
+        let ctx = sha256(b"s2d-inline");
+
+        let body = BlockBody::default();
+        let header = BlockHeader {
+            genesis_hash: [0x11; 32],
+            block_height: 3,
+            prev_block_hash: [0x22; 32],
+            orig_proposer_id: pid,
+            orig_round: 0,
+            timestamp_utc: 1_700_000_003,
+            body_hash: body.body_hash(),
+            proposer_bls_reveal: SeedReveal {
+                seed_alg_id: SEED_ALG_BLS12_381,
+                sig_bytes: vec![0u8; BLS12_381_SIG_LEN],
+            },
+            roster_merkle_root: [0u8; 32],
+            stubs_merkle_root: [0u8; 32],
+            goals_state_merkle_root: [0u8; 32],
+            gas_state_merkle_root: [0u8; 32],
+            next_block_seed: [0x33; 32],
+            next_base_rate: 1,
+            next_ema_base_rate: 1,
+            next_transfer_fee_lemma: 1,
+        };
+        let small_blk = Block {
+            header,
+            body,
+            finality_cert: FinalityCert {
+                round: 0,
+                precommits: Vec::new(),
+            },
+        };
+        let hh = small_blk.header.header_hash();
+        let (ann, shards) =
+            build_announce_and_shards(&small_blk, pid, &kp, Network::Devnet, &ctx).unwrap();
+        assert!(ann.inline_body_opt.is_some());
+        let fec = s2d_fec_params(ann.body_cbor_len as usize).unwrap();
+
+        let mut asm = S2dAssembler::new(8);
+        let out = asm.on_verified_announce(ann, fec).unwrap();
+        match out {
+            AnnounceOutcome::ReconstructedInline { block, all_shards } => {
+                assert_eq!(block.header.header_hash(), hh);
+                assert_eq!(all_shards, shards);
+                assert_ne!(full_shard_bitmask(all_shards.len()), 0);
+            }
+            other => panic!("expected ReconstructedInline, got {other:?}"),
+        }
+        // Subsequent shard push for the already-completed inline block yields Duplicate
+        let push = BlockShardPush {
+            block_height: 3,
+            header_hash: hh,
+            shard_index: 0,
+            shard_bytes: shards[0].clone(),
+            announce_opt: None,
+        };
+        assert!(matches!(
+            asm.on_shard_push(pid, &push),
+            Ok(ShardIngestOutcome::Duplicate)
+        ));
+    }
 }

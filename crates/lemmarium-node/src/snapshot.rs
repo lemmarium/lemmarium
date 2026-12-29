@@ -1,17 +1,18 @@
 //! Trusted Checkpoint State Snapshot Exporter & Verifying Importer (`SPEC-03 §4.1`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use lemmarium_crypto::{Hash32, sha256};
 use lemmarium_protocol::cbor::{CanonicalCbor, decode_strict_cbor};
 use lemmarium_protocol::executor::BlockHistoryView;
+use lemmarium_protocol::merkle::chunk_root;
 use lemmarium_protocol::snapshot::{
-    MAX_SNAPSHOT_CHUNK_BYTES, SNAPSHOT_VERSION_V1, SnapshotAnchorHeader, SnapshotAuxiliaryPayloads,
-    SnapshotLookbackWindow, SnapshotStateTrees, StateSnapshotManifest, StateSnapshotPayload,
-    split_snapshot_chunks, verify_snapshot_payload,
+    ActiveCaseBlob, MAX_SNAPSHOT_CHUNK_BYTES, SNAPSHOT_VERSION_V1, SnapshotAnchorHeader,
+    SnapshotAuxiliaryPayloads, SnapshotLookbackWindow, SnapshotStateTrees, StateSnapshotManifest,
+    StateSnapshotPayload, split_snapshot_chunks, verify_snapshot_payload,
 };
 use lemmarium_protocol::state_leaves::{CaseLeaf, GoalLeaf, PREFIX_CASE, PREFIX_GOAL};
-use lemmarium_protocol::state_view::{StateTreeId, StateView};
+use lemmarium_protocol::state_view::StateTreeId;
 
 use crate::archive::ArchiveDaStore;
 use crate::storage::{SqliteChainStore, StorageError};
@@ -69,27 +70,56 @@ pub fn export_checkpoint_snapshot(
     };
 
     // 3. `certified_lookback_window`: strictly contiguous headers ending at `H_cp` + ONLY anchored
-    //    roster heights (`0` iff block 1 is included or `H_cp == 0`, every `hdr.block_height` in
-    //    `headers_sorted`, and always `H_cp` — NEVER unanchored out-of-window heights, `P3D-19`)!
+    //    roster heights covering `[H_cp - (tx_inclusion_window_blocks - 1) ..= H_cp]`, `H_cp - 1`,
+    //    and every active `STATUS_IN_REVIEW` `0x24` case's `panel_height` (`P3D-19`, `R2B-04`, `R2D-08`)!
     let mut headers_sorted = Vec::new();
     let mut needed_roster_heights: BTreeSet<u64> = BTreeSet::new();
-    let params_cp = store.params_at(h_cp.max(1));
-    let lookback_span = DEFAULT_LOOKBACK_BLOCKS.max(params_cp.tx_inclusion_window_blocks);
+    let mut required_roster_heights: BTreeSet<u64> = BTreeSet::new();
+    let params_cp = store.params_at(h_cp);
+    let window_start = h_cp.saturating_sub(params_cp.tx_inclusion_window_blocks.saturating_sub(1));
+    for rh in window_start..=h_cp {
+        required_roster_heights.insert(rh);
+    }
+    if h_cp >= 1 {
+        required_roster_heights.insert(h_cp - 1);
+    }
 
-    if h_cp > 0 {
-        let mut from_h = h_cp.saturating_sub(lookback_span).max(1);
-        // Extend contiguous header lookback back to any active `0x24` case `panel_height` ONLY if
-        // local header history covers it (so every emitted roster height remains strictly anchored!).
-        for (_, raw) in store.scan_prefix(StateTreeId::Goals, &[PREFIX_CASE]) {
-            if let Ok(cv) = decode_strict_cbor(&raw)
-                && let Ok(case) = CaseLeaf::from_cbor(&cv)
-                && case.status == CaseLeaf::STATUS_IN_REVIEW
-                && case.panel_height > 0
-                && case.panel_height < from_h
-                && store.get_header_and_cert(case.panel_height)?.is_some()
-            {
-                from_h = case.panel_height;
+    let mut active_filed_blocks: BTreeSet<u64> = BTreeSet::new();
+    let mut min_in_review_panel_h: Option<u64> = None;
+    for (k, raw) in &state_trees.trees[2] {
+        if k.len() == 33
+            && k[0] == PREFIX_CASE
+            && let Ok(cv) = decode_strict_cbor(raw)
+            && let Ok(case) = CaseLeaf::from_cbor(&cv)
+        {
+            if case.is_active() {
+                active_filed_blocks.insert(case.filed_block);
             }
+            if case.status == CaseLeaf::STATUS_IN_REVIEW {
+                required_roster_heights.insert(case.panel_height);
+                if case.panel_height == 0 {
+                    needed_roster_heights.insert(0);
+                } else {
+                    min_in_review_panel_h = Some(
+                        min_in_review_panel_h
+                            .map_or(case.panel_height, |cur| cur.min(case.panel_height)),
+                    );
+                }
+            }
+        }
+    }
+
+    let lookback_span = DEFAULT_LOOKBACK_BLOCKS.max(params_cp.tx_inclusion_window_blocks);
+    if h_cp > 0 {
+        let mut from_h = h_cp
+            .saturating_sub(lookback_span)
+            .max(1)
+            .min(window_start.max(1))
+            .min(h_cp.saturating_sub(1).max(1));
+        if let Some(panel_h) = min_in_review_panel_h
+            && panel_h < from_h
+        {
+            from_h = panel_h;
         }
         // Walk backwards from `h_cp` down to `from_h`, stopping at any gap so `headers_sorted` is
         // guaranteed contiguous ending at `h_cp`.
@@ -104,10 +134,24 @@ pub fn export_checkpoint_snapshot(
         headers_sorted.reverse();
 
         needed_roster_heights.insert(h_cp);
+        if window_start == 0 {
+            needed_roster_heights.insert(0);
+        }
         for (hdr, _) in &headers_sorted {
             needed_roster_heights.insert(hdr.block_height);
             if hdr.block_height == 1 {
                 needed_roster_heights.insert(0);
+            }
+        }
+        for &rh in &required_roster_heights {
+            if rh >= 1
+                && !headers_sorted
+                    .iter()
+                    .any(|(hdr, _)| hdr.block_height == rh)
+            {
+                return Err(StorageError::Protocol(format!(
+                    "missing required lookback header at height {rh} for checkpoint {h_cp}"
+                )));
             }
         }
     } else {
@@ -120,6 +164,10 @@ pub fn export_checkpoint_snapshot(
             rosters_sorted.push((rh, state_trees.trees[0].clone()));
         } else if let Some(leaves) = store.get_raw_tree0_snapshot(rh)? {
             rosters_sorted.push((rh, leaves));
+        } else if required_roster_heights.contains(&rh) {
+            return Err(StorageError::Protocol(format!(
+                "missing required lookback roster snapshot at height {rh} for checkpoint {h_cp}"
+            )));
         }
     }
 
@@ -177,6 +225,35 @@ pub fn export_checkpoint_snapshot(
     //    hot witnesses MUST receive exact heights so `S_required(H_cp + 1 .. H_cp + seal_grace_blocks)` matches!)
     let archivable_metadata_index = store.get_archivable_items_with_height_through(h_cp)?;
 
+    // 5b. Populate `active_case_evidence` for all active `0x24` disputes whose `role == 5` challenge
+    //     blobs are present in `archivable_metadata_index` at `case.filed_block` and readable from
+    //     `archive_store` (`R2D-08`, strictly matching `verify_snapshot_payload`).
+    let mut active_case_evidence: Vec<(Hash32, Vec<ActiveCaseBlob>)> = Vec::new();
+    if !active_filed_blocks.is_empty()
+        && let Some(arch) = archive_store
+    {
+        let mut by_tx: BTreeMap<Hash32, BTreeMap<u16, Vec<u8>>> = BTreeMap::new();
+        for (inc_h, item) in &archivable_metadata_index {
+            if item.content_role == 5
+                && active_filed_blocks.contains(inc_h)
+                && let Ok(Some(raw)) = arch.read_raw_blob_any_tier(&item.tx_cid, item.blob_index)
+                && !raw.is_empty()
+                && raw.len() == item.raw_bytes as usize
+                && chunk_root(&raw).ok() == Some(item.chunk_root)
+            {
+                by_tx
+                    .entry(item.tx_cid)
+                    .or_default()
+                    .insert(item.blob_index, raw);
+            }
+        }
+        for (tx_cid, blobs_map) in by_tx {
+            if !blobs_map.is_empty() && blobs_map.len() <= 33 {
+                active_case_evidence.push((tx_cid, blobs_map.into_iter().collect()));
+            }
+        }
+    }
+
     let payload = StateSnapshotPayload {
         anchor_header,
         state_trees,
@@ -186,7 +263,7 @@ pub fn export_checkpoint_snapshot(
         },
         active_auxiliary_payloads: SnapshotAuxiliaryPayloads {
             open_goal_statements,
-            active_case_evidence: Vec::new(),
+            active_case_evidence,
         },
         archivable_metadata_index,
     };
@@ -217,6 +294,24 @@ pub fn import_checkpoint_snapshot(
     expected_manifest_sha256: &Hash32,
     chunks: &[Vec<u8>],
 ) -> Result<(), StorageError> {
+    import_checkpoint_snapshot_with_archive(
+        store,
+        None,
+        manifest,
+        expected_manifest_sha256,
+        chunks,
+    )
+}
+
+/// Strictly verify and atomically import a checkpoint snapshot into `store`, also seeding any
+/// verified `active_case_evidence` blobs into `archive_store` when provided (`R2D-08`).
+pub fn import_checkpoint_snapshot_with_archive(
+    store: &mut SqliteChainStore,
+    archive_store: Option<&mut ArchiveDaStore>,
+    manifest: &StateSnapshotManifest,
+    expected_manifest_sha256: &Hash32,
+    chunks: &[Vec<u8>],
+) -> Result<(), StorageError> {
     let payload = verify_snapshot_payload(
         manifest,
         expected_manifest_sha256,
@@ -230,7 +325,22 @@ pub fn import_checkpoint_snapshot(
     )
     .map_err(|e| StorageError::Protocol(format!("snapshot verification failed: {e}")))?;
 
-    store.import_verified_snapshot(manifest, &payload)
+    store.import_verified_snapshot(manifest, &payload)?;
+
+    if let Some(arch) = archive_store {
+        for (ev_id, blobs) in &payload.active_auxiliary_payloads.active_case_evidence {
+            for (bidx, raw) in blobs {
+                if arch.is_archive()
+                    && let Ok(Some(item)) = store.get_archivable_item_by_key(ev_id, *bidx)
+                {
+                    let _ = arch.store_verified_archivable_blob(&item, raw);
+                } else {
+                    arch.insert_hot_cache(*ev_id, *bidx, raw.clone());
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -439,6 +549,190 @@ mod tests {
         assert!(
             dst.get_header_and_cert(35).unwrap().is_some(),
             "header-only lookback row MUST still be readable via get_header_and_cert(h)!"
+        );
+    }
+
+    #[test]
+    fn snapshot_exports_active_case_evidence_and_panel_height_lookback_and_seeds_archive() {
+        use lemmarium_crypto::sha256;
+        use lemmarium_protocol::merkle::chunk_root;
+        use lemmarium_protocol::state_leaves::{CaseLeaf, PREFIX_CASE, key_hash32};
+        use lemmarium_protocol::state_view::{StateTreeId, StateView};
+        use lemmarium_protocol::types::ArchivableItem;
+
+        use crate::archive::{ArchiveDaStore, DEFAULT_HOT_CACHE_MAX_BYTES};
+        use crate::snapshot::import_checkpoint_snapshot_with_archive;
+
+        let kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x71; 32]).unwrap();
+        let bls = BlsSecretKey::keygen_ietf(&[0x72; 32], b"snap-r2d08-case").unwrap();
+        let nid = kp.public_key().derive_node_id();
+
+        let mut params = ProtocolParams::devnet_v1();
+        params.allow_single_node_bootstrap = true;
+        params.lease_expiry_blocks = 300;
+        params.archive_audit_interval_blocks = 100;
+        params.panel_timeout_blocks = 100;
+        let lips = LipRegistry::new();
+
+        let g_entry = GenesisGoalEntry {
+            goal_id: "g-case-0".into(),
+            title: "Case Goal 0".into(),
+            foundation: "mathlib-v4.36.0".into(),
+            deps_lock: BTreeMap::new(),
+            escrow_lemma: 1_000_000_000,
+            statement_raw_bytes: b"def CaseGoal0 : Prop := True\n".to_vec(),
+        };
+        let enc = g_entry.encode_canonical();
+        let groot = merkle_root(&[(b"g-case-0".as_slice(), enc.as_slice())]);
+        let genesis = GenesisConfig {
+            version: 1,
+            network: Network::Devnet,
+            genesis_seed: [0x18; 32],
+            initial_foundation: "mathlib-v4.36.0".into(),
+            mathlib_manifest_sha256: [0x28; 32],
+            genesis_seeds: vec![GenesisSeed {
+                auth_pubkey: kp.public_key(),
+                seed_pubkey: bls.public_key(),
+                reward_wallet: [0x38; 32],
+                is_archive: true,
+            }],
+            genesis_goals_merkle_root: groot,
+        };
+
+        let mut src = SqliteChainStore::open_in_memory(
+            &genesis,
+            std::slice::from_ref(&g_entry),
+            params.clone(),
+            lips.clone(),
+        )
+        .unwrap();
+        let mut src_arch = ArchiveDaStore::open_in_memory(true, DEFAULT_HOT_CACHE_MAX_BYTES).unwrap();
+
+        // Advance to block 2 and commit an active STATUS_IN_REVIEW 0x24 case at filed_block = 2,
+        // panel_height = 2, with a role=5 ArchivableItem stored in `src_arch`!
+        produce_single_node_block(&mut src, &kp, &bls, &lips, BlockBody::default());
+
+        let challenge_tx_cid = sha256(b"challenge-tx-r2d08");
+        let case_id = sha256(b"case-id-r2d08");
+        let ev_raw = b"theorem counterexample : False := by sorry\n".to_vec();
+        let ev_item = ArchivableItem {
+            tx_cid: challenge_tx_cid,
+            blob_index: 0,
+            content_role: 5,
+            raw_bytes: ev_raw.len() as u32,
+            chunk_root: chunk_root(&ev_raw).unwrap(),
+        };
+        src_arch
+            .store_verified_archivable_blob(&ev_item, &ev_raw)
+            .unwrap();
+
+        let case_leaf = CaseLeaf {
+            target_tx_cid: sha256(b"target-stub-tx"),
+            case_nonce: 0,
+            filed_block: 2,
+            panel_height: 2,
+            panel_epoch: 0,
+            review_foundation: "mathlib-v4.36.0".into(),
+            challenger: [0xAA; 32],
+            payout_wallet: [0xAA; 32],
+            at_risk_nodes_sorted: vec![nid],
+            excluded_nodes_sorted: vec![],
+            excluded_wallets_sorted: vec![],
+            bond_lemma: 0,
+            status: CaseLeaf::STATUS_IN_REVIEW,
+        };
+
+        // Commit block 2 with the synthetic 0x24 case + role=5 archivable item
+        {
+            let h = 2u64;
+            let prev_meta = src.block_meta(h - 1).unwrap();
+            let ctx = src.active_chain_hash(h);
+            let reveal = bls.sign_pop(&bls_seed_reveal_digest(
+                Network::Devnet,
+                &ctx,
+                h,
+                &prev_meta.next_block_seed,
+            ));
+            let empty_recs = BTreeMap::new();
+            let (mut hdr, built_body, _) = build_candidate_block(
+                &src,
+                &src,
+                &lips,
+                h,
+                nid,
+                0,
+                1_700_000_000 + h * 60,
+                reveal,
+                BlockBody::default(),
+                &empty_recs,
+                false,
+            )
+            .unwrap();
+            let mut apply_res =
+                apply_block(&src, &src, &lips, &hdr, &built_body, &empty_recs).unwrap();
+            apply_res.delta.mutations.insert(
+                (StateTreeId::Goals, key_hash32(PREFIX_CASE, &case_id)),
+                Some(case_leaf.encode_canonical()),
+            );
+            apply_res.new_archivable_items.push(ev_item);
+            let mut goals_muts: Vec<(&[u8], Option<&[u8]>)> = Vec::new();
+            for ((t, k), v) in &apply_res.delta.mutations {
+                if *t == StateTreeId::Goals {
+                    goals_muts.push((k.as_slice(), v.as_deref()));
+                }
+            }
+            let new_goals_root = src
+                .compute_updated_root(StateTreeId::Goals, &goals_muts)
+                .unwrap();
+            apply_res.delta.new_roots[2] = new_goals_root;
+            hdr.goals_state_merkle_root = new_goals_root;
+            let hh = hdr.header_hash();
+            let vote = Vote {
+                block_height: h,
+                round: 0,
+                header_hash_opt: Some(hh),
+                witness_id: nid,
+                sig: kp.sign_deterministic(&[0u8; 32]).unwrap(),
+            };
+            let sig = kp
+                .sign_deterministic(&vote.precommit_digest(Network::Devnet, &ctx))
+                .unwrap();
+            let block = Block {
+                header: hdr,
+                body: built_body,
+                finality_cert: FinalityCert {
+                    round: 0,
+                    precommits: vec![(nid, sig)],
+                },
+            };
+            src.commit_block_atomic(&block, &empty_recs, &apply_res)
+                .unwrap();
+        }
+
+        // Advance to block 36 (> DEFAULT_LOOKBACK_BLOCKS = 30!) so `panel_height = 2` forces
+        // extended lookback window inclusion down to height 2!
+        for _ in 3..=36 {
+            produce_single_node_block(&mut src, &kp, &bls, &lips, BlockBody::default());
+        }
+
+        let (man, chunks) = export_checkpoint_snapshot(&src, Some(&src_arch), 65_536).unwrap();
+        let msha = man.manifest_sha256();
+
+        let mut dst =
+            SqliteChainStore::open_in_memory(&genesis, &[g_entry], params, lips).unwrap();
+        let mut dst_arch = ArchiveDaStore::open_in_memory(false, DEFAULT_HOT_CACHE_MAX_BYTES).unwrap();
+        import_checkpoint_snapshot_with_archive(&mut dst, Some(&mut dst_arch), &man, &msha, &chunks)
+            .expect("snapshot with active_case_evidence + extended panel_height lookback MUST verify!");
+
+        assert_eq!(dst.latest_height(), 36);
+        assert!(
+            dst.roster_at(2).is_some(),
+            "panel_height = 2 roster MUST be present after snapshot import"
+        );
+        assert_eq!(
+            dst_arch.read_raw_blob_any_tier(&challenge_tx_cid, 0).unwrap(),
+            Some(ev_raw),
+            "active_case_evidence role=5 blob MUST be seeded into destination archive/hot cache!"
         );
     }
 }

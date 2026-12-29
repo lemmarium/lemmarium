@@ -195,25 +195,30 @@ impl PeerDirectory {
     }
 
     pub fn insert_verified(&mut self, rec: SignedEndpointRecord) -> bool {
-        self.insert_verified_with_roster(rec, &BTreeSet::new())
+        self.insert_verified_with_roster(rec, &BTreeSet::new()).0
     }
 
-    /// Insert a verified endpoint record with on-chain `Roster[h]` eviction priority (`F-15`):
+    /// Insert a verified endpoint record with on-chain `Roster[h]` eviction priority (`F-15`, `R2A-07`):
     /// when at `MAX_PEER_DIR_ENTRIES`, an on-chain roster peer evicts an unbonded/non-roster
     /// entry so Sybil spam can never lock bonded nodes out of the peer directory.
+    ///
+    /// Returns `(inserted, stale_endpoint_ids)` where `stale_endpoint_ids` lists any superseded
+    /// or evicted `EndpointId`s no longer referenced by any remaining `PeerDirectory` entry so
+    /// callers can remove them from `iroh::address_lookup::memory::MemoryLookup`.
     pub fn insert_verified_with_roster(
         &mut self,
         rec: SignedEndpointRecord,
         roster: &BTreeSet<NodeId>,
-    ) -> bool {
+    ) -> (bool, Vec<EndpointId>) {
         if let Some(existing) = self.entries.get(&rec.node_id)
             && existing.seq >= rec.seq
         {
-            return false;
+            return (false, Vec::new());
         }
+        let mut candidate_stale: Vec<Hash32> = Vec::new();
         if !self.entries.contains_key(&rec.node_id) && self.entries.len() >= MAX_PEER_DIR_ENTRIES {
             if !roster.contains(&rec.node_id) {
-                return false;
+                return (false, Vec::new());
             }
             let Some(victim) = self
                 .entries
@@ -221,12 +226,36 @@ impl PeerDirectory {
                 .find(|nid| !roster.contains(*nid))
                 .copied()
             else {
-                return false;
+                return (false, Vec::new());
             };
-            self.entries.remove(&victim);
+            if let Some(evicted) = self.entries.remove(&victim) {
+                candidate_stale.push(evicted.iroh_endpoint_id);
+            }
         }
-        self.entries.insert(rec.node_id, rec);
-        true
+        if let Some(replaced) = self.entries.insert(rec.node_id, rec) {
+            candidate_stale.push(replaced.iroh_endpoint_id);
+        }
+        let mut stale_eps = Vec::new();
+        for old_ep_bytes in candidate_stale {
+            if !self
+                .entries
+                .values()
+                .any(|e| e.iroh_endpoint_id == old_ep_bytes)
+                && let Ok(ep_id) = EndpointId::from_bytes(&old_ep_bytes)
+                && !stale_eps.contains(&ep_id)
+            {
+                stale_eps.push(ep_id);
+            }
+        }
+        (true, stale_eps)
+    }
+
+    /// Returns `true` iff `ep_id` is mapped to an active on-chain `Roster` peer in this directory (`R2A-07`).
+    pub fn contains_roster_endpoint(&self, ep_id: &EndpointId, roster: &BTreeSet<NodeId>) -> bool {
+        let target = ep_id.as_bytes();
+        self.entries
+            .iter()
+            .any(|(nid, rec)| roster.contains(nid) && &rec.iroh_endpoint_id == target)
     }
 
     pub fn get(&self, node_id: &NodeId) -> Option<&SignedEndpointRecord> {
@@ -311,31 +340,57 @@ mod tests {
         // Fill directory to MAX_PEER_DIR_ENTRIES with unbonded non-roster records
         for i in 0..(MAX_PEER_DIR_ENTRIES as u32) {
             let mut rec = make_record(i, 10);
-            // Reuse deterministic unique keys without paying 4096 Ed25519 signs: mutate only when testing capacity
-            // Actually Ed25519 sign in Rust is ~20us -> 4096 takes ~80ms, totally fast!
-            assert!(dir.insert_verified_with_roster(rec.clone(), &roster));
+            let (ins, evicted) = dir.insert_verified_with_roster(rec.clone(), &roster);
+            assert!(ins);
+            assert!(evicted.is_empty());
             // Equal or lower seq rejected
-            assert!(!dir.insert_verified_with_roster(rec.clone(), &roster));
+            assert!(!dir.insert_verified_with_roster(rec.clone(), &roster).0);
             rec.seq = 9;
-            assert!(!dir.insert_verified_with_roster(rec, &roster));
+            assert!(!dir.insert_verified_with_roster(rec, &roster).0);
         }
         assert_eq!(dir.len(), MAX_PEER_DIR_ENTRIES);
 
         // Additional non-roster record is rejected when full
         let sybil = make_record(999_999, 10);
-        assert!(!dir.insert_verified_with_roster(sybil, &roster));
+        let (ins_sybil, ev_sybil) = dir.insert_verified_with_roster(sybil, &roster);
+        assert!(!ins_sybil);
+        assert!(ev_sybil.is_empty());
 
-        // On-chain roster record MUST evict a non-roster victim and be inserted!
+        // On-chain roster record MUST evict a non-roster victim and report its stale EndpointId (`R2A-07`)!
         let bonded = make_record(1_000_000, 10);
         roster.insert(bonded.node_id);
-        assert!(dir.insert_verified_with_roster(bonded.clone(), &roster));
+        let (ins_bonded, ev_bonded) = dir.insert_verified_with_roster(bonded.clone(), &roster);
+        assert!(ins_bonded);
+        assert_eq!(ev_bonded.len(), 1);
         assert_eq!(dir.len(), MAX_PEER_DIR_ENTRIES);
         assert!(dir.get(&bonded.node_id).is_some());
 
-        // Higher seq updates existing record in-place
+        // Higher seq with SAME EndpointId updates in-place with NO stale EndpointId reported
         let bonded_v2 = make_record(1_000_000, 11);
-        assert!(dir.insert_verified_with_roster(bonded_v2, &roster));
+        let (ins_v2, ev_v2) = dir.insert_verified_with_roster(bonded_v2, &roster);
+        assert!(ins_v2);
+        assert!(ev_v2.is_empty());
         assert_eq!(dir.get(&bonded.node_id).unwrap().seq, 11);
+
+        // Higher seq with ROTATED EndpointId reports the superseded old EndpointId (`R2A-07`)!
+        let old_ep = EndpointId::from_bytes(&bonded.iroh_endpoint_id).unwrap();
+        let seed_auth = sha256(&1_000_000u32.to_be_bytes());
+        let kp_auth = AuthKeypair::from_seed(SIG_ALG_ED25519, &seed_auth).unwrap();
+        let new_ep_secret = iroh::SecretKey::from_bytes(&sha256(b"rotated-ep"));
+        let new_ep_addr = EndpointAddr::from_parts(new_ep_secret.public(), Vec::new());
+        let bonded_rotated = SignedEndpointRecord::build_signed(
+            Network::Devnet,
+            &[0x42; 32],
+            &kp_auth,
+            &new_ep_addr,
+            12,
+            true,
+        );
+        let (ins_rot, ev_rot) = dir.insert_verified_with_roster(bonded_rotated, &roster);
+        assert!(ins_rot);
+        assert_eq!(ev_rot, vec![old_ep]);
+        assert!(dir.contains_roster_endpoint(&new_ep_secret.public(), &roster));
+        assert!(!dir.contains_roster_endpoint(&old_ep, &roster));
     }
 
     #[test]
@@ -350,7 +405,7 @@ mod tests {
         roster.insert(r2.node_id);
 
         for rec in [&u1, &u2, &r1, &r2] {
-            assert!(dir.insert_verified_with_roster(rec.clone(), &roster));
+            assert!(dir.insert_verified_with_roster(rec.clone(), &roster).0);
         }
 
         // Tight budget that fits exactly 2 records

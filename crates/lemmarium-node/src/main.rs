@@ -303,6 +303,10 @@ async fn run_standalone_node(
             }],
             genesis_goals_merkle_root: merkle_root(&goal_refs),
         };
+        let gen_path = cli.data_dir.join("genesis.cbor");
+        fs::write(&gen_path, genesis.encode_canonical()).map_err(|e| {
+            format!("failed to persist devnet genesis {}: {e}", gen_path.display())
+        })?;
         (genesis, goals, params, Vec::new(), MemoryLookup::new())
     } else if let Some(genesis_path) = &cli.genesis {
         let raw = fs::read(genesis_path)

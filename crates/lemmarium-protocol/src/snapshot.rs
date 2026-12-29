@@ -14,14 +14,15 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
-use lemmarium_crypto::{Hash32, NodeId, sha256, verify_auth_sig};
+use lemmarium_crypto::{Hash32, NodeId, sha256, validate_seed_pubkey, verify_auth_sig};
 
 use crate::cbor::{CanonicalCbor, CborError, CborValue, decode_strict_cbor, encode_cbor};
 use crate::executor::{LipRegistry, bft_quorum_for_roster, select_witnesses};
-use crate::merkle::JmtTree;
+use crate::merkle::{JmtTree, chunk_root};
 use crate::params::ProtocolParams;
 use crate::state_leaves::{
-    GoalLeaf, LipStateLeaf, PREFIX_GOAL, PREFIX_LIP_STATE, PREFIX_ROSTER_NODE, RosterNodeLeaf,
+    CaseLeaf, GoalLeaf, LipStateLeaf, PREFIX_CASE, PREFIX_GOAL, PREFIX_LIP_STATE, PREFIX_REVOKED,
+    PREFIX_ROSTER_NODE, PREFIX_UNBOND, RosterNodeLeaf, UnbondLeaf,
 };
 use crate::types::{
     ArchivableItem, BlockHeader, FinalityCert, MAX_BLOB_RAW_BYTES, Network, RecoveryTuple, Vote,
@@ -124,8 +125,8 @@ impl CanonicalCbor for StateSnapshotManifest {
         for ch in a[8].as_array()? {
             chunk_hashes.push(ch.as_hash32()?);
         }
-        let expected_chunks = total_payload_bytes.div_ceil(chunk_size_bytes as u64) as usize;
-        if chunk_hashes.len() != expected_chunks {
+        let expected_chunks = total_payload_bytes.div_ceil(chunk_size_bytes as u64);
+        if (chunk_hashes.len() as u64) != expected_chunks {
             return Err(CborError::ConstraintViolation(
                 "chunk_hashes len != ceil(total_payload_bytes / chunk_size_bytes)",
             ));
@@ -481,10 +482,30 @@ impl CanonicalCbor for SnapshotAuxiliaryPayloads {
                     "active_case_evidence not strictly ascending",
                 ));
             }
-            let mut blobs = Vec::new();
-            for b in p[1].as_array()? {
+            let raw_blobs = p[1].as_array()?;
+            if raw_blobs.is_empty() || raw_blobs.len() > 33 {
+                return Err(CborError::ConstraintViolation(
+                    "active_case_evidence entry must have 1..=33 blobs",
+                ));
+            }
+            let mut blobs: Vec<ActiveCaseBlob> = Vec::with_capacity(raw_blobs.len());
+            for b in raw_blobs {
                 let bp = b.as_array_exact(2)?;
-                blobs.push((bp[0].as_u16()?, bp[1].as_bytes()?.to_vec()));
+                let bidx = bp[0].as_u16()?;
+                if let Some((prev_idx, _)) = blobs.last()
+                    && *prev_idx >= bidx
+                {
+                    return Err(CborError::ConstraintViolation(
+                        "active_case_evidence blob_index not strictly ascending",
+                    ));
+                }
+                let raw = bp[1].as_bytes()?.to_vec();
+                if raw.is_empty() || raw.len() > MAX_BLOB_RAW_BYTES as usize {
+                    return Err(CborError::ConstraintViolation(
+                        "active_case_evidence blob raw_bytes must be 1..=262_144",
+                    ));
+                }
+                blobs.push((bidx, raw));
             }
             active_case_evidence.push((cid, blobs));
         }
@@ -638,6 +659,7 @@ fn params_from_roster_tree(
 fn project_recovery_roster_for_snapshot(
     recovery: &RecoveryTuple,
     prev_roster: &BTreeMap<NodeId, RosterNodeLeaf>,
+    prev_leaves: &[RawKvLeaf],
     params: &ProtocolParams,
 ) -> Result<BTreeMap<NodeId, RosterNodeLeaf>, SnapshotError> {
     if recovery.recovery_seeds.len() < 4 {
@@ -645,10 +667,36 @@ fn project_recovery_roster_for_snapshot(
             "recovery_bundle entry has < 4 seeds",
         ));
     }
+    let mut revoked_ids: BTreeSet<NodeId> = BTreeSet::new();
+    let mut unbonds: BTreeMap<NodeId, UnbondLeaf> = BTreeMap::new();
+    for (k, v) in prev_leaves {
+        if k.len() == 33 && k[0] == PREFIX_REVOKED {
+            let mut nid = [0u8; 32];
+            nid.copy_from_slice(&k[1..33]);
+            revoked_ids.insert(nid);
+        } else if k.len() == 33 && k[0] == PREFIX_UNBOND {
+            let mut nid = [0u8; 32];
+            nid.copy_from_slice(&k[1..33]);
+            let cv = decode_strict_cbor(v)?;
+            let ub = UnbondLeaf::from_cbor(&cv)?;
+            unbonds.insert(nid, ub);
+        }
+    }
     let mut prev_nid: Option<NodeId> = None;
     let mut seen_seed_pks = BTreeSet::new();
     let mut view = BTreeMap::new();
     for s in &recovery.recovery_seeds {
+        s.auth_pubkey
+            .validate_shape()
+            .map_err(|_| SnapshotError::LookbackWindowInvalid("recovery seed invalid auth_pubkey"))?;
+        if !params.enabled_sig_algs.contains(&s.auth_pubkey.alg_id) {
+            return Err(SnapshotError::LookbackWindowInvalid(
+                "recovery seed uses disabled sig_alg",
+            ));
+        }
+        validate_seed_pubkey(&s.seed_pubkey, &params.enabled_seed_algs).map_err(|_| {
+            SnapshotError::LookbackWindowInvalid("recovery seed has invalid seed_pubkey")
+        })?;
         let nid = s.node_id();
         if let Some(p) = prev_nid
             && p >= nid
@@ -661,6 +709,25 @@ fn project_recovery_roster_for_snapshot(
         if !seen_seed_pks.insert(s.seed_pubkey.clone()) {
             return Err(SnapshotError::LookbackWindowInvalid(
                 "duplicate seed_pubkey in recovery_bundle",
+            ));
+        }
+        if revoked_ids.contains(&nid) {
+            return Err(SnapshotError::LookbackWindowInvalid(
+                "revoked node in recovery_bundle",
+            ));
+        }
+        if let Some(old) = prev_roster.get(&nid)
+            && old.reward_wallet != s.reward_wallet
+        {
+            return Err(SnapshotError::LookbackWindowInvalid(
+                "recovery seed reward_wallet mismatch with 0x01 roster leaf",
+            ));
+        }
+        if let Some(ub) = unbonds.get(&nid)
+            && ub.reward_wallet != s.reward_wallet
+        {
+            return Err(SnapshotError::LookbackWindowInvalid(
+                "recovery returning seed reward_wallet mismatch with 0x02 unbond leaf",
             ));
         }
         let joined_block = prev_roster
@@ -826,8 +893,16 @@ pub fn verify_snapshot_payload(
         }
     };
 
-    // 6. Verify `certified_lookback_window` contiguous hash chain, recovery_bundle linkage,
-    //    anchored roster roots, and FinalityCert Q(W)
+    // 6. Fail-closed LIP parameter validation at `H_cp`, lookback coverage, contiguous hash chain,
+    //    recovery_bundle linkage, anchored roster roots, and FinalityCert Q(W) (`R2B-04`)
+    let params_cp = params_from_roster_tree(
+        base_params,
+        lips,
+        &payload.state_trees.trees[0],
+        manifest.height,
+        manifest.network,
+    )?;
+
     let roster_leaves_by_h: BTreeMap<u64, &Vec<RawKvLeaf>> = payload
         .certified_lookback_window
         .rosters_sorted
@@ -840,6 +915,54 @@ pub fn verify_snapshot_payload(
         .iter()
         .map(|pair| (pair.0.block_height, pair))
         .collect();
+
+    // Collect required lookback heights:
+    // `[H_cp - (tx_inclusion_window_blocks - 1) ..= H_cp]`, `H_cp - 1` (if `H_cp >= 1`),
+    // and every active `STATUS_IN_REVIEW` `0x24` case's `panel_height` (`R2B-04`).
+    let mut required_roster_heights: BTreeSet<u64> = BTreeSet::new();
+    let window_start = manifest
+        .height
+        .saturating_sub(params_cp.tx_inclusion_window_blocks.saturating_sub(1));
+    for rh in window_start..=manifest.height {
+        required_roster_heights.insert(rh);
+    }
+    if manifest.height >= 1 {
+        required_roster_heights.insert(manifest.height - 1);
+    }
+    let mut active_case_ids: BTreeSet<Hash32> = BTreeSet::new();
+    let mut active_filed_blocks: BTreeSet<u64> = BTreeSet::new();
+    for (k, v) in &payload.state_trees.trees[2] {
+        if k.len() == 33 && k[0] == PREFIX_CASE {
+            let cv = decode_strict_cbor(v)?;
+            let cl = CaseLeaf::from_cbor(&cv)?;
+            let mut case_id = [0u8; 32];
+            case_id.copy_from_slice(&k[1..33]);
+            if cl.is_active() {
+                active_case_ids.insert(case_id);
+                active_filed_blocks.insert(cl.filed_block);
+            }
+            if cl.status == CaseLeaf::STATUS_IN_REVIEW {
+                if cl.panel_height > manifest.height {
+                    return Err(SnapshotError::LookbackWindowInvalid(
+                        "active STATUS_IN_REVIEW case panel_height > H_cp",
+                    ));
+                }
+                required_roster_heights.insert(cl.panel_height);
+            }
+        }
+    }
+    for &rh in &required_roster_heights {
+        if !roster_leaves_by_h.contains_key(&rh) {
+            return Err(SnapshotError::LookbackWindowInvalid(
+                "rosters_sorted missing required inclusion-window or active case panel_height",
+            ));
+        }
+        if rh >= 1 && !headers_by_h.contains_key(&rh) {
+            return Err(SnapshotError::LookbackWindowInvalid(
+                "headers_sorted missing required inclusion-window or active case panel_height",
+            ));
+        }
+    }
 
     // Validate every header's genesis_hash & height range
     for (hdr, _) in &payload.certified_lookback_window.headers_sorted {
@@ -951,8 +1074,9 @@ pub fn verify_snapshot_payload(
         }
     }
 
-    // Verify FinalityCert Q(W) witness signatures for every header whose `h - 1` seed is known,
-    // requiring `h - 1` roster to be present and FAIL-CLOSED if `H_cp` is not verified!
+    // Verify FinalityCert Q(W) witness signatures whenever BOTH `prev_seed` and `h - 1` roster
+    // are present (allowing compact SPEC-03 §4.1 windows where older hash-chained headers predate
+    // the 15-block roster window), while remaining fail-closed on `verified_anchor_fc` for `H_cp`!
     let mut verified_anchor_fc = false;
     for (hdr, fc) in &payload.certified_lookback_window.headers_sorted {
         let h = hdr.block_height;
@@ -969,17 +1093,16 @@ pub fn verify_snapshot_payload(
         } else {
             headers_by_h.get(&(h - 1)).map(|(ph, _)| ph.next_block_seed)
         };
-        if let Some(seed) = prev_seed {
-            let prev_leaves = roster_leaves_by_h.get(&(h - 1)).ok_or(
-                SnapshotError::LookbackWindowInvalid("missing h - 1 roster for verified header"),
-            )?;
+        if let Some(seed) = prev_seed
+            && let Some(prev_leaves) = roster_leaves_by_h.get(&(h - 1))
+        {
             let roster_prev_raw = parse_roster_nodes(prev_leaves)?;
             let params_h =
                 params_from_roster_tree(base_params, lips, prev_leaves, h, manifest.network)?;
             let effective_roster_prev = if let Some(rec) =
                 recoveries.iter().find(|r| r.halt_block.saturating_add(1) == h)
             {
-                project_recovery_roster_for_snapshot(rec, &roster_prev_raw, &params_h)?
+                project_recovery_roster_for_snapshot(rec, &roster_prev_raw, prev_leaves, &params_h)?
             } else {
                 roster_prev_raw
             };
@@ -1071,6 +1194,80 @@ pub fn verify_snapshot_payload(
             return Err(SnapshotError::LookbackWindowInvalid(
                 "archivable_metadata_index item.raw_bytes out of bounds",
             ));
+        }
+    }
+
+    // 9. Verify `active_auxiliary_payloads.active_case_evidence` when non-empty (`R2D-08`)
+    if !payload
+        .active_auxiliary_payloads
+        .active_case_evidence
+        .is_empty()
+    {
+        if active_case_ids.is_empty() {
+            return Err(SnapshotError::AuxiliaryHashMismatch(
+                "active_case_evidence present while no active 0x24 cases exist",
+            ));
+        }
+        let mut role5_archivable: BTreeMap<(Hash32, u16), &ArchivableItem> = BTreeMap::new();
+        let mut role5_tx_cids: BTreeSet<Hash32> = BTreeSet::new();
+        for (inc_h, item) in &payload.archivable_metadata_index {
+            if item.content_role == 5 && active_filed_blocks.contains(inc_h) {
+                role5_archivable.insert((item.tx_cid, item.blob_index), item);
+                role5_tx_cids.insert(item.tx_cid);
+            }
+        }
+        let mut prev_ev_id: Option<Hash32> = None;
+        for (ev_id, blobs) in &payload.active_auxiliary_payloads.active_case_evidence {
+            if let Some(p) = prev_ev_id
+                && p >= *ev_id
+            {
+                return Err(SnapshotError::AuxiliaryHashMismatch(
+                    "active_case_evidence keys not strictly ascending",
+                ));
+            }
+            prev_ev_id = Some(*ev_id);
+            if blobs.is_empty() || blobs.len() > 33 {
+                return Err(SnapshotError::AuxiliaryHashMismatch(
+                    "active_case_evidence entry must have 1..=33 blobs",
+                ));
+            }
+            let is_active_case_id = active_case_ids.contains(ev_id);
+            let is_active_role5_tx = role5_tx_cids.contains(ev_id);
+            if !is_active_case_id && !is_active_role5_tx {
+                return Err(SnapshotError::AuxiliaryHashMismatch(
+                    "active_case_evidence key matches neither active 0x24 case_id nor active role=5 challenge tx_cid",
+                ));
+            }
+            let mut prev_bidx: Option<u16> = None;
+            for (bidx, raw) in blobs {
+                if let Some(pb) = prev_bidx
+                    && pb >= *bidx
+                {
+                    return Err(SnapshotError::AuxiliaryHashMismatch(
+                        "active_case_evidence blob_index not strictly ascending",
+                    ));
+                }
+                prev_bidx = Some(*bidx);
+                if raw.is_empty() || raw.len() > MAX_BLOB_RAW_BYTES as usize {
+                    return Err(SnapshotError::AuxiliaryHashMismatch(
+                        "active_case_evidence blob raw_bytes out of bounds",
+                    ));
+                }
+                if is_active_role5_tx {
+                    let Some(item) = role5_archivable.get(&(*ev_id, *bidx)) else {
+                        return Err(SnapshotError::AuxiliaryHashMismatch(
+                            "active_case_evidence blob_index missing from role=5 archivable_metadata_index",
+                        ));
+                    };
+                    if raw.len() != item.raw_bytes as usize
+                        || chunk_root(raw).ok() != Some(item.chunk_root)
+                    {
+                        return Err(SnapshotError::AuxiliaryHashMismatch(
+                            "active_case_evidence blob size or chunk_root mismatch",
+                        ));
+                    }
+                }
+            }
         }
     }
 
@@ -1375,5 +1572,289 @@ mod tests {
         let mut reg = LipRegistry::new();
         reg.register(999, LipParamOverride::default());
         assert!(params_from_roster_tree(&params, &reg, &lip_leaves, 2, Network::Devnet).is_ok());
+    }
+
+    #[test]
+    fn r2b_04_and_r2d_08_checkpoint_h35_31_headers_15_rosters_active_case_and_evidence() {
+        use crate::state_leaves::key_hash32;
+        use crate::types::calc_case_id;
+
+        let stmt = b"def Goal0 : Prop := True\n";
+        let (kp, bls, params, genesis, store, roots0) = make_single_node_genesis(stmt);
+        let gh = genesis.genesis_hash();
+        let nid = kp.public_key().derive_node_id();
+        let trees0: [Vec<RawKvLeaf>; 4] = [
+            store.scan_prefix(StateTreeId::Roster, &[]),
+            store.scan_prefix(StateTreeId::Stubs, &[]),
+            store.scan_prefix(StateTreeId::Goals, &[]),
+            store.scan_prefix(StateTreeId::Gas, &[]),
+        ];
+        let r0_arr = [
+            roots0.roster_merkle_root_0,
+            roots0.stubs_merkle_root_0,
+            roots0.goals_merkle_root_0,
+            roots0.gas_merkle_root_0,
+        ];
+
+        // Build contiguous 35-block chain (H=1..=35) with constant state roots
+        let mut all_hdrs: Vec<(BlockHeader, FinalityCert)> = Vec::new();
+        let mut prev_hash = roots0.genesis_state_hash;
+        for h in 1..=35u64 {
+            let hdr = BlockHeader {
+                genesis_hash: gh,
+                block_height: h,
+                prev_block_hash: prev_hash,
+                orig_proposer_id: nid,
+                orig_round: 0,
+                timestamp_utc: 1_700_000_000 + h * 60,
+                body_hash: sha256(&h.to_be_bytes()),
+                proposer_bls_reveal: bls.sign_pop(&h.to_be_bytes()),
+                roster_merkle_root: r0_arr[0],
+                stubs_merkle_root: r0_arr[1],
+                goals_state_merkle_root: r0_arr[2],
+                gas_state_merkle_root: r0_arr[3],
+                next_block_seed: sha256(&[b's', h as u8]),
+                next_base_rate: 1_000_000,
+                next_ema_base_rate: 1_000_000,
+                next_transfer_fee_lemma: 2_000_000,
+            };
+            let fc = sign_header_fc(&hdr, 0, &kp, Network::Devnet, &gh);
+            prev_hash = hdr.header_hash();
+            all_hdrs.push((hdr, fc));
+        }
+
+        let verify_cp = |p: &StateSnapshotPayload, h: u64, bhh: Hash32, roots: [Hash32; 4]| {
+            let raw = p.encode_canonical();
+            let (chunks, hashes) = split_snapshot_chunks(&raw, 65_536);
+            let man = StateSnapshotManifest {
+                version: SNAPSHOT_VERSION_V1,
+                network: Network::Devnet,
+                genesis_hash: gh,
+                height: h,
+                block_header_hash: bhh,
+                state_roots: roots,
+                chunk_size_bytes: 65_536,
+                total_payload_bytes: raw.len() as u64,
+                chunk_hashes: hashes,
+            };
+            let msha = man.manifest_sha256();
+            verify_snapshot_payload(
+                &man,
+                &msha,
+                Network::Devnet,
+                &gh,
+                &genesis.genesis_seed,
+                &roots0.roster_merkle_root_0,
+                &chunks,
+                &params,
+                &LipRegistry::new(),
+            )
+        };
+
+        // 1. SPEC-03 §4.1 compact checkpoint at H_cp = 35: 31 headers [5..=35] + 15 rosters [21..=35] MUST PASS!
+        let headers_31: Vec<(BlockHeader, FinalityCert)> = all_hdrs[4..35].to_vec();
+        assert_eq!(headers_31.len(), 31);
+        let rosters_15: Vec<(u64, Vec<RawKvLeaf>)> =
+            (21..=35u64).map(|h| (h, trees0[0].clone())).collect();
+        assert_eq!(rosters_15.len(), 15);
+        let (hdr35, fc35) = headers_31.last().unwrap().clone();
+        let cp35 = StateSnapshotPayload {
+            anchor_header: SnapshotAnchorHeader::Block {
+                header: hdr35.clone(),
+                finality_cert: fc35,
+                recovery_bundle: vec![],
+            },
+            state_trees: SnapshotStateTrees {
+                trees: trees0.clone(),
+            },
+            certified_lookback_window: SnapshotLookbackWindow {
+                headers_sorted: headers_31.clone(),
+                rosters_sorted: rosters_15.clone(),
+            },
+            active_auxiliary_payloads: SnapshotAuxiliaryPayloads {
+                open_goal_statements: vec![("g0".into(), stmt.to_vec())],
+                active_case_evidence: vec![],
+            },
+            archivable_metadata_index: vec![],
+        };
+        verify_cp(&cp35, 35, hdr35.header_hash(), r0_arr).unwrap();
+
+        // 2. Dropping roster 21 (leaving only 14 rosters [22..=35]) MUST fail inclusion-window check!
+        let mut short_rosters = cp35.clone();
+        short_rosters.certified_lookback_window.rosters_sorted.remove(0);
+        assert!(matches!(
+            verify_cp(&short_rosters, 35, hdr35.header_hash(), r0_arr),
+            Err(SnapshotError::LookbackWindowInvalid(_))
+        ));
+
+        // 3. Active STATUS_IN_REVIEW 0x24 case at panel_height = 10 (filed_block = 9)
+        let target_cid = sha256(b"disputed-stub");
+        let case_id = calc_case_id(&target_cid, 0);
+        let case_leaf = CaseLeaf {
+            target_tx_cid: target_cid,
+            case_nonce: 0,
+            filed_block: 9,
+            panel_height: 10,
+            panel_epoch: 0,
+            review_foundation: "mathlib-v4.36.0".into(),
+            challenger: [0x55; 32],
+            payout_wallet: [0x55; 32],
+            at_risk_nodes_sorted: vec![nid],
+            excluded_nodes_sorted: vec![nid],
+            excluded_wallets_sorted: vec![[0x55; 32]],
+            bond_lemma: 10_000_000_000,
+            status: CaseLeaf::STATUS_IN_REVIEW,
+        };
+        let mut trees_with_case = trees0.clone();
+        trees_with_case[2].push((key_hash32(PREFIX_CASE, &case_id), case_leaf.encode_canonical()));
+        trees_with_case[2].sort_by(|a, b| a.0.cmp(&b.0));
+        let mut jmt2 = JmtTree::new();
+        for (k, v) in &trees_with_case[2] {
+            jmt2.insert_raw(k, v);
+        }
+        let roots_case = [r0_arr[0], r0_arr[1], jmt2.root(), r0_arr[3]];
+        let mut hdr35_case = hdr35.clone();
+        hdr35_case.goals_state_merkle_root = roots_case[2];
+        let fc35_case = sign_header_fc(&hdr35_case, 0, &kp, Network::Devnet, &gh);
+        let mut headers_31_case = headers_31;
+        *headers_31_case.last_mut().unwrap() = (hdr35_case.clone(), fc35_case.clone());
+
+        // Missing panel_height = 10 roster MUST fail!
+        let mut cp_missing_panel = StateSnapshotPayload {
+            anchor_header: SnapshotAnchorHeader::Block {
+                header: hdr35_case.clone(),
+                finality_cert: fc35_case.clone(),
+                recovery_bundle: vec![],
+            },
+            state_trees: SnapshotStateTrees {
+                trees: trees_with_case.clone(),
+            },
+            certified_lookback_window: SnapshotLookbackWindow {
+                headers_sorted: headers_31_case.clone(),
+                rosters_sorted: rosters_15.clone(),
+            },
+            active_auxiliary_payloads: SnapshotAuxiliaryPayloads {
+                open_goal_statements: vec![("g0".into(), stmt.to_vec())],
+                active_case_evidence: vec![],
+            },
+            archivable_metadata_index: vec![],
+        };
+        assert!(matches!(
+            verify_cp(&cp_missing_panel, 35, hdr35_case.header_hash(), roots_case),
+            Err(SnapshotError::LookbackWindowInvalid(_))
+        ));
+
+        // Including panel_height = 10 roster succeeds!
+        let mut rosters_with_panel = vec![(10u64, trees0[0].clone())];
+        rosters_with_panel.extend(rosters_15);
+        cp_missing_panel.certified_lookback_window.rosters_sorted = rosters_with_panel;
+        verify_cp(&cp_missing_panel, 35, hdr35_case.header_hash(), roots_case).unwrap();
+
+        // 4. R2D-08: active_case_evidence keyed by role=5 challenge tx_cid verifies chunk_root,
+        //    and rejects tampered bytes or unknown tx_cid!
+        let chal_tx_cid = sha256(b"challenge-0x02-tx");
+        let ev_bytes = b"theorem counterexample : False := by decide\n".to_vec();
+        let ev_item = ArchivableItem {
+            tx_cid: chal_tx_cid,
+            blob_index: 0,
+            content_role: 5,
+            raw_bytes: ev_bytes.len() as u32,
+            chunk_root: chunk_root(&ev_bytes).unwrap(),
+        };
+        let mut cp_ev = cp_missing_panel.clone();
+        cp_ev.archivable_metadata_index.push((9, ev_item));
+        cp_ev.active_auxiliary_payloads.active_case_evidence =
+            vec![(chal_tx_cid, vec![(0, ev_bytes.clone())])];
+        verify_cp(&cp_ev, 35, hdr35_case.header_hash(), roots_case).unwrap();
+
+        // Tamper 1 byte -> AuxiliaryHashMismatch!
+        let mut cp_ev_tamper = cp_ev.clone();
+        cp_ev_tamper.active_auxiliary_payloads.active_case_evidence[0].1[0].1[0] ^= 0xFF;
+        assert!(matches!(
+            verify_cp(&cp_ev_tamper, 35, hdr35_case.header_hash(), roots_case),
+            Err(SnapshotError::AuxiliaryHashMismatch(_))
+        ));
+
+        // Unknown evidence id -> AuxiliaryHashMismatch!
+        let mut cp_ev_unknown = cp_ev;
+        cp_ev_unknown.active_auxiliary_payloads.active_case_evidence =
+            vec![(sha256(b"unknown-case"), vec![(0, ev_bytes)])];
+        assert!(matches!(
+            verify_cp(&cp_ev_unknown, 35, hdr35_case.header_hash(), roots_case),
+            Err(SnapshotError::AuxiliaryHashMismatch(_))
+        ));
+    }
+
+    #[test]
+    fn r2b_08_snapshot_manifest_u32_truncation_and_recovery_projection_hardening() {
+        use crate::state_leaves::{U64Leaf, key_hash32};
+
+        // 1. wasm32 u32 truncation guard on StateSnapshotManifest::from_cbor
+        let chunk_size: u32 = 1_024;
+        let forged_total = ((u32::MAX as u64) + 2) * (chunk_size as u64);
+        let forged_man = StateSnapshotManifest {
+            version: SNAPSHOT_VERSION_V1,
+            network: Network::Devnet,
+            genesis_hash: [1u8; 32],
+            height: 1,
+            block_header_hash: [2u8; 32],
+            state_roots: [[3u8; 32]; 4],
+            chunk_size_bytes: chunk_size,
+            total_payload_bytes: forged_total,
+            chunk_hashes: vec![[9u8; 32]],
+        };
+        assert!(StateSnapshotManifest::decode_canonical(&forged_man.encode_canonical()).is_err());
+
+        // 2. Hardened project_recovery_roster_for_snapshot rejects revoked nodes, hijacked 0x01/0x02 wallets, and bad BLS keys
+        let params = ProtocolParams::devnet_v1();
+        let mut seeds = Vec::new();
+        for i in 0..4u8 {
+            let kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[i + 1; 32]).unwrap();
+            let bls = BlsSecretKey::keygen_ietf(&[i + 11; 32], b"rec").unwrap();
+            seeds.push(GenesisSeed {
+                auth_pubkey: kp.public_key(),
+                seed_pubkey: bls.public_key(),
+                reward_wallet: [0xA0 + i; 32],
+                is_archive: true,
+            });
+        }
+        seeds.sort_by_key(GenesisSeed::node_id);
+        let rec = RecoveryTuple {
+            version: 1,
+            network: Network::Devnet,
+            prev_chain_hash: [1u8; 32],
+            halt_block: 5,
+            halt_block_hash: [2u8; 32],
+            recovery_seeds: seeds.clone(),
+        };
+        let empty_roster = BTreeMap::new();
+        assert!(project_recovery_roster_for_snapshot(&rec, &empty_roster, &[], &params).is_ok());
+
+        // Revoked node (0x03) in prev_leaves MUST be rejected!
+        let revoked_nid = seeds[0].node_id();
+        let revoked_leaves = vec![(
+            key_hash32(PREFIX_REVOKED, &revoked_nid),
+            U64Leaf(3).encode_canonical(),
+        )];
+        assert!(
+            project_recovery_roster_for_snapshot(&rec, &empty_roster, &revoked_leaves, &params)
+                .is_err()
+        );
+
+        // Hijacked 0x02 unbond reward_wallet in prev_leaves MUST be rejected!
+        let unbond_leaves = vec![(
+            key_hash32(PREFIX_UNBOND, &revoked_nid),
+            UnbondLeaf {
+                reward_wallet: [0xFF; 32],
+                bond_lemma: 1_000,
+                unlock_block: 20,
+                auth_pubkey: seeds[0].auth_pubkey.clone(),
+            }
+            .encode_canonical(),
+        )];
+        assert!(
+            project_recovery_roster_for_snapshot(&rec, &empty_roster, &unbond_leaves, &params)
+                .is_err()
+        );
     }
 }

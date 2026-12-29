@@ -129,6 +129,12 @@ pub(crate) enum Commands {
         /// Optional pinned 64-hex `genesis_hash`
         #[arg(long)]
         genesis_hash: Option<String>,
+        /// Optional local synced catalog directory for cross-checking `BlockHeader[block_ref]` fee rates
+        #[arg(long)]
+        catalog: Option<PathBuf>,
+        /// Optional independent peer RPC URL for cross-checking `BlockHeader[block_ref]` hash & fee rates
+        #[arg(long)]
+        peer_rpc: Option<String>,
     },
     /// Query `lmr_getTx`
     Tx {
@@ -142,7 +148,7 @@ pub(crate) enum Commands {
         rpc: String,
         goal_id: String,
     },
-    /// Query `lmr_getSource` (verifying `SHA256` & `chunk_root` before writing `--out`)
+    /// Query `lmr_getSource` (unconditionally verifying `SHA256` & `chunk_root` content binding)
     Source {
         #[arg(long, default_value = "http://127.0.0.1:8545")]
         rpc: String,
@@ -181,8 +187,11 @@ pub(crate) enum Commands {
         /// Optional local synced catalog directory for trusted header / roster anchoring
         #[arg(long)]
         catalog: Option<PathBuf>,
+        /// Explicit Devnet-only override allowing unanchored `--verify` without `--catalog` or `--peer-rpc` (FORBIDDEN on mainnet/testnet)
+        #[arg(long)]
+        allow_unanchored_devnet: bool,
     },
-    /// Run `SPEC-05 §4.3` Zero-Trust Local Catalog Sync (`goals + stubs` bundles -> `results` catch-up -> optional WS watch)
+    /// Run `SPEC-05 §4.3` Zero-Trust Local Catalog Sync (`--genesis` / `--trusted-checkpoint` cold boot -> `results` catch-up -> optional WS watch)
     SyncCatalog {
         #[arg(long, default_value = "http://127.0.0.1:8545")]
         rpc: String,
@@ -196,6 +205,15 @@ pub(crate) enum Commands {
         /// Optional pinned 64-hex `genesis_hash`
         #[arg(long)]
         genesis_hash: Option<String>,
+        /// Optional canonical CBOR `GenesisConfig` path for height-0 cold boot & Tree 0 Roster anchoring
+        #[arg(long)]
+        genesis: Option<PathBuf>,
+        /// Optional `genesis-goals.cbor.zst` path for height-0 cold boot Tree 2 initialization
+        #[arg(long)]
+        genesis_goals: Option<PathBuf>,
+        /// Optional trusted checkpoint anchor `<height>:<64-hex-manifest-sha256>` for `StateSnapshot` cold boot
+        #[arg(long)]
+        trusted_checkpoint: Option<String>,
     },
     /// Talk to physically isolated `127.0.0.1` Admin RPC using `webui.token`
     Admin {

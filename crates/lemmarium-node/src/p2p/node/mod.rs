@@ -51,7 +51,7 @@ use crate::p2p::s2d::{
     SHARD_PULL_INTERVAL,
 };
 use crate::p2p::wan_fault_transport::{Region, WanFaultNetwork, lemmarium_bbr3_quic_config};
-use crate::p2p::wire::GLOBAL_INBOUND_BUDGET_KIB;
+use crate::p2p::wire::{ROSTER_INBOUND_BUDGET_KIB, UNBONDED_INBOUND_BUDGET_KIB};
 use crate::p2p::{GOSSIP_BLK_ALPN, GOSSIP_TX_ALPN};
 use crate::storage::SqliteChainStore;
 use crate::wal::ConsensusWal;
@@ -195,6 +195,10 @@ type ReviewVoteBucket = BTreeMap<NodeId, (ReviewRuling, AuthSig)>;
 
 pub(super) struct PeerSession {
     pub(super) conn: Connection,
+    pub(super) connected_at: Instant,
+    pub(super) is_inbound: bool,
+    pub(super) stream_sem: Arc<Semaphore>,
+    pub(super) byte_sem: Arc<Semaphore>,
 }
 
 #[derive(Clone, Debug)]
@@ -292,10 +296,28 @@ pub(super) struct NodeInner {
     pub(in crate::p2p) header_event_tx: broadcast::Sender<crate::p2p::rpc_bridge::NodeEvent>,
     /// Bounded concurrency semaphore for `spawn_blocking(verifier.verify)` (`F-09`).
     pub(super) verify_sem: Arc<Semaphore>,
-    /// Global inbound wire frame byte-budget semaphore (`128 MiB`, `1 KiB` permits, `F-06`).
+    /// Bounded background worker queue cap for inbound `0x50 COMMITTEE_PROPOSE` (`R2A-05`).
+    pub(super) committee_queue_sem: Arc<Semaphore>,
+    /// Pre-handshake inbound accept concurrency cap (`R2A-02`).
+    pub(super) handshake_sem: Arc<Semaphore>,
+    /// Roster global inbound wire frame byte-budget semaphore (`112 MiB`, `1 KiB` permits, `R2A-03`).
     pub(super) inbound_bytes_sem: Arc<Semaphore>,
+    /// Isolated unbonded global inbound wire frame byte-budget semaphore (`16 MiB`, `1 KiB` permits, `R2A-03`).
+    pub(super) unbonded_inbound_bytes_sem: Arc<Semaphore>,
     /// Concurrency cap for inbound `/lemmarium/peerdir/1` requests (`F-15`).
     pub(super) peer_dir_sem: Arc<Semaphore>,
+    /// Isolated unbonded concurrency cap for `/lemmarium/peerdir/1` (`2` of `8`, `R2A-07`).
+    pub(super) unbonded_peer_dir_sem: Arc<Semaphore>,
+    /// Bounded concurrency cap for witness-only `0x65 WANT_PROPOSAL` uploads (`R2A-08`).
+    pub(super) proposal_upload_sem: Arc<Semaphore>,
+    /// Roster & unbonded upload isolation for `0x70 WANT_TX_RECORD` (`R2A-08`).
+    pub(super) tx_rec_upload_roster_sem: Arc<Semaphore>,
+    pub(super) tx_rec_upload_unbonded_sem: Arc<Semaphore>,
+    pub(super) active_tx_rec_upload_peers: StdMutex<BTreeMap<NodeId, usize>>,
+    /// Roster & unbonded upload isolation for `0x72 WANT_SOURCE` (`R2A-08`).
+    pub(super) source_upload_roster_sem: Arc<Semaphore>,
+    pub(super) source_upload_unbonded_sem: Arc<Semaphore>,
+    pub(super) active_source_upload_peers: StdMutex<BTreeMap<NodeId, usize>>,
     pub(super) shard_upload_sem: Arc<Semaphore>,
     /// Cap unbonded peers to `2` of the `8` shard upload slots so `>= 6` stay reserved for on-chain `Roster` peers (`F-17`).
     pub(super) unbonded_shard_upload_sem: Arc<Semaphore>,
@@ -312,6 +334,8 @@ pub(super) struct NodeInner {
     /// Coalesced recheck flag set when a future `0x82` or `has_more` arrives while `0x74` sync is already running.
     pub(super) sync_recheck_needed: AtomicBool,
     pub(super) da_retry_in_flight: AtomicBool,
+    pub(super) archive_seal_in_flight: AtomicBool,
+    pub(super) archive_audit_in_flight: AtomicBool,
     pub(super) confirm_notify: Arc<Notify>,
     pub(super) metrics: NodeMetrics,
     pub(super) stopped: AtomicBool,
@@ -552,8 +576,19 @@ impl LiveP2pNode {
             event_tx,
             header_event_tx,
             verify_sem: Arc::new(Semaphore::new(verify_lanes)),
-            inbound_bytes_sem: Arc::new(Semaphore::new(GLOBAL_INBOUND_BUDGET_KIB)),
+            committee_queue_sem: Arc::new(Semaphore::new(verify_lanes.saturating_mul(4))),
+            handshake_sem: Arc::new(Semaphore::new(64)),
+            inbound_bytes_sem: Arc::new(Semaphore::new(ROSTER_INBOUND_BUDGET_KIB)),
+            unbonded_inbound_bytes_sem: Arc::new(Semaphore::new(UNBONDED_INBOUND_BUDGET_KIB)),
             peer_dir_sem: Arc::new(Semaphore::new(8)),
+            unbonded_peer_dir_sem: Arc::new(Semaphore::new(2)),
+            proposal_upload_sem: Arc::new(Semaphore::new(4)),
+            tx_rec_upload_roster_sem: Arc::new(Semaphore::new(6)),
+            tx_rec_upload_unbonded_sem: Arc::new(Semaphore::new(2)),
+            active_tx_rec_upload_peers: StdMutex::new(BTreeMap::new()),
+            source_upload_roster_sem: Arc::new(Semaphore::new(6)),
+            source_upload_unbonded_sem: Arc::new(Semaphore::new(2)),
+            active_source_upload_peers: StdMutex::new(BTreeMap::new()),
             shard_upload_sem: Arc::new(Semaphore::new(MAX_SHARD_UPLOAD_SLOTS)),
             unbonded_shard_upload_sem: Arc::new(Semaphore::new(2)),
             active_shard_upload_peers: StdMutex::new(BTreeMap::new()),
@@ -566,6 +601,8 @@ impl LiveP2pNode {
             sync_in_flight: AtomicBool::new(false),
             sync_recheck_needed: AtomicBool::new(false),
             da_retry_in_flight: AtomicBool::new(false),
+            archive_seal_in_flight: AtomicBool::new(false),
+            archive_audit_in_flight: AtomicBool::new(false),
             confirm_notify: Arc::new(Notify::new()),
             metrics: NodeMetrics::default(),
             stopped: AtomicBool::new(false),
@@ -659,7 +696,8 @@ impl LiveP2pNode {
                             let core = node.core.lock().unwrap();
                             let local_h = core.store.latest_height();
                             !core.s2d.has_active_inflight()
-                                && (core.max_seen_peer_height > local_h + 1
+                                && (node.sync_recheck_needed.load(Ordering::Acquire)
+                                    || core.max_seen_peer_height > local_h + 1
                                     || (core.max_seen_peer_height > local_h
                                         && core.last_block_committed_at.elapsed()
                                             >= Duration::from_secs(4))
@@ -667,17 +705,8 @@ impl LiveP2pNode {
                                         && core.last_block_committed_at.elapsed()
                                             >= Duration::from_secs(5)))
                         };
-                        if should_sync
-                            && node
-                                .sync_in_flight
-                                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                                .is_ok()
-                        {
-                            let node_c = node.clone();
-                            tokio::spawn(async move {
-                                s2d_sync::run_lagging_block_sync_loop(node_c.clone()).await;
-                                node_c.sync_in_flight.store(false, Ordering::Release);
-                            });
+                        if should_sync {
+                            s2d_sync::spawn_lagging_block_sync_if_idle(node.clone());
                         }
                     }
 

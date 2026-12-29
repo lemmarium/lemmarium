@@ -146,7 +146,7 @@ assert d["terminal"]["status"] == "FINALIZED", f"Proof #1 failed: {d}"
 print(d["tx_cid"])
 PY
 )
-P1_STUB=$("$CLI_BIN" stub --rpc "$RPC_URL" --module "$MOD1" --verify)
+P1_STUB=$("$CLI_BIN" stub --rpc "$RPC_URL" --module "$MOD1" --verify --allow-unanchored-devnet)
 python3 - "$P1_STUB" "$P1_CID" <<'PY'
 import json, sys
 s = json.loads(sys.argv[1])
@@ -264,18 +264,33 @@ assert p["ok"] is False and p["error_opt"]["code"] == -32001, f"Expected -32001 
 print("[E2E-LEAN]    Proof #5 blocked at RPC static preflight (-32001 BAD_TX_OR_SOURCE)")
 PY
 
-echo '[E2E-LEAN] 9. Zero-trust sync-catalog + Isolated 127.0.0.1 Admin RPC...'
-SYNC_OUT=$("$CLI_BIN" sync-catalog --rpc "$RPC_URL" --out "$WORK_DIR/catalog")
+echo '[E2E-LEAN] 9. Zero-trust sync-catalog (--trusted-checkpoint + FinalityCert quorum + JMT + axioms) + catalog-anchored stub --verify + Isolated 127.0.0.1 Admin RPC...'
+SNAP_MAN_JSON=$(curl -sf -X POST -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"lmr_getBundleManifest","params":{"kind":"state"}}' "$RPC_URL")
+TRUSTED_CP=$(python3 - "$SNAP_MAN_JSON" <<'PY'
+import json, sys
+res = json.loads(sys.argv[1]).get("result")
+assert res is not None and res.get("manifest_sha256"), f"Expected exported state snapshot manifest, got: {sys.argv[1]}"
+print(f"{res['height']}:{res['manifest_sha256']}")
+PY
+)
+SYNC_OUT=$("$CLI_BIN" sync-catalog --rpc "$RPC_URL" --out "$WORK_DIR/catalog" --genesis "$WORK_DIR/node_data/genesis.cbor" --trusted-checkpoint "$TRUSTED_CP")
+P1_CAT_STUB=$("$CLI_BIN" stub --rpc "$RPC_URL" --module "$MOD1" --verify --catalog "$WORK_DIR/catalog")
 ADMIN_OUT=$("$CLI_BIN" admin --admin-rpc "$ADMIN_URL" --token-file "$WORK_DIR/node_data/webui.token" info)
-python3 - "$SYNC_OUT" "$ADMIN_OUT" "$WORK_DIR/catalog/catalog.sqlite" <<'PY'
+python3 - "$SYNC_OUT" "$P1_CAT_STUB" "$ADMIN_OUT" "$WORK_DIR/catalog/catalog.sqlite" <<'PY'
 import json, sqlite3, sys
 sync = json.loads(sys.argv[1])
-adm = json.loads(sys.argv[2])
-conn = sqlite3.connect(sys.argv[3])
+cat_stub = json.loads(sys.argv[2])
+adm = json.loads(sys.argv[3])
+conn = sqlite3.connect(sys.argv[4])
 stub_cnt = conn.execute("SELECT COUNT(*) FROM active_stubs").fetchone()[0]
+ax_cnt = conn.execute("SELECT COUNT(*) FROM active_stubs WHERE transitive_axioms_json IS NOT NULL").fetchone()[0]
+rh_cnt = conn.execute("SELECT COUNT(*) FROM roster_history").fetchone()[0]
 assert stub_cnt >= 3, f"Expected >= 3 active certified Stub.lean entries in catalog.sqlite, got {stub_cnt}"
+assert ax_cnt >= 3, f"Expected >= 3 active stubs with persisted transitive_axioms_json, got {ax_cnt}"
+assert rh_cnt >= 1, f"Expected >= 1 anchored roster_history entries, got {rh_cnt}"
+assert cat_stub["light_client_verification"]["verified"] is True, f"Catalog-anchored stub verify failed: {cat_stub}"
 assert adm["is_archive"] is True and adm["serve_catalog"] is True and adm["serve_snapshots"] is True
-print(f"[E2E-LEAN]    sync-catalog verified (active_stubs={stub_cnt}) | Admin RPC OK (h={adm['latest_height']})")
+print(f"[E2E-LEAN]    sync-catalog verified (active_stubs={stub_cnt}, axioms={ax_cnt}, roster_history={rh_cnt}) | catalog-anchored stub --verify OK | Admin RPC OK (h={adm['latest_height']})")
 PY
 
 echo ""

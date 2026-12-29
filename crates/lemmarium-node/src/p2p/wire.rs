@@ -13,17 +13,27 @@ use lemmarium_protocol::types::{
     FrameError, StreamStatus, TAG_WANT_BLOCK, TAG_WANT_SOURCE, TAG_WANT_TX_RECORD, WireFrame,
     max_frame_bytes,
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 pub const DEFAULT_STREAM_IO_TIMEOUT: Duration = Duration::from_secs(10);
 /// Initial per-frame buffer cap (`64 KiB`, `F-06`) — never pre-allocate `body_len` upfront.
 pub const READ_INITIAL_CAP_BYTES: usize = 64 * 1024;
 /// Incremental read chunk size (`16 KiB`, `F-06`).
 pub const READ_CHUNK_BYTES: usize = 16 * 1024;
-/// Granularity of the global inbound byte-budget semaphore (`1 KiB` per permit).
+/// Granularity of the inbound byte-budget semaphores (`1 KiB` per permit).
 pub const INBOUND_BUDGET_UNIT_BYTES: usize = 1024;
 /// Global inbound RAM budget across all concurrent wire streams (`128 MiB`, `F-06`).
 pub const GLOBAL_INBOUND_BUDGET_KIB: usize = 128 * 1024;
+/// Isolated Roster global inbound byte budget (`112 MiB`, `R2A-03`).
+pub const ROSTER_INBOUND_BUDGET_KIB: usize = 112 * 1024;
+/// Isolated Unbonded global inbound byte budget (`16 MiB`, `R2A-03`).
+pub const UNBONDED_INBOUND_BUDGET_KIB: usize = 16 * 1024;
+/// Per-peer inbound byte budget for on-chain Roster peers (`8 MiB`, `SPEC-03 §1.2`, `R2A-03`).
+pub const ROSTER_PEER_INBOUND_BUDGET_KIB: usize = 8 * 1024;
+/// Per-peer inbound byte budget for unbonded peers (`2 MiB`, `SPEC-03 §1.2`, `R2A-03`).
+pub const UNBONDED_PEER_INBOUND_BUDGET_KIB: usize = 2 * 1024;
+/// Maximum wait when reserving upfront byte-budget permits before replying `BusyOrFull` (`R2A-03`).
+pub const BUDGET_ACQUIRE_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Tightened node-side `MAX_FRAME_BYTES` per tag (`F-06`):
 /// clamps small request frames (`0x70 <= 8 KiB`, `0x72 <= 1 KiB`, `0x74 <= 1 KiB`)
@@ -37,11 +47,12 @@ pub const fn effective_max_frame_bytes(msg_tag: u8) -> Option<usize> {
     }
 }
 
-/// RAII guard holding global inbound RAM byte-budget permits (`1 KiB` each) while a decoded
-/// wire frame is in flight (`F-06`).
+/// RAII guard holding per-peer and pool inbound RAM byte-budget permits (`1 KiB` each) while a
+/// wire frame is being received and decoded (`F-06`, `R2A-03`).
 #[derive(Debug, Default)]
 pub struct InboundByteBudgetGuard {
-    _permits: Vec<OwnedSemaphorePermit>,
+    _peer_permit: Option<OwnedSemaphorePermit>,
+    _pool_permit: Option<OwnedSemaphorePermit>,
 }
 
 /// Validate a 5-byte `/lemmarium/wire/1` frame header (`u32_be(body_len) || u8(msg_tag)`).
@@ -74,10 +85,33 @@ impl ChunkReader for RecvStream {
     }
 }
 
-async fn read_frame_from_reader<R: ChunkReader>(
+async fn acquire_budget_kib(
+    sem: &Arc<Semaphore>,
+    needed_kib: u32,
+) -> Result<OwnedSemaphorePermit, WireIoError> {
+    match sem.clone().try_acquire_many_owned(needed_kib) {
+        Ok(permit) => Ok(permit),
+        Err(TryAcquireError::NoPermits) => tokio::time::timeout(
+            BUDGET_ACQUIRE_TIMEOUT,
+            sem.clone().acquire_many_owned(needed_kib),
+        )
+        .await
+        .map_err(|_| WireIoError::BudgetExhausted)?
+        .map_err(|_| WireIoError::BudgetExhausted),
+        Err(TryAcquireError::Closed) => Err(WireIoError::BudgetExhausted),
+    }
+}
+
+async fn read_frame_from_reader_checked<R, F>(
     reader: &mut R,
-    byte_budget_kib: Option<&Arc<Semaphore>>,
-) -> Result<(WireFrame, CborValue, InboundByteBudgetGuard), WireIoError> {
+    peer_budget_kib: Option<&Arc<Semaphore>>,
+    pool_budget_kib: Option<&Arc<Semaphore>>,
+    validate_header: F,
+) -> Result<(WireFrame, CborValue, InboundByteBudgetGuard), WireIoError>
+where
+    R: ChunkReader,
+    F: FnOnce(u8, usize) -> Result<(), StreamStatus>,
+{
     let mut hdr = [0u8; 5];
     let mut hdr_read = 0usize;
     while hdr_read < 5 {
@@ -99,13 +133,33 @@ async fn read_frame_from_reader<R: ChunkReader>(
     }
 
     let (msg_tag, cbor_len) = validate_frame_header(hdr)?;
+    let body_len = cbor_len + 1;
+    // R2A-03: Pre-validate tag & role/size policy on the 5-byte header BEFORE reserving permits
+    // or allocating/reading payload bytes!
+    validate_header(msg_tag, body_len).map_err(WireIoError::RejectedByHeader)?;
+
+    // R2A-03: Single-shot upfront permit reservation (strict hierarchy: per-peer -> pool, bounded
+    // 500ms wait) eliminates incremental hold-and-wait deadlocks across concurrent streams!
+    let needed_kib = body_len.div_ceil(INBOUND_BUDGET_UNIT_BYTES).max(1) as u32;
+    let peer_permit = if let Some(sem) = peer_budget_kib {
+        Some(acquire_budget_kib(sem, needed_kib).await?)
+    } else {
+        None
+    };
+    let pool_permit = if let Some(sem) = pool_budget_kib {
+        Some(acquire_budget_kib(sem, needed_kib).await?)
+    } else {
+        None
+    };
+    let guard = InboundByteBudgetGuard {
+        _peer_permit: peer_permit,
+        _pool_permit: pool_permit,
+    };
 
     // F-06: NEVER pre-allocate `vec![0u8; cbor_len]` upfront! Start bounded at `<= 64 KiB`
     // and grow incrementally only as real bytes arrive from the transport stream.
     let mut payload_cbor = Vec::with_capacity(cbor_len.min(READ_INITIAL_CAP_BYTES));
     let mut scratch = [0u8; READ_CHUNK_BYTES];
-    let mut guard = InboundByteBudgetGuard::default();
-    let mut accounted_kib = 0usize;
 
     while payload_cbor.len() < cbor_len {
         let want = (cbor_len - payload_cbor.len()).min(READ_CHUNK_BYTES);
@@ -124,19 +178,6 @@ async fn read_frame_from_reader<R: ChunkReader>(
             ));
         }
         let next_len = payload_cbor.len() + n;
-        if let Some(sem) = byte_budget_kib {
-            let needed_kib = next_len.div_ceil(INBOUND_BUDGET_UNIT_BYTES);
-            if needed_kib > accounted_kib {
-                let delta = (needed_kib - accounted_kib) as u32;
-                let permit = sem
-                    .clone()
-                    .acquire_many_owned(delta)
-                    .await
-                    .map_err(|_| WireIoError::StreamRead("inbound byte budget closed".into()))?;
-                guard._permits.push(permit);
-                accounted_kib = needed_kib;
-            }
-        }
         if next_len > payload_cbor.capacity() {
             let target_cap = next_len
                 .max(payload_cbor.capacity().saturating_add(READ_INITIAL_CAP_BYTES))
@@ -166,6 +207,8 @@ pub enum WireIoError {
     Cbor(CborError),
     UnexpectedTag { expected: u8, actual: u8 },
     InvalidStatus(u8),
+    RejectedByHeader(StreamStatus),
+    BudgetExhausted,
 }
 
 impl fmt::Display for WireIoError {
@@ -299,14 +342,17 @@ pub async fn read_frame(
     recv: &mut RecvStream,
     timeout: Duration,
 ) -> Result<(WireFrame, CborValue), WireIoError> {
-    let (frame, val, _guard) = tokio::time::timeout(timeout, read_frame_from_reader(recv, None))
-        .await
-        .map_err(|_| WireIoError::Timeout)??;
+    let (frame, val, _guard) = tokio::time::timeout(
+        timeout,
+        read_frame_from_reader_checked(recv, None, None, |_, _| Ok(())),
+    )
+    .await
+    .map_err(|_| WireIoError::Timeout)??;
     Ok((frame, val))
 }
 
-/// Read one framed `/lemmarium/wire/1` packet incrementally while charging bytes as they arrive
-/// against the global inbound byte-budget semaphore (`128 MiB`, `F-06`).
+/// Read one framed `/lemmarium/wire/1` packet with upfront non-deadlocking byte-budget reservation
+/// against a single semaphore.
 pub async fn read_frame_budgeted(
     recv: &mut RecvStream,
     timeout: Duration,
@@ -314,7 +360,32 @@ pub async fn read_frame_budgeted(
 ) -> Result<(WireFrame, CborValue, InboundByteBudgetGuard), WireIoError> {
     tokio::time::timeout(
         timeout,
-        read_frame_from_reader(recv, Some(byte_budget_kib)),
+        read_frame_from_reader_checked(recv, None, Some(byte_budget_kib), |_, _| Ok(())),
+    )
+    .await
+    .map_err(|_| WireIoError::Timeout)?
+}
+
+/// Read one framed `/lemmarium/wire/1` packet with 5-byte header policy validation BEFORE payload
+/// allocation/reads AND single-shot upfront per-peer + pool byte-budget reservation (`R2A-03`).
+pub async fn read_frame_budgeted_checked<F>(
+    recv: &mut RecvStream,
+    timeout: Duration,
+    peer_budget_kib: &Arc<Semaphore>,
+    pool_budget_kib: &Arc<Semaphore>,
+    validate_header: F,
+) -> Result<(WireFrame, CborValue, InboundByteBudgetGuard), WireIoError>
+where
+    F: FnOnce(u8, usize) -> Result<(), StreamStatus>,
+{
+    tokio::time::timeout(
+        timeout,
+        read_frame_from_reader_checked(
+            recv,
+            Some(peer_budget_kib),
+            Some(pool_budget_kib),
+            validate_header,
+        ),
     )
     .await
     .map_err(|_| WireIoError::Timeout)?
@@ -411,8 +482,8 @@ mod tests {
 
     #[tokio::test]
     async fn incremental_reader_rejects_truncated_large_claim_and_enforces_byte_budget() {
-        // Malicious peer claims 8 MiB TAG_BLOCK_PROPOSE but sends only 12 bytes before EOF.
-        // With a tiny 4 KiB budget semaphore, this MUST NOT block or allocate 8 MiB!
+        // 1. Oversized claim exceeding available budget fails upfront with `BudgetExhausted`
+        //    without reading payload bytes or allocating 8 MiB!
         let mut raw = Vec::new();
         raw.extend_from_slice(&(8u32 * 1024 * 1024).to_be_bytes());
         raw.push(TAG_BLOCK_PROPOSE);
@@ -424,14 +495,31 @@ mod tests {
             pos: 0,
             max_step: 7,
         };
-        let err = read_frame_from_reader(&mut reader, Some(&sem))
+        let err = read_frame_from_reader_checked(&mut reader, None, Some(&sem), |_, _| Ok(()))
             .await
-            .expect_err("truncated 8 MiB claim must fail");
-        assert!(matches!(err, WireIoError::StreamRead(_)));
-        // Budget permits must be fully released on error!
+            .expect_err("oversized 8 MiB claim against 4 KiB budget must fail upfront");
+        assert!(matches!(err, WireIoError::BudgetExhausted));
+        assert_eq!(reader.pos, 5, "must not read payload bytes when budget exhausted");
         assert_eq!(sem.available_permits(), 4);
 
-        // Valid multi-chunk frame succeeds and holds budget permits until guard drops
+        // 2. Truncated claim within budget fails with `StreamRead` and releases permits cleanly
+        let mut trunc = Vec::new();
+        trunc.extend_from_slice(&(3000u32).to_be_bytes());
+        trunc.push(TAG_PEER_HELLO);
+        trunc.extend_from_slice(&[0xAA; 12]);
+        let mut trunc_reader = SliceReader {
+            data: trunc,
+            pos: 0,
+            max_step: 7,
+        };
+        let err2 =
+            read_frame_from_reader_checked(&mut trunc_reader, None, Some(&sem), |_, _| Ok(()))
+                .await
+                .expect_err("truncated body must fail");
+        assert!(matches!(err2, WireIoError::StreamRead(_)));
+        assert_eq!(sem.available_permits(), 4);
+
+        // 3. Valid multi-chunk frame succeeds and holds upfront permits until guard drops
         let payload = encode_cbor(&CborValue::bytes(vec![0x5A; 3000]));
         let mut ok_wire = Vec::new();
         ok_wire.extend_from_slice(&((1 + payload.len()) as u32).to_be_bytes());
@@ -443,13 +531,83 @@ mod tests {
             pos: 0,
             max_step: 512,
         };
-        let (frame, val, guard) = read_frame_from_reader(&mut ok_reader, Some(&sem))
-            .await
-            .expect("valid frame");
+        let (frame, val, guard) =
+            read_frame_from_reader_checked(&mut ok_reader, None, Some(&sem), |_, _| Ok(()))
+                .await
+                .expect("valid frame");
         assert_eq!(frame.msg_tag, TAG_PEER_HELLO);
         assert_eq!(val.as_bytes().unwrap().len(), 3000);
-        assert!(sem.available_permits() < 4);
+        assert_eq!(sem.available_permits(), 1);
         drop(guard);
         assert_eq!(sem.available_permits(), 4);
+    }
+
+    #[tokio::test]
+    async fn header_callback_rejects_before_payload_or_budget_r2a03() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&(100_000u32).to_be_bytes());
+        raw.push(TAG_BLOCK_PROPOSE);
+        raw.extend_from_slice(&[0xBB; 64]);
+
+        // Even with 0 available permits, header rejection fires BEFORE budget acquisition!
+        let peer_sem = Arc::new(Semaphore::new(0));
+        let pool_sem = Arc::new(Semaphore::new(0));
+        let mut reader = SliceReader {
+            data: raw,
+            pos: 0,
+            max_step: 16,
+        };
+        let err = read_frame_from_reader_checked(
+            &mut reader,
+            Some(&peer_sem),
+            Some(&pool_sem),
+            |tag, body_len| {
+                assert_eq!(tag, TAG_BLOCK_PROPOSE);
+                assert_eq!(body_len, 100_000);
+                Err(StreamStatus::InvalidMsg)
+            },
+        )
+        .await
+        .expect_err("header callback must reject immediately");
+        assert!(matches!(
+            err,
+            WireIoError::RejectedByHeader(StreamStatus::InvalidMsg)
+        ));
+        assert_eq!(reader.pos, 5, "zero payload bytes read before header rejection");
+    }
+
+    #[tokio::test]
+    async fn upfront_reservation_prevents_hold_and_wait_deadlock_r2a03() {
+        let pool_sem = Arc::new(Semaphore::new(4));
+        let peer_a = Arc::new(Semaphore::new(4));
+        let peer_b = Arc::new(Semaphore::new(4));
+
+        // Hold 3 KiB of the 4 KiB pool; a second concurrent 3 KiB frame must NOT deadlock and
+        // must fail cleanly with `BudgetExhausted` without leaking `peer_b` permits!
+        let held = pool_sem.clone().acquire_many_owned(3).await.unwrap();
+        let payload = encode_cbor(&CborValue::bytes(vec![0x3C; 2500]));
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&((1 + payload.len()) as u32).to_be_bytes());
+        wire.push(TAG_PEER_HELLO);
+        wire.extend_from_slice(&payload);
+
+        let mut reader = SliceReader {
+            data: wire,
+            pos: 0,
+            max_step: 256,
+        };
+        let err = read_frame_from_reader_checked(
+            &mut reader,
+            Some(&peer_b),
+            Some(&pool_sem),
+            |_, _| Ok(()),
+        )
+        .await
+        .expect_err("contention beyond timeout must return BudgetExhausted");
+        assert!(matches!(err, WireIoError::BudgetExhausted));
+        assert_eq!(peer_b.available_permits(), 4, "peer permit released on pool failure");
+        assert_eq!(peer_a.available_permits(), 4);
+        drop(held);
+        assert_eq!(pool_sem.available_permits(), 4);
     }
 }

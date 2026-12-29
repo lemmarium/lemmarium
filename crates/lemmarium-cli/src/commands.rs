@@ -1,4 +1,5 @@
-//! Subcommand execution handlers for `lemmarium-cli` (`SPEC-05`, hardened for `P3C-01` & `P3C-07`).
+//! Subcommand execution handlers for `lemmarium-cli` (`SPEC-05`, hardened for `P3C-01`, `P3C-07`,
+//! `R2C-01`, `R2C-04`, `R2C-05`, `R2C-06`, `R2C-10`).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -6,9 +7,11 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lemmarium_crypto::{Hash32, sha256};
+use lemmarium_node::admin::verify_restricted_file_permissions;
 use lemmarium_node::archive::encode_wire_zstd;
 use lemmarium_node::rpc::codec::{
-    parse_block_header, parse_network, parse_smt_proof, parse_stub_leaf, parse_tx_header,
+    network_to_str, parse_block_header, parse_network, parse_smt_proof, parse_stub_leaf,
+    parse_tx_header,
 };
 use lemmarium_node::rpc::strict_json::{
     encode_base64_standard, parse_hash32_hex, parse_hash32_str, parse_u64_dec_str,
@@ -19,25 +22,27 @@ use lemmarium_protocol::bundles::{
     verify_light_stub_response,
 };
 use lemmarium_protocol::cbor::CanonicalCbor;
+use lemmarium_protocol::economics::calc_storage_rate_per_kib;
 use lemmarium_protocol::lean_canon::canonicalize_lean_source;
 use lemmarium_protocol::merkle::{chunk_root, jmt_verify_inclusion, jmt_verify_non_existence};
+use lemmarium_protocol::params::{MIN_BASE_RATE_LEMMA, ProtocolParams};
 use lemmarium_protocol::state_leaves::{
     Hash32Leaf, PREFIX_DECL_LOCK, PREFIX_MODULE_LOCK, key_str,
 };
 use lemmarium_protocol::types::{
-    BlockHeader, ContentBlobRef, GoalCloseSpec, Network, TxEnvelope, TxExecutionRecord,
+    BlockHeader, ContentBlobRef, GoalCloseSpec, Network, TxEnvelope, TxExecutionRecord, TxHeader,
     TxPayloadHead,
 };
 use serde_json::{Value, json};
 
-use crate::catalog::{load_catalog_trust_context, run_catalog_sync};
+use crate::catalog::{CatalogSyncOptions, load_catalog_trust_context, run_catalog_sync};
 use crate::rpc_client::RpcClient;
 use crate::verify_helpers::{
     params_for_network_and_roster, parse_finality_cert, parse_network_flag,
-    parse_tx_execution_record, validate_chain_pin, validate_loopback_admin_url,
-    verify_finality_cert_quorum, verify_finality_cert_structure,
+    parse_trusted_checkpoint, parse_tx_execution_record, validate_chain_pin,
+    validate_loopback_admin_url, verify_finality_cert_quorum, verify_finality_cert_structure,
 };
-use crate::wallet::{WalletKeystore, allocate_next_seq, build_signed_tx_header};
+use crate::wallet::{WalletKeystore, allocate_next_seq, build_signed_tx_header, zeroize_string};
 use crate::{AdminAction, Commands, WalletAction};
 
 /// Default safety ceiling on signed transaction fees (`5 QED = 5_000_000_000 lemma`, `P3C-07`).
@@ -52,12 +57,14 @@ pub(crate) enum StubQueryKey {
 
 struct SubmitContext {
     network: Network,
+    genesis_hash: Hash32,
     chain_context_hash: Hash32,
     block_ref: u64,
     seq: u64,
     pubkey_cached: bool,
     transfer_fee: u64,
     base_rate: u64,
+    ema_base_rate: u64,
     foundations: Vec<String>,
 }
 
@@ -103,34 +110,65 @@ pub(crate) fn compute_bounded_transfer_max_fee(
     }
 }
 
-/// Enforce bounded compile fee + tip safety ceiling (`P3C-07`).
+/// Enforce exact consensus compile debit safety ceiling in `u128` (`P3C-07`, `R2C-05`):
+/// `cu * (base_rate + tip_lemma) + ceil(canon_bytes_len / 1024) * calc_storage_rate_per_kib(ema_base_rate, params)`.
 pub(crate) fn enforce_compile_fee_cap(
     cu: u16,
-    rpc_base_rate: u64,
+    base_rate: u64,
+    ema_base_rate: u64,
     tip_lemma: u64,
+    canon_bytes_len: u64,
+    params: &ProtocolParams,
     max_fee_qed: Option<u64>,
-) -> Result<(), String> {
+) -> Result<u128, String> {
     let cap_qed = max_fee_qed.unwrap_or(DEFAULT_MAX_FEE_CAP_QED);
-    let cap_lemma = cap_qed.saturating_mul(LEMMA_PER_QED);
-    let est_fee = (cu as u64)
-        .saturating_mul(rpc_base_rate)
-        .saturating_add(tip_lemma);
-    if est_fee > cap_lemma {
+    let cap_lemma = (cap_qed as u128) * (LEMMA_PER_QED as u128);
+    let per_cu_rate = (base_rate as u128)
+        .checked_add(tip_lemma as u128)
+        .ok_or_else(|| "SECURITY VIOLATION: compile fee rate overflow".to_string())?;
+    let compute_fee = (cu as u128)
+        .checked_mul(per_cu_rate)
+        .ok_or_else(|| "SECURITY VIOLATION: compile compute fee overflow".to_string())?;
+    let stor_rate = calc_storage_rate_per_kib(ema_base_rate, params) as u128;
+    let storage_fee = if canon_bytes_len == 0 {
+        0u128
+    } else {
+        (canon_bytes_len.div_ceil(1024) as u128)
+            .checked_mul(stor_rate)
+            .ok_or_else(|| "SECURITY VIOLATION: compile storage fee overflow".to_string())?
+    };
+    let exact_fee = compute_fee
+        .checked_add(storage_fee)
+        .ok_or_else(|| "SECURITY VIOLATION: total compile fee overflow".to_string())?;
+    if exact_fee > u64::MAX as u128 {
         return Err(format!(
-            "SECURITY VIOLATION: estimated compile fee + tip ({est_fee} lemma) exceeds --max-fee-qed safety cap ({cap_qed} QED = {cap_lemma} lemma); pass --max-fee-qed <N> to override"
+            "SECURITY VIOLATION: exact consensus compile fee ({exact_fee} lemma) exceeds u64::MAX"
         ));
     }
-    Ok(())
+    if exact_fee > cap_lemma {
+        return Err(format!(
+            "SECURITY VIOLATION: exact consensus compile fee ({exact_fee} lemma = compute {compute_fee} + storage {storage_fee}) exceeds --max-fee-qed safety cap ({cap_qed} QED = {cap_lemma} lemma); pass --max-fee-qed <N> to override"
+        ));
+    }
+    Ok(exact_fee)
 }
 
 pub(crate) async fn execute(command: Commands) -> Result<Value, String> {
     match command {
         Commands::Wallet { action } => match action {
-            WalletAction::Keygen { alg, out, seed_hex } => {
-                let seed_opt = seed_hex
-                    .as_deref()
-                    .map(|sh| parse_hash32_str(sh.trim(), "seed_hex"))
-                    .transpose()?;
+            WalletAction::Keygen {
+                alg,
+                out,
+                mut seed_hex,
+            } => {
+                let seed_opt = match seed_hex.as_mut() {
+                    Some(sh) => {
+                        let parsed = parse_hash32_str(sh.trim(), "seed_hex");
+                        zeroize_string(sh);
+                        Some(parsed?)
+                    }
+                    None => None,
+                };
                 let (ks, _) = WalletKeystore::generate(&alg, seed_opt)?;
                 ks.save_restricted(&out)?;
                 Ok(json!({
@@ -266,6 +304,8 @@ pub(crate) async fn execute(command: Commands) -> Result<Value, String> {
             wait,
             network,
             genesis_hash,
+            catalog,
+            peer_rpc,
         } => {
             let (exp_net, exp_gh) =
                 parse_optional_chain_pins(network.as_deref(), genesis_hash.as_deref())?;
@@ -305,7 +345,31 @@ pub(crate) async fn execute(command: Commands) -> Result<Value, String> {
             let client = RpcClient::new(&rpc);
             let ctx =
                 fetch_submit_context(&client, &kp.wallet_id(), exp_net, exp_gh.as_ref()).await?;
-            enforce_compile_fee_cap(cu, ctx.base_rate, tip, max_fee_qed)?;
+            verify_block_ref_fee_rates(
+                &client,
+                ctx.block_ref,
+                ctx.network,
+                &ctx.genesis_hash,
+                &ctx.chain_context_hash,
+                ctx.base_rate,
+                ctx.ema_base_rate,
+                catalog.as_deref(),
+                peer_rpc.as_deref(),
+            )
+            .await?;
+            let params = match ctx.network {
+                Network::Mainnet | Network::Testnet => ProtocolParams::mainnet_v1(),
+                Network::Devnet => ProtocolParams::devnet_v1(),
+            };
+            enforce_compile_fee_cap(
+                cu,
+                ctx.base_rate,
+                ctx.ema_base_rate,
+                tip,
+                canon_bytes.len() as u64,
+                &params,
+                max_fee_qed,
+            )?;
 
             let goal_close = match goal_close_pair {
                 Some((gid, decl)) => {
@@ -385,21 +449,31 @@ pub(crate) async fn execute(command: Commands) -> Result<Value, String> {
                     json!({ "tx_cid": tx_cid, "blob_index": blob_index }),
                 )
                 .await?;
+            // R2C-04: Unconditionally verify non-evicted source blobs whether `--out` is set or NOT,
+            // requiring at least one cryptographic content binding (`--expected-cid` or verified `TxHeader`)!
+            if res.get("evicted").and_then(Value::as_bool) == Some(true) {
+                if out.is_some() {
+                    return Err("source blob was evicted on RPC node (cannot write --out)".into());
+                }
+                verify_evicted_source_identity(&tx_cid_hash, blob_index, &res)?;
+                return Ok(res);
+            }
+            let manifest_bref_opt = resolve_manifest_blob_ref(
+                &client,
+                &tx_cid,
+                &tx_cid_hash,
+                blob_index,
+                expected_cid_hash.is_some(),
+            )
+            .await?;
+            let verified_src = verify_source_blob_integrity(
+                &tx_cid_hash,
+                blob_index,
+                &res,
+                expected_cid_hash.as_ref(),
+                manifest_bref_opt.as_ref(),
+            )?;
             if let Some(path) = out {
-                let manifest_bref_opt = match client
-                    .call("lmr_getTx", json!({ "tx_cid": tx_cid }))
-                    .await
-                {
-                    Ok(tx_resp) => extract_manifest_blob_ref(&tx_resp, &tx_cid_hash, blob_index)?,
-                    Err(_) => None,
-                };
-                let verified_src = verify_source_blob_integrity(
-                    &tx_cid_hash,
-                    blob_index,
-                    &res,
-                    expected_cid_hash.as_ref(),
-                    manifest_bref_opt.as_ref(),
-                )?;
                 fs::write(&path, verified_src.as_bytes()).map_err(|e| e.to_string())?;
             }
             Ok(res)
@@ -416,6 +490,7 @@ pub(crate) async fn execute(command: Commands) -> Result<Value, String> {
             network,
             genesis_hash,
             catalog,
+            allow_unanchored_devnet,
         } => {
             let (exp_net, exp_gh) =
                 parse_optional_chain_pins(network.as_deref(), genesis_hash.as_deref())?;
@@ -454,6 +529,7 @@ pub(crate) async fn execute(command: Commands) -> Result<Value, String> {
                     exp_net,
                     exp_gh.as_ref(),
                     catalog.as_deref(),
+                    allow_unanchored_devnet,
                 )
                 .await?;
                 resp["light_client_verification"] = verification;
@@ -466,11 +542,30 @@ pub(crate) async fn execute(command: Commands) -> Result<Value, String> {
             watch,
             network,
             genesis_hash,
+            genesis,
+            genesis_goals,
+            trusted_checkpoint,
         } => {
             let (exp_net, exp_gh) =
                 parse_optional_chain_pins(network.as_deref(), genesis_hash.as_deref())?;
+            let cp_opt = trusted_checkpoint
+                .as_deref()
+                .map(parse_trusted_checkpoint)
+                .transpose()?;
             let client = RpcClient::new(&rpc);
-            let rep = run_catalog_sync(&client, &out, watch, exp_net, exp_gh).await?;
+            let rep = run_catalog_sync(
+                &client,
+                &out,
+                CatalogSyncOptions {
+                    watch,
+                    expected_network: exp_net,
+                    expected_genesis_hash: exp_gh,
+                    genesis_path: genesis,
+                    genesis_goals_path: genesis_goals,
+                    trusted_checkpoint: cp_opt,
+                },
+            )
+            .await?;
             Ok(json!({
                 "catalog_dir": out.display().to_string(),
                 "cold_boot_height": rep.cold_boot_height.map(|h| h.to_string()),
@@ -485,14 +580,22 @@ pub(crate) async fn execute(command: Commands) -> Result<Value, String> {
             token_file,
             action,
         } => {
-            // P3C-07: Strictly reject non-loopback `--admin-rpc` BEFORE reading `webui.token`!
+            // P3C-07 & R2C-10: Reject non-loopback URL and verify restricted file permissions BEFORE reading `webui.token`,
+            // then immediately zeroize `token` in RAM after the call!
             validate_loopback_admin_url(&admin_rpc)?;
-            let token = fs::read_to_string(&token_file)
+            verify_restricted_file_permissions(&token_file)?;
+            let mut token = fs::read_to_string(&token_file)
                 .map_err(|e| format!("failed to read token file '{}': {e}", token_file.display()))?;
             let client = RpcClient::new(&admin_rpc);
-            match action {
-                AdminAction::Info => client.admin_call(&token, "admin_getNodeInfo", json!({})).await,
-                AdminAction::Peers => client.admin_call(&token, "admin_getPeers", json!({})).await,
+            let res = match action {
+                AdminAction::Info => {
+                    client
+                        .admin_call(&token, "admin_getNodeInfo", json!({}))
+                        .await
+                }
+                AdminAction::Peers => {
+                    client.admin_call(&token, "admin_getPeers", json!({})).await
+                }
                 AdminAction::ExportBundle { kind } => {
                     client
                         .admin_call(&token, "admin_exportBundle", json!({ "kind": kind }))
@@ -503,7 +606,9 @@ pub(crate) async fn execute(command: Commands) -> Result<Value, String> {
                         .admin_call(&token, "admin_sealSectors", json!({}))
                         .await
                 }
-            }
+            };
+            zeroize_string(&mut token);
+            res
         }
     }
 }
@@ -523,6 +628,30 @@ fn parse_stub_query_key(
     }
 }
 
+fn extract_blob_ref_from_tx_header(
+    tx_hdr: &TxHeader,
+    expected_tx_cid: &Hash32,
+    blob_index: u16,
+) -> Result<ContentBlobRef, String> {
+    let derived_cid = tx_hdr.tx_cid();
+    if &derived_cid != expected_tx_cid {
+        return Err(format!(
+            "SECURITY VIOLATION: TxHeader tx_cid {} != requested {}",
+            hex::encode(derived_cid),
+            hex::encode(expected_tx_cid)
+        ));
+    }
+    let manifest = tx_hdr.payload_head.content_manifest();
+    let bref = manifest.get(blob_index as usize).ok_or_else(|| {
+        format!(
+            "SECURITY VIOLATION: blob_index {blob_index} out of bounds for tx {} content_manifest (len {})",
+            hex::encode(expected_tx_cid),
+            manifest.len()
+        )
+    })?;
+    Ok(bref.clone())
+}
+
 /// Extract the signed `ContentBlobRef` at `blob_index` from `lmr_getTx`, verifying `tx_header.tx_cid() == tx_cid`.
 fn extract_manifest_blob_ref(
     tx_resp: &Value,
@@ -537,43 +666,110 @@ fn extract_manifest_blob_ref(
         return Ok(None);
     };
     let tx_hdr = parse_tx_header(hdr_val, false).map_err(|e| e.message)?;
-    let derived_cid = tx_hdr.tx_cid();
-    if &derived_cid != expected_tx_cid {
-        return Err(format!(
-            "SECURITY VIOLATION: lmr_getTx returned tx_header with tx_cid {} != requested {}",
-            hex::encode(derived_cid),
-            hex::encode(expected_tx_cid)
-        ));
-    }
-    let manifest: &[ContentBlobRef] = match &tx_hdr.payload_head {
-        TxPayloadHead::ProofSubmit { content_manifest, .. }
-        | TxPayloadHead::ProofChallenge { content_manifest, .. }
-        | TxPayloadHead::ProofPatch { content_manifest, .. }
-        | TxPayloadHead::GoalCreate { content_manifest, .. }
-        | TxPayloadHead::GoalDecompose { content_manifest, .. } => content_manifest.as_slice(),
-        _ => &[],
-    };
-    let bref = manifest.get(blob_index as usize).ok_or_else(|| {
-        format!(
-            "SECURITY VIOLATION: blob_index {blob_index} out of bounds for tx {} content_manifest (len {})",
-            hex::encode(expected_tx_cid),
-            manifest.len()
-        )
-    })?;
-    Ok(Some(bref.clone()))
+    Ok(Some(extract_blob_ref_from_tx_header(
+        &tx_hdr,
+        expected_tx_cid,
+        blob_index,
+    )?))
 }
 
-/// Verify `SHA256(raw)` and `chunk_root(raw)` integrity of an `lmr_getSource` payload BEFORE writing `--out` (`P3C-07`).
-pub(crate) fn verify_source_blob_integrity<'a>(
+/// Extract the signed `ContentBlobRef` at `blob_index` from `lmr_getBlocks(detail="body")`
+/// (fallback for `0x02 PROOF_CHALLENGE` disputes where `execution_record_opt == null`, `R2C-04`).
+pub(crate) fn extract_manifest_blob_ref_from_block_body(
+    blocks_resp: &Value,
+    expected_tx_cid: &Hash32,
+    blob_index: u16,
+) -> Result<Option<ContentBlobRef>, String> {
+    let Some(body) = blocks_resp
+        .get("blocks")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(|b| b.get("body"))
+    else {
+        return Ok(None);
+    };
+    for field in ["filed_disputes", "ledger_txs"] {
+        if let Some(arr) = body.get(field).and_then(Value::as_array) {
+            for item in arr {
+                let tx_hdr = parse_tx_header(item, false).map_err(|e| e.message)?;
+                if &tx_hdr.tx_cid() == expected_tx_cid {
+                    return Ok(Some(extract_blob_ref_from_tx_header(
+                        &tx_hdr,
+                        expected_tx_cid,
+                        blob_index,
+                    )?));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+async fn resolve_manifest_blob_ref(
+    client: &RpcClient,
+    tx_cid_str: &str,
+    tx_cid_hash: &Hash32,
+    blob_index: u16,
+    has_expected_cid: bool,
+) -> Result<Option<ContentBlobRef>, String> {
+    let tx_resp = match client
+        .call("lmr_getTx", json!({ "tx_cid": tx_cid_str }))
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            if has_expected_cid {
+                return Ok(None);
+            }
+            return Err(format!(
+                "SECURITY VIOLATION: refusing unauthenticated source blob without --expected-cid because lmr_getTx failed: {e}"
+            ));
+        }
+    };
+    if let Some(bref) = extract_manifest_blob_ref(&tx_resp, tx_cid_hash, blob_index)? {
+        return Ok(Some(bref));
+    }
+    // Fallback for `0x02 PROOF_CHALLENGE` disputes (where `execution_record_opt == null`):
+    // fetch `lmr_getBlocks(from_height = included_block, count = 1, detail = "body")`!
+    if let Some(inc_val) = tx_resp.get("included_block").filter(|v| !v.is_null()) {
+        let included_block =
+            parse_u64_dec_str(inc_val, "included_block").map_err(|e| e.message)?;
+        match client
+            .call(
+                "lmr_getBlocks",
+                json!({
+                    "from_height": included_block.to_string(),
+                    "count": 1,
+                    "detail": "body"
+                }),
+            )
+            .await
+        {
+            Ok(blocks_resp) => {
+                if let Some(bref) = extract_manifest_blob_ref_from_block_body(
+                    &blocks_resp,
+                    tx_cid_hash,
+                    blob_index,
+                )? {
+                    return Ok(Some(bref));
+                }
+            }
+            Err(e) if !has_expected_cid => {
+                return Err(format!(
+                    "SECURITY VIOLATION: refusing unauthenticated source blob without --expected-cid because lmr_getBlocks(detail='body') at #{included_block} failed: {e}"
+                ));
+            }
+            Err(_) => {}
+        }
+    }
+    Ok(None)
+}
+
+fn verify_evicted_source_identity(
     expected_tx_cid: &Hash32,
     expected_blob_index: u16,
-    res: &'a Value,
-    expected_cid_opt: Option<&Hash32>,
-    manifest_bref_opt: Option<&ContentBlobRef>,
-) -> Result<&'a str, String> {
-    if res.get("evicted").and_then(Value::as_bool) == Some(true) {
-        return Err("source blob was evicted on RPC node (cannot write --out)".into());
-    }
+    res: &Value,
+) -> Result<(), String> {
     let resp_cid = parse_hash32_hex(
         res.get("tx_cid").ok_or("lmr_getSource missing tx_cid")?,
         "tx_cid",
@@ -595,10 +791,33 @@ pub(crate) fn verify_source_blob_integrity<'a>(
             "SECURITY VIOLATION: lmr_getSource blob_index {resp_idx} != requested {expected_blob_index}"
         ));
     }
+    Ok(())
+}
+
+/// Verify `SHA256(raw)` and `chunk_root(raw)` integrity of an `lmr_getSource` payload unconditionally,
+/// failing closed unless at least one cryptographic content binding (`--expected-cid` or verified
+/// `TxHeader.content_manifest[blob_index]`) succeeds (`P3C-07`, `R2C-04`).
+pub(crate) fn verify_source_blob_integrity<'a>(
+    expected_tx_cid: &Hash32,
+    expected_blob_index: u16,
+    res: &'a Value,
+    expected_cid_opt: Option<&Hash32>,
+    manifest_bref_opt: Option<&ContentBlobRef>,
+) -> Result<&'a str, String> {
+    if res.get("evicted").and_then(Value::as_bool) == Some(true) {
+        return Err("source blob was evicted on RPC node (cannot write --out)".into());
+    }
+    if expected_cid_opt.is_none() && manifest_bref_opt.is_none() {
+        return Err(
+            "SECURITY VIOLATION: refusing unauthenticated source blob (neither --expected-cid nor a verified TxHeader content_manifest bound this blob)"
+                .into(),
+        );
+    }
+    verify_evicted_source_identity(expected_tx_cid, expected_blob_index, res)?;
     let src = res
         .get("source_utf8")
         .and_then(Value::as_str)
-        .ok_or("lmr_getSource missing non-null source_utf8 (cannot write --out)")?;
+        .ok_or("lmr_getSource missing non-null source_utf8")?;
     let raw = src.as_bytes();
     let resp_raw_bytes = res
         .get("raw_bytes")
@@ -720,6 +939,11 @@ async fn fetch_submit_context(
     .map_err(|e| e.message)?;
     let base_rate = parse_u64_dec_str(fees.get("base_rate").ok_or("base_rate")?, "base_rate")
         .map_err(|e| e.message)?;
+    let ema_base_rate = parse_u64_dec_str(
+        fees.get("ema_base_rate").ok_or("ema_base_rate")?,
+        "ema_base_rate",
+    )
+    .map_err(|e| e.message)?;
     let foundations: Vec<String> = chain
         .get("active_foundations")
         .and_then(Value::as_array)
@@ -756,14 +980,204 @@ async fn fetch_submit_context(
     let seq = allocate_next_seq(base_seq, bitmap, &pending_seqs)?;
     Ok(SubmitContext {
         network: net,
+        genesis_hash,
         chain_context_hash: ctx,
         block_ref,
         seq,
         pubkey_cached,
         transfer_fee,
         base_rate,
+        ema_base_rate,
         foundations,
     })
+}
+
+/// Authenticate `lmr_getStatus` fee rates against `BlockHeader[block_ref]` (plus optional
+/// `--catalog` and/or `--peer-rpc` cross-checks) BEFORE signing a fee-uncapped compile tx (`R2C-05`).
+#[allow(clippy::too_many_arguments)]
+async fn verify_block_ref_fee_rates(
+    client: &RpcClient,
+    block_ref: u64,
+    network: Network,
+    genesis_hash: &Hash32,
+    chain_context_hash: &Hash32,
+    status_base_rate: u64,
+    status_ema_base_rate: u64,
+    catalog_dir_opt: Option<&Path>,
+    peer_rpc_opt: Option<&str>,
+) -> Result<(), String> {
+    if block_ref == 0 {
+        if status_base_rate != MIN_BASE_RATE_LEMMA || status_ema_base_rate != MIN_BASE_RATE_LEMMA {
+            return Err(format!(
+                "SECURITY VIOLATION: at block_ref=0 lmr_getStatus reported base_rate={status_base_rate}, ema_base_rate={status_ema_base_rate} (expected MIN_BASE_RATE_LEMMA={MIN_BASE_RATE_LEMMA})"
+            ));
+        }
+        if let Some(dir) = catalog_dir_opt {
+            let cat = load_catalog_trust_context(dir, 0, None)?;
+            validate_chain_pin(network, genesis_hash, Some(cat.network), Some(&cat.genesis_hash))?;
+        }
+        if let Some(peer_url) = peer_rpc_opt {
+            let pc = RpcClient::new(peer_url);
+            let st = pc.call("lmr_getStatus", json!({})).await?;
+            let pchain = st
+                .get("chain")
+                .and_then(Value::as_object)
+                .ok_or("peer RPC missing chain in lmr_getStatus")?;
+            let peer_net =
+                parse_network(pchain.get("network").ok_or("peer network")?, "network")
+                    .map_err(|e| e.message)?;
+            let peer_gh = parse_hash32_hex(
+                pchain.get("genesis_hash").ok_or("peer genesis_hash")?,
+                "genesis_hash",
+            )
+            .map_err(|e| e.message)?;
+            validate_chain_pin(peer_net, &peer_gh, Some(network), Some(genesis_hash))?;
+        }
+        return Ok(());
+    }
+
+    let blocks_res = client
+        .call(
+            "lmr_getBlocks",
+            json!({ "from_height": block_ref.to_string(), "count": 1, "detail": "headers" }),
+        )
+        .await?;
+    let blk = blocks_res
+        .get("blocks")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .ok_or_else(|| format!("BlockHeader #{block_ref} unavailable for fee verification"))?;
+    let hdr_val = blk
+        .get("header")
+        .ok_or_else(|| format!("BlockHeader #{block_ref} missing header field"))?;
+    let header = parse_block_header(hdr_val).map_err(|e| e.message)?;
+    if header.block_height != block_ref {
+        return Err(format!(
+            "SECURITY VIOLATION: BlockHeader height {} != block_ref {block_ref}",
+            header.block_height
+        ));
+    }
+    if &header.genesis_hash != genesis_hash {
+        return Err(format!(
+            "SECURITY VIOLATION: BlockHeader #{block_ref} genesis_hash {} != pinned {}",
+            hex::encode(header.genesis_hash),
+            hex::encode(genesis_hash)
+        ));
+    }
+    let hh = header.header_hash();
+    if let Some(claimed_hh_val) = blk.get("header_hash") {
+        let claimed_hh = parse_hash32_hex(claimed_hh_val, "header_hash").map_err(|e| e.message)?;
+        if claimed_hh != hh {
+            return Err(format!(
+                "SECURITY VIOLATION: BlockHeader #{block_ref} header_hash mismatch"
+            ));
+        }
+    }
+    let fc_val = blk
+        .get("finality_cert")
+        .filter(|v| !v.is_null())
+        .ok_or_else(|| format!("Block #{block_ref} missing finality_cert"))?;
+    let fc = parse_finality_cert(fc_val)?;
+    verify_finality_cert_structure(&header, &fc)?;
+
+    if header.next_base_rate != status_base_rate || header.next_ema_base_rate != status_ema_base_rate
+    {
+        return Err(format!(
+            "SECURITY VIOLATION: lmr_getStatus fee rates (base_rate={status_base_rate}, ema_base_rate={status_ema_base_rate}) mismatch BlockHeader #{block_ref} (next_base_rate={}, next_ema_base_rate={})",
+            header.next_base_rate, header.next_ema_base_rate
+        ));
+    }
+
+    if let Some(dir) = catalog_dir_opt {
+        let cat = load_catalog_trust_context(dir, block_ref, None)?;
+        validate_chain_pin(network, genesis_hash, Some(cat.network), Some(&cat.genesis_hash))?;
+        let mut anchored = false;
+        if let Some(local_hh) = cat.header_hash_at_target {
+            if local_hh != hh {
+                return Err(format!(
+                    "SECURITY VIOLATION: BlockHeader #{block_ref} hash {} mismatches trusted --catalog header {}",
+                    hex::encode(hh),
+                    hex::encode(local_hh)
+                ));
+            }
+            if let Some(ref local_hdr) = cat.header_at_target
+                && (local_hdr.next_base_rate != status_base_rate
+                    || local_hdr.next_ema_base_rate != status_ema_base_rate)
+            {
+                return Err(format!(
+                    "SECURITY VIOLATION: BlockHeader #{block_ref} fee rates mismatch trusted --catalog header"
+                ));
+            }
+            anchored = true;
+        }
+        if let (Some(prev_roster), Some(prev_seed)) =
+            (&cat.prev_roster_for_target, cat.prev_seed_at_target)
+        {
+            let params = params_for_network_and_roster(network, prev_roster.len());
+            verify_finality_cert_quorum(
+                network,
+                chain_context_hash,
+                &header,
+                &fc,
+                prev_roster,
+                &prev_seed,
+                &params,
+            )?;
+            anchored = true;
+        }
+        if !anchored {
+            return Err(format!(
+                "SECURITY VIOLATION: --catalog cannot verify BlockHeader #{block_ref} (sync catalog to >= #{})",
+                block_ref.saturating_sub(1)
+            ));
+        }
+    }
+
+    if let Some(peer_url) = peer_rpc_opt {
+        let pc = RpcClient::new(peer_url);
+        let st = pc.call("lmr_getStatus", json!({})).await?;
+        let pchain = st
+            .get("chain")
+            .and_then(Value::as_object)
+            .ok_or("peer RPC missing chain in lmr_getStatus")?;
+        let peer_net = parse_network(pchain.get("network").ok_or("peer network")?, "network")
+            .map_err(|e| e.message)?;
+        let peer_gh = parse_hash32_hex(
+            pchain.get("genesis_hash").ok_or("peer genesis_hash")?,
+            "genesis_hash",
+        )
+        .map_err(|e| e.message)?;
+        validate_chain_pin(peer_net, &peer_gh, Some(network), Some(genesis_hash))?;
+
+        let peer_blocks = pc
+            .call(
+                "lmr_getBlocks",
+                json!({ "from_height": block_ref.to_string(), "count": 1, "detail": "headers" }),
+            )
+            .await?;
+        let pblk = peer_blocks
+            .get("blocks")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .ok_or_else(|| format!("--peer-rpc missing BlockHeader #{block_ref}"))?;
+        let phdr = parse_block_header(
+            pblk.get("header")
+                .ok_or_else(|| format!("--peer-rpc BlockHeader #{block_ref} missing header"))?,
+        )
+        .map_err(|e| e.message)?;
+        if phdr.block_height != block_ref
+            || &phdr.genesis_hash != genesis_hash
+            || phdr.header_hash() != hh
+            || phdr.next_base_rate != header.next_base_rate
+            || phdr.next_ema_base_rate != header.next_ema_base_rate
+        {
+            return Err(format!(
+                "SECURITY VIOLATION: --peer-rpc BlockHeader #{block_ref} hash or fee rates mismatch primary RPC"
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 fn preconfirm_record_matches_query(
@@ -946,14 +1360,18 @@ pub(crate) fn verify_stub_payload_zero_trust(
                             "SPEC-05 §5 PRECONFIRMED response missing preconfirm_record_opt",
                         )?;
                         preconfirm_record_matches_query(rec, query)?;
-                        if let Some(lp) = lock_smt_proof_opt.as_ref()
-                            && !jmt_verify_non_existence(&header.stubs_merkle_root, &lock_key, lp)
-                        {
+                        // R2C-06: Unconditionally require & verify 0x12/0x13 lock non-existence!
+                        let lp = lock_smt_proof_opt.as_ref().ok_or_else(|| {
+                            format!(
+                                "SPEC-05 §5 PRECONFIRMED {label} query missing required lock_smt_proof_opt non-existence proof"
+                            )
+                        })?;
+                        if !jmt_verify_non_existence(&header.stubs_merkle_root, &lock_key, lp) {
                             return Err(format!(
                                 "SPEC-05 §5 {label} lock non-existence proof FAILED"
                             ));
                         }
-                        (rec.tx_header.tx_cid(), lock_smt_proof_opt.is_some())
+                        (rec.tx_header.tx_cid(), true)
                     } else {
                         return Err(format!(
                             "SECURITY VIOLATION: RPC claimed '{claimed_str}' for {label} '{name}' with tx_cid_opt == null"
@@ -972,14 +1390,18 @@ pub(crate) fn verify_stub_payload_zero_trust(
                             );
                         }
                         preconfirm_record_matches_query(rec, query)?;
-                        if let Some(lp) = lock_smt_proof_opt.as_ref()
-                            && !jmt_verify_non_existence(&header.stubs_merkle_root, &lock_key, lp)
-                        {
+                        // R2C-06: Unconditionally require & verify 0x12/0x13 lock non-existence!
+                        let lp = lock_smt_proof_opt.as_ref().ok_or_else(|| {
+                            format!(
+                                "SPEC-05 §5 PRECONFIRMED {label} query missing required lock_smt_proof_opt non-existence proof"
+                            )
+                        })?;
+                        if !jmt_verify_non_existence(&header.stubs_merkle_root, &lock_key, lp) {
                             return Err(format!(
                                 "SPEC-05 §5 {label} lock non-existence proof FAILED"
                             ));
                         }
-                        (tx_cid, lock_smt_proof_opt.is_some())
+                        (tx_cid, true)
                     } else {
                         let lock_proof = lock_smt_proof_opt.as_ref().ok_or_else(|| {
                             format!(
@@ -1038,6 +1460,39 @@ pub(crate) fn verify_stub_payload_zero_trust(
     }))
 }
 
+/// Enforce fail-closed cryptographic trust anchoring for `stub --verify` (`R2C-01`).
+pub(crate) fn check_stub_trust_anchor(
+    reported_net: Network,
+    at_height: u64,
+    finality_quorum_verified: bool,
+    catalog_header_matched: bool,
+    peer_header_matched: bool,
+    allow_unanchored_devnet: bool,
+) -> Result<&'static str, String> {
+    if finality_quorum_verified {
+        return Ok("catalog_finality_quorum");
+    }
+    if catalog_header_matched {
+        return Ok("catalog_header_hash");
+    }
+    if peer_header_matched {
+        return Ok("peer_rpc_header_crosscheck");
+    }
+    if allow_unanchored_devnet {
+        if reported_net != Network::Devnet {
+            return Err(format!(
+                "SECURITY VIOLATION: --allow-unanchored-devnet is strictly forbidden on '{}'",
+                network_to_str(reported_net)
+            ));
+        }
+        return Ok("unanchored_devnet_override");
+    }
+    Err(format!(
+        "SECURITY VIOLATION: BlockHeader #{at_height} is NOT cryptographically anchored; supply --catalog <dir> (synced to #{at_height} or #{}) or --peer-rpc <url> to verify header trust (or --allow-unanchored-devnet on devnet only)",
+        at_height.saturating_sub(1)
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_light_stub_verification(
     client: &RpcClient,
@@ -1048,6 +1503,7 @@ async fn run_light_stub_verification(
     expected_network: Option<Network>,
     expected_genesis_hash: Option<&Hash32>,
     catalog_dir_opt: Option<&Path>,
+    allow_unanchored_devnet: bool,
 ) -> Result<Value, String> {
     let at_height = parse_u64_dec_str(
         stub_resp.get("at_height").ok_or("missing at_height")?,
@@ -1138,6 +1594,8 @@ async fn run_light_stub_verification(
     }
 
     // Verify FinalityCert structure, plus full Q(W) quorum & local header hash when catalog context is available!
+    let mut finality_quorum_verified = false;
+    let mut catalog_header_matched = false;
     if let Some(fc_val) = blk.get("finality_cert").filter(|v| !v.is_null()) {
         let fc = parse_finality_cert(fc_val)?;
         verify_finality_cert_structure(&header, &fc)?;
@@ -1155,21 +1613,27 @@ async fn run_light_stub_verification(
                 &prev_seed,
                 &params,
             )?;
+            finality_quorum_verified = true;
         }
     } else {
         return Err(format!("Block #{at_height} missing finality_cert"));
     }
     if let Some(ref cat) = catalog_ctx_opt
         && let Some(local_hh) = cat.header_hash_at_target
-        && local_hh != hh
     {
-        return Err(format!(
-            "SECURITY VIOLATION: RPC BlockHeader #{at_height} hash {} mismatches trusted local catalog header {}",
-            hex::encode(hh),
-            hex::encode(local_hh)
-        ));
+        if local_hh != hh {
+            return Err(format!(
+                "SECURITY VIOLATION: RPC BlockHeader #{at_height} hash {} mismatches trusted local catalog header {}",
+                hex::encode(hh),
+                hex::encode(local_hh)
+            ));
+        }
+        catalog_header_matched = true;
     }
 
+    // R2C-01: When `--peer-rpc` is supplied, cross-check BOTH `latest_height` AND exact
+    // `BlockHeader[at_height]` (`header_hash` + `stubs_merkle_root`)!
+    let mut peer_header_matched = false;
     let peer_tip_opt = if let Some(peer_url) = peer_rpc_opt {
         let pc = RpcClient::new(peer_url);
         let st = pc.call("lmr_getStatus", json!({})).await?;
@@ -1186,6 +1650,57 @@ async fn run_light_stub_verification(
         )
         .map_err(|e| e.message)?;
         validate_chain_pin(peer_net, &peer_gh, Some(reported_net), Some(&reported_genesis))?;
+
+        let peer_blocks = pc
+            .call(
+                "lmr_getBlocks",
+                json!({ "from_height": at_height.to_string(), "count": 1, "detail": "headers" }),
+            )
+            .await?;
+        let pblk = peer_blocks
+            .get("blocks")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .ok_or_else(|| {
+                format!("SECURITY VIOLATION: --peer-rpc does not have BlockHeader #{at_height}")
+            })?;
+        let phdr_val = pblk
+            .get("header")
+            .ok_or_else(|| format!("--peer-rpc BlockHeader #{at_height} missing header field"))?;
+        let peer_header = parse_block_header(phdr_val).map_err(|e| e.message)?;
+        let peer_hh = peer_header.header_hash();
+        if let Some(p_claimed_hh_val) = pblk.get("header_hash") {
+            let p_claimed_hh = parse_hash32_hex(p_claimed_hh_val, "peer.header_hash")
+                .map_err(|e| e.message)?;
+            if p_claimed_hh != peer_hh {
+                return Err(
+                    "SECURITY VIOLATION: --peer-rpc BlockHeader header_hash mismatch".into(),
+                );
+            }
+        }
+        if let Some(pfc_val) = pblk.get("finality_cert").filter(|v| !v.is_null()) {
+            let pfc = parse_finality_cert(pfc_val)?;
+            verify_finality_cert_structure(&peer_header, &pfc)?;
+        } else {
+            return Err(format!(
+                "SECURITY VIOLATION: --peer-rpc Block #{at_height} missing finality_cert"
+            ));
+        }
+        if peer_header.block_height != at_height
+            || peer_header.genesis_hash != reported_genesis
+            || peer_hh != hh
+            || peer_header.stubs_merkle_root != header.stubs_merkle_root
+        {
+            return Err(format!(
+                "SECURITY VIOLATION: --peer-rpc BlockHeader #{at_height} mismatch with primary RPC (primary hash={}, peer hash={}, primary stubs_root={}, peer stubs_root={})",
+                hex::encode(hh),
+                hex::encode(peer_hh),
+                hex::encode(header.stubs_merkle_root),
+                hex::encode(peer_header.stubs_merkle_root)
+            ));
+        }
+        peer_header_matched = true;
+
         pchain
             .get("latest_height")
             .and_then(Value::as_str)
@@ -1193,6 +1708,16 @@ async fn run_light_stub_verification(
     } else {
         None
     };
+
+    // R2C-01: FAIL CLOSED unless `BlockHeader[at_height]` is cryptographically anchored!
+    let trust_anchor = check_stub_trust_anchor(
+        reported_net,
+        at_height,
+        finality_quorum_verified,
+        catalog_header_matched,
+        peer_header_matched,
+        allow_unanchored_devnet,
+    )?;
 
     let now_utc = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1222,14 +1747,27 @@ async fn run_light_stub_verification(
             params_at_ref,
         });
 
-    verify_stub_payload_zero_trust(
+    let mut out = verify_stub_payload_zero_trust(
         query,
         &header,
         stub_resp,
         verify_body,
         &freshness,
         anchor_opt.as_ref(),
-    )
+    )?;
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("trust_anchor".into(), json!(trust_anchor));
+        obj.insert(
+            "finality_quorum_verified".into(),
+            json!(finality_quorum_verified),
+        );
+        obj.insert(
+            "catalog_header_matched".into(),
+            json!(catalog_header_matched),
+        );
+        obj.insert("peer_header_matched".into(), json!(peer_header_matched));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1237,18 +1775,20 @@ mod tests {
     use super::*;
     use lemmarium_crypto::{AuthKeypair, AuthSig, BlsSecretKey, SIG_ALG_ED25519};
     use lemmarium_node::rpc::codec::{
-        smt_proof_to_json, stub_leaf_to_json, tx_execution_record_to_json,
+        block_header_to_json, finality_cert_to_json, smt_proof_to_json, stub_leaf_to_json,
+        tx_execution_record_to_json, tx_header_to_json,
     };
     use lemmarium_protocol::executor::select_committee;
     use lemmarium_protocol::merkle::JmtTree;
-    use lemmarium_protocol::params::ProtocolParams;
     use lemmarium_protocol::state_leaves::{
         PREFIX_REJECT, PREFIX_STUB, RosterNodeLeaf, StubLeaf, key_hash32,
     };
     use lemmarium_protocol::types::{
-        CommitteeAttestation, CommitteeOutcome, CommitteeOutcomeCert, ExportedDecl,
-        TAG_TX_PROOF_SUBMIT, TxHeader,
+        CommitteeAttestation, CommitteeOutcome, CommitteeOutcomeCert, ExportedDecl, FinalityCert,
+        TAG_TX_PROOF_SUBMIT,
     };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     fn test_header(h: u64, stubs_root: Hash32) -> BlockHeader {
         let bls = BlsSecretKey::keygen_ietf(&[0x33; 32], b"cmd-test").unwrap();
@@ -1287,9 +1827,45 @@ mod tests {
             compute_bounded_transfer_max_fee(10 * LEMMA_PER_QED, None, Some(20)).unwrap(),
             20 * LEMMA_PER_QED
         );
-        // Compile fee cap rejects absurd base_rate
-        assert!(enforce_compile_fee_cap(10, LEMMA_PER_QED, 0, None).is_err());
-        assert!(enforce_compile_fee_cap(10, 1_000_000, 0, None).is_ok());
+        // Compile fee cap uses exact consensus u128 formula (`R2C-05`):
+        // `cu * (base_rate + tip) + ceil(canon_bytes / 1024) * calc_storage_rate_per_kib(ema, params)`
+        let params = ProtocolParams::devnet_v1();
+        assert!(
+            enforce_compile_fee_cap(10, LEMMA_PER_QED, MIN_BASE_RATE_LEMMA, 0, 1024, &params, None)
+                .is_err()
+        );
+        let ok_fee =
+            enforce_compile_fee_cap(10, 1_000_000, MIN_BASE_RATE_LEMMA, 0, 1024, &params, None)
+                .unwrap();
+        assert_eq!(ok_fee, 10_500_000); // 10 * 1_000_000 + 1 KiB * 500_000
+
+        // R2C-05: tip_lemma MUST be multiplied by `cu` AND storage fee MUST be included!
+        // cu=10, base=100M, tip=400M -> compute = 10*(500M) = 5.0 QED;
+        // canon_bytes=2049 (3 KiB), ema=1_000M -> stor_rate=500M -> storage = 1.5 QED;
+        // exact total = 6.5 QED > 5 QED cap -> REJECTED!
+        let err = enforce_compile_fee_cap(
+            10,
+            100_000_000,
+            1_000_000_000,
+            400_000_000,
+            2_049,
+            &params,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("SECURITY VIOLATION"), "got: {err}");
+        // Passing --max-fee-qed 7 succeeds with exact 6_500_000_000 lemma!
+        let exact = enforce_compile_fee_cap(
+            10,
+            100_000_000,
+            1_000_000_000,
+            400_000_000,
+            2_049,
+            &params,
+            Some(7),
+        )
+        .unwrap();
+        assert_eq!(exact, 6_500_000_000u128);
     }
 
     #[test]
@@ -1328,7 +1904,7 @@ mod tests {
 
         // RPC lies about BOTH source_utf8 and chunk_root -> signed TxHeader ContentBlobRef catches it!
         let evil_src = "theorem evil : False := sorry";
-        let mut lying_rpc = valid_resp;
+        let mut lying_rpc = valid_resp.clone();
         lying_rpc["source_utf8"] = json!(evil_src);
         lying_rpc["raw_bytes"] = json!(evil_src.len());
         lying_rpc["chunk_root"] = json!(hex::encode(chunk_root(evil_src.as_bytes()).unwrap()));
@@ -1336,6 +1912,13 @@ mod tests {
             verify_source_blob_integrity(&tx_cid, 0, &lying_rpc, None, Some(&bref))
                 .unwrap_err()
                 .contains("content_manifest.cid")
+        );
+
+        // R2C-04: Neither --expected-cid nor signed TxHeader content_manifest -> MUST FAIL CLOSED!
+        let err = verify_source_blob_integrity(&tx_cid, 0, &valid_resp, None, None).unwrap_err();
+        assert!(
+            err.contains("SECURITY VIOLATION") && err.contains("unauthenticated"),
+            "expected fail-closed unauthenticated source error, got: {err}"
         );
     }
 
@@ -1686,6 +2269,70 @@ mod tests {
             )
             .is_err()
         );
+
+        // R2C-06: PRECONFIRMED queries by `--module` or `--decl` MUST unconditionally require `lock_smt_proof_opt`!
+        let mod_absent_proof = tree.prove(&key_str(PREFIX_MODULE_LOCK, "Demo.Pre"));
+        let decl_absent_proof = tree.prove(&key_str(PREFIX_DECL_LOCK, "pre_ok"));
+
+        // Missing `lock_smt_proof_opt` on `--module` (tx_cid_opt == null AND tx_cid_opt == Some) MUST FAIL CLOSED!
+        let err = verify_stub_payload_zero_trust(
+            &StubQueryKey::ModuleName("Demo.Pre".into()),
+            &hdr,
+            &pre_resp,
+            true,
+            &FreshnessStatus::Fresh,
+            Some(&anchor),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("lock_smt_proof_opt"),
+            "expected missing lock proof rejection for PRECONFIRMED --module, got: {err}"
+        );
+
+        let mut pre_with_cid = pre_resp.clone();
+        pre_with_cid["tx_cid_opt"] = json!(hex::encode(tx_cid));
+        let err = verify_stub_payload_zero_trust(
+            &StubQueryKey::DeclFqn("pre_ok".into()),
+            &hdr,
+            &pre_with_cid,
+            true,
+            &FreshnessStatus::Fresh,
+            Some(&anchor),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("lock_smt_proof_opt"),
+            "expected missing lock proof rejection for PRECONFIRMED --decl, got: {err}"
+        );
+
+        // With valid `lock_smt_proof_opt` non-existence proof, both `--module` and `--decl` SUCCEED!
+        let mut pre_mod_ok = pre_resp.clone();
+        pre_mod_ok["lock_smt_proof_opt"] = smt_proof_to_json(&mod_absent_proof);
+        let ok_mod = verify_stub_payload_zero_trust(
+            &StubQueryKey::ModuleName("Demo.Pre".into()),
+            &hdr,
+            &pre_mod_ok,
+            true,
+            &FreshnessStatus::Fresh,
+            Some(&anchor),
+        )
+        .unwrap();
+        assert_eq!(ok_mod["verified"], true);
+        assert_eq!(ok_mod["lock_verified"], true);
+
+        let mut pre_decl_ok = pre_with_cid;
+        pre_decl_ok["lock_smt_proof_opt"] = smt_proof_to_json(&decl_absent_proof);
+        let ok_decl = verify_stub_payload_zero_trust(
+            &StubQueryKey::DeclFqn("pre_ok".into()),
+            &hdr,
+            &pre_decl_ok,
+            true,
+            &FreshnessStatus::Fresh,
+            Some(&anchor),
+        )
+        .unwrap();
+        assert_eq!(ok_decl["verified"], true);
+        assert_eq!(ok_decl["lock_verified"], true);
     }
 
     #[tokio::test]
@@ -1704,10 +2351,62 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fetch_submit_context_refuses_cross_network_signing_trick() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
+    async fn r2c10_admin_command_enforces_token_file_permissions_before_calling_rpc() {
+        let missing = std::env::temp_dir().join(format!(
+            "lemmarium_cli_missing_tok_{}.token",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&missing);
+        let err = execute(Commands::Admin {
+            admin_rpc: "http://127.0.0.1:1".into(),
+            token_file: missing,
+            action: AdminAction::Info,
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            err.contains("failed to inspect secret file"),
+            "expected verify_restricted_file_permissions failure before RPC call, got: {err}"
+        );
 
+        let dir_err = execute(Commands::Admin {
+            admin_rpc: "http://127.0.0.1:1".into(),
+            token_file: std::env::temp_dir(),
+            action: AdminAction::Info,
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            dir_err.contains("SECURITY VIOLATION") && dir_err.contains("not a regular file"),
+            "expected non-regular-file rejection on webui.token, got: {dir_err}"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let perm_tok = std::env::temp_dir().join(format!(
+                "lemmarium_cli_world_tok_{}.token",
+                std::process::id()
+            ));
+            fs::write(&perm_tok, "secret-admin-token").unwrap();
+            fs::set_permissions(&perm_tok, fs::Permissions::from_mode(0o644)).unwrap();
+            let err = execute(Commands::Admin {
+                admin_rpc: "http://127.0.0.1:1".into(),
+                token_file: perm_tok.clone(),
+                action: AdminAction::Info,
+            })
+            .await
+            .unwrap_err();
+            assert!(
+                err.contains("SECURITY VIOLATION") && err.contains("overly permissive"),
+                "expected 0600 permission rejection on webui.token, got: {err}"
+            );
+            let _ = fs::remove_file(&perm_tok);
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_submit_context_refuses_cross_network_signing_trick() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let fake_gh = hex::encode(sha256(b"mainnet-gen"));
@@ -1724,6 +2423,7 @@ mod tests {
                 },
                 "fees": {
                     "base_rate": "1000000",
+                    "ema_base_rate": "1000000",
                     "transfer_fee": "2000000",
                 }
             }
@@ -1752,5 +2452,528 @@ mod tests {
             err.contains("cross-network mismatch"),
             "expected cross-network mismatch error, got: {err}"
         );
+    }
+
+    #[test]
+    fn r2c01_stub_trust_anchor_fails_closed_without_anchor_and_forbids_override_on_prod() {
+        // Without any anchor and without override -> FAIL CLOSED on all networks
+        assert!(check_stub_trust_anchor(Network::Mainnet, 10, false, false, false, false).is_err());
+        assert!(check_stub_trust_anchor(Network::Testnet, 10, false, false, false, false).is_err());
+        assert!(check_stub_trust_anchor(Network::Devnet, 10, false, false, false, false).is_err());
+
+        // `--allow-unanchored-devnet` is STRICTLY FORBIDDEN on Mainnet and Testnet!
+        assert!(check_stub_trust_anchor(Network::Mainnet, 10, false, false, false, true).is_err());
+        assert!(check_stub_trust_anchor(Network::Testnet, 10, false, false, false, true).is_err());
+        assert_eq!(
+            check_stub_trust_anchor(Network::Devnet, 10, false, false, false, true).unwrap(),
+            "unanchored_devnet_override"
+        );
+
+        // Any cryptographic trust anchor succeeds on Mainnet!
+        assert_eq!(
+            check_stub_trust_anchor(Network::Mainnet, 10, true, false, false, false).unwrap(),
+            "catalog_finality_quorum"
+        );
+        assert_eq!(
+            check_stub_trust_anchor(Network::Mainnet, 10, false, true, false, false).unwrap(),
+            "catalog_header_hash"
+        );
+        assert_eq!(
+            check_stub_trust_anchor(Network::Mainnet, 10, false, false, true, false).unwrap(),
+            "peer_rpc_header_crosscheck"
+        );
+    }
+
+    #[tokio::test]
+    async fn r2c01_stub_verify_peer_rpc_crosschecks_header_hash_and_stubs_merkle_root() {
+        let kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x45; 32]).unwrap();
+        let tx_cid = sha256(b"peer-stub-tx");
+        let stub_body = "-- peer stub\naxiom peer_ok : Prop\n";
+        let leaf = StubLeaf {
+            tx_kind: TAG_TX_PROOF_SUBMIT,
+            status: StubLeaf::STATUS_CONFIRMED,
+            foundation: "mathlib-v4.36.0".into(),
+            stub_cid_opt: Some(sha256(stub_body.as_bytes())),
+            exported_decls_hash: sha256(b"d"),
+            used_dep_cids_sorted: vec![],
+            taint_reasons_sorted: vec![],
+            active_patch_cid_opt: None,
+            orig_revoked: false,
+            sender: kp.wallet_id(),
+            cu_declared: 1,
+            signers_sorted: vec![kp.node_id()],
+        };
+        let mut tree = JmtTree::new();
+        tree.insert_raw(&key_hash32(PREFIX_STUB, &tx_cid), &leaf.encode_canonical());
+        let stub_proof = tree.prove(&key_hash32(PREFIX_STUB, &tx_cid));
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut hdr = test_header(10, tree.root());
+        hdr.timestamp_utc = now;
+        let gh = hdr.genesis_hash;
+        let fc = FinalityCert {
+            round: 0,
+            precommits: vec![(
+                kp.node_id(),
+                AuthSig {
+                    alg_id: SIG_ALG_ED25519,
+                    sig_bytes: vec![0x11; 64],
+                },
+            )],
+        };
+        let stub_resp = json!({
+            "found": true,
+            "tx_cid_opt": hex::encode(tx_cid),
+            "at_height": "10",
+            "state_status": "FINALIZED",
+            "stub_leaf_opt": stub_leaf_to_json(&leaf),
+            "stub_lean_utf8_opt": stub_body,
+            "active_patch_cid_opt": null,
+            "patch_stub_leaf_opt": null,
+            "da_confirmed_block_opt": null,
+            "smt_proof_opt": smt_proof_to_json(&stub_proof),
+            "patch_smt_proof_opt": null,
+            "da_smt_proof_opt": null,
+            "reject_smt_proof_opt": null,
+            "lock_smt_proof_opt": null,
+            "preconfirm_record_opt": null,
+        });
+
+        async fn spawn_header_rpc(hdr: BlockHeader, fc: FinalityCert) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let gh_hex = hex::encode(hdr.genesis_hash);
+            let hh_hex = hex::encode(hdr.header_hash());
+            let hdr_j = block_header_to_json(&hdr);
+            let fc_j = finality_cert_to_json(&fc);
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut s, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = vec![0u8; 8_192];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        continue;
+                    }
+                    let txt = String::from_utf8_lossy(&buf[..n]);
+                    if let Some((_, body_str)) = txt.split_once("\r\n\r\n") {
+                        let req_v: Value = serde_json::from_str(body_str).unwrap_or(Value::Null);
+                        let method = req_v.get("method").and_then(Value::as_str).unwrap_or("");
+                        let result = match method {
+                            "lmr_getStatus" => json!({
+                                "chain": {
+                                    "network": "devnet",
+                                    "genesis_hash": gh_hex,
+                                    "chain_context_hash": gh_hex,
+                                    "latest_height": "10",
+                                    "latest_header_hash": hh_hex,
+                                }
+                            }),
+                            "lmr_getBlocks" => json!({
+                                "blocks": [{
+                                    "height": "10",
+                                    "header_hash": hh_hex,
+                                    "header": hdr_j,
+                                    "finality_cert": fc_j,
+                                }],
+                                "next_height_opt": null,
+                            }),
+                            _ => Value::Null,
+                        };
+                        let resp_body =
+                            json!({ "jsonrpc": "2.0", "id": 1, "result": result }).to_string();
+                        let http = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        let _ = s.write_all(http.as_bytes()).await;
+                    }
+                    let _ = s.shutdown().await;
+                }
+            });
+            format!("http://{addr}")
+        }
+
+        let primary_url = spawn_header_rpc(hdr.clone(), fc.clone()).await;
+        let matching_peer_url = spawn_header_rpc(hdr.clone(), fc.clone()).await;
+        let mut diverging_hdr = hdr;
+        diverging_hdr.stubs_merkle_root = sha256(b"different-stubs-root");
+        let diverging_peer_url = spawn_header_rpc(diverging_hdr, fc).await;
+
+        let primary = RpcClient::new(&primary_url);
+
+        // 1. No --catalog and no --peer-rpc MUST FAIL CLOSED!
+        let err = run_light_stub_verification(
+            &primary,
+            &StubQueryKey::TxCid(tx_cid),
+            None,
+            &stub_resp,
+            true,
+            Some(Network::Devnet),
+            Some(&gh),
+            None,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.contains("NOT cryptographically anchored"),
+            "expected unanchored rejection, got: {err}"
+        );
+
+        // 2. Diverging --peer-rpc header_hash / stubs_merkle_root MUST FAIL CLOSED!
+        let err = run_light_stub_verification(
+            &primary,
+            &StubQueryKey::TxCid(tx_cid),
+            Some(&diverging_peer_url),
+            &stub_resp,
+            true,
+            Some(Network::Devnet),
+            Some(&gh),
+            None,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.contains("--peer-rpc BlockHeader #10 mismatch"),
+            "expected peer header mismatch rejection, got: {err}"
+        );
+
+        // 3. Matching --peer-rpc SUCCEEDS with peer_header_matched=true!
+        let ok = run_light_stub_verification(
+            &primary,
+            &StubQueryKey::TxCid(tx_cid),
+            Some(&matching_peer_url),
+            &stub_resp,
+            true,
+            Some(Network::Devnet),
+            Some(&gh),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok["verified"], true);
+        assert_eq!(ok["peer_header_matched"], true);
+        assert_eq!(ok["trust_anchor"], "peer_rpc_header_crosscheck");
+    }
+
+    #[tokio::test]
+    async fn r2c04_source_command_verifies_without_out_and_supports_0x02_dispute_body_fallback() {
+        let kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x61; 32]).unwrap();
+        let evidence = "theorem counterexample : False := sorry\n";
+        let raw = evidence.as_bytes();
+        let croot = chunk_root(raw).unwrap();
+        let bref = ContentBlobRef {
+            role: 5,
+            cid: sha256(raw),
+            raw_bytes: raw.len() as u32,
+            chunk_root: croot,
+        };
+        let mut dispute_hdr = TxHeader {
+            version: 1,
+            network: Network::Devnet,
+            chain_context_hash: sha256(b"disp-gen"),
+            sender: kp.wallet_id(),
+            sender_pubkey_opt: Some(kp.public_key()),
+            seq_num: 1,
+            block_ref: 4,
+            payload_head: TxPayloadHead::ProofChallenge {
+                challenge_kind: 1,
+                target_tx_cid: sha256(b"target"),
+                foundation: "mathlib-v4.36.0".into(),
+                max_bond_lemma: 10 * LEMMA_PER_QED,
+                max_fee_lemma: 10_000_000,
+                content_manifest: vec![bref],
+            },
+            sig: AuthSig {
+                alg_id: SIG_ALG_ED25519,
+                sig_bytes: vec![0u8; 64],
+            },
+        };
+        let disp_cid = dispute_hdr.tx_cid();
+        dispute_hdr.sig = kp.sign_deterministic(&disp_cid).unwrap();
+        let disp_cid_hex = hex::encode(disp_cid);
+        let disp_hdr_json = tx_header_to_json(&dispute_hdr);
+
+        // Helper server returning lmr_getSource + lmr_getTx (execution_record_opt=null) + lmr_getBlocks(body)
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let disp_cid_srv = disp_cid_hex.clone();
+        let croot_hex = hex::encode(croot);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8_192];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let txt = String::from_utf8_lossy(&buf[..n]);
+                if let Some((_, body_str)) = txt.split_once("\r\n\r\n") {
+                    let req_v: Value = serde_json::from_str(body_str).unwrap_or(Value::Null);
+                    let method = req_v.get("method").and_then(Value::as_str).unwrap_or("");
+                    let result = match method {
+                        "lmr_getSource" => json!({
+                            "tx_cid": disp_cid_srv,
+                            "blob_index": 0,
+                            "content_role": 5,
+                            "raw_bytes": evidence.len(),
+                            "chunk_root": croot_hex,
+                            "source_utf8": evidence,
+                            "evicted": false,
+                        }),
+                        "lmr_getTx" => json!({
+                            "tx_cid": disp_cid_srv,
+                            "status": "FINALIZED",
+                            "included_block": "5",
+                            "execution_record_opt": null,
+                        }),
+                        "lmr_getBlocks" => json!({
+                            "blocks": [{
+                                "height": "5",
+                                "body": {
+                                    "filed_disputes": [disp_hdr_json],
+                                    "ledger_txs": [],
+                                }
+                            }],
+                            "next_height_opt": null,
+                        }),
+                        _ => Value::Null,
+                    };
+                    let resp_body =
+                        json!({ "jsonrpc": "2.0", "id": 1, "result": result }).to_string();
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = s.write_all(http.as_bytes()).await;
+                }
+                let _ = s.shutdown().await;
+            }
+        });
+
+        // 1. Valid 0x02 dispute source verified WITHOUT `--out` via `lmr_getBlocks(detail="body")` fallback!
+        let ok = execute(Commands::Source {
+            rpc: format!("http://{addr}"),
+            tx_cid: disp_cid_hex.clone(),
+            blob_index: 0,
+            out: None,
+            expected_cid: None,
+        })
+        .await
+        .unwrap();
+        assert_eq!(ok["source_utf8"], evidence);
+
+        // 2. When `lmr_getTx` errors and `--expected-cid` is absent, MUST FAIL CLOSED even WITHOUT `--out`!
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let disp_cid_srv2 = disp_cid_hex.clone();
+        let croot_hex2 = hex::encode(croot);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener2.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8_192];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let txt = String::from_utf8_lossy(&buf[..n]);
+                if let Some((_, body_str)) = txt.split_once("\r\n\r\n") {
+                    let req_v: Value = serde_json::from_str(body_str).unwrap_or(Value::Null);
+                    let method = req_v.get("method").and_then(Value::as_str).unwrap_or("");
+                    let resp_body = if method == "lmr_getSource" {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": {
+                                "tx_cid": disp_cid_srv2,
+                                "blob_index": 0,
+                                "content_role": 5,
+                                "raw_bytes": evidence.len(),
+                                "chunk_root": croot_hex2,
+                                "source_utf8": evidence,
+                                "evicted": false,
+                            }
+                        })
+                        .to_string()
+                    } else {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "error": { "code": -32004, "message": "tx not found" }
+                        })
+                        .to_string()
+                    };
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = s.write_all(http.as_bytes()).await;
+                }
+                let _ = s.shutdown().await;
+            }
+        });
+        let err = execute(Commands::Source {
+            rpc: format!("http://{addr2}"),
+            tx_cid: disp_cid_hex,
+            blob_index: 0,
+            out: None,
+            expected_cid: None,
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            err.contains("SECURITY VIOLATION") && err.contains("lmr_getTx failed"),
+            "expected fail-closed when lmr_getTx fails without --expected-cid, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn r2c05_verify_block_ref_fee_rates_detects_lying_status_and_peer_mismatch() {
+        let kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x72; 32]).unwrap();
+        let mut hdr = test_header(10, sha256(b"s"));
+        hdr.next_base_rate = 250_000_000;
+        hdr.next_ema_base_rate = 120_000_000;
+        let gh = hdr.genesis_hash;
+        let fc = FinalityCert {
+            round: 0,
+            precommits: vec![(
+                kp.node_id(),
+                AuthSig {
+                    alg_id: SIG_ALG_ED25519,
+                    sig_bytes: vec![0x22; 64],
+                },
+            )],
+        };
+
+        async fn spawn_fee_rpc(hdr: BlockHeader, fc: FinalityCert) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let gh_hex = hex::encode(hdr.genesis_hash);
+            let hh_hex = hex::encode(hdr.header_hash());
+            let hdr_j = block_header_to_json(&hdr);
+            let fc_j = finality_cert_to_json(&fc);
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut s, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = vec![0u8; 8_192];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        continue;
+                    }
+                    let txt = String::from_utf8_lossy(&buf[..n]);
+                    if let Some((_, body_str)) = txt.split_once("\r\n\r\n") {
+                        let req_v: Value = serde_json::from_str(body_str).unwrap_or(Value::Null);
+                        let method = req_v.get("method").and_then(Value::as_str).unwrap_or("");
+                        let result = match method {
+                            "lmr_getStatus" => json!({
+                                "chain": {
+                                    "network": "devnet",
+                                    "genesis_hash": gh_hex,
+                                    "chain_context_hash": gh_hex,
+                                    "latest_height": "10",
+                                }
+                            }),
+                            "lmr_getBlocks" => json!({
+                                "blocks": [{
+                                    "height": "10",
+                                    "header_hash": hh_hex,
+                                    "header": hdr_j,
+                                    "finality_cert": fc_j,
+                                }],
+                                "next_height_opt": null,
+                            }),
+                            _ => Value::Null,
+                        };
+                        let resp_body =
+                            json!({ "jsonrpc": "2.0", "id": 1, "result": result }).to_string();
+                        let http = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        let _ = s.write_all(http.as_bytes()).await;
+                    }
+                    let _ = s.shutdown().await;
+                }
+            });
+            format!("http://{addr}")
+        }
+
+        let primary_url = spawn_fee_rpc(hdr.clone(), fc.clone()).await;
+        let matching_peer_url = spawn_fee_rpc(hdr.clone(), fc.clone()).await;
+        let mut alt_hdr = hdr;
+        alt_hdr.next_base_rate = 500_000_000;
+        let lying_peer_url = spawn_fee_rpc(alt_hdr, fc).await;
+
+        let primary = RpcClient::new(&primary_url);
+
+        // 1. Lying status quoting lower base_rate (1M) vs BlockHeader (250M) MUST FAIL CLOSED!
+        let err = verify_block_ref_fee_rates(
+            &primary,
+            10,
+            Network::Devnet,
+            &gh,
+            &gh,
+            1_000_000,
+            120_000_000,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.contains("mismatch BlockHeader #10"),
+            "expected BlockHeader fee rate mismatch, got: {err}"
+        );
+
+        // 2. Diverging --peer-rpc MUST FAIL CLOSED!
+        let err = verify_block_ref_fee_rates(
+            &primary,
+            10,
+            Network::Devnet,
+            &gh,
+            &gh,
+            250_000_000,
+            120_000_000,
+            None,
+            Some(&lying_peer_url),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.contains("--peer-rpc BlockHeader #10"),
+            "expected peer BlockHeader fee mismatch, got: {err}"
+        );
+
+        // 3. Matching primary + matching peer SUCCEEDS!
+        verify_block_ref_fee_rates(
+            &primary,
+            10,
+            Network::Devnet,
+            &gh,
+            &gh,
+            250_000_000,
+            120_000_000,
+            None,
+            Some(&matching_peer_url),
+        )
+        .await
+        .unwrap();
     }
 }

@@ -38,7 +38,10 @@ use tokio::sync::oneshot;
 
 use crate::archive::encode_wire_zstd;
 use crate::bundles::{BundleKind, BundleLookupError};
-use crate::p2p::rpc_bridge::{BlockDetailMode, LiveNodeHandle, SourceInfoOutcome, StubLookupKey};
+use crate::p2p::rpc_bridge::{
+    BlockDetailMode, BlockPageItem, BlocksRangeSnapshot, LiveNodeHandle, SourceInfoOutcome,
+    StubLookupKey,
+};
 use crate::rpc::codec::{
     auth_pubkey_to_json, block_body_to_json, block_header_to_json, bundle_manifest_to_json,
     case_leaf_to_json, commit_leaf_to_json, finality_cert_to_json, goal_leaf_to_json, hex32,
@@ -57,7 +60,9 @@ use self::ws::handle_ws_upgrade;
 pub const MAX_SINGLE_RPC_BODY_BYTES: usize = 256 * 1024;
 pub const MAX_BATCH_RPC_BODY_BYTES: usize = 1024 * 1024;
 pub const MAX_BATCH_ITEMS: usize = 20;
+pub const MAX_SINGLE_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_BATCH_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+pub const BLOCKS_SOFT_JSON_CAP_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_WS_TEXT_FRAME_BYTES: usize = 16 * 1024;
 pub const MAX_WS_SUBS_PER_CONN: usize = 32;
 pub const MAX_WS_HEADER_BACKFILL: u64 = 64;
@@ -67,7 +72,8 @@ pub const MAX_GLOBAL_RPC_CONNS: usize = 256;
 pub const MAX_PER_IP_RPC_CONNS: usize = 16;
 pub const RPC_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 
-const TCP_INITIAL_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const TCP_HEADER_DEADLINE: Duration = Duration::from_secs(10);
+const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const TCP_IDLE_READ_TIMEOUT: Duration = Duration::from_secs(60);
 const RATE_LIMIT_BURST: f64 = 200.0;
 const RATE_LIMIT_REFILL_PER_SEC: f64 = 100.0;
@@ -191,15 +197,46 @@ impl Drop for ConnGuard {
 struct GuardedTcpStream {
     inner: TcpStream,
     _guard: ConnGuard,
+    /// Strict, non-resetting deadline from TCP accept until the initial HTTP header terminator
+    /// (`\r\n\r\n` or `\n\n`) is observed (`R2C-07`, defeats Slowloris header trickle).
+    header_deadline: Pin<Box<tokio::time::Sleep>>,
+    /// Rolling idle timeout active after `header_complete == true` (keeps `/ws` alive).
     read_deadline: Pin<Box<tokio::time::Sleep>>,
+    idle_read_timeout: Duration,
+    max_header_bytes: usize,
+    last4: [u8; 4],
+    header_bytes_seen: usize,
+    header_complete: bool,
 }
 
 impl GuardedTcpStream {
     fn new(inner: TcpStream, guard: ConnGuard) -> Self {
+        Self::with_limits(
+            inner,
+            guard,
+            TCP_HEADER_DEADLINE,
+            TCP_IDLE_READ_TIMEOUT,
+            MAX_HTTP_HEADER_BYTES,
+        )
+    }
+
+    fn with_limits(
+        inner: TcpStream,
+        guard: ConnGuard,
+        header_deadline_dur: Duration,
+        idle_read_timeout: Duration,
+        max_header_bytes: usize,
+    ) -> Self {
         Self {
             inner,
             _guard: guard,
-            read_deadline: Box::pin(tokio::time::sleep(TCP_INITIAL_READ_TIMEOUT)),
+            header_deadline: Box::pin(tokio::time::sleep(header_deadline_dur)),
+            read_deadline: Box::pin(tokio::time::sleep(idle_read_timeout)),
+            idle_read_timeout,
+            max_header_bytes,
+            last4: [0u8; 4],
+            header_bytes_seen: 0,
+            header_complete: false,
         }
     }
 }
@@ -210,26 +247,61 @@ impl AsyncRead for GuardedTcpStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
+        // Enforce non-resetting initial HTTP header deadline BEFORE reading so even a continuous
+        // 1-byte trickle cannot extend past `TCP_HEADER_DEADLINE` (`R2C-07`).
+        if !self.header_complete && self.header_deadline.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "http header read timeout / oversized header",
+            )));
+        }
+
         let before = buf.filled().len();
         match Pin::new(&mut self.inner).poll_read(cx, buf) {
             Poll::Ready(Ok(())) => {
                 if buf.filled().len() > before {
-                    self.read_deadline
-                        .as_mut()
-                        .reset(tokio::time::Instant::now() + TCP_IDLE_READ_TIMEOUT);
+                    if !self.header_complete {
+                        for &b in &buf.filled()[before..] {
+                            self.header_bytes_seen = self.header_bytes_seen.saturating_add(1);
+                            if self.header_bytes_seen > self.max_header_bytes {
+                                return Poll::Ready(Err(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "http header read timeout / oversized header",
+                                )));
+                            }
+                            self.last4.rotate_left(1);
+                            self.last4[3] = b;
+                            if (self.header_bytes_seen >= 4 && self.last4 == *b"\r\n\r\n")
+                                || (self.header_bytes_seen >= 2
+                                    && self.last4[2] == b'\n'
+                                    && self.last4[3] == b'\n')
+                            {
+                                self.header_complete = true;
+                                break;
+                            }
+                        }
+                    }
+                    let next_idle = tokio::time::Instant::now() + self.idle_read_timeout;
+                    self.read_deadline.as_mut().reset(next_idle);
                 }
                 Poll::Ready(Ok(()))
             }
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
             Poll::Pending => {
-                if self.read_deadline.as_mut().poll(cx).is_ready() {
-                    Poll::Ready(Err(std::io::Error::new(
+                if !self.header_complete {
+                    if self.header_deadline.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "http header read timeout / oversized header",
+                        )));
+                    }
+                } else if self.read_deadline.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(Err(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
                         "RPC TCP read timed out",
-                    )))
-                } else {
-                    Poll::Pending
+                    )));
                 }
+                Poll::Pending
             }
         }
     }
@@ -465,7 +537,12 @@ pub async fn start_public_rpc_server(
 pub fn is_terminal_tx_status(status: &str) -> bool {
     matches!(
         status,
-        "FINALIZED" | "REJECTED" | "REJECTED_REVOKED" | "EXPIRED" | "REVOKED"
+        "FINALIZED"
+            | "REJECTED"
+            | "REJECTED_REVOKED"
+            | "EXPIRED"
+            | "REVOKED"
+            | "SUPERSEDED"
     )
 }
 
@@ -523,7 +600,15 @@ async fn handle_bundle_chunk(
         return StatusCode::BAD_REQUEST.into_response();
     };
 
-    match state.node.get_bundle_chunk(kind, height, index) {
+    let Ok(chunk_res) = tokio::time::timeout(
+        RPC_HTTP_TIMEOUT,
+        state.node.get_bundle_chunk_async(kind, height, index),
+    )
+    .await
+    else {
+        return StatusCode::GATEWAY_TIMEOUT.into_response();
+    };
+    match chunk_res {
         Ok(bytes) => {
             let mut headers = HeaderMap::new();
             headers.insert(
@@ -608,7 +693,14 @@ async fn handle_json_rpc_post(
         match parsed {
             Value::Object(req_obj) => {
                 let resp = dispatch_single_http_rpc(&state.node, req_obj).await;
-                json_ok_response(resp)
+                let id = resp.get("id").cloned().unwrap_or(Value::Null);
+                match serialize_json_bounded(&resp, MAX_SINGLE_RESPONSE_BYTES) {
+                    Some(bytes) => json_bytes_ok_response(bytes),
+                    None => json_ok_response(
+                        RpcError::payload_too_large("RPC response exceeds 16 MiB hard cap")
+                            .to_rpc_envelope(id),
+                    ),
+                }
             }
             Value::Array(items) => {
                 if items.is_empty() || items.len() > MAX_BATCH_ITEMS {
@@ -625,9 +717,8 @@ async fn handle_json_rpc_post(
                             .to_rpc_envelope(Value::Null),
                     );
                 }
-                let mut responses = Vec::with_capacity(items.len());
-                let mut total_resp_bytes = 2usize; // "[]"
-                for item in items {
+                let mut batch_buf = vec![b'['];
+                for (idx, item) in items.into_iter().enumerate() {
                     let resp_val = match item {
                         Value::Object(req_obj) => {
                             let item_len =
@@ -646,21 +737,24 @@ async fn handle_json_rpc_post(
                         _ => RpcError::invalid_request("batch element must be a JSON object")
                             .to_rpc_envelope(Value::Null),
                     };
-                    let item_bytes = serde_json::to_vec(&resp_val)
-                        .map(|v| v.len())
-                        .unwrap_or(usize::MAX);
-                    total_resp_bytes = total_resp_bytes
-                        .saturating_add(item_bytes)
-                        .saturating_add(1);
-                    if total_resp_bytes > MAX_BATCH_RESPONSE_BYTES {
+                    let sep_len = usize::from(idx > 0);
+                    let remaining = MAX_BATCH_RESPONSE_BYTES
+                        .saturating_sub(batch_buf.len())
+                        .saturating_sub(sep_len)
+                        .saturating_sub(1);
+                    let Some(item_bytes) = serialize_json_bounded(&resp_val, remaining) else {
                         return json_ok_response(
                             RpcError::payload_too_large("batch response exceeds 16 MiB hard cap")
                                 .to_rpc_envelope(Value::Null),
                         );
+                    };
+                    if idx > 0 {
+                        batch_buf.push(b',');
                     }
-                    responses.push(resp_val);
+                    batch_buf.extend_from_slice(&item_bytes);
                 }
-                json_ok_response(Value::Array(responses))
+                batch_buf.push(b']');
+                json_bytes_ok_response(batch_buf)
             }
             _ => json_ok_response(
                 RpcError::invalid_request(
@@ -682,6 +776,43 @@ async fn handle_json_rpc_post(
         )
             .into_response(),
     }
+}
+
+struct BoundedJsonWriter {
+    buf: Vec<u8>,
+    max_bytes: usize,
+}
+
+impl std::io::Write for BoundedJsonWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len().saturating_add(data.len()) > self.max_bytes {
+            return Err(std::io::Error::other("JSON response exceeds size cap"));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn serialize_json_bounded(val: &Value, max_bytes: usize) -> Option<Vec<u8>> {
+    let mut writer = BoundedJsonWriter {
+        buf: Vec::new(),
+        max_bytes,
+    };
+    serde_json::to_writer(&mut writer, val).ok()?;
+    Some(writer.buf)
+}
+
+fn json_bytes_ok_response(bytes: Vec<u8>) -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+        bytes,
+    )
+        .into_response()
 }
 
 pub(crate) fn json_ok_response(val: Value) -> Response {
@@ -761,7 +892,7 @@ async fn dispatch_single_http_rpc(node: &LiveNodeHandle, obj: Map<String, Value>
         "lmr_getGoal" => rpc_get_goal(node, &params),
         "lmr_getStub" => rpc_get_stub(node, &params),
         "lmr_getSource" => rpc_get_source(node, &params),
-        "lmr_getBlocks" => rpc_get_blocks(node, &params),
+        "lmr_getBlocks" => rpc_get_blocks(node, &params).await,
         "lmr_getBundleManifest" => rpc_get_bundle_manifest(node, &params),
         other => Err(RpcError::method_not_found(other)),
     };
@@ -1127,7 +1258,80 @@ fn rpc_get_source(node: &LiveNodeHandle, params: &Map<String, Value>) -> Result<
     }
 }
 
-fn rpc_get_blocks(node: &LiveNodeHandle, params: &Map<String, Value>) -> Result<Value, RpcError> {
+fn block_page_item_to_json(b: &BlockPageItem) -> Value {
+    let mut m = Map::new();
+    m.insert("height".into(), Value::String(u64_str(b.height)));
+    m.insert("header_hash".into(), Value::String(hex32(&b.header_hash)));
+    m.insert("header".into(), block_header_to_json(&b.header));
+    m.insert(
+        "finality_cert".into(),
+        finality_cert_to_json(&b.finality_cert),
+    );
+    if let Some(body) = &b.body_opt {
+        m.insert("body".into(), block_body_to_json(body));
+    }
+    if let Some(recs) = &b.executed_records_opt {
+        m.insert(
+            "executed_records".into(),
+            Value::Array(recs.iter().map(tx_execution_record_to_json).collect()),
+        );
+    }
+    if let Some(deltas) = &b.state_deltas_opt {
+        m.insert("state_deltas".into(), state_deltas_to_json(deltas));
+    }
+    Value::Object(m)
+}
+
+/// Serialize a `BlocksRangeSnapshot` while enforcing exact cumulative JSON byte limits (`R2C-08`):
+/// truncates multi-block pages cleanly at `soft_cap_bytes` (`4 MiB`) and adjusts `next_height_opt`
+/// while guaranteeing at least 1 block up to `hard_single_cap_bytes` (`16 MiB`).
+fn encode_blocks_page_bounded(
+    page: &BlocksRangeSnapshot,
+    soft_cap_bytes: usize,
+    hard_single_cap_bytes: usize,
+) -> Result<Value, RpcError> {
+    let mut blocks_json = Vec::with_capacity(page.blocks.len());
+    let mut total_json_bytes: usize = 64; // outer {"blocks":[...],"next_height_opt":...}
+    let mut next_height_opt = page.next_height_opt;
+
+    for b in &page.blocks {
+        let blk_val = block_page_item_to_json(b);
+        if blocks_json.is_empty() {
+            let Some(encoded) = serialize_json_bounded(
+                &blk_val,
+                hard_single_cap_bytes.saturating_sub(total_json_bytes),
+            ) else {
+                return Err(RpcError::payload_too_large(
+                    "single block JSON response exceeds 16 MiB hard ceiling",
+                ));
+            };
+            total_json_bytes = total_json_bytes.saturating_add(encoded.len());
+            blocks_json.push(blk_val);
+        } else {
+            let remaining = soft_cap_bytes
+                .saturating_sub(total_json_bytes)
+                .saturating_sub(1);
+            let Some(encoded) = serialize_json_bounded(&blk_val, remaining) else {
+                next_height_opt = Some(b.height);
+                break;
+            };
+            total_json_bytes = total_json_bytes
+                .saturating_add(encoded.len())
+                .saturating_add(1);
+            blocks_json.push(blk_val);
+        }
+    }
+
+    Ok(json!({
+        "blocks": blocks_json,
+        "next_height_opt": next_height_opt.map(u64_str),
+    }))
+}
+
+async fn rpc_get_blocks(
+    node: &LiveNodeHandle,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcError> {
     deny_unknown_keys(params, &["from_height", "count", "detail"])?;
     let detail_str = match params.get("detail") {
         None | Some(Value::Null) => "headers",
@@ -1174,46 +1378,25 @@ fn rpc_get_blocks(node: &LiveNodeHandle, params: &Map<String, Value>) -> Result<
     }
 
     let page = node
-        .blocks_range(from_height_opt, count, detail)
+        .blocks_range_async(from_height_opt, count, detail)
+        .await
         .map_err(|e| {
-            if e.contains("exceeds 8 MiB response ceiling") {
+            if e.contains("response ceiling") {
                 RpcError::payload_too_large(e)
             } else {
                 RpcError::internal_error(e)
             }
         })?;
-    let blocks_json: Vec<Value> = page
-        .blocks
-        .iter()
-        .map(|b| {
-            let mut m = Map::new();
-            m.insert("height".into(), Value::String(u64_str(b.height)));
-            m.insert("header_hash".into(), Value::String(hex32(&b.header_hash)));
-            m.insert("header".into(), block_header_to_json(&b.header));
-            m.insert(
-                "finality_cert".into(),
-                finality_cert_to_json(&b.finality_cert),
-            );
-            if let Some(body) = &b.body_opt {
-                m.insert("body".into(), block_body_to_json(body));
-            }
-            if let Some(recs) = &b.executed_records_opt {
-                m.insert(
-                    "executed_records".into(),
-                    Value::Array(recs.iter().map(tx_execution_record_to_json).collect()),
-                );
-            }
-            if let Some(deltas) = &b.state_deltas_opt {
-                m.insert("state_deltas".into(), state_deltas_to_json(deltas));
-            }
-            Value::Object(m)
-        })
-        .collect();
 
-    Ok(json!({
-        "blocks": blocks_json,
-        "next_height_opt": page.next_height_opt.map(u64_str),
-    }))
+    tokio::task::spawn_blocking(move || {
+        encode_blocks_page_bounded(
+            &page,
+            BLOCKS_SOFT_JSON_CAP_BYTES,
+            MAX_SINGLE_RESPONSE_BYTES.saturating_sub(1024),
+        )
+    })
+    .await
+    .map_err(|e| RpcError::internal_error(format!("blocks JSON encode task failed: {e}")))?
 }
 
 fn rpc_get_bundle_manifest(
@@ -1234,4 +1417,233 @@ fn rpc_get_bundle_manifest(
         .get_bundle_manifest(kind, height_opt)
         .map_err(RpcError::from)?;
     Ok(bundle_manifest_to_json(&manifest))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    use lemmarium_crypto::{BLS12_381_SIG_LEN, SEED_ALG_BLS12_381, SeedReveal};
+    use lemmarium_protocol::types::{BlockHeader, FinalityCert};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use crate::rpc::error::CODE_PAYLOAD_TOO_LARGE;
+
+    async fn loopback_guarded_pair(
+        header_deadline: Duration,
+        idle_timeout: Duration,
+        max_header_bytes: usize,
+    ) -> (TcpStream, GuardedTcpStream) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tracker = ConnTracker::new(MAX_GLOBAL_RPC_CONNS, MAX_PER_IP_RPC_CONNS);
+        let client_fut = TcpStream::connect(addr);
+        let server_fut = listener.accept();
+        let (client_res, server_res) = tokio::join!(client_fut, server_fut);
+        let client = client_res.unwrap();
+        let (server, peer) = server_res.unwrap();
+        let guard = tracker.try_acquire(peer.ip()).unwrap();
+        let guarded = GuardedTcpStream::with_limits(
+            server,
+            guard,
+            header_deadline,
+            idle_timeout,
+            max_header_bytes,
+        );
+        (client, guarded)
+    }
+
+    #[tokio::test]
+    async fn r2c_07_guarded_tcp_stream_kills_slowloris_trickle_and_preserves_valid_headers() {
+        // 1. Slowloris trickle: 1 byte every 500ms without `\r\n\r\n` MUST be killed by the
+        //    non-resetting header deadline (1.2s), NOT kept alive by the 60s idle timeout!
+        let (mut client, mut guarded) = loopback_guarded_pair(
+            Duration::from_millis(1_200),
+            Duration::from_secs(60),
+            MAX_HTTP_HEADER_BYTES,
+        )
+        .await;
+        let trickle_task = tokio::spawn(async move {
+            for &b in b"GET /health HTTP/1.1\r\nX-Slow: aaaaaaaaaa" {
+                if client.write_all(&[b]).await.is_err() {
+                    break;
+                }
+                let _ = client.flush().await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        });
+        let started = Instant::now();
+        let mut buf = [0u8; 64];
+        let err = loop {
+            match guarded.read(&mut buf).await {
+                Ok(0) => panic!("stream closed before header timeout"),
+                Ok(_) => continue,
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(!guarded.header_complete);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "Slowloris trickle was NOT killed promptly by non-resetting header deadline ({:?})",
+            started.elapsed()
+        );
+        trickle_task.abort();
+
+        // 2. Oversized header (> max_header_bytes without `\r\n\r\n`) is immediately terminated!
+        let (mut client2, mut guarded2) =
+            loopback_guarded_pair(Duration::from_secs(10), Duration::from_secs(60), 256).await;
+        client2.write_all(&[b'X'; 300]).await.unwrap();
+        client2.flush().await.unwrap();
+        let mut buf2 = [0u8; 512];
+        let err2 = loop {
+            match guarded2.read(&mut buf2).await {
+                Ok(0) => panic!("stream closed before oversized header rejection"),
+                Ok(_) => continue,
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(err2.kind(), std::io::ErrorKind::TimedOut);
+        assert!(!guarded2.header_complete);
+
+        // 3. Complete HTTP header (even split across `\r\n\r` and `\n`) transitions
+        //    `header_complete = true` AND survives past the original header deadline (WS safe!).
+        let (mut client3, mut guarded3) = loopback_guarded_pair(
+            Duration::from_millis(200),
+            Duration::from_secs(5),
+            256,
+        )
+        .await;
+        let part1 = b"GET /health HTTP/1.1\r\nHost: x\r\n\r";
+        client3.write_all(part1).await.unwrap();
+        client3.flush().await.unwrap();
+        let mut hdr_part1 = vec![0u8; part1.len()];
+        guarded3.read_exact(&mut hdr_part1).await.unwrap();
+        assert_eq!(hdr_part1, part1);
+        assert!(!guarded3.header_complete);
+
+        client3.write_all(b"\n").await.unwrap();
+        client3.flush().await.unwrap();
+        let mut last_byte = [0u8; 1];
+        guarded3.read_exact(&mut last_byte).await.unwrap();
+        assert_eq!(&last_byte, b"\n");
+        assert!(guarded3.header_complete);
+
+        // Wait past original 200ms header deadline and verify post-upgrade WS payload still reads!
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        client3.write_all(b"ws-frame").await.unwrap();
+        client3.flush().await.unwrap();
+        let mut ws_buf = [0u8; 8];
+        guarded3.read_exact(&mut ws_buf).await.unwrap();
+        assert_eq!(&ws_buf, b"ws-frame");
+
+        // 4. Complete HTTP header followed by a body larger than `max_header_bytes` in ONE read
+        //    transitions cleanly without counting body bytes as header bytes!
+        let (mut client4, mut guarded4) =
+            loopback_guarded_pair(Duration::from_secs(10), Duration::from_secs(60), 256).await;
+        let mut payload = b"POST / HTTP/1.1\r\nHost: x\r\n\r\n".to_vec();
+        payload.extend_from_slice(&[b'B'; 512]);
+        client4.write_all(&payload).await.unwrap();
+        client4.shutdown().await.unwrap();
+        let mut received = Vec::new();
+        guarded4.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received, payload);
+        assert!(guarded4.header_complete);
+    }
+
+    #[test]
+    fn r2c_11_is_terminal_tx_status_includes_superseded() {
+        for terminal in [
+            "FINALIZED",
+            "REJECTED",
+            "REJECTED_REVOKED",
+            "EXPIRED",
+            "REVOKED",
+            "SUPERSEDED",
+        ] {
+            assert!(
+                is_terminal_tx_status(terminal),
+                "expected '{terminal}' to be terminal"
+            );
+        }
+        for active in [
+            "QUEUED_RPC",
+            "IN_COMMITTEE",
+            "PRECONFIRMED",
+            "REJECTED_UNINCLUDED",
+        ] {
+            assert!(
+                !is_terminal_tx_status(active),
+                "expected '{active}' to be non-terminal"
+            );
+        }
+    }
+
+    #[test]
+    fn r2c_08_bounded_single_response_and_blocks_page_truncation() {
+        // Single Value::Object response exceeding cap returns None (mapped to -32013 in handler)
+        let small = json!({ "jsonrpc": "2.0", "id": 1, "result": { "ok": true } });
+        assert!(serialize_json_bounded(&small, 128).is_some());
+        let big = json!({ "jsonrpc": "2.0", "id": 1, "result": { "blob": "x".repeat(4096) } });
+        assert!(serialize_json_bounded(&big, 1024).is_none());
+
+        // `encode_blocks_page_bounded` truncates cleanly at soft cap and updates `next_height_opt`
+        let make_block = |height: u64| {
+            let hdr = BlockHeader {
+                genesis_hash: [1u8; 32],
+                block_height: height,
+                prev_block_hash: [2u8; 32],
+                orig_proposer_id: [3u8; 32],
+                orig_round: 0,
+                timestamp_utc: 1_700_000_000 + height,
+                body_hash: [4u8; 32],
+                proposer_bls_reveal: SeedReveal {
+                    seed_alg_id: SEED_ALG_BLS12_381,
+                    sig_bytes: vec![0u8; BLS12_381_SIG_LEN],
+                },
+                roster_merkle_root: [5u8; 32],
+                stubs_merkle_root: [6u8; 32],
+                goals_state_merkle_root: [7u8; 32],
+                gas_state_merkle_root: [8u8; 32],
+                next_block_seed: [9u8; 32],
+                next_base_rate: 1_000,
+                next_ema_base_rate: 1_000,
+                next_transfer_fee_lemma: 500,
+            };
+            BlockPageItem {
+                height,
+                header_hash: hdr.header_hash(),
+                header: hdr,
+                finality_cert: FinalityCert {
+                    round: 0,
+                    precommits: Vec::new(),
+                },
+                body_opt: None,
+                executed_records_opt: None,
+                state_deltas_opt: None,
+            }
+        };
+        let page = BlocksRangeSnapshot {
+            blocks: vec![make_block(1), make_block(2), make_block(3)],
+            next_height_opt: None,
+        };
+        let one_block_len = serde_json::to_vec(&block_page_item_to_json(&page.blocks[0]))
+            .unwrap()
+            .len();
+
+        // Soft cap fits 1 block (~one_block_len + 128) but not 2 -> returns 1 block, next_height_opt="2"
+        let truncated =
+            encode_blocks_page_bounded(&page, one_block_len + 128, MAX_SINGLE_RESPONSE_BYTES)
+                .unwrap();
+        assert_eq!(truncated["blocks"].as_array().unwrap().len(), 1);
+        assert_eq!(truncated["blocks"][0]["height"], "1");
+        assert_eq!(truncated["next_height_opt"], "2");
+
+        // Hard single-block ceiling smaller than block 1 -> returns -32013 PAYLOAD_TOO_LARGE
+        let Err(err) = encode_blocks_page_bounded(&page, 128, 128) else {
+            panic!("block exceeding hard single-block ceiling must fail");
+        };
+        assert_eq!(err.code, CODE_PAYLOAD_TOO_LARGE);
+    }
 }

@@ -28,12 +28,17 @@ use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use lemmarium_crypto::Hash32;
-use lemmarium_protocol::merkle::CHUNK_SIZE_BYTES;
-use lemmarium_protocol::types::{ContentBlobRef, TxHeader};
+use lemmarium_crypto::{Hash32, sha256};
+use lemmarium_protocol::cbor::{CanonicalCbor, CborValue, decode_strict_cbor, encode_cbor};
+use lemmarium_protocol::merkle::{CHUNK_SIZE_BYTES, chunk_root};
+use lemmarium_protocol::types::{ContentBlobRef, TxHeader, TxPayloadHead};
 use rusqlite::{Connection, OptionalExtension, params};
 
-pub use da_ingest::{DaPushOutcome, SourceLookupOutcome, sign_da_receipt};
+pub use da_ingest::{DaPushOutcome, SourceLookupOutcome, SourceLookupPlan, sign_da_receipt};
+pub use pack_seal::{
+    BlobReadPlan, CompletedSectorSeal, PendingAuditMode, PendingAuditProofJob,
+    PendingSectorSealJob, SealedSectorReadSource, TailReadSource,
+};
 
 pub const WIRE_ZSTD_LEVEL: i32 = 3;
 pub const WIRE_ZSTD_WINDOW_LOG: u32 = 19; // 512 KiB (`SPEC-03 §3.1`)
@@ -49,7 +54,10 @@ pub const DEFAULT_STAGING_TTL: Duration = Duration::from_secs(300); // 300 s (`S
 pub const DEFAULT_HOT_CACHE_MAX_BYTES: usize = 1536 * 1024 * 1024; // 1.5 GiB (`SPEC-03 §3.1`)
 pub const MAX_CHALLENGE_POOL_ENTRIES: usize = 256;
 pub const MAX_CHALLENGE_POOL_BYTES: usize = 32 * 1024 * 1024; // 32 MiB
+/// Per-sender byte cap inside `challenge_pool` (`2 MiB` out of `32 MiB`, `R2D-02`).
+pub const MAX_CHALLENGE_POOL_BYTES_PER_SENDER: usize = 2 * 1024 * 1024;
 pub const MAX_CONFIRMED_CIDS: usize = 8_192;
+const DEFAULT_TX_INCLUSION_WINDOW_BLOCKS: u64 = 15;
 
 /// Number of completed Sectors grouped into a single `archive/pack_<P:06>.sealed` Pack file
 /// (`8 × 32 MiB = 256 MiB` on Mainnet -> `~40 inodes/year`, `SPEC-03 §3.1 rc17`).
@@ -67,6 +75,8 @@ pub enum ArchiveError {
     IntegrityMismatch(&'static str),
     MissingBlob,
     InsufficientSealedSectors,
+    ChallengePoolFull,
+    ChallengePoolRejected(&'static str),
 }
 
 impl fmt::Display for ArchiveError {
@@ -184,11 +194,13 @@ struct StagedTxEntry {
 }
 
 #[derive(Clone)]
-struct ChallengeStagedEntry {
+pub(super) struct ChallengeStagedEntry {
     tx_header: TxHeader,
+    target_tx_cid: Hash32,
     blobs: BTreeMap<u16, (ContentBlobRef, Vec<u8>)>,
     raw_bytes_total: usize,
     filed_height: Option<u64>,
+    has_signed_receipt: bool,
 }
 
 /// Unified Archive DA Single-Copy Pack + Tail Store, Out-of-Order Staging Pool, and Non-Archive Hot LRU Cache.
@@ -199,8 +211,11 @@ pub struct ArchiveDaStore {
     /// Active tail file generation (`archive/tail_<tail_gen:06>.zst`), persisted in `archive_meta`.
     tail_gen: u64,
     /// Whether `seal_available_sectors` should check for unpromoted `storage_kind = 0` tail rows
-    /// even if no new sectors completed (crash recovery between sector seal and tail compaction).
+    /// or expired unincluded orphans even if no new sectors completed.
     needs_tail_compaction_check: bool,
+    /// Latest committed block height and inclusion window known to the archive store (`R2D-02`, `R2D-09`).
+    last_known_height: u64,
+    last_known_inclusion_window: u64,
     /// In-memory active unsealed tail (`archive/tail_<gen>.zst`), used ONLY when `archive_dir == None`.
     mem_tail: Vec<u8>,
     /// In-memory sealed Pack files (`archive/pack_<P:06>.sealed`), used ONLY when `archive_dir == None`.
@@ -273,6 +288,7 @@ impl ArchiveDaStore {
                 content_role INTEGER NOT NULL,
                 global_chunk_start INTEGER,
                 num_chunks INTEGER NOT NULL,
+                expire_after_height INTEGER,
                 PRIMARY KEY (tx_cid, blob_index)
             );
             CREATE INDEX IF NOT EXISTS idx_archive_blobs_kind ON archive_blobs (storage_kind);
@@ -288,6 +304,8 @@ impl ArchiveDaStore {
             );
             ",
         )?;
+
+        ensure_archive_column_exists(&conn, "archive_blobs", "expire_after_height", "INTEGER")?;
 
         let tail_gen_opt: Option<Vec<u8>> = conn
             .query_row(
@@ -312,9 +330,12 @@ impl ArchiveDaStore {
             }
         };
 
-        if let Some(ref dir) = archive_dir {
+        let (challenge_pool, challenge_pool_bytes) = if let Some(ref dir) = archive_dir {
             Self::recover_disk_state(dir, &conn, tail_gen)?;
-        }
+            Self::load_persisted_challenge_staging(dir, &conn, is_archive)?
+        } else {
+            (BTreeMap::new(), 0usize)
+        };
 
         Ok(Self {
             is_archive,
@@ -322,6 +343,8 @@ impl ArchiveDaStore {
             conn,
             tail_gen,
             needs_tail_compaction_check: true,
+            last_known_height: 0,
+            last_known_inclusion_window: DEFAULT_TX_INCLUSION_WINDOW_BLOCKS,
             mem_tail: Vec::new(),
             mem_packs: BTreeMap::new(),
             staging: BTreeMap::new(),
@@ -329,8 +352,8 @@ impl ArchiveDaStore {
             staging_bytes: 0,
             staging_max_bytes: DEFAULT_STAGING_MAX_BYTES,
             staging_ttl: DEFAULT_STAGING_TTL,
-            challenge_pool: BTreeMap::new(),
-            challenge_pool_bytes: 0,
+            challenge_pool,
+            challenge_pool_bytes,
             hot_cache: BTreeMap::new(),
             hot_cache_order: VecDeque::new(),
             hot_cache_bytes: 0,
@@ -453,6 +476,34 @@ impl ArchiveDaStore {
         }
     }
 
+    pub fn is_archive(&self) -> bool {
+        self.is_archive
+    }
+
+    /// Update the store's view of `(local_head, tx_inclusion_window_blocks)` (`R2D-02`, `R2D-09`).
+    pub fn set_chain_tip_params(&mut self, local_head: u64, tx_inclusion_window_blocks: u64) {
+        self.last_known_height = local_head;
+        if tx_inclusion_window_blocks > 0 {
+            self.last_known_inclusion_window = tx_inclusion_window_blocks;
+        }
+    }
+
+    pub(crate) fn has_expired_tail_orphans(&self, local_head: u64) -> bool {
+        self.conn
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM archive_blobs
+                    WHERE storage_kind = 0
+                      AND expire_after_height IS NOT NULL
+                      AND expire_after_height < ?1
+                 )",
+                params![local_head as i64],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            != 0
+    }
+
     /// Active tail file generation counter (`tail_<gen:06>.zst`).
     pub fn tail_gen(&self) -> u64 {
         self.tail_gen
@@ -541,6 +592,172 @@ impl ArchiveDaStore {
     }
 
     // -----------------------------------------------------------------------
+    // Durable `0x02 PROOF_CHALLENGE` Staging Disk Helpers (`R2D-02`)
+    // -----------------------------------------------------------------------
+
+    fn challenge_staging_dir(dir: &Path) -> PathBuf {
+        dir.join("challenge_staging")
+    }
+
+    fn challenge_staging_path(dir: &Path, tx_cid: &Hash32) -> PathBuf {
+        Self::challenge_staging_dir(dir).join(format!("{}.cbor", hex::encode(tx_cid)))
+    }
+
+    fn encode_challenge_staged_cbor(entry: &ChallengeStagedEntry) -> Vec<u8> {
+        let blobs_arr = entry
+            .blobs
+            .iter()
+            .map(|(idx, (bref, raw))| {
+                CborValue::Array(vec![
+                    CborValue::uint(*idx as u64),
+                    bref.to_cbor(),
+                    CborValue::bytes(raw.clone()),
+                ])
+            })
+            .collect();
+        encode_cbor(&CborValue::Array(vec![
+            entry.tx_header.to_cbor(),
+            CborValue::Bool(entry.has_signed_receipt),
+            CborValue::opt(entry.filed_height, CborValue::uint),
+            CborValue::Array(blobs_arr),
+        ]))
+    }
+
+    fn decode_challenge_staged_cbor(
+        expected_cid: &Hash32,
+        bytes: &[u8],
+    ) -> Option<ChallengeStagedEntry> {
+        let val = decode_strict_cbor(bytes).ok()?;
+        let arr = val.as_array_exact(4).ok()?;
+        let tx_header = TxHeader::from_cbor(&arr[0]).ok()?;
+        if &tx_header.tx_cid() != expected_cid {
+            return None;
+        }
+        let TxPayloadHead::ProofChallenge { target_tx_cid, .. } = &tx_header.payload_head else {
+            return None;
+        };
+        let target_tx_cid = *target_tx_cid;
+        let has_signed_receipt = arr[1].as_bool().ok()?;
+        let filed_height = arr[2].as_opt(CborValue::as_u64).ok()?;
+        let blobs_arr = arr[3].as_array().ok()?;
+        if blobs_arr.is_empty() || blobs_arr.len() > 33 {
+            return None;
+        }
+        let mut blobs = BTreeMap::new();
+        let mut raw_bytes_total = 0usize;
+        for item in blobs_arr {
+            let p = item.as_array_exact(3).ok()?;
+            let idx = p[0].as_u16().ok()?;
+            let bref = ContentBlobRef::from_cbor(&p[1]).ok()?;
+            let raw = p[2].as_bytes().ok()?.to_vec();
+            if bref.role != 5
+                || raw.is_empty()
+                || raw.len() != bref.raw_bytes as usize
+                || sha256(&raw) != bref.cid
+                || chunk_root(&raw).ok() != Some(bref.chunk_root)
+            {
+                return None;
+            }
+            raw_bytes_total = raw_bytes_total.saturating_add(raw.len());
+            blobs.insert(idx, (bref, raw));
+        }
+        Some(ChallengeStagedEntry {
+            tx_header,
+            target_tx_cid,
+            blobs,
+            raw_bytes_total,
+            filed_height,
+            has_signed_receipt,
+        })
+    }
+
+    pub(super) fn persist_challenge_staged_to_disk(
+        &self,
+        tx_cid: &Hash32,
+        entry: &ChallengeStagedEntry,
+    ) -> Result<(), ArchiveError> {
+        let Some(dir) = &self.archive_dir else {
+            return Ok(());
+        };
+        let staging_dir = Self::challenge_staging_dir(dir);
+        fs::create_dir_all(&staging_dir)?;
+        let path = Self::challenge_staging_path(dir, tx_cid);
+        let bytes = Self::encode_challenge_staged_cbor(entry);
+        crate::wal::atomic_write_file(&path, &bytes)?;
+        Ok(())
+    }
+
+    pub(super) fn remove_challenge_staged_from_disk(&self, tx_cid: &Hash32) {
+        if let Some(dir) = &self.archive_dir {
+            let path = Self::challenge_staging_path(dir, tx_cid);
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    fn load_persisted_challenge_staging(
+        dir: &Path,
+        conn: &Connection,
+        is_archive: bool,
+    ) -> Result<(BTreeMap<Hash32, ChallengeStagedEntry>, usize), ArchiveError> {
+        let staging_dir = Self::challenge_staging_dir(dir);
+        if !staging_dir.exists() {
+            return Ok((BTreeMap::new(), 0));
+        }
+        let mut pool = BTreeMap::new();
+        let mut total_bytes = 0usize;
+        for entry_res in fs::read_dir(&staging_dir)? {
+            let entry = entry_res?;
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(fname) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if fname.ends_with(".tmp") {
+                let _ = fs::remove_file(&path);
+                continue;
+            }
+            let Some(stem) = fname.strip_suffix(".cbor") else {
+                continue;
+            };
+            let Ok(cid_vec) = hex::decode(stem) else {
+                let _ = fs::remove_file(&path);
+                continue;
+            };
+            let Ok(tx_cid): Result<Hash32, _> = cid_vec.try_into() else {
+                let _ = fs::remove_file(&path);
+                continue;
+            };
+            let Ok(raw_file) = fs::read(&path) else {
+                continue;
+            };
+            let Some(staged) = Self::decode_challenge_staged_cbor(&tx_cid, &raw_file) else {
+                let _ = fs::remove_file(&path);
+                continue;
+            };
+            if is_archive {
+                let all_archived = staged.blobs.keys().all(|&bidx| {
+                    conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM archive_blobs WHERE tx_cid = ?1 AND blob_index = ?2)",
+                        params![tx_cid.as_slice(), bidx as i64],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .unwrap_or(0)
+                        != 0
+                });
+                if all_archived {
+                    let _ = fs::remove_file(&path);
+                    continue;
+                }
+            }
+            total_bytes = total_bytes.saturating_add(staged.raw_bytes_total);
+            pool.insert(tx_cid, staged);
+        }
+        Ok((pool, total_bytes))
+    }
+
+    // -----------------------------------------------------------------------
     // Shared Tail Storage Helpers
     // -----------------------------------------------------------------------
 
@@ -548,7 +765,7 @@ impl ArchiveDaStore {
         dir.join(format!("tail_{tail_gen:06}.zst"))
     }
 
-    fn read_tail_slice(&self, offset: u64, len: usize) -> Result<Vec<u8>, ArchiveError> {
+    pub(super) fn read_tail_slice(&self, offset: u64, len: usize) -> Result<Vec<u8>, ArchiveError> {
         if let Some(dir) = &self.archive_dir {
             let p = Self::tail_path_for_gen(dir, self.tail_gen);
             let mut f = File::open(&p)?;
@@ -565,4 +782,23 @@ impl ArchiveDaStore {
             Ok(self.mem_tail[start..end].to_vec())
         }
     }
+}
+
+fn ensure_archive_column_exists(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    col_def: &str,
+) -> Result<(), ArchiveError> {
+    let pragma_sql = format!("PRAGMA table_info({table})");
+    let exists = {
+        let mut stmt = conn.prepare(&pragma_sql)?;
+        let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        cols.filter_map(Result::ok).any(|name| name == column)
+    };
+    if !exists {
+        let alter_sql = format!("ALTER TABLE {table} ADD COLUMN {column} {col_def}");
+        conn.execute(&alter_sql, [])?;
+    }
+    Ok(())
 }

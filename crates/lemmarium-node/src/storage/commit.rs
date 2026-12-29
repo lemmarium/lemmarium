@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 use lemmarium_crypto::Hash32;
+use lemmarium_protocol::bundles::StubBundlePayload;
 use lemmarium_protocol::cbor::{CanonicalCbor, decode_strict_cbor};
 use lemmarium_protocol::executor::{BlockApplyResult, BlockHistoryView};
 use lemmarium_protocol::merkle::JmtTree;
@@ -13,11 +14,11 @@ use lemmarium_protocol::snapshot::{
 use lemmarium_protocol::state_leaves::{LipStateLeaf, PREFIX_LIP_STATE, PREFIX_STUB, StubLeaf};
 use lemmarium_protocol::state_view::StateTreeId;
 use lemmarium_protocol::types::{
-    Block, CommitteeOutcome, RecoveryTuple, TxExecutionRecord, TxPayloadHead,
+    Block, CommitteeOutcome, RecoveryTuple, TAG_TX_PROOF_SUBMIT, TxExecutionRecord, TxPayloadHead,
 };
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
-use crate::archive::{archivable_chunk_count, decode_wire_zstd};
+use crate::archive::{archivable_chunk_count, decode_wire_zstd, encode_wire_zstd};
 use crate::wal::ConsensusWal;
 
 use super::{SqliteChainStore, StorageError, encode_roster_snapshot};
@@ -77,14 +78,18 @@ impl SqliteChainStore {
                         "INSERT OR REPLACE INTO block_state_deltas (height, tree_id, key_bytes, val_cbor) VALUES (?1, ?2, ?3, ?4)",
                         params![h as i64, *tree as i64, key.as_slice(), v.as_slice()],
                     )?;
-                    // Prune revoked or patch-superseded old root stubs from active_stubs (`SPEC-05 §4.1 #2`)
+                    // R2D-03c: ALWAYS retain immutable `0x01 PROOF_SUBMIT` root stubs in `active_stubs`
+                    // even if revoked or superseded by `active_patch_cid_opt`, so `0x03 PROOF_PATCH`
+                    // and chained patches can ALWAYS load the root `Stub.lean` even if `tx_records`
+                    // is pruned (`get_all_active_stubs_raw_sorted` filters strictly on Tree 1 health!).
+                    // Only prune non-root (`0x03`) stubs if permanently revoked.
                     if *tree == StateTreeId::Stubs
                         && key.len() == 33
                         && key[0] == PREFIX_STUB
                         && let Ok(cv) = decode_strict_cbor(v)
                         && let Ok(leaf) = StubLeaf::from_cbor(&cv)
-                        && (leaf.status == StubLeaf::STATUS_REVOKED_UNSOUND
-                            || leaf.active_patch_cid_opt.is_some())
+                        && leaf.tx_kind != TAG_TX_PROOF_SUBMIT
+                        && leaf.status == StubLeaf::STATUS_REVOKED_UNSOUND
                     {
                         tx.execute(
                             "DELETE FROM active_stubs WHERE tx_cid = ?1",
@@ -198,11 +203,13 @@ impl SqliteChainStore {
                 )?;
                 if rec.outcome_cert.outcome.verdict_kind == CommitteeOutcome::VERDICT_PASS {
                     if let Some(stub_zstd) = &rec.stub_lean_zstd {
-                        // Persist compressed active stub unless already revoked/superseded in same block
+                        // Persist compressed stub in `active_stubs`: ALWAYS retain `0x01` roots
+                        // (`R2D-03c`) and healthy un-superseded patches so `0x03` patching never loses
+                        // the immutable root `Stub.lean`!
                         let mut stub_key = [0u8; 33];
                         stub_key[0] = PREFIX_STUB;
                         stub_key[1..33].copy_from_slice(tx_cid);
-                        let is_active_now = tx
+                        let should_persist_stub = tx
                             .query_row(
                                 "SELECT val_cbor FROM state_leaves WHERE tree_id = 1 AND key_bytes = ?1",
                                 params![&stub_key[..]],
@@ -212,10 +219,10 @@ impl SqliteChainStore {
                             .and_then(|raw| decode_strict_cbor(&raw).ok())
                             .and_then(|cv| StubLeaf::from_cbor(&cv).ok())
                             .is_some_and(|leaf| {
-                                matches!(leaf.status, StubLeaf::STATUS_CONFIRMED | StubLeaf::STATUS_HEALED)
-                                    && leaf.active_patch_cid_opt.is_none()
+                                leaf.tx_kind == TAG_TX_PROOF_SUBMIT
+                                    || (leaf.is_healthy() && leaf.active_patch_cid_opt.is_none())
                             });
-                        if is_active_now {
+                        if should_persist_stub {
                             let axioms_json =
                                 serde_json::to_string(&rec.outcome_cert.outcome.transitive_axioms)
                                     .map_err(|e| {
@@ -488,5 +495,43 @@ impl SqliteChainStore {
         self.recoveries = recoveries.into_iter().map(|r| (r.halt_block, r)).collect();
         debug_assert_eq!(self.current_roots(), manifest.state_roots);
         Ok(())
+    }
+
+    /// Persist all verified active `Stub.lean` bodies and their `transitive_axioms` from a
+    /// verified `StubBundlePayload` into `active_stubs` (`R2D-08`).
+    pub fn import_verified_stub_bundle(
+        &mut self,
+        payload: &StubBundlePayload,
+    ) -> Result<usize, StorageError> {
+        let axioms_by_cid: BTreeMap<Hash32, &Vec<String>> = payload
+            .active_stub_axioms_sorted
+            .iter()
+            .map(|(cid, ax)| (*cid, ax))
+            .collect();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut count = 0usize;
+        for (cid, stub_utf8) in &payload.active_stubs_sorted {
+            let stub_zstd = encode_wire_zstd(stub_utf8)
+                .map_err(|e| StorageError::Protocol(format!("stub bundle zstd encode: {e}")))?;
+            let axioms_json = axioms_by_cid
+                .get(cid)
+                .copied()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|e| {
+                    StorageError::Protocol(format!("failed to serialize transitive_axioms: {e}"))
+                })?;
+            tx.execute(
+                "INSERT OR REPLACE INTO active_stubs (
+                    tx_cid, stub_lean_zstd, transitive_axioms_json
+                 ) VALUES (?1, ?2, ?3)",
+                params![cid.as_slice(), stub_zstd.as_slice(), axioms_json],
+            )?;
+            count += 1;
+        }
+        tx.commit()?;
+        Ok(count)
     }
 }

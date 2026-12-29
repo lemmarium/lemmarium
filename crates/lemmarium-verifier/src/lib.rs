@@ -21,6 +21,7 @@ use std::fmt;
 use std::sync::Mutex;
 
 use lemmarium_crypto::{Hash32, NodeId, sha256};
+use lemmarium_protocol::bundles::validate_module_namespace;
 use lemmarium_protocol::economics::calc_wall_clock_timeout_sec;
 use lemmarium_protocol::lean_canon::verify_canonical_source;
 use lemmarium_protocol::params::{EXPORT_PROFILE_PROP_ONLY, ProtocolParams};
@@ -80,6 +81,8 @@ pub struct VerifyRequest {
     pub patch_target_tx_cid: Option<Hash32>,
     /// Target root's `Stub.lean` UTF-8 for `0x03 PROOF_PATCH` interface preservation check.
     pub root_stub_lean_utf8: Option<String>,
+    /// Optional dependency stubs for re-projecting the `0x03 PROOF_PATCH` target root's `Stub.lean` (`R2D-03b`).
+    pub root_dep_stubs: Vec<DepStubInput>,
 }
 
 impl VerifyRequest {
@@ -114,6 +117,7 @@ impl VerifyRequest {
             parent_goal_statement_utf8: None,
             patch_target_tx_cid: None,
             root_stub_lean_utf8: None,
+            root_dep_stubs: Vec::new(),
         }
     }
 
@@ -157,6 +161,12 @@ impl VerifyRequest {
     ) -> Self {
         self.patch_target_tx_cid = patch_target_tx_cid;
         self.root_stub_lean_utf8 = root_stub_lean_utf8;
+        self
+    }
+
+    /// Attach optional dependency stubs for re-projecting the `0x03 PROOF_PATCH` target root's `Stub.lean` (`R2D-03b`).
+    pub fn with_patch_root_deps(mut self, root_dep_stubs: Vec<DepStubInput>) -> Self {
+        self.root_dep_stubs = root_dep_stubs;
         self
     }
 }
@@ -446,6 +456,16 @@ impl ProofVerifier for MockVerifier {
         let mut verdict_kind = rule.verdict_kind.unwrap_or(CommitteeOutcome::VERDICT_PASS);
         let mut reject_kind = rule.reject_kind.unwrap_or(CommitteeOutcome::REJECT_NONE);
         let mut err_msg = rule.error.unwrap_or_default();
+
+        // Enforce `R2D-06` / `SPEC-01 §1.1`: `0x01 ProofSubmit` module namespace ownership & reserved roots
+        if verdict_kind == CommitteeOutcome::VERDICT_PASS
+            && let TxPayloadHead::ProofSubmit { module_name, .. } = &req.tx_header.payload_head
+            && let Err(e) = validate_module_namespace(module_name, &req.tx_header.sender)
+        {
+            verdict_kind = CommitteeOutcome::VERDICT_REJECT;
+            reject_kind = CommitteeOutcome::REJECT_SYNTAX_OR_CANONICAL;
+            err_msg = format!("invalid module namespace '{module_name}': {e}");
+        }
 
         // Enforce SPEC-02 §1 canonicalization when enabled
         if verdict_kind == CommitteeOutcome::VERDICT_PASS
@@ -740,7 +760,7 @@ mod tests {
             chunk_root: sha256(source.as_bytes()),
         };
         sign_dummy_tx(TxPayloadHead::ProofSubmit {
-            module_name: "U_demo.Thm1".into(),
+            module_name: "Demo.Thm1".into(),
             foundation: "mathlib-v4.36.0".into(),
             compute_units: cu,
             priority_tip_lemma: 0,
@@ -989,7 +1009,7 @@ mod tests {
 
         let make_gc_tx = |target_decl: &str, src: &str| {
             sign_dummy_tx(TxPayloadHead::ProofSubmit {
-                module_name: "U_demo.Close".into(),
+                module_name: "Demo.Close".into(),
                 foundation: "mathlib-v4.36.0".into(),
                 compute_units: 1,
                 priority_tip_lemma: 0,
@@ -1109,5 +1129,109 @@ mod tests {
         let res_patch = mv.verify(&req_good_patch).unwrap();
         assert_eq!(res_patch.outcome.verdict_kind, CommitteeOutcome::VERDICT_PASS);
         assert!(res_patch.outcome.stub_cid.is_some());
+    }
+
+    #[test]
+    fn mock_verifier_enforces_module_namespace_and_patch_root_deps() {
+        let mv = MockVerifier::new();
+        let params = ProtocolParams::devnet_v1();
+        let src = "public theorem ok : True := trivial\n";
+
+        let make_mod_tx = |module_name: &str| {
+            let blob = ContentBlobRef {
+                role: 1,
+                cid: sha256(src.as_bytes()),
+                raw_bytes: src.len() as u32,
+                chunk_root: sha256(src.as_bytes()),
+            };
+            sign_dummy_tx(TxPayloadHead::ProofSubmit {
+                module_name: module_name.into(),
+                foundation: "mathlib-v4.36.0".into(),
+                compute_units: 1,
+                priority_tip_lemma: 0,
+                deps_lock: BTreeMap::new(),
+                tags: vec![],
+                goal_close: None,
+                content_manifest: vec![blob],
+            })
+        };
+
+        // 1. Non-U_ module (`Demo.Allowed`) -> PASS
+        let tx_demo = make_mod_tx("Demo.Allowed");
+        let own_prefix = hex::encode(&tx_demo.sender[..8]);
+        let r_demo = mv
+            .verify(&VerifyRequest::from_tx(
+                Network::Devnet,
+                [0x22; 32],
+                tx_demo,
+                src.into(),
+                [0x01; 32],
+                &params,
+            ))
+            .unwrap();
+        assert_eq!(r_demo.outcome.verdict_kind, CommitteeOutcome::VERDICT_PASS);
+
+        // 2. Own `U_<sender_hex16>.*` -> PASS
+        let tx_own = make_mod_tx(&format!("U_{own_prefix}.OwnMod"));
+        let r_own = mv
+            .verify(&VerifyRequest::from_tx(
+                Network::Devnet,
+                [0x22; 32],
+                tx_own,
+                src.into(),
+                [0x01; 32],
+                &params,
+            ))
+            .unwrap();
+        assert_eq!(r_own.outcome.verdict_kind, CommitteeOutcome::VERDICT_PASS);
+
+        // 3. Foreign `U_<victim_hex16>.*`, malformed `U_short.*`, reserved `Mathlib.*` -> REJECT(4)
+        for bad_mod in ["U_0000000000000000.Steal", "U_short.Bad", "Mathlib.Fake"] {
+            let tx_bad = make_mod_tx(bad_mod);
+            let r_bad = mv
+                .verify(&VerifyRequest::from_tx(
+                    Network::Devnet,
+                    [0x22; 32],
+                    tx_bad,
+                    src.into(),
+                    [0x01; 32],
+                    &params,
+                ))
+                .unwrap();
+            assert_eq!(
+                r_bad.outcome.verdict_kind,
+                CommitteeOutcome::VERDICT_REJECT,
+                "expected REJECT for '{bad_mod}'"
+            );
+            assert_eq!(
+                r_bad.outcome.reject_kind,
+                CommitteeOutcome::REJECT_SYNTAX_OR_CANONICAL,
+                "expected REJECT(4) for '{bad_mod}'"
+            );
+        }
+
+        // 4. `VerifyRequest::with_patch_root_deps` preserves existing builders & attaches root_dep_stubs
+        let root_dep = DepStubInput {
+            module_name: "Demo.OldDep".into(),
+            tx_cid: [0x55; 32],
+            active_cid: [0x66; 32],
+            stub_lean_utf8: "axiom old_dep : True\n".into(),
+            transitive_axioms: vec!["propext".into()],
+        };
+        let req = VerifyRequest::from_tx(
+            Network::Devnet,
+            [0x22; 32],
+            make_mod_tx("Demo.BuilderCheck"),
+            src.into(),
+            [0x01; 32],
+            &params,
+        );
+        assert!(req.root_dep_stubs.is_empty());
+        let req = req
+            .with_patch_context([0xAA; 32], "axiom x : True\n".into())
+            .with_patch_root_deps(vec![root_dep.clone()]);
+        assert_eq!(req.patch_target_tx_cid, Some([0xAA; 32]));
+        assert_eq!(req.root_stub_lean_utf8.as_deref(), Some("axiom x : True\n"));
+        assert_eq!(req.root_dep_stubs, vec![root_dep]);
     }
 }

@@ -239,30 +239,58 @@ impl From<RpcTxError> for RpcError {
     }
 }
 
-/// Sanitize raw internal error strings (`-32603`) so SQLite internals, OS errors, and host
-/// filesystem paths NEVER leak to public RPC callers (`P3C-09`).
+/// Sanitize raw internal error strings (`-32603`) using a strict **fail-closed** policy so SQLite
+/// internals, OS errors, URIs, and host filesystem paths NEVER leak to public RPC callers (`P3C-09`, `R2C-12`).
 pub fn sanitize_internal_error(raw: &str) -> String {
-    let scrubbed = sanitize_stderr_preview(raw);
-    let lower = scrubbed.to_ascii_lowercase();
-    if lower.contains("sqlite")
-        || lower.contains("rusqlite")
-        || lower.contains("os error")
-        || lower.contains("/work/")
-        || lower.contains("permission denied")
-        || lower.contains("no such file")
-    {
-        return "internal storage or system error".to_string();
+    const FALLBACK: &str = "internal server error";
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return FALLBACK.to_string();
     }
-    let compact: String = scrubbed
-        .chars()
-        .map(|c| if c == '\n' { ' ' } else { c })
-        .take(256)
-        .collect();
-    if compact.trim().is_empty() {
-        "internal server error".to_string()
-    } else {
-        compact
+    // Fail closed if ANSI/control/BiDi stripping or host-path/URI scrubbing altered anything.
+    if sanitize_stderr_preview(trimmed) != trimmed {
+        return FALLBACK.to_string();
     }
+    // Strict ASCII allowlist: forbids `/`, `\`, `:`, quotes, braces, brackets, and other
+    // punctuation used by Unix/Windows/UNC paths, `file://` URIs, SQL, and Rust Debug dumps.
+    let safe_chars = trimmed.bytes().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b' ' | b'-' | b'_' | b',' | b'.' | b'(' | b')')
+    });
+    if !safe_chars {
+        return FALLBACK.to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const FORBIDDEN_TOKENS: &[&str] = &[
+        "sqlite",
+        "rusqlite",
+        "os error",
+        "errno",
+        "permission denied",
+        "no such file",
+        "io error",
+        "panic",
+        "thread",
+        "tokio",
+        ".sqlite",
+        ".db",
+        ".wal",
+        ".lean",
+        ".rs",
+        ".bin",
+        ".zst",
+        ".pack",
+        ".toml",
+        ".json",
+        ".token",
+        "file",
+        "path",
+        "dir",
+        "disk",
+    ];
+    if FORBIDDEN_TOKENS.iter().any(|tok| lower.contains(tok)) {
+        return FALLBACK.to_string();
+    }
+    trimmed.to_string()
 }
 
 fn is_bidi_control(c: char) -> bool {
@@ -373,6 +401,7 @@ const UNIX_SENSITIVE_PREFIXES: &[&str] = &[
     "/private/var/",
     "/home/",
     "/Users/",
+    "/Volumes/",
     "/root/",
     "/tmp/",
     "/var/",
@@ -382,7 +411,33 @@ const UNIX_SENSITIVE_PREFIXES: &[&str] = &[
     "/run/",
     "/srv/",
     "/proc/",
+    "/usr/",
 ];
+
+fn match_unix_sensitive_prefix(rest: &str) -> Option<usize> {
+    for p in UNIX_SENSITIVE_PREFIXES {
+        if rest.len() >= p.len()
+            && rest.is_char_boundary(p.len())
+            && rest[..p.len()].eq_ignore_ascii_case(p)
+        {
+            return Some(p.len());
+        }
+    }
+    None
+}
+
+fn is_preceded_by_uri_scheme(bytes: &[u8], i: usize) -> bool {
+    i >= 2
+        && bytes[i - 1] == b':'
+        && (bytes[i - 2].is_ascii_alphanumeric() || matches!(bytes[i - 2], b'+' | b'-' | b'.'))
+}
+
+fn is_windows_drive_start(bytes: &[u8], idx: usize) -> bool {
+    idx + 2 < bytes.len()
+        && bytes[idx].is_ascii_alphabetic()
+        && bytes[idx + 1] == b':'
+        && (bytes[idx + 2] == b'\\' || bytes[idx + 2] == b'/')
+}
 
 fn is_path_hard_delim(b: u8) -> bool {
     matches!(
@@ -408,11 +463,13 @@ fn starts_with_any_path_root(input: &str, idx: usize) -> bool {
     if idx >= bytes.len() || !input.is_char_boundary(idx) {
         return false;
     }
-    if idx + 2 < bytes.len()
-        && bytes[idx].is_ascii_alphabetic()
-        && bytes[idx + 1] == b':'
-        && (bytes[idx + 2] == b'\\' || bytes[idx + 2] == b'/')
+    if input[idx..]
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("file://"))
     {
+        return true;
+    }
+    if is_windows_drive_start(bytes, idx) {
         return true;
     }
     if idx + 2 < bytes.len()
@@ -424,8 +481,23 @@ fn starts_with_any_path_root(input: &str, idx: usize) -> bool {
         return true;
     }
     if bytes[idx] == b'/' {
-        let rest = &input[idx..];
-        return UNIX_SENSITIVE_PREFIXES.iter().any(|p| rest.starts_with(p));
+        let mut slash_end = idx;
+        while slash_end < bytes.len() && bytes[slash_end] == b'/' {
+            slash_end += 1;
+        }
+        if match_unix_sensitive_prefix(&input[slash_end - 1..]).is_some() {
+            return true;
+        }
+        if slash_end > idx + 1 && is_windows_drive_start(bytes, slash_end) {
+            return true;
+        }
+        if slash_end == idx + 2
+            && !is_preceded_by_uri_scheme(bytes, idx)
+            && idx + 2 < bytes.len()
+            && !bytes[idx + 2].is_ascii_whitespace()
+        {
+            return true;
+        }
     }
     false
 }
@@ -508,11 +580,63 @@ fn push_scrubbed_basename(out: &mut String, seg: &str, min_seps_to_keep_basename
     }
 }
 
+fn push_scrubbed_local_uri_path(out: &mut String, path_after_slashes: &str) {
+    let trimmed = path_after_slashes.trim_start_matches(['/', '\\']);
+    if is_windows_drive_start(trimmed.as_bytes(), 0) {
+        let after_drive = &trimmed[3..];
+        let min_seps = if starts_with_users_dir(after_drive) {
+            2
+        } else {
+            1
+        };
+        push_scrubbed_basename(out, after_drive, min_seps);
+        return;
+    }
+    let min_seps = if trimmed
+        .get(..12)
+        .is_some_and(|p| p.eq_ignore_ascii_case("private/tmp/") || p.eq_ignore_ascii_case("private/var/"))
+    {
+        3
+    } else {
+        2
+    };
+    push_scrubbed_basename(out, trimmed, min_seps);
+}
+
+fn push_scrubbed_file_uri(out: &mut String, uri_body: &str) {
+    if uri_body.starts_with('/') || uri_body.starts_with('\\') {
+        push_scrubbed_local_uri_path(out, uri_body);
+        return;
+    }
+    if uri_body
+        .get(..10)
+        .is_some_and(|p| p.eq_ignore_ascii_case("localhost/") || p.eq_ignore_ascii_case("localhost\\"))
+    {
+        push_scrubbed_local_uri_path(out, &uri_body[10..]);
+        return;
+    }
+    // Remote host authority (`file://server/share/...`): scrub server & share (min_seps = 2).
+    push_scrubbed_basename(out, uri_body, 2);
+}
+
 fn scrub_host_paths(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
+        // 0. Match `file://` URIs (`file:///home/...`, `file:///C:/Users/...`, `file://localhost/tmp/...`)
+        if is_path_root_boundary(bytes, i)
+            && input[i..]
+                .get(..7)
+                .is_some_and(|s| s.eq_ignore_ascii_case("file://"))
+        {
+            let after_scheme = i + 7;
+            let end = scan_path_body_end(input, after_scheme, true);
+            push_scrubbed_file_uri(&mut out, &input[after_scheme..end]);
+            i = end;
+            continue;
+        }
+
         // 1. Match Windows UNC (`\\server\share...`) and extended-length (`\\?\...`, `\\.\...`) paths
         if i + 2 < bytes.len()
             && bytes[i] == b'\\'
@@ -526,11 +650,7 @@ fn scrub_host_paths(input: &str) -> String {
                 (i + 8, 2) // server\share\<file> -> need >= 2 seps so server & share never leak
             } else if rest.starts_with(r"\\?\") || rest.starts_with(r"\\.\") {
                 let after = i + 4;
-                if after + 2 < bytes.len()
-                    && bytes[after].is_ascii_alphabetic()
-                    && bytes[after + 1] == b':'
-                    && (bytes[after + 2] == b'\\' || bytes[after + 2] == b'/')
-                {
+                if is_windows_drive_start(bytes, after) {
                     let body = after + 3;
                     let req = if starts_with_users_dir(&input[body..]) {
                         2
@@ -552,12 +672,7 @@ fn scrub_host_paths(input: &str) -> String {
         }
 
         // 2. Match Windows drive paths `X:\...` or `X:/...`
-        if i + 2 < bytes.len()
-            && bytes[i].is_ascii_alphabetic()
-            && bytes[i + 1] == b':'
-            && (bytes[i + 2] == b'\\' || bytes[i + 2] == b'/')
-            && is_path_root_boundary(bytes, i)
-        {
+        if is_windows_drive_start(bytes, i) && is_path_root_boundary(bytes, i) {
             let body_start = i + 3;
             let end = scan_path_body_end(input, body_start, true);
             let seg = &input[body_start..end];
@@ -568,24 +683,47 @@ fn scrub_host_paths(input: &str) -> String {
             continue;
         }
 
-        // 3. Match Unix host prefixes (`/home/`, `/Users/`, `/root/`, `/tmp/`, `/var/`, `/etc/`, `/mnt/`, `/opt/`, ...)
+        // 3. Match Unix host prefixes (case-insensitive, including repeated slashes `///tmp/...`
+        //    and `/users/...`, `/usr/...`, `/Volumes/...`) AND forward-slash UNC `//server/share/...`
         if bytes[i] == b'/' && is_path_root_boundary(bytes, i) {
-            let mut matched = false;
-            for p in UNIX_SENSITIVE_PREFIXES {
-                if input[i..].starts_with(p) {
-                    let body_start = i + p.len();
-                    let end = scan_path_body_end(input, body_start, false);
-                    let seg = &input[body_start..end];
-                    // Require >= 1 further `/` so bare `/home/<user>`, `/Users/<user>`, `/etc/passwd`,
-                    // `/tmp/secret` scrub completely to `/work/` without leaking the username/target!
-                    push_scrubbed_basename(&mut out, seg, 1);
-                    i = end;
-                    matched = true;
-                    break;
-                }
+            let mut slash_end = i;
+            while slash_end < bytes.len() && bytes[slash_end] == b'/' {
+                slash_end += 1;
             }
-            if matched {
+            let single_slash_start = slash_end - 1;
+            if let Some(plen) = match_unix_sensitive_prefix(&input[single_slash_start..]) {
+                let body_start = single_slash_start + plen;
+                let end = scan_path_body_end(input, body_start, false);
+                let seg = &input[body_start..end];
+                // Require >= 1 further `/` so bare `/home/<user>`, `/Users/<user>`, `/etc/passwd`,
+                // `/tmp/secret` scrub completely to `/work/` without leaking the username/target!
+                push_scrubbed_basename(&mut out, seg, 1);
+                i = end;
                 continue;
+            }
+            if slash_end > i + 1 && is_windows_drive_start(bytes, slash_end) {
+                let body_start = slash_end + 3;
+                let end = scan_path_body_end(input, body_start, true);
+                let seg = &input[body_start..end];
+                let min_seps = if starts_with_users_dir(seg) { 2 } else { 1 };
+                push_scrubbed_basename(&mut out, seg, min_seps);
+                i = end;
+                continue;
+            }
+            // Forward-slash UNC (`//server/share/...`), excluding non-`file` URI schemes (`https://...`)
+            if slash_end == i + 2
+                && !is_preceded_by_uri_scheme(bytes, i)
+                && i + 2 < bytes.len()
+                && !bytes[i + 2].is_ascii_whitespace()
+            {
+                let body_start = i + 2;
+                let end = scan_path_body_end(input, body_start, false);
+                let seg = &input[body_start..end];
+                if seg.contains('/') {
+                    push_scrubbed_basename(&mut out, seg, 2);
+                    i = end;
+                    continue;
+                }
             }
         }
 
@@ -675,5 +813,69 @@ mod tests {
         );
         assert!(!e2.message.contains("admin"));
         assert!(!e2.message.contains("chunk_0.bin"));
+    }
+
+    #[test]
+    fn r2c_12_scrubs_file_uris_multi_slash_fwd_unc_lowercase_users_and_fail_closed_internal() {
+        let raw = concat!(
+            "u1=file:///home/alice/secret/Proof.lean ",
+            "u2=file:///C:/Users/alice/secret/Proof.lean ",
+            "u3=file://localhost/tmp/secret_x ",
+            "ms=///tmp/secret_workdir/Main.lean ",
+            "func=//corp-srv/private/state.sqlite ",
+            "func_bare=//corp-srv/private ",
+            "lc=/users/alice/secret/Proof.lean ",
+            "usr=/usr/local/secret_bin/lean ",
+            "vol=/Volumes/SecretDrive/proj/Thm.lean ",
+            "keep=https://example.com/docs/spec"
+        );
+        let scrubbed = sanitize_stderr_preview(raw);
+        for forbidden in [
+            "file://",
+            "alice",
+            "secret_workdir",
+            "secret_x",
+            "secret_bin",
+            "corp-srv",
+            "private",
+            "SecretDrive",
+            "/users/",
+            "///tmp/",
+            "C:/Users",
+        ] {
+            assert!(
+                !scrubbed.contains(forbidden),
+                "leaked '{forbidden}' in '{scrubbed}'"
+            );
+        }
+        assert!(scrubbed.contains("u1=/work/Proof.lean"));
+        assert!(scrubbed.contains("u2=/work/Proof.lean"));
+        assert!(scrubbed.contains("u3=/work/ "));
+        assert!(scrubbed.contains("ms=/work/Main.lean"));
+        assert!(scrubbed.contains("func=/work/state.sqlite"));
+        assert!(scrubbed.contains("func_bare=/work/ "));
+        assert!(scrubbed.contains("lc=/work/Proof.lean"));
+        assert!(scrubbed.contains("usr=/work/lean"));
+        assert!(scrubbed.contains("vol=/work/Thm.lean"));
+        assert!(scrubbed.contains("keep=https://example.com/docs/spec"));
+
+        // Fail-closed `sanitize_internal_error` redacts all 5 R2C-12 vectors AND arbitrary paths
+        for vector in [
+            "error reading file:///home/alice/secret/Proof.lean",
+            "error reading file:///C:/Users/alice/secret/Proof.lean",
+            "failed at ///tmp/secret_workdir/Main.lean",
+            "cannot open //corp-srv/private/state.sqlite",
+            "open /users/alice/secret/Proof.lean failed",
+            "unexpected /custom_mount/vault/key.pem",
+            "StorageError { detail: 42 }",
+        ] {
+            let msg = sanitize_internal_error(vector);
+            assert_eq!(msg, "internal server error", "failed closed check on '{vector}'");
+        }
+        // Short benign ASCII diagnostic without paths/internal tokens still passes cleanly
+        assert_eq!(
+            sanitize_internal_error("RPC request timed out"),
+            "RPC request timed out"
+        );
     }
 }

@@ -55,9 +55,10 @@ use crate::state_leaves::{
 };
 use crate::state_view::{BlockError, StateDelta, StateTreeId, StateView};
 use crate::types::{
-    ArchivableItem, BlockBody, BlockHeader, DOMAIN_BLS_POP_V1, DOMAIN_NODE_REG_V1, Lemma, Network,
-    NodeHeartbeatUpdate, RecoveryTuple, TAG_TX_DEVNET_AIRDROP, TAG_TX_GOAL_COMMIT,
-    TxExecutionRecord, TxHeader, TxPayloadHead, UnixSec, calc_next_block_seed, sign_digest,
+    ArchivableItem, BlockBody, BlockHeader, CommitteeOutcome, DOMAIN_BLS_POP_V1,
+    DOMAIN_NODE_REG_V1, Lemma, Network, NodeHeartbeatUpdate, RecoveryTuple, TAG_TX_DEVNET_AIRDROP,
+    TAG_TX_GOAL_COMMIT, TxExecutionRecord, TxHeader, TxPayloadHead, UnixSec, calc_next_block_seed,
+    sign_digest,
 };
 
 use self::archive_audit::slice_archive_audit_roster;
@@ -473,7 +474,10 @@ fn execute_phases_0_through_8(
         .ok_or(BlockError::ProtocolRule("missing parent block metadata"))?;
     let chain_ctx = history.active_chain_hash(h);
 
-    // Timestamp monotonicity (SPEC-01 §4.2)
+    // Timestamp bounds & monotonicity (SPEC-01 §4.2, R2A-01)
+    if timestamp_utc > i64::MAX as u64 {
+        return Err(BlockError::ProtocolRule("timestamp_utc exceeds i64::MAX"));
+    }
     if h == 1 {
         if timestamp_utc < 1_700_000_000 {
             return Err(BlockError::NonMonotonicTimestamp);
@@ -1654,11 +1658,23 @@ pub fn build_candidate_block(
     records: &BTreeMap<Hash32, TxExecutionRecord>,
     filter_invalid_compile_txs: bool,
 ) -> Result<(BlockHeader, BlockBody, BlockApplyResult), BlockError> {
-    if filter_invalid_compile_txs && !body.executed_tx_refs.is_empty() {
-        // Isolate Phase 0..3 first, then dry-run compile txs sequentially so any PASS invalidated
-        // by Phase 2 revocations or earlier conflicting txs is cleanly dropped with 0 fee/seq/DA/CU (T-1)!
+    let has_back_commits = body
+        .ledger_txs
+        .iter()
+        .any(|tx| tx.payload_head.tag() == TAG_TX_GOAL_COMMIT);
+    if filter_invalid_compile_txs && (!body.executed_tx_refs.is_empty() || has_back_commits) {
+        // Isolate Phase 0..3 (front non-0x23 ledger_txs only), dry-run Phase 4 compile txs sequentially,
+        // filter da_confirmed_txs against pre-existing 0x11 leaves + accepted PASS compile txs, and
+        // finally dry-run Phase 5b `0x23 GOAL_COMMIT`s sequentially so Phase 4 goal-closing proofs
+        // take precedence over incompatible same-block `0x23`s (R2B-02 / SPEC-01 §1.8)!
+        let all_ledger_txs = core::mem::take(&mut body.ledger_txs);
+        let (back_commit_txs, front_ledger_txs): (Vec<TxHeader>, Vec<TxHeader>) = all_ledger_txs
+            .into_iter()
+            .partition(|tx| tx.payload_head.tag() == TAG_TX_GOAL_COMMIT);
+
         let mut accepted_refs = Vec::new();
         let mut candidate_body = body.clone();
+        candidate_body.ledger_txs = front_ledger_txs;
         candidate_body.executed_tx_refs.clear();
         candidate_body.da_confirmed_txs.clear();
 
@@ -1683,15 +1699,53 @@ pub fn build_candidate_block(
                 accepted_refs.push((*tx_cid, *cert_hash));
             }
         }
-        // Filter `da_confirmed_txs` to only CIDs that actually exist in 0x11 (pre-existing or accepted)
-        let accepted_set: BTreeSet<Hash32> = accepted_refs.iter().map(|(c, _)| *c).collect();
-        body.executed_tx_refs = accepted_refs;
-        body.da_confirmed_txs.retain(|cid| {
-            accepted_set.contains(cid)
+
+        // Filter `da_confirmed_txs` to only CIDs that already have a `0x11` leaf in `base_view`
+        // OR are accepted PASS outcomes (`verdict_kind == VERDICT_PASS`) in `executed_tx_refs`.
+        let accepted_pass_set: BTreeSet<Hash32> = accepted_refs
+            .iter()
+            .filter(|(c, _)| {
+                records.get(c).is_some_and(|rec| {
+                    rec.outcome_cert.outcome.verdict_kind == CommitteeOutcome::VERDICT_PASS
+                })
+            })
+            .map(|(c, _)| *c)
+            .collect();
+        let mut filtered_da = body.da_confirmed_txs;
+        filtered_da.retain(|cid| {
+            accepted_pass_set.contains(cid)
                 || base_view
                     .get_leaf(StateTreeId::Stubs, &key_hash32(PREFIX_STUB, cid))
                     .is_some()
         });
+        filtered_da.sort();
+        filtered_da.dedup();
+        candidate_body.da_confirmed_txs = filtered_da;
+
+        // Sequentially dry-run Phase 5b `0x23 GOAL_COMMIT`s after Phase 4/5a so any commit
+        // invalidated by same-block goal closures is cleanly evicted with zero fee/seq consumption.
+        for commit_tx in back_commit_txs {
+            let mut trial = candidate_body.clone();
+            trial.ledger_txs.push(commit_tx.clone());
+            if execute_phases_0_through_8(
+                base_view,
+                history,
+                lips,
+                block_height,
+                &orig_proposer_id,
+                orig_round,
+                timestamp_utc,
+                &proposer_bls_reveal,
+                &trial,
+                records,
+            )
+            .is_ok()
+            {
+                candidate_body.ledger_txs.push(commit_tx);
+            }
+        }
+
+        body = candidate_body;
     }
 
     let prev_meta = history
@@ -1740,19 +1794,18 @@ mod security_tests {
     use lemmarium_crypto::{AuthKeypair, BlsSecretKey, SIG_ALG_ED25519, sha256};
 
     use crate::merkle::merkle_root;
-    use crate::params::{GenesisConfig, GenesisSeed};
+    use crate::params::{EXPORT_PROFILE_PROP_ONLY, GenesisConfig, GenesisSeed};
     use crate::settlement::{calc_close_route_event_id, calc_plan_id, calc_route_id};
     use crate::state_leaves::{
         CaseLeaf, CommitLeaf, DirectCloseRef, MemStateStore, PREFIX_CASE, PREFIX_COMMIT,
-        PREFIX_PAYOUT_PLAN, PREFIX_REJECT, PREFIX_ROUTE, PayoutPlanLeaf, RejectLeaf, RouteLeaf,
-        StubLeaf,
+        PREFIX_PAYOUT_PLAN, PREFIX_REJECT, PREFIX_ROUTE, PREFIX_WALLET, PayoutPlanLeaf,
+        RejectLeaf, RouteLeaf, StubLeaf,
     };
     use crate::types::{
-        ArchiveAuditProof, ArchiveSealCommitment, CommitteeAttestation, CommitteeOutcome,
-        CommitteeOutcomeCert, ContentBlobRef, DaReceipt, DoubleSignReport, ExportedDecl,
-        GoalCloseSpec, ProposeEvidence, ReviewCert, ReviewRuling, SubgoalHeadSpec,
-        TAG_TX_GOAL_DECOMPOSE, TAG_TX_PROOF_SUBMIT, Vote, calc_case_id,
-        calc_exported_decls_hash,
+        ArchiveAuditProof, ArchiveSealCommitment, CommitteeAttestation, CommitteeOutcomeCert,
+        ContentBlobRef, DaReceipt, DoubleSignReport, ExportedDecl, GoalCloseSpec, ProposeEvidence,
+        ReviewCert, ReviewRuling, SubgoalHeadSpec, TAG_TX_GOAL_DECOMPOSE,
+        TAG_TX_PROOF_SUBMIT, Vote, calc_case_id, calc_exported_decls_hash, calc_goal_commit_hash,
     };
 
     struct TestHistory {
@@ -3348,5 +3401,781 @@ mod security_tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn r2a_01_timestamp_utc_exceeding_i64_max_rejected() {
+        let (creds, store, hist, params) = setup_cluster(4, Network::Devnet);
+        let prop = proposer_for_h1(&creds, &hist, &params);
+        let reveal = prop
+            .bls
+            .sign_pop(&bls_seed_reveal_digest(Network::Devnet, &hist.gh, 1, &[0x11; 32]));
+
+        for bad_ts in [u64::MAX, (i64::MAX as u64) + 1] {
+            assert_eq!(
+                build_candidate_block(
+                    &store,
+                    &hist,
+                    &LipRegistry::new(),
+                    1,
+                    prop.nid,
+                    0,
+                    bad_ts,
+                    reveal.clone(),
+                    BlockBody::default(),
+                    &BTreeMap::new(),
+                    false,
+                ),
+                Err(BlockError::ProtocolRule("timestamp_utc exceeds i64::MAX"))
+            );
+        }
+
+        // Exact i64::MAX boundary is accepted
+        assert!(
+            build_candidate_block(
+                &store,
+                &hist,
+                &LipRegistry::new(),
+                1,
+                prop.nid,
+                0,
+                i64::MAX as u64,
+                reveal,
+                BlockBody::default(),
+                &BTreeMap::new(),
+                false,
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn r2b_02_build_candidate_block_keeps_goal_closing_0x01_and_evicts_conflicting_0x23() {
+        let (creds, mut store, hist, params) = setup_cluster(4, Network::Devnet);
+        let prop = proposer_for_h1(&creds, &hist, &params);
+        let author = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0xA1; 32]).unwrap();
+        let committer = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0xA2; 32]).unwrap();
+        fund_wallet(&mut store, &author, 50 * LEMMA_PER_QED);
+        let committer_wid = fund_wallet(&mut store, &committer, 50 * LEMMA_PER_QED);
+
+        for gid in ["G_r2b02", "G_other"] {
+            store.put(
+                StateTreeId::Goals,
+                key_str(PREFIX_GOAL, gid),
+                GoalLeaf {
+                    parent_id_opt: None,
+                    foundation: "mathlib-v4.36.0".into(),
+                    statement_cid: sha256(gid.as_bytes()),
+                    deps_lock: BTreeMap::new(),
+                    status: GoalLeaf::STATUS_OPEN,
+                    reopen_epoch: 0,
+                    escrow_lemma: 2 * LEMMA_PER_QED,
+                    winning_route_opt: None,
+                    closed_by_tx_opt: None,
+                    blocking_case_ids_sorted: vec![],
+                    deferred_direct_closes_sorted: vec![],
+                }
+                .encode_canonical(),
+            );
+        }
+        let mut gas = GasSingletonLeaf::decode_canonical(
+            &store.get_leaf(StateTreeId::Gas, &key_gas_singleton()).unwrap(),
+        )
+        .unwrap();
+        gas.total_supply += 4 * LEMMA_PER_QED;
+        store.put(StateTreeId::Gas, key_gas_singleton(), gas.encode_canonical());
+
+        // Phase 4 0x01 closing G_r2b02
+        let proof_hdr = sign_tx(
+            &author,
+            Network::Devnet,
+            hist.gh,
+            1,
+            0,
+            TxPayloadHead::ProofSubmit {
+                module_name: "Demo.CloseG".into(),
+                foundation: "mathlib-v4.36.0".into(),
+                compute_units: 1,
+                priority_tip_lemma: 0,
+                deps_lock: BTreeMap::new(),
+                tags: vec![],
+                goal_close: Some(GoalCloseSpec {
+                    goal_id: "G_r2b02".into(),
+                    reopen_epoch: 0,
+                    target_decl: "Demo.close_g".into(),
+                    commit_salt_opt: None,
+                }),
+                content_manifest: vec![ContentBlobRef {
+                    role: 1,
+                    cid: sha256(b"proof-src"),
+                    raw_bytes: 32,
+                    chunk_root: sha256(b"proof-src"),
+                }],
+            },
+        );
+        let mut proof_out = CommitteeOutcome {
+            tx_cid: proof_hdr.tx_cid(),
+            block_ref: 0,
+            verdict_kind: CommitteeOutcome::VERDICT_PASS,
+            reject_kind: 0,
+            verdict_hash: [0u8; 32],
+            stub_cid: Some(sha256(b"proof-stub")),
+            goal_match: CommitteeOutcome::GOAL_MATCH_PROVED,
+            matched_decl: Some("Demo.close_g".into()),
+            used_dep_cids: vec![],
+            transitive_axioms: vec!["propext".into()],
+            exported_decls: vec![ExportedDecl {
+                name: "Demo.close_g".into(),
+                kind: 1,
+                type_hash: [7u8; 32],
+            }],
+        };
+        proof_out.verdict_hash =
+            proof_out.calc_verdict_hash(Network::Devnet, &hist.gh, "mathlib-v4.36.0");
+        let (proof_cid, proof_ch, proof_rec) =
+            make_compile_record(proof_hdr, proof_out, 1_000, &creds, &hist, &params);
+
+        // Also include a REJECT compile tx whose CID must be stripped from da_confirmed_txs
+        let rej_hdr = sign_tx(
+            &author,
+            Network::Devnet,
+            hist.gh,
+            2,
+            0,
+            TxPayloadHead::ProofSubmit {
+                module_name: "Demo.RejG".into(),
+                foundation: "mathlib-v4.36.0".into(),
+                compute_units: 1,
+                priority_tip_lemma: 0,
+                deps_lock: BTreeMap::new(),
+                tags: vec![],
+                goal_close: None,
+                content_manifest: vec![ContentBlobRef {
+                    role: 1,
+                    cid: sha256(b"rej-src"),
+                    raw_bytes: 32,
+                    chunk_root: sha256(b"rej-src"),
+                }],
+            },
+        );
+        let mut rej_out = CommitteeOutcome {
+            tx_cid: rej_hdr.tx_cid(),
+            block_ref: 0,
+            verdict_kind: CommitteeOutcome::VERDICT_REJECT,
+            reject_kind: CommitteeOutcome::REJECT_TYPE_ERROR,
+            verdict_hash: [0u8; 32],
+            stub_cid: None,
+            goal_match: 0,
+            matched_decl: None,
+            used_dep_cids: vec![],
+            transitive_axioms: vec![],
+            exported_decls: vec![],
+        };
+        rej_out.verdict_hash =
+            rej_out.calc_verdict_hash(Network::Devnet, &hist.gh, "mathlib-v4.36.0");
+        let (rej_cid, rej_ch, rej_rec) =
+            make_compile_record(rej_hdr, rej_out, 1_000, &creds, &hist, &params);
+
+        // Conflicting 0x23 targeting G_r2b02 (MUST be evicted) + compatible 0x23 targeting G_other (MUST stay)
+        let commit_conflict = sign_tx(
+            &committer,
+            Network::Devnet,
+            hist.gh,
+            1,
+            0,
+            TxPayloadHead::GoalCommit {
+                goal_id: "G_r2b02".into(),
+                reopen_epoch: 0,
+                commit_hash: sha256(b"c-conflict"),
+                window_blocks: params.goal_commit_window_blocks,
+                max_deposit_lemma: 20 * LEMMA_PER_QED,
+                max_fee_lemma: 10_000_000,
+            },
+        );
+        let commit_ok = sign_tx(
+            &committer,
+            Network::Devnet,
+            hist.gh,
+            2,
+            0,
+            TxPayloadHead::GoalCommit {
+                goal_id: "G_other".into(),
+                reopen_epoch: 0,
+                commit_hash: sha256(b"c-ok"),
+                window_blocks: params.goal_commit_window_blocks,
+                max_deposit_lemma: 20 * LEMMA_PER_QED,
+                max_fee_lemma: 10_000_000,
+            },
+        );
+
+        let mut recs = BTreeMap::new();
+        recs.insert(proof_cid, proof_rec);
+        recs.insert(rej_cid, rej_rec);
+
+        let mut da_list = vec![proof_cid, rej_cid];
+        da_list.sort();
+
+        let mut body = BlockBody::default();
+        body.ledger_txs.push(commit_conflict);
+        body.ledger_txs.push(commit_ok.clone());
+        body.executed_tx_refs.push((proof_cid, proof_ch));
+        body.executed_tx_refs.push((rej_cid, rej_ch));
+        body.da_confirmed_txs = da_list;
+
+        let reveal = prop
+            .bls
+            .sign_pop(&bls_seed_reveal_digest(Network::Devnet, &hist.gh, 1, &[0x11; 32]));
+        let (hdr, built_body, res) = build_candidate_block(
+            &store,
+            &hist,
+            &LipRegistry::new(),
+            1,
+            prop.nid,
+            0,
+            1_700_000_060,
+            reveal,
+            body,
+            &recs,
+            true,
+        )
+        .unwrap();
+
+        // Must KEEP both executed_tx_refs (including goal-closing 0x01), retain ONLY PASS cid in da_confirmed_txs,
+        // EVICT conflicting 0x23 on G_r2b02, and KEEP valid 0x23 on G_other!
+        assert_eq!(
+            built_body.executed_tx_refs,
+            vec![(proof_cid, proof_ch), (rej_cid, rej_ch)]
+        );
+        assert_eq!(built_body.da_confirmed_txs, vec![proof_cid]);
+        assert_eq!(built_body.ledger_txs, vec![commit_ok]);
+        apply_block(&store, &hist, &LipRegistry::new(), &hdr, &built_body, &recs).unwrap();
+
+        store.apply_delta(&res.delta);
+        let g_closed = GoalLeaf::decode_canonical(
+            &store
+                .get_leaf(StateTreeId::Goals, &key_str(PREFIX_GOAL, "G_r2b02"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(g_closed.status, GoalLeaf::STATUS_PROVED);
+        assert_eq!(g_closed.closed_by_tx_opt, Some(proof_cid));
+
+        // Evicted 0x23 (seq=1) must NOT consume committer's seq=1 slot (only seq=2 bit is set!)
+        let comm_w = WalletLeaf::decode_canonical(
+            &store
+                .get_leaf(StateTreeId::Gas, &key_hash32(PREFIX_WALLET, &committer_wid))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(comm_w.base_seq, 0);
+        assert_eq!(comm_w.bitmap, 0b10);
+    }
+
+    #[test]
+    fn r2b_03_same_height_double_sign_uses_phase1_activated_params_h() {
+        let (creds, mut store, mut hist, mut params) = setup_cluster(5, Network::Devnet);
+        params.steady_witness_count = 4;
+        params.blocks_per_epoch = 10;
+        params.reward_bucket_blocks = 10;
+        params.archive_audit_interval_blocks = 7; // keep h=10 non-audit
+        hist.params = params.clone();
+
+        let seed9 = sha256(b"seed-at-9");
+        hist.metas.insert(
+            9,
+            HistoricalBlockMeta {
+                header_hash: sha256(b"hdr-9"),
+                timestamp_utc: 1_700_000_540,
+                next_block_seed: seed9,
+                next_base_rate: 1_000_000,
+                next_ema_base_rate: 1_000_000,
+                next_transfer_fee_lemma: 2_000_000,
+            },
+        );
+        hist.rosters.insert(9, hist.rosters[&0].clone());
+
+        // Lock in LIP 42 activating at epoch 1 (h = 10), raising steady_witness_count from 4 -> 5.
+        // `hist.params_at(10)` still returns stale pre-LIP steady_witness_count = 4!
+        store.put(
+            StateTreeId::Roster,
+            key_lip(42),
+            LipStateLeaf {
+                status: LipStateLeaf::STATUS_LOCKED_IN,
+                activate_at_epoch: 1,
+            }
+            .encode_canonical(),
+        );
+        let mut lips = LipRegistry::new();
+        lips.register(
+            42,
+            LipParamOverride {
+                steady_witness_count: Some(5),
+                ..Default::default()
+            },
+        );
+
+        let pre_w = select_witnesses(&hist.rosters[&9], &seed9, 10, &params);
+        let mut post_params = params.clone();
+        post_params.steady_witness_count = 5;
+        let post_w = select_witnesses(&hist.rosters[&9], &seed9, 10, &post_params);
+        assert_eq!(pre_w.len(), 4);
+        assert_eq!(post_w.len(), 5);
+
+        let w5_nid = post_w
+            .iter()
+            .copied()
+            .find(|n| !pre_w.contains(n))
+            .expect("5th witness newly added by LIP 42");
+        let w5 = creds.iter().find(|c| c.nid == w5_nid).unwrap();
+        let prop = creds.iter().find(|c| c.nid == post_w[0]).unwrap();
+        let wb = creds.iter().find(|c| c.nid == post_w[1]).unwrap();
+
+        let mut vote_a = Vote {
+            block_height: 10,
+            round: 0,
+            header_hash_opt: Some([0x11; 32]),
+            witness_id: w5.nid,
+            sig: w5.kp.sign_deterministic(&[0u8; 32]).unwrap(),
+        };
+        let dig_a = vote_a.prevote_digest(Network::Devnet, &hist.gh);
+        vote_a.sig = w5.kp.sign_deterministic(&dig_a).unwrap();
+
+        let mut vote_b = Vote {
+            block_height: 10,
+            round: 0,
+            header_hash_opt: Some([0x22; 32]),
+            witness_id: w5.nid,
+            sig: w5.kp.sign_deterministic(&[0u8; 32]).unwrap(),
+        };
+        let dig_b = vote_b.prevote_digest(Network::Devnet, &hist.gh);
+        vote_b.sig = w5.kp.sign_deterministic(&dig_b).unwrap();
+
+        let mut report = DoubleSignReport {
+            witness_id: w5.nid,
+            block_height: 10,
+            round: 0,
+            step: 1,
+            vote_a,
+            vote_b,
+            whistleblower_node_id: wb.nid,
+            whistleblower_sig: wb.kp.sign_deterministic(&[0u8; 32]).unwrap(),
+        };
+        let wb_dig = report.whistleblower_digest(Network::Devnet, &hist.gh);
+        report.whistleblower_sig = wb.kp.sign_deterministic(&wb_dig).unwrap();
+
+        let mut body = BlockBody::default();
+        body.double_sign_slashes.push(report);
+        let reveal = prop
+            .bls
+            .sign_pop(&bls_seed_reveal_digest(Network::Devnet, &hist.gh, 10, &seed9));
+
+        let (_, _, res) = build_candidate_block(
+            &store,
+            &hist,
+            &lips,
+            10,
+            prop.nid,
+            0,
+            1_700_000_600,
+            reveal,
+            body,
+            &BTreeMap::new(),
+            false,
+        )
+        .unwrap();
+        store.apply_delta(&res.delta);
+        assert!(
+            store
+                .get_leaf(StateTreeId::Roster, &key_hash32(PREFIX_REVOKED, &w5.nid))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn r2b_05_goal_close_reveal_matches_pre_recovery_commit_using_genesis_hash() {
+        let (creds, mut store, mut hist, params) = setup_cluster(4, Network::Devnet);
+        let author = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0xB5; 32]).unwrap();
+        let author_wid = fund_wallet(&mut store, &author, 50 * LEMMA_PER_QED);
+
+        // Social recovery changed active_chain_hash at h >= 1 to rec_hash != genesis_hash!
+        let rec_hash = sha256(b"post-recovery-chain-hash");
+        let seed1 = sha256(b"seed-post-rec-1");
+        hist.chain_hashes.insert(0, hist.gh);
+        hist.chain_hashes.insert(1, rec_hash);
+        hist.chain_hashes.insert(2, rec_hash);
+        hist.metas.insert(
+            1,
+            HistoricalBlockMeta {
+                header_hash: sha256(b"hdr-1"),
+                timestamp_utc: 1_700_000_060,
+                next_block_seed: seed1,
+                next_base_rate: 1_000_000,
+                next_ema_base_rate: 1_000_000,
+                next_transfer_fee_lemma: 2_000_000,
+            },
+        );
+        hist.rosters.insert(1, hist.rosters[&0].clone());
+
+        let src_cid = sha256(b"reveal-src-bytes");
+        let salt = sha256(b"commit-salt-r2b05");
+        let commit_hash = calc_goal_commit_hash(
+            Network::Devnet,
+            &hist.gh,
+            &author_wid,
+            "G_rec",
+            0,
+            &src_cid,
+            &salt,
+        );
+        let commit_cid = sha256(b"pre-recovery-commit-tx");
+
+        store.put(
+            StateTreeId::Goals,
+            key_str(PREFIX_GOAL, "G_rec"),
+            GoalLeaf {
+                parent_id_opt: None,
+                foundation: "mathlib-v4.36.0".into(),
+                statement_cid: sha256(b"stmt-rec"),
+                deps_lock: BTreeMap::new(),
+                status: GoalLeaf::STATUS_OPEN,
+                reopen_epoch: 0,
+                escrow_lemma: 2 * LEMMA_PER_QED,
+                winning_route_opt: None,
+                closed_by_tx_opt: None,
+                blocking_case_ids_sorted: vec![],
+                deferred_direct_closes_sorted: vec![],
+            }
+            .encode_canonical(),
+        );
+        store.put(
+            StateTreeId::Goals,
+            key_hash32(PREFIX_COMMIT, &commit_cid),
+            CommitLeaf {
+                goal_id: "G_rec".into(),
+                reopen_epoch: 0,
+                sender: author_wid,
+                commit_hash,
+                deposit_lemma: 10 * LEMMA_PER_QED,
+                committed_block: 0,
+                block_ledger_index: 0,
+                expires_block: 20,
+                revealed_by_opt: None,
+            }
+            .encode_canonical(),
+        );
+        let mut gas = GasSingletonLeaf::decode_canonical(
+            &store.get_leaf(StateTreeId::Gas, &key_gas_singleton()).unwrap(),
+        )
+        .unwrap();
+        gas.total_supply += 12 * LEMMA_PER_QED;
+        store.put(StateTreeId::Gas, key_gas_singleton(), gas.encode_canonical());
+
+        // Reveal 0x01 post-recovery (chain_context_hash = rec_hash, block_ref = 1)
+        let hdr = sign_tx(
+            &author,
+            Network::Devnet,
+            rec_hash,
+            1,
+            1,
+            TxPayloadHead::ProofSubmit {
+                module_name: "Demo.RecReveal".into(),
+                foundation: "mathlib-v4.36.0".into(),
+                compute_units: 1,
+                priority_tip_lemma: 0,
+                deps_lock: BTreeMap::new(),
+                tags: vec![],
+                goal_close: Some(GoalCloseSpec {
+                    goal_id: "G_rec".into(),
+                    reopen_epoch: 0,
+                    target_decl: "Demo.rec_thm".into(),
+                    commit_salt_opt: Some(salt),
+                }),
+                content_manifest: vec![ContentBlobRef {
+                    role: 1,
+                    cid: src_cid,
+                    raw_bytes: 32,
+                    chunk_root: src_cid,
+                }],
+            },
+        );
+        let mut outcome = CommitteeOutcome {
+            tx_cid: hdr.tx_cid(),
+            block_ref: 1,
+            verdict_kind: CommitteeOutcome::VERDICT_PASS,
+            reject_kind: 0,
+            verdict_hash: [0u8; 32],
+            stub_cid: Some(sha256(b"rec-stub")),
+            goal_match: CommitteeOutcome::GOAL_MATCH_PROVED,
+            matched_decl: Some("Demo.rec_thm".into()),
+            used_dep_cids: vec![],
+            transitive_axioms: vec!["propext".into()],
+            exported_decls: vec![ExportedDecl {
+                name: "Demo.rec_thm".into(),
+                kind: 1,
+                type_hash: [5u8; 32],
+            }],
+        };
+        outcome.verdict_hash =
+            outcome.calc_verdict_hash(Network::Devnet, &hist.gh, "mathlib-v4.36.0");
+        let (tx_cid, ch, rec) = make_compile_record(hdr, outcome, 1_000, &creds, &hist, &params);
+        let mut recs = BTreeMap::new();
+        recs.insert(tx_cid, rec);
+
+        let w2 = select_witnesses(&hist.rosters[&1], &seed1, 2, &params);
+        let prop = creds.iter().find(|c| c.nid == w2[0]).unwrap();
+        let reveal = prop
+            .bls
+            .sign_pop(&bls_seed_reveal_digest(Network::Devnet, &rec_hash, 2, &seed1));
+        let mut body = BlockBody::default();
+        body.executed_tx_refs.push((tx_cid, ch));
+
+        let (_, _, res) = build_candidate_block(
+            &store,
+            &hist,
+            &LipRegistry::new(),
+            2,
+            prop.nid,
+            0,
+            1_700_000_120,
+            reveal,
+            body,
+            &recs,
+            false,
+        )
+        .unwrap();
+        store.apply_delta(&res.delta);
+
+        // Goal MUST close immediately (commit matched!) and 10 QED commit deposit refunded to author!
+        let g = GoalLeaf::decode_canonical(
+            &store
+                .get_leaf(StateTreeId::Goals, &key_str(PREFIX_GOAL, "G_rec"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(g.status, GoalLeaf::STATUS_PROVED);
+        assert_eq!(g.closed_by_tx_opt, Some(tx_cid));
+        assert!(
+            store
+                .get_leaf(StateTreeId::Goals, &key_hash32(PREFIX_COMMIT, &commit_cid))
+                .is_none()
+        );
+        let post_w = WalletLeaf::decode_canonical(
+            &store
+                .get_leaf(StateTreeId::Gas, &key_hash32(PREFIX_WALLET, &author_wid))
+                .unwrap(),
+        )
+        .unwrap();
+        // Initial 50 QED + 10 QED commit deposit refund + 2 QED instant payout - tiny compile fee > 60 QED!
+        assert!(post_w.balance > 60 * LEMMA_PER_QED);
+    }
+
+    #[test]
+    fn r2b_06_prop_only_reserved_decl_and_reject_heartbeat_exceeded() {
+        let (creds, mut store, mut hist, mut params) = setup_cluster(4, Network::Devnet);
+        params.export_profile = EXPORT_PROFILE_PROP_ONLY;
+        hist.params = params.clone();
+        let prop = proposer_for_h1(&creds, &hist, &params);
+        let author = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0xC6; 32]).unwrap();
+        fund_wallet(&mut store, &author, 50 * LEMMA_PER_QED);
+        let reveal = prop
+            .bls
+            .sign_pop(&bls_seed_reveal_digest(Network::Devnet, &hist.gh, 1, &[0x11; 32]));
+
+        let run_one = |store: &MemStateStore,
+                       hdr: TxHeader,
+                       mut outcome: CommitteeOutcome,
+                       hb_raw: u64| {
+            let found = hdr.payload_head.foundation_opt().unwrap().to_string();
+            outcome.tx_cid = hdr.tx_cid();
+            outcome.verdict_hash = outcome.calc_verdict_hash(Network::Devnet, &hist.gh, &found);
+            let (cid, ch, rec) = make_compile_record(hdr, outcome, hb_raw, &creds, &hist, &params);
+            let pool_res = verify_tx_execution_record_for_pool(store, &hist, &rec, 1);
+            let mut recs = BTreeMap::new();
+            recs.insert(cid, rec);
+            let mut body = BlockBody::default();
+            body.executed_tx_refs.push((cid, ch));
+            let blk_res = build_candidate_block(
+                store,
+                &hist,
+                &LipRegistry::new(),
+                1,
+                prop.nid,
+                0,
+                1_700_000_060,
+                reveal.clone(),
+                body,
+                &recs,
+                false,
+            );
+            (pool_res, blk_res)
+        };
+
+        let ok_manifest = vec![ContentBlobRef {
+            role: 1,
+            cid: sha256(b"src-r2b06"),
+            raw_bytes: 16,
+            chunk_root: sha256(b"src-r2b06"),
+        }];
+        let base_hdr = sign_tx(
+            &author,
+            Network::Devnet,
+            hist.gh,
+            1,
+            0,
+            TxPayloadHead::ProofSubmit {
+                module_name: "Demo.PropOnly".into(),
+                foundation: "mathlib-v4.36.0".into(),
+                compute_units: 1,
+                priority_tip_lemma: 0,
+                deps_lock: BTreeMap::new(),
+                tags: vec![],
+                goal_close: None,
+                content_manifest: ok_manifest.clone(),
+            },
+        );
+        let thm_decl = ExportedDecl {
+            name: "Demo.thm_ok".into(),
+            kind: 1,
+            type_hash: [3u8; 32],
+        };
+        let base_pass = CommitteeOutcome {
+            tx_cid: [0u8; 32],
+            block_ref: 0,
+            verdict_kind: CommitteeOutcome::VERDICT_PASS,
+            reject_kind: 0,
+            verdict_hash: [0u8; 32],
+            stub_cid: Some(sha256(b"stub-r2b06")),
+            goal_match: 0,
+            matched_decl: None,
+            used_dep_cids: vec![],
+            transitive_axioms: vec!["propext".into()],
+            exported_decls: vec![thm_decl.clone()],
+        };
+
+        // 1. PROP_ONLY accepts non-empty theorem-only (kind=1) exported_decls
+        let (pr, br) = run_one(&store, base_hdr.clone(), base_pass.clone(), 1_000);
+        assert!(pr.is_ok() && br.is_ok());
+
+        // 2. PROP_ONLY rejects empty exported_decls on 0x01 PASS
+        let mut empty_decls = base_pass.clone();
+        empty_decls.exported_decls.clear();
+        let (pr, br) = run_one(&store, base_hdr.clone(), empty_decls, 1_000);
+        assert!(pr.is_err() && br.is_err());
+
+        // 3. PROP_ONLY rejects non-theorem (kind=2) exported_decls on 0x01 PASS
+        let mut def_decl = base_pass.clone();
+        def_decl.exported_decls[0].kind = 2;
+        let (pr, br) = run_one(&store, base_hdr.clone(), def_decl, 1_000);
+        assert!(pr.is_err() && br.is_err());
+
+        // 4. Case-insensitive reserved root namespaces in 0x01 exported_decls rejected!
+        for bad_name in ["lean.Sneak", "IO.Sneak", "system.Leak", "MATHLIB.Fake"] {
+            let mut bad_decl = base_pass.clone();
+            bad_decl.exported_decls[0].name = bad_name.into();
+            let (pr, br) = run_one(&store, base_hdr.clone(), bad_decl, 1_000);
+            assert!(pr.is_err() && br.is_err(), "expected rejection for {bad_name}");
+        }
+
+        // 5. Case-insensitive reserved root in deps_lock rejected!
+        let mut bad_deps = BTreeMap::new();
+        bad_deps.insert("lean.Dep".into(), sha256(b"dep"));
+        let bad_dep_hdr = sign_tx(
+            &author,
+            Network::Devnet,
+            hist.gh,
+            1,
+            0,
+            TxPayloadHead::ProofSubmit {
+                module_name: "Demo.BadDep".into(),
+                foundation: "mathlib-v4.36.0".into(),
+                compute_units: 1,
+                priority_tip_lemma: 0,
+                deps_lock: bad_deps,
+                tags: vec![],
+                goal_close: None,
+                content_manifest: ok_manifest,
+            },
+        );
+        let (pr, br) = run_one(&store, bad_dep_hdr, base_pass.clone(), 1_000);
+        assert!(pr.is_err() && br.is_err());
+
+        // 6. PROP_ONLY also enforced on 0x03 ProofPatch (rejects empty / kind=2, accepts kind=1)
+        let target_cid = sha256(b"revoked-root-r2b06");
+        store.put(
+            StateTreeId::Stubs,
+            key_hash32(PREFIX_STUB, &target_cid),
+            StubLeaf {
+                tx_kind: TAG_TX_PROOF_SUBMIT,
+                status: StubLeaf::STATUS_REVOKED_UNSOUND,
+                foundation: "mathlib-v4.36.0".into(),
+                stub_cid_opt: Some(sha256(b"old-stub")),
+                exported_decls_hash: calc_exported_decls_hash(&[thm_decl]),
+                used_dep_cids_sorted: vec![],
+                taint_reasons_sorted: vec![target_cid],
+                active_patch_cid_opt: None,
+                orig_revoked: true,
+                sender: author.wallet_id(),
+                cu_declared: 1,
+                signers_sorted: vec![creds[0].nid],
+            }
+            .encode_canonical(),
+        );
+        let patch_hdr = sign_tx(
+            &author,
+            Network::Devnet,
+            hist.gh,
+            1,
+            0,
+            TxPayloadHead::ProofPatch {
+                target_tx_cid: target_cid,
+                foundation: "mathlib-v4.36.0".into(),
+                compute_units: 1,
+                priority_tip_lemma: 0,
+                deps_lock: BTreeMap::new(),
+                content_manifest: vec![ContentBlobRef {
+                    role: 6,
+                    cid: sha256(b"patch-src"),
+                    raw_bytes: 16,
+                    chunk_root: sha256(b"patch-src"),
+                }],
+            },
+        );
+        let (pr, br) = run_one(&store, patch_hdr.clone(), base_pass.clone(), 1_000);
+        assert!(pr.is_ok() && br.is_ok());
+        let mut patch_def = base_pass;
+        patch_def.exported_decls[0].kind = 2;
+        let (pr, br) = run_one(&store, patch_hdr, patch_def, 1_000);
+        assert!(pr.is_err() && br.is_err());
+
+        // 7. REJECT_HEARTBEAT_EXCEEDED requires att.heartbeats_raw > max_hb_raw in BOTH pool_verify & compile_tx!
+        let hb_rej = CommitteeOutcome {
+            tx_cid: [0u8; 32],
+            block_ref: 0,
+            verdict_kind: CommitteeOutcome::VERDICT_REJECT,
+            reject_kind: CommitteeOutcome::REJECT_HEARTBEAT_EXCEEDED,
+            verdict_hash: [0u8; 32],
+            stub_cid: None,
+            goal_match: 0,
+            matched_decl: None,
+            used_dep_cids: vec![],
+            transitive_axioms: vec![],
+            exported_decls: vec![],
+        };
+        let (pr0, br0) = run_one(&store, base_hdr.clone(), hb_rej.clone(), 0);
+        assert!(pr0.is_err() && br0.is_err());
+        let (preq, breq) = run_one(
+            &store,
+            base_hdr.clone(),
+            hb_rej.clone(),
+            params.heartbeats_raw_per_cu,
+        );
+        assert!(preq.is_err() && breq.is_err());
+        let (prok, brok) = run_one(
+            &store,
+            base_hdr,
+            hb_rej,
+            params.heartbeats_raw_per_cu + 1,
+        );
+        assert!(prok.is_ok() && brok.is_ok());
     }
 }

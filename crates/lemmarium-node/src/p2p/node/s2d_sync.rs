@@ -292,14 +292,9 @@ pub(super) async fn handle_want_block_0x74(
 pub(super) async fn handle_shard_push_0x79(
     node: Arc<NodeInner>,
     peer_node_id: NodeId,
-    val: &CborValue,
+    push: BlockShardPush,
     mut send: SendStream,
 ) {
-    let Ok(push) = BlockShardPush::from_cbor(val) else {
-        let _ = write_status(&mut send, StreamStatus::InvalidMsg).await;
-        let _ = send.finish();
-        return;
-    };
     let outcome = ingest_shard_push_verified(&node, peer_node_id, &push);
     match outcome {
         Ok(res) => {
@@ -644,21 +639,11 @@ pub(super) async fn handle_block_announce_0x82(node: Arc<NodeInner>, bytes: &[u8
         }
         Ok(AnnounceOutcome::AlreadyCompleted | AnnounceOutcome::ShardSetCapReached) => {}
         Err("height_ahead_need_sync") => {
-            // F-16: NEVER bump `max_seen_peer_height` from an unverified future announce,
+            // F-16 / R2A-11: NEVER bump `max_seen_peer_height` from an unverified future announce,
             // and coalesce lagging `0x74` catch-up behind `sync_in_flight` + `sync_recheck_needed`
-            // so a future `0x82` arriving mid-sync triggers one follow-up pass once `h` commits!
+            // with post-release recheck so a future `0x82` arriving mid-sync never loses its wakeup!
             node.sync_recheck_needed.store(true, Ordering::Release);
-            if node
-                .sync_in_flight
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                let node_c = node.clone();
-                tokio::spawn(async move {
-                    run_lagging_block_sync_loop(node_c.clone()).await;
-                    node_c.sync_in_flight.store(false, Ordering::Release);
-                });
-            }
+            spawn_lagging_block_sync_if_idle(node);
         }
         Err(_) => {
             node.metrics
@@ -709,10 +694,40 @@ fn ingest_shard_push_verified(
     from_peer: NodeId,
     push: &BlockShardPush,
 ) -> Result<ShardIngestOutcome, StreamStatus> {
-    if let Some(ann) = &push.announce_opt
-        && verify_and_register_announce(node, ann.clone()).is_err()
-    {
-        return Err(StreamStatus::InvalidMsg);
+    if let Some(ann) = &push.announce_opt {
+        // R2A-06: Validate embedded `announce_opt` matches the push envelope before registering!
+        if ann.header.block_height != push.block_height
+            || ann.header.header_hash() != push.header_hash
+        {
+            return Err(StreamStatus::InvalidMsg);
+        }
+        match verify_and_register_announce(node, ann.clone()) {
+            Ok(AnnounceOutcome::ReconstructedInline { block, all_shards }) => {
+                // R2A-06: Immediately surface `<= 2 KiB` inline reconstruction as `Reconstructed`
+                // so `post_process_shard_ingest` commits the block instead of blackholing it!
+                {
+                    let mut core = node.core.lock().unwrap();
+                    core.max_seen_peer_height =
+                        core.max_seen_peer_height.max(ann.header.block_height);
+                }
+                node.metrics.shards_pushed_ok.fetch_add(1, Ordering::Relaxed);
+                let have_bitmask = full_shard_bitmask(all_shards.len());
+                return Ok(ShardIngestOutcome::Reconstructed {
+                    block,
+                    announce: Box::new(ann.clone()),
+                    all_shards,
+                    have_bitmask,
+                });
+            }
+            Ok(AnnounceOutcome::Registered { .. }) => {
+                let mut core = node.core.lock().unwrap();
+                core.max_seen_peer_height = core.max_seen_peer_height.max(ann.header.block_height);
+            }
+            Ok(AnnounceOutcome::AlreadyCompleted | AnnounceOutcome::ShardSetCapReached) => {}
+            Err(_) => {
+                return Err(StreamStatus::InvalidMsg);
+            }
+        }
     }
     let mut core = node.core.lock().unwrap();
     let res = core.s2d.on_shard_push(from_peer, push)?;
@@ -1042,7 +1057,36 @@ pub(super) fn run_s2d_pull_and_fallback_tick(
     })
 }
 
-pub(super) async fn run_lagging_block_sync_loop(node: Arc<NodeInner>) {
+/// Spawn the coalesced lagging `0x74` block-sync task if idle, re-checking `sync_recheck_needed`
+/// AFTER releasing `sync_in_flight` to eliminate the classic store/CAS lost-wakeup race (`R2A-11`).
+pub(super) fn spawn_lagging_block_sync_if_idle(node: Arc<NodeInner>) {
+    if node
+        .sync_in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        tokio::spawn(async move {
+            loop {
+                run_lagging_block_sync_loop(node.clone()).await;
+                node.sync_in_flight.store(false, Ordering::Release);
+                if !node.stopped.load(Ordering::Acquire)
+                    && node.sync_recheck_needed.load(Ordering::Acquire)
+                    && !node.core.lock().unwrap().s2d.has_active_inflight()
+                    && node
+                        .sync_in_flight
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+                break;
+            }
+        });
+    }
+}
+
+async fn run_lagging_block_sync_loop(node: Arc<NodeInner>) {
     // Bounded follow-up passes: if we committed blocks AND another future `0x82` or `has_more`
     // arrived mid-sync (`sync_recheck_needed`), immediately pull the next page without stalling.
     for _ in 0..8 {
@@ -1196,11 +1240,16 @@ async fn pull_blocks_via_0x74(
                         }
                     }
                     if committed_any {
-                        if resp.has_more && is_on_chain_roster_peer(&node, &p) {
-                            let mut core = node.core.lock().unwrap();
-                            let next_hint = core.store.latest_height().saturating_add(1);
-                            core.max_seen_peer_height = core.max_seen_peer_height.max(next_hint);
+                        if resp.has_more {
+                            // R2A-11: `committed_any` already verified Q(W) FinalityCerts on this
+                            // page, so always schedule follow-up pages even from unbonded sync peers!
                             node.sync_recheck_needed.store(true, Ordering::Release);
+                            if is_on_chain_roster_peer(&node, &p) {
+                                let mut core = node.core.lock().unwrap();
+                                let next_hint = core.store.latest_height().saturating_add(1);
+                                core.max_seen_peer_height =
+                                    core.max_seen_peer_height.max(next_hint);
+                            }
                         }
                         return PullBlocksOutcome::Committed;
                     }

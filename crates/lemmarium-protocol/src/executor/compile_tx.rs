@@ -8,13 +8,13 @@ use alloc::vec::Vec;
 
 use lemmarium_crypto::{Hash32, NodeId, WalletId, verify_auth_sig};
 
-use crate::bundles::validate_module_namespace;
+use crate::bundles::{is_reserved_lean_root, validate_module_namespace};
 use crate::cbor::{CborValue, encode_cbor};
 use crate::economics::{
     calc_decompose_sincerity, calc_min_goal_escrow, calc_reject6_split, calc_storage_rate_per_kib,
     distribute_divmod,
 };
-use crate::params::{MAX_GOAL_DEPTH, ProtocolParams};
+use crate::params::{EXPORT_PROFILE_PROP_ONLY, MAX_GOAL_DEPTH, ProtocolParams};
 use crate::settlement::{
     CandKey, CandidatePick, SUB_ORDER_COMMIT, SUB_ORDER_DIRECT, calc_route_id, init_unlock_block,
     pick_winning_candidate,
@@ -131,9 +131,12 @@ pub(super) fn validate_compile_tx_structure<'a>(
     if encode_cbor(&CborValue::from_deps_lock(deps_lock)).len() > 8_192 {
         return Err(BlockError::ProtocolRule("deps_lock CBOR exceeds 8192 bytes"));
     }
-    if deps_lock.keys().any(|k| !is_valid_lean_module_name(k)) {
+    if deps_lock.keys().any(|k| {
+        let root_seg = k.split('.').next().unwrap_or("");
+        !is_valid_lean_module_name(k) || is_reserved_lean_root(root_seg)
+    }) {
         return Err(BlockError::ProtocolRule(
-            "deps_lock contains invalid Lean module name",
+            "deps_lock contains invalid or reserved Lean module name",
         ));
     }
 
@@ -279,6 +282,14 @@ pub(super) fn validate_compile_tx_structure<'a>(
                 if outcome.stub_cid.is_none() {
                     return Err(BlockError::ProtocolRule("0x01 PASS missing stub_cid"));
                 }
+                if params_ref.export_profile == EXPORT_PROFILE_PROP_ONLY
+                    && (outcome.exported_decls.is_empty()
+                        || !outcome.exported_decls.iter().all(|d| d.kind == 1))
+                {
+                    return Err(BlockError::ProtocolRule(
+                        "0x01 PASS under PROP_ONLY requires non-empty theorem-only (kind=1) exported_decls",
+                    ));
+                }
                 validate_module_namespace(module_name, &hdr.sender)
                     .map_err(|_| BlockError::ProtocolRule("0x01 invalid or stolen module namespace"))?;
                 let personal_prefix = sender_personal_u_prefix(&hdr.sender);
@@ -290,6 +301,11 @@ pub(super) fn validate_compile_tx_structure<'a>(
                         ));
                     }
                     let root_seg = decl.name.split('.').next().unwrap_or("");
+                    if is_reserved_lean_root(root_seg) {
+                        return Err(BlockError::ProtocolRule(
+                            "0x01 exported_decl uses reserved Lean root namespace",
+                        ));
+                    }
                     if is_personal_mod {
                         if root_seg != personal_prefix || !decl.name.contains('.') {
                             return Err(BlockError::ProtocolRule(
@@ -332,6 +348,14 @@ pub(super) fn validate_compile_tx_structure<'a>(
                 if outcome.stub_cid.is_none() {
                     return Err(BlockError::ProtocolRule("0x03 PASS missing stub_cid"));
                 }
+                if params_ref.export_profile == EXPORT_PROFILE_PROP_ONLY
+                    && (outcome.exported_decls.is_empty()
+                        || !outcome.exported_decls.iter().all(|d| d.kind == 1))
+                {
+                    return Err(BlockError::ProtocolRule(
+                        "0x03 PASS under PROP_ONLY requires non-empty theorem-only (kind=1) exported_decls",
+                    ));
+                }
                 if outcome.goal_match != CommitteeOutcome::GOAL_MATCH_NONE
                     || outcome.matched_decl.is_some()
                 {
@@ -343,6 +367,12 @@ pub(super) fn validate_compile_tx_structure<'a>(
                     if !is_valid_lean_ident(&decl.name) {
                         return Err(BlockError::ProtocolRule(
                             "0x03 exported_decl name invalid Lean ident",
+                        ));
+                    }
+                    let root_seg = decl.name.split('.').next().unwrap_or("");
+                    if is_reserved_lean_root(root_seg) {
+                        return Err(BlockError::ProtocolRule(
+                            "0x03 exported_decl uses reserved Lean root namespace",
                         ));
                     }
                 }
@@ -538,6 +568,14 @@ pub(crate) fn execute_phase4_compile_tx(
         {
             return Err(BlockError::ProtocolRule(
                 "PASS committee attestation heartbeats_raw exceeds CU budget",
+            ));
+        }
+        if outcome.verdict_kind == CommitteeOutcome::VERDICT_REJECT
+            && outcome.reject_kind == CommitteeOutcome::REJECT_HEARTBEAT_EXCEEDED
+            && att.heartbeats_raw <= max_hb_raw
+        {
+            return Err(BlockError::ProtocolRule(
+                "REJECT_HEARTBEAT_EXCEEDED committee attestation heartbeats_raw must exceed CU budget",
             ));
         }
         if !params_ref.enabled_sig_algs.contains(&att.sig.alg_id) {
@@ -879,7 +917,7 @@ pub(crate) fn execute_phase4_compile_tx(
                 {
                     let expected_ch = calc_goal_commit_hash(
                         network,
-                        &chain_ctx_ref,
+                        &history.genesis_hash(),
                         &hdr.sender,
                         &gc.goal_id,
                         gc.reopen_epoch,

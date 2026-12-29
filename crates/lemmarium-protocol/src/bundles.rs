@@ -14,6 +14,7 @@ use lemmarium_crypto::{Hash32, NodeId, WalletId, sha256, verify_auth_sig};
 
 use crate::cbor::{CanonicalCbor, CborError, CborValue, decode_strict_cbor};
 use crate::executor::select_committee;
+use crate::lean_canon::{MAX_INTERP_DEPTH, is_ident_cont};
 use crate::merkle::{JmtTree, SmtProof, jmt_verify_inclusion, jmt_verify_non_existence};
 use crate::params::ProtocolParams;
 use crate::snapshot::{
@@ -152,8 +153,8 @@ impl CanonicalCbor for GoalBundleManifest {
         for ch in a[10].as_array()? {
             chunk_hashes.push(ch.as_hash32()?);
         }
-        let expected_chunks = total_payload_bytes.div_ceil(chunk_size_bytes as u64) as usize;
-        if chunk_hashes.len() != expected_chunks {
+        let expected_chunks = total_payload_bytes.div_ceil(chunk_size_bytes as u64);
+        if (chunk_hashes.len() as u64) != expected_chunks {
             return Err(CborError::ConstraintViolation(
                 "GoalBundleManifest chunk_hashes len mismatch",
             ));
@@ -376,8 +377,8 @@ impl CanonicalCbor for StubBundleManifest {
         for ch in a[9].as_array()? {
             chunk_hashes.push(ch.as_hash32()?);
         }
-        let expected_chunks = total_payload_bytes.div_ceil(chunk_size_bytes as u64) as usize;
-        if chunk_hashes.len() != expected_chunks {
+        let expected_chunks = total_payload_bytes.div_ceil(chunk_size_bytes as u64);
+        if (chunk_hashes.len() as u64) != expected_chunks {
             return Err(CborError::ConstraintViolation(
                 "StubBundleManifest chunk_hashes len mismatch",
             ));
@@ -397,11 +398,12 @@ impl CanonicalCbor for StubBundleManifest {
     }
 }
 
-/// 2-element Canonical CBOR `StubBundlePayload` (Zstd-compressed before chunking, `SPEC-05 §4.2 #2`).
+/// 3-element Canonical CBOR `StubBundlePayload` (Zstd-compressed before chunking, `SPEC-05 §4.2 #2`, `R2D-08`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StubBundlePayload {
     pub tree1_leaves_sorted: Vec<RawKvLeaf>,
     pub active_stubs_sorted: Vec<(Hash32, Vec<u8>)>,
+    pub active_stub_axioms_sorted: Vec<(Hash32, Vec<String>)>,
 }
 
 impl CanonicalCbor for StubBundlePayload {
@@ -419,11 +421,28 @@ impl CanonicalCbor for StubBundlePayload {
                     })
                     .collect(),
             ),
+            CborValue::Array(
+                self.active_stub_axioms_sorted
+                    .iter()
+                    .map(|(cid, axioms)| {
+                        CborValue::Array(vec![
+                            CborValue::hash32(cid),
+                            CborValue::Array(
+                                axioms
+                                    .iter()
+                                    .cloned()
+                                    .map(CborValue::Text)
+                                    .collect(),
+                            ),
+                        ])
+                    })
+                    .collect(),
+            ),
         ])
     }
 
     fn from_cbor(v: &CborValue) -> Result<Self, CborError> {
-        let a = v.as_array_exact(2)?;
+        let a = v.as_array_exact(3)?;
         let tree1_leaves_sorted = decode_kv_list_strict(&a[0])?;
         let mut active_stubs_sorted: Vec<(Hash32, Vec<u8>)> = Vec::new();
         for item in a[1].as_array()? {
@@ -438,9 +457,46 @@ impl CanonicalCbor for StubBundlePayload {
             }
             active_stubs_sorted.push((cid, p[1].as_bytes()?.to_vec()));
         }
+        let mut active_stub_axioms_sorted: Vec<(Hash32, Vec<String>)> = Vec::new();
+        for item in a[2].as_array()? {
+            let p = item.as_array_exact(2)?;
+            let cid = p[0].as_hash32()?;
+            if let Some((prev, _)) = active_stub_axioms_sorted.last()
+                && *prev >= cid
+            {
+                return Err(CborError::ConstraintViolation(
+                    "active_stub_axioms_sorted not strictly ascending by tx_cid",
+                ));
+            }
+            let ax_arr = p[1].as_array()?;
+            if ax_arr.len() > 16 {
+                return Err(CborError::ConstraintViolation(
+                    "active_stub_axioms entry exceeds 16 axioms",
+                ));
+            }
+            let mut axioms: Vec<String> = Vec::with_capacity(ax_arr.len());
+            for ax_v in ax_arr {
+                let ax = ax_v.as_str()?;
+                if ax.is_empty() || ax.len() > 128 {
+                    return Err(CborError::ConstraintViolation(
+                        "active_stub_axioms name must be 1..=128 B",
+                    ));
+                }
+                if let Some(prev_ax) = axioms.last()
+                    && prev_ax.as_bytes() >= ax.as_bytes()
+                {
+                    return Err(CborError::ConstraintViolation(
+                        "active_stub_axioms names not strictly ascending deduplicated",
+                    ));
+                }
+                axioms.push(ax.to_string());
+            }
+            active_stub_axioms_sorted.push((cid, axioms));
+        }
         Ok(Self {
             tree1_leaves_sorted,
             active_stubs_sorted,
+            active_stub_axioms_sorted,
         })
     }
 }
@@ -551,6 +607,17 @@ where
     if seen_active != required_stub_cids.len() {
         return Err(BundleError::ContentHashMismatch(
             "StubBundle missing one or more active Stub.lean payloads",
+        ));
+    }
+    if payload.active_stub_axioms_sorted.len() != payload.active_stubs_sorted.len()
+        || payload
+            .active_stub_axioms_sorted
+            .iter()
+            .zip(payload.active_stubs_sorted.iter())
+            .any(|((ax_cid, _), (st_cid, _))| ax_cid != st_cid)
+    {
+        return Err(BundleError::CountMismatch(
+            "StubBundle active_stub_axioms_sorted keys must match active_stubs_sorted 1-to-1",
         ));
     }
 
@@ -824,8 +891,41 @@ pub fn verify_light_stub_response(
                     "REVOKED leaf cannot carry active_patch_cid_opt",
                 ));
             }
+            if matches!(derived, StubStateStatus::Revoked | StubStateStatus::Tainted)
+                && resp.stub_lean_utf8_opt.is_some()
+            {
+                return Err(LightStubVerifyError::InvalidPatchLeaf(
+                    "REVOKED or TAINTED response must not carry stub_lean_utf8_opt",
+                ));
+            }
+            if derived == StubStateStatus::Revoked && resp.active_patch_cid_opt.is_some() {
+                return Err(LightStubVerifyError::InvalidPatchLeaf(
+                    "REVOKED response carries unexpected active_patch_cid_opt",
+                ));
+            }
 
             let mut effective_cid = resp.tx_cid;
+            if derived == StubStateStatus::Tainted {
+                if let Some(patch_cid) = orig_leaf.active_patch_cid_opt {
+                    if orig_leaf.tx_kind != TAG_TX_PROOF_SUBMIT {
+                        return Err(LightStubVerifyError::InvalidPatchLeaf(
+                            "non-0x01 TAINTED leaf has active_patch_cid_opt",
+                        ));
+                    }
+                    if resp.active_patch_cid_opt.is_some()
+                        && resp.active_patch_cid_opt != Some(patch_cid)
+                    {
+                        return Err(LightStubVerifyError::InvalidPatchLeaf(
+                            "TAINTED response active_patch_cid_opt mismatch",
+                        ));
+                    }
+                    effective_cid = patch_cid;
+                } else if resp.active_patch_cid_opt.is_some() {
+                    return Err(LightStubVerifyError::InvalidPatchLeaf(
+                        "unpatched TAINTED response carries unexpected active_patch_cid_opt",
+                    ));
+                }
+            }
 
             // 2. Branch by tx_kind and patch pointer (`SPEC-05 §5`)
             if matches!(derived, StubStateStatus::Finalized | StubStateStatus::Healed) {
@@ -1159,7 +1259,31 @@ fn hex_encode_lower(bytes: &[u8]) -> String {
     out
 }
 
-/// Validate module name ownership (`U_<hex16>.*` personal namespace + reserved prefix blocking).
+/// Reserved Lean 4 / Lemmarium root namespaces (case-insensitive check, `R2B-06` / `R2C-13`).
+pub const RESERVED_LEAN_ROOTS: &[&str] = &[
+    "Lean",
+    "Lake",
+    "Init",
+    "Std",
+    "Mathlib",
+    "Lemmarium",
+    "LeanExport",
+    "_LmrWrap",
+    "__LMR_PROOF_ERASED__",
+    "IO",
+    "System",
+];
+
+/// Case-insensitive check whether a root segment (first dot-separated component of a module or
+/// declaration name) collides with a reserved Lean 4 / Lemmarium namespace (`R2B-06` / `R2C-13`).
+#[inline]
+pub fn is_reserved_lean_root(seg: &str) -> bool {
+    RESERVED_LEAN_ROOTS
+        .iter()
+        .any(|reserved| seg.eq_ignore_ascii_case(reserved))
+}
+
+/// Validate module name ownership (`U_<hex16>.*` personal namespace + case-insensitive reserved root blocking).
 pub fn validate_module_namespace(
     module_name: &str,
     sender: &WalletId,
@@ -1169,22 +1293,11 @@ pub fn validate_module_namespace(
             "module_name must be 1..=128 bytes".to_string(),
         ));
     }
-    for reserved in [
-        "Lean",
-        "Lake",
-        "Init",
-        "Std",
-        "Mathlib",
-        "Lemmarium",
-        "LeanExport",
-        "_LmrWrap",
-        "__LMR_PROOF_ERASED__",
-    ] {
-        if module_name == reserved || module_name.starts_with(&alloc::format!("{reserved}.")) {
-            return Err(PreflightStaticError::ForbiddenNamespace(alloc::format!(
-                "reserved namespace '{reserved}' is forbidden"
-            )));
-        }
+    let first_seg = module_name.split('.').next().unwrap_or("");
+    if is_reserved_lean_root(first_seg) {
+        return Err(PreflightStaticError::ForbiddenNamespace(alloc::format!(
+            "reserved namespace '{first_seg}' is forbidden"
+        )));
     }
     if !is_valid_lean_module_name(module_name) {
         return Err(PreflightStaticError::BadNamespaceFormat(alloc::format!(
@@ -1192,7 +1305,6 @@ pub fn validate_module_namespace(
         )));
     }
     // Check personal `U_<hex16>.*` namespace ownership (`SPEC-01 §1.1`, `SPEC-02 §1`, `SPEC-05 §2.3`)
-    let first_seg = module_name.split('.').next().unwrap_or("");
     if let Some(rest) = first_seg.strip_prefix("U_") {
         if !module_name.contains('.')
             || rest.len() != 16
@@ -1213,38 +1325,468 @@ pub fn validate_module_namespace(
     Ok(())
 }
 
-/// Fast static escape screen for Lean 4 source (`SPEC-02 §1`, `SPEC-05 §3.2`).
-pub fn scan_static_escapes(source: &str) -> Result<(), PreflightStaticError> {
-    const FORBIDDEN_TOKENS: &[&str] = &[
-        "Lean.ofReduceBool",
-        "Lean.trustCompiler",
-        "@[extern",
-        "@[implemented_by",
-        "@[csimp",
-        "__LMR_PROOF_ERASED__",
-        "_LmrWrap",
-        "Lemmarium.Harness",
-    ];
-    for pat in FORBIDDEN_TOKENS {
-        if source.contains(pat) {
-            return Err(PreflightStaticError::StaticEscape(alloc::format!(
-                "forbidden static primitive '{pat}'"
-            )));
+enum EscapeLexFrame {
+    Code { brace_stop: bool, brace_depth: usize },
+    InterpStr,
+}
+
+/// Iterative Lean 4.36.0 lexical stripper mirroring `lean_canon.rs` (`R2B-07` / `SPEC-02 §2.1`):
+/// blanks inert normal strings `"..."`, raw strings `r#*"..."#*`, char literals `'...'`,
+/// line/nested block comments `--` / `/- ... -/`, scans `{...}` expression holes inside
+/// `<ident>!"..."` interpolated strings as live code, and unwraps guillemets `«...»`.
+fn strip_protected_literals_for_scan(source: &str) -> Result<String, &'static str> {
+    if source.as_bytes().contains(&0) {
+        return Err("NUL byte forbidden in Lean source");
+    }
+    let chars: Vec<char> = source.chars().collect();
+    let n = chars.len();
+    let mut i = 0usize;
+    let mut out = String::with_capacity(source.len());
+    let mut stack: Vec<EscapeLexFrame> = vec![EscapeLexFrame::Code {
+        brace_stop: false,
+        brace_depth: 0,
+    }];
+    let mut interp_depth = 0usize;
+
+    while let Some(frame) = stack.last_mut() {
+        match frame {
+            EscapeLexFrame::InterpStr => {
+                if i >= n {
+                    return Err("unclosed interpolated string literal");
+                }
+                let c = chars[i];
+                if c == '\\' {
+                    if i + 1 >= n {
+                        return Err("unclosed escape in interpolated string literal");
+                    }
+                    i += 2;
+                } else if c == '"' {
+                    out.push(' ');
+                    i += 1;
+                    stack.pop();
+                    interp_depth -= 1;
+                } else if c == '{' {
+                    out.push_str(" { ");
+                    i += 1;
+                    stack.push(EscapeLexFrame::Code {
+                        brace_stop: true,
+                        brace_depth: 0,
+                    });
+                } else {
+                    i += 1;
+                }
+            }
+            EscapeLexFrame::Code {
+                brace_stop,
+                brace_depth,
+            } => {
+                if i >= n {
+                    if *brace_stop {
+                        return Err("unclosed '{' inside interpolated string literal");
+                    }
+                    stack.pop();
+                    continue;
+                }
+                let ch = chars[i];
+
+                // 1. Raw string literal: r#*"..."#*
+                if ch == 'r' && (i == 0 || !is_ident_cont(chars[i - 1])) {
+                    let mut j = i + 1;
+                    while j < n && chars[j] == '#' {
+                        j += 1;
+                    }
+                    if j < n && chars[j] == '"' {
+                        let hashes = j - (i + 1);
+                        let mut search = j + 1;
+                        let mut found_end = None;
+                        while search < n {
+                            if chars[search] == '"' && search + hashes < n {
+                                let mut all_hash = true;
+                                for k in 1..=hashes {
+                                    if chars[search + k] != '#' {
+                                        all_hash = false;
+                                        break;
+                                    }
+                                }
+                                if all_hash {
+                                    found_end = Some(search + 1 + hashes);
+                                    break;
+                                }
+                            }
+                            search += 1;
+                        }
+                        let Some(end_idx) = found_end else {
+                            return Err("unclosed raw string literal");
+                        };
+                        out.push(' ');
+                        i = end_idx;
+                        continue;
+                    }
+                }
+
+                // 2. Interpolated string literal: <ident>!"...{...}..."
+                if ch == '"'
+                    && i >= 2
+                    && chars[i - 1] == '!'
+                    && is_ident_cont(chars[i - 2])
+                    && out.ends_with('!')
+                {
+                    if interp_depth >= MAX_INTERP_DEPTH {
+                        return Err("interpolated string nesting depth exceeded");
+                    }
+                    out.push(' ');
+                    i += 1;
+                    interp_depth += 1;
+                    stack.push(EscapeLexFrame::InterpStr);
+                    continue;
+                }
+
+                // 3. Normal string literal: "..."
+                if ch == '"' {
+                    i += 1;
+                    let mut closed = false;
+                    while i < n {
+                        let c = chars[i];
+                        if c == '\\' {
+                            if i + 1 >= n {
+                                return Err("unclosed escape in string literal");
+                            }
+                            i += 2;
+                        } else if c == '"' {
+                            i += 1;
+                            closed = true;
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    if !closed {
+                        return Err("unclosed string literal");
+                    }
+                    out.push(' ');
+                    continue;
+                }
+
+                // 4. Char literal: '...'
+                if ch == '\'' && (i == 0 || !is_ident_cont(chars[i - 1])) {
+                    let mut j = i + 1;
+                    if j >= n {
+                        return Err("unclosed char literal");
+                    }
+                    if chars[j] == '\\' {
+                        j += 1;
+                        if j >= n {
+                            return Err("unclosed char literal escape");
+                        }
+                        match chars[j] {
+                            'x' => {
+                                if j + 2 >= n
+                                    || !chars[j + 1..j + 3].iter().all(|c| c.is_ascii_hexdigit())
+                                {
+                                    return Err("invalid hex char escape");
+                                }
+                                j += 3;
+                            }
+                            'u' => {
+                                if j + 4 >= n
+                                    || !chars[j + 1..j + 5].iter().all(|c| c.is_ascii_hexdigit())
+                                {
+                                    return Err("invalid unicode char escape");
+                                }
+                                j += 5;
+                            }
+                            '\\' | 'n' | 'r' | 't' | '\'' | '"' | '0' => {
+                                j += 1;
+                            }
+                            _ => return Err("invalid char escape"),
+                        }
+                    } else {
+                        let c = chars[j];
+                        if c == '\n' || c == '\'' || (c as u32) < 0x20 {
+                            return Err("invalid char literal");
+                        }
+                        j += 1;
+                    }
+                    if j >= n || chars[j] != '\'' {
+                        return Err("unclosed char literal");
+                    }
+                    out.push(' ');
+                    i = j + 1;
+                    continue;
+                }
+
+                // 5. Guillemet quoted identifier: «...» -> UNWRAP delimiters so tokens are scanned
+                if ch == '\u{00AB}' {
+                    let mut j = i + 1;
+                    while j < n && chars[j] != '\u{00BB}' {
+                        let c = chars[j];
+                        if c == '\n' || (c as u32) < 0x20 {
+                            return Err("control character or newline inside guillemet identifier");
+                        }
+                        j += 1;
+                    }
+                    if j >= n {
+                        return Err("unclosed guillemet identifier");
+                    }
+                    if out
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '\'')
+                    {
+                        out.push(' ');
+                    }
+                    for &c in &chars[i + 1..j] {
+                        out.push(c);
+                    }
+                    if j + 1 < n
+                        && (chars[j + 1].is_ascii_alphanumeric()
+                            || chars[j + 1] == '_'
+                            || chars[j + 1] == '\'')
+                    {
+                        out.push(' ');
+                    }
+                    i = j + 1;
+                    continue;
+                }
+
+                // 6. Line comment: -- ...
+                if ch == '-' && i + 1 < n && chars[i + 1] == '-' {
+                    i += 2;
+                    while i < n && chars[i] != '\n' {
+                        i += 1;
+                    }
+                    out.push(' ');
+                    continue;
+                }
+
+                // 7. Nested block comment: /- ... -/
+                if ch == '/' && i + 1 < n && chars[i + 1] == '-' {
+                    let mut depth = 1usize;
+                    i += 2;
+                    while i < n && depth > 0 {
+                        if chars[i] == '/' && i + 1 < n && chars[i + 1] == '-' {
+                            depth += 1;
+                            i += 2;
+                        } else if chars[i] == '-' && i + 1 < n && chars[i + 1] == '/' {
+                            depth -= 1;
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    if depth != 0 {
+                        return Err("unclosed block comment");
+                    }
+                    out.push(' ');
+                    continue;
+                }
+
+                // 8. Interpolation expression brace tracking
+                if *brace_stop {
+                    if ch == '{' {
+                        *brace_depth += 1;
+                        out.push(ch);
+                        i += 1;
+                        continue;
+                    }
+                    if ch == '}' {
+                        if *brace_depth == 0 {
+                            out.push_str(" } ");
+                            i += 1;
+                            stack.pop();
+                        } else {
+                            *brace_depth -= 1;
+                            out.push(ch);
+                            i += 1;
+                        }
+                        continue;
+                    }
+                }
+
+                out.push(ch);
+                i += 1;
+            }
         }
     }
-    for line in source.lines() {
-        let t = line.trim();
-        if t.starts_with("axiom ")
-            || t.starts_with("unsafe ")
-            || t.starts_with("import Lemmarium.Harness")
-            || t == "sorry"
-            || t.ends_with(" sorry")
-            || t.contains(" sorry ")
-            || t.contains(":= sorry")
+
+    Ok(out)
+}
+
+#[inline]
+fn matches_dotted_prefix_ci(name: &str, prefix: &str) -> bool {
+    if name.len() < prefix.len() {
+        return false;
+    }
+    let Some(head) = name.get(..prefix.len()) else {
+        return false;
+    };
+    if !head.eq_ignore_ascii_case(prefix) {
+        return false;
+    }
+    name.len() == prefix.len() || name.as_bytes()[prefix.len()] == b'.'
+}
+
+fn tokenize_live_lean_code(code: &str) -> Vec<&str> {
+    let bytes = code.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    let mut tokens = Vec::new();
+    while i < n {
+        let b = bytes[i];
+        if b == b'#'
+            && i + 1 < n
+            && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_')
+        {
+            let start = i;
+            i += 2;
+            while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            tokens.push(&code[start..i]);
+        } else if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < n {
+                let c = bytes[i];
+                if c.is_ascii_alphanumeric() || c == b'_' || c == b'\'' {
+                    i += 1;
+                } else if c == b'.'
+                    && i + 1 < n
+                    && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_')
+                {
+                    i += 2;
+                } else {
+                    break;
+                }
+            }
+            tokens.push(&code[start..i]);
+        } else {
+            i += 1;
+        }
+    }
+    tokens
+}
+
+/// Hardened lexical static escape screen for Lean 4.36.0 source (`SPEC-02 §2.1`, `SPEC-05 §3.2`, `R2B-07`).
+pub fn scan_static_escapes(source: &str) -> Result<(), PreflightStaticError> {
+    const FORBIDDEN_EXACT_TOKENS: &[&str] = &[
+        "axiom",
+        "unsafe",
+        "partial",
+        "sorry",
+        "admit",
+        "sorryAx",
+        "native_decide",
+        "meta",
+        "extern",
+        "implemented_by",
+        "csimp",
+        "command_elab",
+        "term_elab",
+        "simproc",
+        "dsimproc",
+        "initialize",
+        "builtin_initialize",
+        "run_cmd",
+        "run_tac",
+        "run_elab",
+        "run_meta",
+        "set_option",
+        "#eval",
+        "#guard",
+        "#guard_msgs",
+        "#print",
+        "#check",
+        "#reduce",
+        "#synth",
+        "#exit",
+        "elab",
+        "elab_rules",
+        "macro",
+        "macro_rules",
+        "syntax",
+        "declare_syntax_cat",
+        "local_elab",
+        "mutual",
+        "__LMR_PROOF_ERASED__",
+        "_LmrWrap",
+    ];
+    const FORBIDDEN_NS_PREFIXES: &[&str] = &[
+        "Lean.ofReduceBool",
+        "Lean.trustCompiler",
+        "Lemmarium.Harness",
+        "Lemmarium.Stub",
+        "LeanExport",
+        "_LmrWrap",
+    ];
+    const FORBIDDEN_IMPORT_PREFIXES: &[&str] = &[
+        "Lean",
+        "Lake",
+        "IO",
+        "System",
+        "Lemmarium",
+        "Lemmarium.Harness",
+        "LeanExport",
+        "_LmrWrap",
+        "Mathlib.Tactic.RunTac",
+        "Mathlib.Tactic.RunCmd",
+        "Init.System.IO",
+        "Init.System.FilePath",
+        "Init.System.Platform",
+    ];
+
+    let live_code = strip_protected_literals_for_scan(source)
+        .map_err(|msg| PreflightStaticError::StaticEscape(msg.to_string()))?;
+    let tokens = tokenize_live_lean_code(&live_code);
+
+    for (idx, &tok) in tokens.iter().enumerate() {
+        let norm = tok.strip_prefix("_root_.").unwrap_or(tok);
+        if FORBIDDEN_EXACT_TOKENS.contains(&tok) || FORBIDDEN_EXACT_TOKENS.contains(&norm) {
+            return Err(PreflightStaticError::StaticEscape(alloc::format!(
+                "forbidden token '{tok}'"
+            )));
+        }
+        for &pfx in FORBIDDEN_NS_PREFIXES {
+            if matches_dotted_prefix_ci(norm, pfx) {
+                return Err(PreflightStaticError::StaticEscape(alloc::format!(
+                    "forbidden primitive or namespace '{tok}'"
+                )));
+            }
+        }
+        let last_seg = norm.rsplit('.').next().unwrap_or(norm);
+        if matches!(
+            last_seg,
+            "sorryAx" | "__LMR_PROOF_ERASED__" | "_LmrWrap" | "ofReduceBool" | "trustCompiler"
+        ) || norm
+            .split('.')
+            .any(|seg| matches!(seg, "__LMR_PROOF_ERASED__" | "_LmrWrap"))
         {
             return Err(PreflightStaticError::StaticEscape(alloc::format!(
-                "forbidden keyword on line: {t}"
+                "forbidden primitive '{tok}'"
             )));
+        }
+
+        if tok == "import"
+            && let Some(&next_tok) = tokens.get(idx + 1)
+        {
+            if next_tok == "all" {
+                return Err(PreflightStaticError::StaticEscape(
+                    "forbidden 'import all'".to_string(),
+                ));
+            }
+            let mod_name = next_tok.strip_prefix("_root_.").unwrap_or(next_tok);
+            if mod_name.eq_ignore_ascii_case("Mathlib") {
+                return Err(PreflightStaticError::StaticEscape(
+                    "forbidden bare 'import Mathlib'".to_string(),
+                ));
+            }
+            for &fimp in FORBIDDEN_IMPORT_PREFIXES {
+                if matches_dotted_prefix_ci(mod_name, fimp) {
+                    return Err(PreflightStaticError::StaticEscape(alloc::format!(
+                        "forbidden import '{next_tok}'"
+                    )));
+                }
+            }
         }
     }
     Ok(())
@@ -1443,6 +1985,7 @@ mod tests {
         let payload = StubBundlePayload {
             tree1_leaves_sorted: leaves,
             active_stubs_sorted: vec![(active_patch_cid, active_body)],
+            active_stub_axioms_sorted: vec![(active_patch_cid, vec!["propext".into()])],
         };
         let raw = payload.encode_canonical();
         let (chunks, hashes) = split_snapshot_chunks(&raw, 1024);
@@ -1856,5 +2399,376 @@ mod tests {
             ),
             Err(LightStubVerifyError::InvalidPreconfirmCert(_))
         ));
+    }
+
+    #[test]
+    fn r2b_08_bundle_manifests_reject_u32_truncation_chunk_count() {
+        let chunk_size: u32 = 1_024;
+        // On wasm32, ((u32::MAX as u64) + 2) * chunk_size / chunk_size = 2^32 + 1 which truncates to 1 as u32!
+        let forged_total = ((u32::MAX as u64) + 2) * (chunk_size as u64);
+        let g_man = GoalBundleManifest {
+            version: SNAPSHOT_VERSION_V1,
+            network: Network::Devnet,
+            genesis_hash: [1u8; 32],
+            height: 1,
+            block_header_hash: [2u8; 32],
+            goals_state_merkle_root: [3u8; 32],
+            goal_count: 0,
+            open_goal_count: 0,
+            chunk_size_bytes: chunk_size,
+            total_payload_bytes: forged_total,
+            chunk_hashes: vec![[9u8; 32]],
+        };
+        assert!(GoalBundleManifest::decode_canonical(&g_man.encode_canonical()).is_err());
+
+        let s_man = StubBundleManifest {
+            version: SNAPSHOT_VERSION_V1,
+            network: Network::Devnet,
+            genesis_hash: [1u8; 32],
+            height: 1,
+            block_header_hash: [2u8; 32],
+            stubs_merkle_root: [3u8; 32],
+            active_stub_count: 0,
+            chunk_size_bytes: chunk_size,
+            total_payload_bytes: forged_total,
+            chunk_hashes: vec![[9u8; 32]],
+        };
+        assert!(StubBundleManifest::decode_canonical(&s_man.encode_canonical()).is_err());
+    }
+
+    #[test]
+    fn r2d_08_stub_bundle_enforces_active_stub_axioms_sorted_correspondence() {
+        let cid = sha256(b"stub-ax-1");
+        let body = b"theorem t : True := trivial\n".to_vec();
+        let leaf = StubLeaf {
+            tx_kind: TAG_TX_PROOF_SUBMIT,
+            status: StubLeaf::STATUS_CONFIRMED,
+            foundation: "mathlib-v4.36.0".into(),
+            stub_cid_opt: Some(sha256(&body)),
+            exported_decls_hash: sha256(b"d"),
+            used_dep_cids_sorted: vec![],
+            taint_reasons_sorted: vec![],
+            active_patch_cid_opt: None,
+            orig_revoked: false,
+            sender: [1u8; 32],
+            cu_declared: 1,
+            signers_sorted: vec![[2u8; 32]],
+        };
+        let leaves = vec![(key_hash32(PREFIX_STUB, &cid), leaf.encode_canonical())];
+        let mut jmt = JmtTree::new();
+        jmt.insert_raw(&leaves[0].0, &leaves[0].1);
+        let root = jmt.root();
+        let hdr = dummy_header(5, root, crate::merkle::empty_tree_root());
+
+        // 1. Constructive proof with empty axiom list [] succeeds
+        let ok_payload = StubBundlePayload {
+            tree1_leaves_sorted: leaves.clone(),
+            active_stubs_sorted: vec![(cid, body.clone())],
+            active_stub_axioms_sorted: vec![(cid, vec![])],
+        };
+        let raw_ok = ok_payload.encode_canonical();
+        let (chunks_ok, hashes_ok) = split_snapshot_chunks(&raw_ok, 1024);
+        let man_ok = StubBundleManifest {
+            version: SNAPSHOT_VERSION_V1,
+            network: Network::Devnet,
+            genesis_hash: hdr.genesis_hash,
+            height: 5,
+            block_header_hash: hdr.header_hash(),
+            stubs_merkle_root: root,
+            active_stub_count: 1,
+            chunk_size_bytes: 1024,
+            total_payload_bytes: raw_ok.len() as u64,
+            chunk_hashes: hashes_ok,
+        };
+        assert_eq!(
+            verify_stub_bundle(
+                &man_ok,
+                Network::Devnet,
+                &hdr.genesis_hash,
+                5,
+                &hdr.header_hash(),
+                &root,
+                &chunks_ok,
+                |b| Ok(b.to_vec()),
+            ),
+            Ok(ok_payload)
+        );
+
+        // 2. Missing active_stub_axioms_sorted entry rejected with CountMismatch
+        let missing_ax = StubBundlePayload {
+            tree1_leaves_sorted: leaves.clone(),
+            active_stubs_sorted: vec![(cid, body.clone())],
+            active_stub_axioms_sorted: vec![],
+        };
+        let raw_m = missing_ax.encode_canonical();
+        let (chunks_m, hashes_m) = split_snapshot_chunks(&raw_m, 1024);
+        let man_m = StubBundleManifest {
+            total_payload_bytes: raw_m.len() as u64,
+            chunk_hashes: hashes_m,
+            ..man_ok.clone()
+        };
+        assert!(matches!(
+            verify_stub_bundle(
+                &man_m,
+                Network::Devnet,
+                &hdr.genesis_hash,
+                5,
+                &hdr.header_hash(),
+                &root,
+                &chunks_m,
+                |b| Ok(b.to_vec()),
+            ),
+            Err(BundleError::CountMismatch(_))
+        ));
+
+        // 3. Unsorted / empty axiom names rejected by from_cbor
+        let bad_unsorted = StubBundlePayload {
+            tree1_leaves_sorted: leaves.clone(),
+            active_stubs_sorted: vec![(cid, body.clone())],
+            active_stub_axioms_sorted: vec![(cid, vec!["propext".into(), "Classical.choice".into()])],
+        };
+        assert!(StubBundlePayload::decode_canonical(&bad_unsorted.encode_canonical()).is_err());
+
+        let bad_empty_name = StubBundlePayload {
+            tree1_leaves_sorted: leaves,
+            active_stubs_sorted: vec![(cid, body)],
+            active_stub_axioms_sorted: vec![(cid, vec![String::new()])],
+        };
+        assert!(StubBundlePayload::decode_canonical(&bad_empty_name.encode_canonical()).is_err());
+    }
+
+    #[test]
+    fn r2c_14_light_stub_tainted_patched_da_and_forbids_body_on_tainted_or_revoked() {
+        let orig_cid = sha256(b"tainted-root");
+        let patch_cid = sha256(b"tainted-patch");
+        let bad_dep = sha256(b"bad-dep");
+        let patch_body = b"theorem p : True := trivial\n";
+
+        let tainted_leaf = StubLeaf {
+            tx_kind: TAG_TX_PROOF_SUBMIT,
+            status: StubLeaf::STATUS_TAINTED,
+            foundation: "mathlib-v4.36.0".into(),
+            stub_cid_opt: Some(sha256(b"orig")),
+            exported_decls_hash: sha256(b"d"),
+            used_dep_cids_sorted: vec![],
+            taint_reasons_sorted: vec![bad_dep],
+            active_patch_cid_opt: Some(patch_cid),
+            orig_revoked: true,
+            sender: [1u8; 32],
+            cu_declared: 1,
+            signers_sorted: vec![[2u8; 32]],
+        };
+        let revoked_leaf = StubLeaf {
+            tx_kind: TAG_TX_PROOF_SUBMIT,
+            status: StubLeaf::STATUS_REVOKED_UNSOUND,
+            foundation: "mathlib-v4.36.0".into(),
+            stub_cid_opt: Some(sha256(b"rev")),
+            exported_decls_hash: sha256(b"d"),
+            used_dep_cids_sorted: vec![],
+            taint_reasons_sorted: vec![bad_dep],
+            active_patch_cid_opt: None,
+            orig_revoked: true,
+            sender: [1u8; 32],
+            cu_declared: 1,
+            signers_sorted: vec![[2u8; 32]],
+        };
+
+        let mut tree = JmtTree::new();
+        tree.insert_raw(&key_hash32(PREFIX_STUB, &orig_cid), &tainted_leaf.encode_canonical());
+        tree.insert_raw(&key_hash32(PREFIX_STUB, &bad_dep), &revoked_leaf.encode_canonical());
+        tree.insert_raw(
+            &key_hash32(PREFIX_DA_CONFIRMED, &patch_cid),
+            &U64Leaf(18).encode_canonical(),
+        );
+        let hdr = dummy_header(20, tree.root(), crate::merkle::empty_tree_root());
+        let orig_proof = tree.prove(&key_hash32(PREFIX_STUB, &orig_cid));
+        let rev_proof = tree.prove(&key_hash32(PREFIX_STUB, &bad_dep));
+        let da_proof = tree.prove(&key_hash32(PREFIX_DA_CONFIRMED, &patch_cid));
+
+        // 1. TAINTED patched root verifies 0x14 DA proof against `patch_cid` and returns effective_cid == patch_cid
+        let ok = verify_light_stub_response(
+            &hdr,
+            &LightStubResponse {
+                tx_cid: orig_cid,
+                claimed_status: StubStateStatus::Tainted,
+                stub_leaf_opt: Some(&tainted_leaf),
+                stub_lean_utf8_opt: None,
+                active_patch_cid_opt: Some(patch_cid),
+                patch_stub_leaf_opt: None,
+                da_confirmed_block_opt: Some(18),
+                smt_proof_opt: Some(&orig_proof),
+                patch_smt_proof_opt: None,
+                da_smt_proof_opt: Some(&da_proof),
+                reject_smt_proof_opt: None,
+                preconfirm_record_opt: None,
+            },
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(ok.status, StubStateStatus::Tainted);
+        assert_eq!(ok.effective_cid, patch_cid);
+        assert_eq!(ok.da_confirmed_block_opt, Some(18));
+
+        // 2. Carrying stub_lean_utf8_opt on TAINTED response MUST be rejected!
+        assert!(matches!(
+            verify_light_stub_response(
+                &hdr,
+                &LightStubResponse {
+                    tx_cid: orig_cid,
+                    claimed_status: StubStateStatus::Tainted,
+                    stub_leaf_opt: Some(&tainted_leaf),
+                    stub_lean_utf8_opt: Some(patch_body),
+                    active_patch_cid_opt: Some(patch_cid),
+                    patch_stub_leaf_opt: None,
+                    da_confirmed_block_opt: Some(18),
+                    smt_proof_opt: Some(&orig_proof),
+                    patch_smt_proof_opt: None,
+                    da_smt_proof_opt: Some(&da_proof),
+                    reject_smt_proof_opt: None,
+                    preconfirm_record_opt: None,
+                },
+                true,
+                None,
+            ),
+            Err(LightStubVerifyError::InvalidPatchLeaf(_))
+        ));
+
+        // 3. Carrying stub_lean_utf8_opt on REVOKED response MUST be rejected!
+        assert!(matches!(
+            verify_light_stub_response(
+                &hdr,
+                &LightStubResponse {
+                    tx_cid: bad_dep,
+                    claimed_status: StubStateStatus::Revoked,
+                    stub_leaf_opt: Some(&revoked_leaf),
+                    stub_lean_utf8_opt: Some(patch_body),
+                    active_patch_cid_opt: None,
+                    patch_stub_leaf_opt: None,
+                    da_confirmed_block_opt: None,
+                    smt_proof_opt: Some(&rev_proof),
+                    patch_smt_proof_opt: None,
+                    da_smt_proof_opt: None,
+                    reject_smt_proof_opt: None,
+                    preconfirm_record_opt: None,
+                },
+                true,
+                None,
+            ),
+            Err(LightStubVerifyError::InvalidPatchLeaf(_))
+        ));
+    }
+
+    #[test]
+    fn r2c_13_validate_module_namespace_case_insensitive_reserved_roots() {
+        let sender = [0xABu8; 32];
+        for bad in [
+            "lean.Core",
+            "LEAN.Foo",
+            "lake.Build",
+            "init.Prelude",
+            "std.Data",
+            "mathlib.Algebra",
+            "lemmarium.Stub",
+            "leanexport.Bar",
+            "_lmrwrap.Baz",
+            "__lmr_proof_erased__.X",
+            "io.Fs",
+            "IO.Process",
+            "system.FilePath",
+            "SYSTEM.Env",
+        ] {
+            assert!(
+                matches!(
+                    validate_module_namespace(bad, &sender),
+                    Err(PreflightStaticError::ForbiddenNamespace(_))
+                ),
+                "expected ForbiddenNamespace for {bad}"
+            );
+        }
+        assert!(validate_module_namespace("Demo.Theorem1", &sender).is_ok());
+        assert!(validate_module_namespace("Leaning.Tower", &sender).is_ok());
+    }
+
+    #[test]
+    fn r2b_07_lexical_scan_static_escapes_comprehensive() {
+        // Safe code with forbidden words hidden inside strings, raw strings, char literals, comments,
+        // non-hole interpolated text, and Array literal #[...] MUST pass!
+        let safe_cases = [
+            "def msg := \"foo sorry bar axiom #eval unsafe\"\n",
+            "def raw := r#\"sorry axiom native_decide import Lean\"#\n",
+            "def ch := '\"'\npublic theorem ok : 1 + 1 = 2 := by decide\n",
+            "-- sorry axiom #eval\n/- nested /- unsafe partial -/ meta -/\npublic theorem t : True := trivial\n",
+            "def s := s!\"hello sorry world\"\n",
+            "def s := s!\"\\{sorry}\"\n",
+            "def s := s!\"{\"sorry\"}\"\n",
+            "def arr := #[1, 2, 3]\n",
+            "import Mathlib.Data.Nat.Basic\npublic theorem ok : True := trivial\n",
+        ];
+        for src in safe_cases {
+            assert!(
+                scan_static_escapes(src).is_ok(),
+                "expected safe Lean source to pass scan_static_escapes: {src:?}"
+            );
+        }
+
+        // Adversarial escape vectors MUST fail!
+        let evil_cases = [
+            "public axiom bad : False\n",
+            "private meta def f := 1\n",
+            "import «Lean»\n",
+            "import «Lean».Core\n",
+            "import Lake.CLI\n",
+            "import IO\n",
+            "import System.FilePath\n",
+            "import Lemmarium.Harness\n",
+            "import Mathlib.Tactic.RunTac\n",
+            "import Mathlib.Tactic.RunCmd\n",
+            "import Mathlib\n",
+            "import all Mathlib.Data.Nat.Basic\n",
+            "def x := s!\"{sorry}\"\n",
+            "def x := m!\"{run_tac pure ()}\"\n",
+            "#eval 1 + 1\n",
+            "#guard 1 = 1\n",
+            "#guard_msgs in #check 1\n",
+            "#print Nat\n",
+            "#check Nat\n",
+            "#reduce 1 + 1\n",
+            "#synth Decidable True\n",
+            "#exit\n",
+            "unsafe def u : Nat := 0\n",
+            "partial def loop : Nat := loop\n",
+            "theorem t : True := by admit\n",
+            "theorem t : True := sorryAx True false\n",
+            "theorem t : 1 = 1 := by native_decide\n",
+            "@[extern \"c_fn\"] def f : Nat := 0\n",
+            "@[implemented_by g] def f : Nat := 0\n",
+            "@[csimp] theorem t : True := trivial\n",
+            "@[command_elab x] def ce : Nat := 0\n",
+            "@[term_elab x] def te : Nat := 0\n",
+            "simproc foo (_) := fun _ => pure .continue\n",
+            "dsimproc bar (_) := fun _ => pure .continue\n",
+            "initialize x : Nat := pure 0\n",
+            "builtin_initialize x : Nat := pure 0\n",
+            "run_cmd pure ()\n",
+            "run_elab pure ()\n",
+            "run_meta pure ()\n",
+            "set_option maxHeartbeats 0\n",
+            "elab \"foo\" : term => pure ()\n",
+            "elab_rules | `(foo) => pure ()\n",
+            "macro \"m\" : term => `(1)\n",
+            "macro_rules | `(m) => `(1)\n",
+            "syntax \"s\" : term\n",
+            "declare_syntax_cat mycat\n",
+            "def c := '\"'\npublic axiom after_quote_char : False\n",
+            "def x := «Lean».ofReduceBool\n",
+            "def x := _root_.Lean.trustCompiler\n",
+        ];
+        for src in evil_cases {
+            assert!(
+                matches!(scan_static_escapes(src), Err(PreflightStaticError::StaticEscape(_))),
+                "expected StaticEscape rejection for: {src:?}"
+            );
+        }
     }
 }

@@ -14,19 +14,33 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use lemmarium_crypto::{Hash32, sha256};
+use lemmarium_protocol::bundles::validate_module_namespace;
 use lemmarium_protocol::types::{
     CommitteeOutcome, ExportedDecl, Network, TAG_TX_GOAL_CREATE, TAG_TX_GOAL_DECOMPOSE,
-    TAG_TX_PROOF_SUBMIT, TxPayloadHead,
+    TAG_TX_PROOF_PATCH, TAG_TX_PROOF_SUBMIT, TxPayloadHead, is_valid_lean_ident,
 };
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::{
-    HARNESS_SCHEMA_VERSION, ProofVerifier, VerifierInfraError, VerifyRequest, VerifyResult,
+    DepStubInput, HARNESS_SCHEMA_VERSION, ProofVerifier, VerifierInfraError, VerifyRequest,
+    VerifyResult,
 };
 
 /// Hard cap (4 MiB) on stdout/stderr captured from a single harness subprocess (`P3D-07`).
 pub const MAX_IPC_PIPE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Consensus maximum exported declarations per `CommitteeOutcome` (`SPEC-01 §3.2`, `R2D-06`).
+const MAX_EXPORTED_DECLS: usize = 128;
+
+/// Consensus maximum byte length for a single `ExportedDecl.name` (`SPEC-01 §3.2`, `R2D-06`).
+const MAX_EXPORTED_DECL_NAME_BYTES: usize = 128;
+
+/// Consensus maximum byte length for a single `transitive_axioms` entry (`SPEC-01 §3.2`, `R2D-06`).
+const MAX_AXIOM_NAME_BYTES: usize = 128;
+
+/// Consensus maximum `used_dep_cids` entries per `CommitteeOutcome` (`SPEC-01 §3.2`, `R2D-06`).
+const MAX_USED_DEP_CIDS: usize = 128;
 
 /// Grace window beyond `req.wall_timeout_sec` allowing Python's inner deadline to emit
 /// structured `REJECT(6)` before Rust forcefully kills the subprocess (`P3D-07`).
@@ -171,11 +185,19 @@ impl HarnessIpcConfig {
         }
     }
 
-    /// Production fail-closed isolation guard (`P3D-07`).
+    /// Production fail-closed isolation guard (`P3D-07`, `R2D-10`).
     ///
-    /// On production networks (`Mainnet | Testnet`), Linux `bwrap` namespace + `cgroup v2`
-    /// isolation (and prescreening) are mandatory; non-Linux hosts fail closed for production.
+    /// On production networks (`Mainnet | Testnet`), `HarnessBackend::Mock` is strictly
+    /// forbidden, and Linux `bwrap` namespace + `cgroup v2` isolation (and prescreening)
+    /// are mandatory; non-Linux hosts fail closed for production.
     pub fn validate_for_network(&self, network: Network) -> Result<(), VerifierInfraError> {
+        if matches!(network, Network::Mainnet | Network::Testnet)
+            && self.backend == HarnessBackend::Mock
+        {
+            return Err(VerifierInfraError::SandboxStartupFailed(format!(
+                "SECURITY VIOLATION: {network:?} strictly forbids HarnessBackend::Mock (use Sandbox, ShadowNanoda, or Shadow)"
+            )));
+        }
         if !network.is_production() {
             return Ok(());
         }
@@ -310,6 +332,16 @@ fn make_deterministic_reject(
     }
 }
 
+fn serialize_dep_stub_json(d: &DepStubInput) -> serde_json::Value {
+    json!({
+        "mod_name": d.module_name,
+        "tx_cid": hex::encode(d.tx_cid),
+        "active_cid": hex::encode(d.active_cid),
+        "stub_lean": d.stub_lean_utf8,
+        "transitive_axioms": d.transitive_axioms,
+    })
+}
+
 enum PreSpawnDecision {
     Ready {
         payload: serde_json::Value,
@@ -390,6 +422,21 @@ fn prepare_verify_tx(
                     ),
                 )));
             }
+            // Enforce `R2D-06` / `SPEC-01 §1.1`: match `compile_tx.rs` module namespace ownership
+            // BEFORE spawning Python so foreign `U_<victim>.*` / reserved namespaces pay `REJECT(4)`
+            // with zero Checker CPU burn!
+            if let Err(reason) = validate_module_namespace(module_name, &req.tx_header.sender) {
+                return Ok(PreSpawnDecision::DeterministicReject(Box::new(
+                    make_deterministic_reject(
+                        req,
+                        tx_cid,
+                        foundation,
+                        CommitteeOutcome::REJECT_SYNTAX_OR_CANONICAL,
+                        0,
+                        format!("invalid module_name namespace '{module_name}': {reason}"),
+                    ),
+                )));
+            }
             let gc = match goal_close {
                 Some(gc) => {
                     if let Err(reason) = validate_strict_lean_ident(&gc.target_decl) {
@@ -444,6 +491,44 @@ fn prepare_verify_tx(
                     hex::encode(target_tx_cid)
                 )));
             }
+            if deps_lock.values().any(|cid| cid == target_tx_cid)
+                || req
+                    .dep_stubs
+                    .iter()
+                    .any(|d| d.tx_cid == *target_tx_cid || d.active_cid == *target_tx_cid)
+            {
+                return Ok(PreSpawnDecision::DeterministicReject(Box::new(
+                    make_deterministic_reject(
+                        req,
+                        tx_cid,
+                        foundation,
+                        CommitteeOutcome::REJECT_SYNTAX_OR_CANONICAL,
+                        0,
+                        format!(
+                            "0x03 PROOF_PATCH cannot self-depend on target_tx_cid {}",
+                            hex::encode(target_tx_cid)
+                        ),
+                    ),
+                )));
+            }
+            // Validate every optional root re-projection dependency module name (`R2D-03b`).
+            for root_dep in &req.root_dep_stubs {
+                if let Err(reason) = validate_strict_module_name(&root_dep.module_name) {
+                    return Ok(PreSpawnDecision::DeterministicReject(Box::new(
+                        make_deterministic_reject(
+                            req,
+                            tx_cid,
+                            foundation,
+                            CommitteeOutcome::REJECT_SYNTAX_OR_CANONICAL,
+                            0,
+                            format!(
+                                "invalid root_dep module_name '{}': {reason}",
+                                root_dep.module_name
+                            ),
+                        ),
+                    )));
+                }
+            }
             ("LmrPatchMod", None)
         }
         TxPayloadHead::GoalCreate { .. } => ("LmrGoalCreate", None),
@@ -485,19 +570,11 @@ fn prepare_verify_tx(
     let deps_json: Vec<serde_json::Value> = req
         .dep_stubs
         .iter()
-        .map(|d| {
-            json!({
-                "mod_name": d.module_name,
-                "tx_cid": hex::encode(d.tx_cid),
-                "active_cid": hex::encode(d.active_cid),
-                "stub_lean": d.stub_lean_utf8,
-                "transitive_axioms": d.transitive_axioms,
-            })
-        })
+        .map(serialize_dep_stub_json)
         .collect();
     let patch_target_tx_cid_hex = req.patch_target_tx_cid.map(hex::encode);
 
-    let payload = json!({
+    let mut payload = json!({
         "schema_version": HARNESS_SCHEMA_VERSION,
         "op": "verify_tx",
         "action_tag": action_tag,
@@ -520,6 +597,19 @@ fn prepare_verify_tx(
         "patch_target_tx_cid": patch_target_tx_cid_hex,
         "root_stub_lean": req.root_stub_lean_utf8,
     });
+    if action_tag == TAG_TX_PROOF_PATCH && !req.root_dep_stubs.is_empty() {
+        let root_deps_json: Vec<serde_json::Value> = req
+            .root_dep_stubs
+            .iter()
+            .map(serialize_dep_stub_json)
+            .collect();
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert(
+                "root_deps".to_string(),
+                serde_json::Value::Array(root_deps_json),
+            );
+        }
+    }
 
     Ok(PreSpawnDecision::Ready {
         payload,
@@ -733,6 +823,11 @@ fn parse_and_harden_response(
                     d.name, d.kind
                 )));
             }
+            if d.name.is_empty() {
+                return Err(VerifierInfraError::InternalExporterError(
+                    "harness exported_decl has empty name".into(),
+                ));
+            }
             exported_decls.push(ExportedDecl {
                 name: d.name,
                 kind: d.kind,
@@ -741,7 +836,6 @@ fn parse_and_harden_response(
         }
         exported_decls.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
         exported_decls.dedup_by(|a, b| a.name == b.name);
-        exported_decls.truncate(128);
     }
 
     let allowed_dep_root_cids: BTreeSet<Hash32> = req.dep_stubs.iter().map(|d| d.tx_cid).collect();
@@ -767,6 +861,11 @@ fn parse_and_harden_response(
         } else {
             Vec::new()
         };
+    if transitive_axioms.iter().any(String::is_empty) {
+        return Err(VerifierInfraError::InternalExporterError(
+            "harness returned empty transitive_axioms entry".into(),
+        ));
+    }
     transitive_axioms.sort();
     transitive_axioms.dedup();
     transitive_axioms.truncate(16);
@@ -817,6 +916,131 @@ fn parse_and_harden_response(
             )));
         }
     }
+    if is_pass
+        && matches!(action_tag, TAG_TX_PROOF_SUBMIT | TAG_TX_PROOF_PATCH)
+        && stub_cid.is_none()
+    {
+        return Err(VerifierInfraError::InternalExporterError(format!(
+            "action_tag 0x{action_tag:02x} PASS missing stub_text / stub_cid"
+        )));
+    }
+
+    // Check exporter-level `goal_match` / `matched_decl` protocol invariants BEFORE user-level
+    // deterministic `REJECT(4)` downgrades so genuine exporter bugs still surface as Priority-0.
+    let goal_close_spec = match &req.tx_header.payload_head {
+        TxPayloadHead::ProofSubmit { goal_close, .. } => goal_close.as_ref(),
+        _ => None,
+    };
+    if is_pass {
+        if matches!((action_tag, goal_close_spec), (TAG_TX_PROOF_SUBMIT, Some(_))) {
+            if resp.goal_match > CommitteeOutcome::GOAL_MATCH_REFUTED {
+                return Err(VerifierInfraError::InternalExporterError(format!(
+                    "harness returned invalid goal_match {}",
+                    resp.goal_match
+                )));
+            }
+        } else if resp.goal_match != CommitteeOutcome::GOAL_MATCH_NONE
+            || resp.matched_decl.is_some()
+        {
+            return Err(VerifierInfraError::InternalExporterError(format!(
+                "action_tag 0x{action_tag:02x} without goal_close returned non-empty goal_match/matched_decl"
+            )));
+        }
+    }
+
+    // Enforce `R2D-06` deterministic user-caused `CommitteeOutcome` & `compile_tx.rs` consensus
+    // constraints: downgrade violations cleanly to paid `REJECT(4 = REJECT_SYNTAX_OR_CANONICAL)`
+    // preserving `wire.heartbeats_raw` and recomputing `verdict_hash`, instead of failing with
+    // unbilled Priority-0 `VerifierInfraError::InternalExporterError`!
+    if is_pass {
+        if exported_decls.len() > MAX_EXPORTED_DECLS {
+            return Ok(make_deterministic_reject(
+                req,
+                tx_cid,
+                foundation,
+                CommitteeOutcome::REJECT_SYNTAX_OR_CANONICAL,
+                wire.heartbeats_raw,
+                format!(
+                    "exported_decls count {} exceeds consensus limit {MAX_EXPORTED_DECLS}",
+                    exported_decls.len()
+                ),
+            ));
+        }
+        for d in &exported_decls {
+            if d.name.len() > MAX_EXPORTED_DECL_NAME_BYTES {
+                return Ok(make_deterministic_reject(
+                    req,
+                    tx_cid,
+                    foundation,
+                    CommitteeOutcome::REJECT_SYNTAX_OR_CANONICAL,
+                    wire.heartbeats_raw,
+                    format!(
+                        "exported declaration name '{}' length {} exceeds {MAX_EXPORTED_DECL_NAME_BYTES}-byte consensus limit",
+                        d.name,
+                        d.name.len()
+                    ),
+                ));
+            }
+            if !is_valid_lean_ident(&d.name) {
+                return Ok(make_deterministic_reject(
+                    req,
+                    tx_cid,
+                    foundation,
+                    CommitteeOutcome::REJECT_SYNTAX_OR_CANONICAL,
+                    wire.heartbeats_raw,
+                    format!(
+                        "exported declaration name '{}' is not a valid ASCII Lean identifier",
+                        d.name
+                    ),
+                ));
+            }
+        }
+        if used_dep_cids.len() > MAX_USED_DEP_CIDS {
+            return Ok(make_deterministic_reject(
+                req,
+                tx_cid,
+                foundation,
+                CommitteeOutcome::REJECT_SYNTAX_OR_CANONICAL,
+                wire.heartbeats_raw,
+                format!(
+                    "used_dep_cids count {} exceeds consensus limit {MAX_USED_DEP_CIDS}",
+                    used_dep_cids.len()
+                ),
+            ));
+        }
+        if let Some(long_ax) = transitive_axioms
+            .iter()
+            .find(|ax| ax.len() > MAX_AXIOM_NAME_BYTES)
+        {
+            return Ok(make_deterministic_reject(
+                req,
+                tx_cid,
+                foundation,
+                CommitteeOutcome::REJECT_SYNTAX_OR_CANONICAL,
+                wire.heartbeats_raw,
+                format!(
+                    "transitive axiom name '{long_ax}' length {} exceeds {MAX_AXIOM_NAME_BYTES}-byte consensus limit",
+                    long_ax.len()
+                ),
+            ));
+        }
+    } else if wire.reject_kind == CommitteeOutcome::REJECT_AXIOM_VIOLATION
+        && let Some(long_ax) = transitive_axioms
+            .iter()
+            .find(|ax| ax.len() > MAX_AXIOM_NAME_BYTES)
+    {
+        return Ok(make_deterministic_reject(
+            req,
+            tx_cid,
+            foundation,
+            CommitteeOutcome::REJECT_SYNTAX_OR_CANONICAL,
+            wire.heartbeats_raw,
+            format!(
+                "axiom violation name '{long_ax}' length {} exceeds {MAX_AXIOM_NAME_BYTES}-byte consensus limit",
+                long_ax.len()
+            ),
+        ));
+    }
 
     // Enforce `SPEC-01 §1.1`: personal `U_<hex16>.*` modules MUST export ONLY declarations
     // under `U_<hex16>.*`, and NO module may export declarations stealing another wallet's `U_*`!
@@ -861,10 +1085,6 @@ fn parse_and_harden_response(
 
     // Enforce `P3D-04`: `0x01` PASS with `goal_match ∈ {1, 2}` MUST match `goal_close.target_decl`
     // AND exist in `exported_decls` with `kind == 1` (theorem/lemma); otherwise downgrade to `REJECT(5)`.
-    let goal_close_spec = match &req.tx_header.payload_head {
-        TxPayloadHead::ProofSubmit { goal_close, .. } => goal_close.as_ref(),
-        _ => None,
-    };
     let (final_goal_match, final_matched_decl) = if !is_pass {
         (CommitteeOutcome::GOAL_MATCH_NONE, None)
     } else if let (TAG_TX_PROOF_SUBMIT, Some(gc)) = (action_tag, goal_close_spec) {
@@ -902,18 +1122,9 @@ fn parse_and_harden_response(
                     ),
                 ));
             }
-            other => {
-                return Err(VerifierInfraError::InternalExporterError(format!(
-                    "harness returned invalid goal_match {other}"
-                )));
-            }
+            _ => unreachable!("goal_match > 2 already rejected as InternalExporterError"),
         }
     } else {
-        if resp.goal_match != CommitteeOutcome::GOAL_MATCH_NONE || resp.matched_decl.is_some() {
-            return Err(VerifierInfraError::InternalExporterError(format!(
-                "action_tag 0x{action_tag:02x} without goal_close returned non-empty goal_match/matched_decl"
-            )));
-        }
         (CommitteeOutcome::GOAL_MATCH_NONE, None)
     };
 
@@ -1056,11 +1267,7 @@ mod tests {
 
     use lemmarium_crypto::{AuthKeypair, SIG_ALG_ED25519};
     use lemmarium_protocol::params::ProtocolParams;
-    use lemmarium_protocol::types::{
-        ContentBlobRef, GoalCloseSpec, SubgoalHeadSpec, TAG_TX_PROOF_PATCH, TxHeader,
-    };
-
-    use crate::DepStubInput;
+    use lemmarium_protocol::types::{ContentBlobRef, GoalCloseSpec, SubgoalHeadSpec, TxHeader};
 
     fn sign_test_tx(payload_head: TxPayloadHead) -> TxHeader {
         let kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x31; 32]).unwrap();
@@ -1245,7 +1452,7 @@ mod tests {
         );
 
         // 2. Malicious dep module_name (`../pwn`) -> REJECT(4) without spawning Python
-        let ok_tx = make_proof_submit_tx("U_demo.Safe", BTreeMap::new(), None, src);
+        let ok_tx = make_proof_submit_tx("Demo.Safe", BTreeMap::new(), None, src);
         let req_bad_dep = VerifyRequest::from_tx(
             Network::Devnet,
             [0x44; 32],
@@ -1274,7 +1481,7 @@ mod tests {
 
         // 3. Injection in goal_close.target_decl (`foo\n#eval 1`) -> REJECT(4) without spawning
         let bad_gc_tx = make_proof_submit_tx(
-            "U_demo.SafeGc",
+            "Demo.SafeGc",
             BTreeMap::new(),
             Some(GoalCloseSpec {
                 goal_id: "g-1".into(),
@@ -1478,7 +1685,7 @@ mod tests {
         // --- 0x01 with goal_close ---
         let gc_src = "public theorem solve_g : True := trivial\n";
         let tx_0x01_gc = make_proof_submit_tx(
-            "U_demo.SolveG",
+            "Demo.SolveG",
             BTreeMap::new(),
             Some(GoalCloseSpec {
                 goal_id: "g-7".into(),
@@ -1894,5 +2101,464 @@ mod tests {
             res.outcome.stub_cid,
             res.stub_lean_raw.as_deref().map(sha256)
         );
+    }
+
+    #[test]
+    fn r2d06_foreign_u_namespace_rejected_pre_spawn_without_spawning_python() {
+        let params = ProtocolParams::devnet_v1();
+        let src = "public theorem burn : True := trivial\n";
+        let mut cfg = HarnessIpcConfig::new(HarnessBackend::Mock, PathBuf::from("."));
+        cfg.python_bin = "__nonexistent_python_binary_for_r2d06_test__".to_string();
+        let verifier = HarnessIpcVerifier { cfg };
+
+        // 1. Foreign `U_<victim_hex16>.Foo` -> deterministic paid REJECT(4) without spawning Python!
+        let foreign_tx =
+            make_proof_submit_tx("U_0000000000000000.Foo", BTreeMap::new(), None, src);
+        let own_prefix = hex::encode(&foreign_tx.sender[..8]);
+        assert_ne!(own_prefix, "0000000000000000");
+
+        let req_foreign = VerifyRequest::from_tx(
+            Network::Devnet,
+            [0x44; 32],
+            foreign_tx,
+            src.into(),
+            [0x09; 32],
+            &params,
+        );
+        let res_foreign = verifier
+            .verify(&req_foreign)
+            .expect("foreign U_<victim> must return paid REJECT(4) without spawning Python");
+        assert_eq!(
+            res_foreign.outcome.verdict_kind,
+            CommitteeOutcome::VERDICT_REJECT
+        );
+        assert_eq!(
+            res_foreign.outcome.reject_kind,
+            CommitteeOutcome::REJECT_SYNTAX_OR_CANONICAL
+        );
+        assert_eq!(res_foreign.heartbeats_raw, 0);
+        assert!(res_foreign.stub_lean_raw.is_none());
+        assert!(res_foreign.outcome.validate_invariants().is_ok());
+        assert_eq!(
+            res_foreign.outcome.verdict_hash,
+            res_foreign.outcome.calc_verdict_hash(
+                Network::Devnet,
+                &[0x44; 32],
+                "mathlib-v4.36.0"
+            )
+        );
+
+        // 2. Malformed short `U_short.Foo` -> paid REJECT(4) without spawning Python!
+        let short_u_tx = make_proof_submit_tx("U_short.Foo", BTreeMap::new(), None, src);
+        let req_short_u = VerifyRequest::from_tx(
+            Network::Devnet,
+            [0x44; 32],
+            short_u_tx,
+            src.into(),
+            [0x09; 32],
+            &params,
+        );
+        let res_short_u = verifier
+            .verify(&req_short_u)
+            .expect("malformed U_short must return paid REJECT(4) pre-spawn");
+        assert_eq!(
+            res_short_u.outcome.reject_kind,
+            CommitteeOutcome::REJECT_SYNTAX_OR_CANONICAL
+        );
+
+        // 3. Own `U_<sender_hex16>.Mine` and non-U_ `Demo.Allowed` -> PreSpawnDecision::Ready!
+        let own_tx =
+            make_proof_submit_tx(&format!("U_{own_prefix}.Mine"), BTreeMap::new(), None, src);
+        let req_own = VerifyRequest::from_tx(
+            Network::Devnet,
+            [0x44; 32],
+            own_tx,
+            src.into(),
+            [0x09; 32],
+            &params,
+        );
+        assert!(matches!(
+            prepare_verify_tx(verifier.config(), &req_own),
+            Ok(PreSpawnDecision::Ready { .. })
+        ));
+
+        let demo_tx = make_proof_submit_tx("Demo.Allowed", BTreeMap::new(), None, src);
+        let req_demo = VerifyRequest::from_tx(
+            Network::Devnet,
+            [0x44; 32],
+            demo_tx,
+            src.into(),
+            [0x09; 32],
+            &params,
+        );
+        assert!(matches!(
+            prepare_verify_tx(verifier.config(), &req_demo),
+            Ok(PreSpawnDecision::Ready { .. })
+        ));
+    }
+
+    #[test]
+    fn r2d06_overlong_and_excess_exported_decls_downgraded_to_paid_reject4() {
+        let params = ProtocolParams::devnet_v1();
+        let zero_hash = hex::encode([0x11u8; 32]);
+        let src = "public theorem ok : True := trivial\n";
+        let tx = make_proof_submit_tx("Demo.LongDecl", BTreeMap::new(), None, src);
+        let tx_cid = tx.tx_cid();
+        let req = VerifyRequest::from_tx(
+            Network::Devnet,
+            [0x44; 32],
+            tx,
+            src.into(),
+            [0x09; 32],
+            &params,
+        );
+        let stub_txt = "axiom long_decl : True\n";
+        let stub_hex = hex::encode(sha256(stub_txt.as_bytes()));
+
+        // 1. 150-byte exported declaration name -> deterministic paid REJECT(4), preserving heartbeats_raw!
+        let long_name = "a".repeat(150);
+        let long_decl_resp = json!({
+            "schema_version": HARNESS_SCHEMA_VERSION,
+            "verify": {
+                "schema_version": HARNESS_SCHEMA_VERSION,
+                "export_profile": 0,
+                "verdict_kind": 1,
+                "reject_kind": 0,
+                "error": "",
+                "heartbeats_raw": 777,
+                "exported_decls": [{ "name": long_name, "kind": 1, "pe_type_hash": zero_hash }],
+                "transitive_axioms": [],
+                "used_dep_cids": [],
+                "stub_sha256": stub_hex
+            },
+            "goal_match": 0,
+            "matched_decl": null,
+            "stub_text": stub_txt
+        })
+        .to_string();
+        let res_long = parse_and_harden_response(
+            &req,
+            tx_cid,
+            TAG_TX_PROOF_SUBMIT,
+            "mathlib-v4.36.0",
+            &long_decl_resp,
+        )
+        .expect("150 B decl name must downgrade to paid REJECT(4), not InternalExporterError");
+        assert_eq!(
+            res_long.outcome.verdict_kind,
+            CommitteeOutcome::VERDICT_REJECT
+        );
+        assert_eq!(
+            res_long.outcome.reject_kind,
+            CommitteeOutcome::REJECT_SYNTAX_OR_CANONICAL
+        );
+        assert_eq!(res_long.heartbeats_raw, 777);
+        assert!(res_long.stub_lean_raw.is_none());
+        assert!(res_long.outcome.stub_cid.is_none());
+        assert!(res_long.outcome.exported_decls.is_empty());
+        assert!(res_long.outcome.validate_invariants().is_ok());
+        assert_eq!(
+            res_long.outcome.verdict_hash,
+            res_long
+                .outcome
+                .calc_verdict_hash(Network::Devnet, &[0x44; 32], "mathlib-v4.36.0")
+        );
+
+        // 2. 129 exported declarations (> MAX_EXPORTED_DECLS = 128) -> deterministic paid REJECT(4)!
+        let many_decls: Vec<serde_json::Value> = (0..129)
+            .map(|i| json!({ "name": format!("thm_{i:03}"), "kind": 1, "pe_type_hash": zero_hash }))
+            .collect();
+        let many_decls_resp = json!({
+            "schema_version": HARNESS_SCHEMA_VERSION,
+            "verify": {
+                "schema_version": HARNESS_SCHEMA_VERSION,
+                "export_profile": 0,
+                "verdict_kind": 1,
+                "reject_kind": 0,
+                "error": "",
+                "heartbeats_raw": 888,
+                "exported_decls": many_decls,
+                "transitive_axioms": [],
+                "used_dep_cids": [],
+                "stub_sha256": stub_hex
+            },
+            "goal_match": 0,
+            "matched_decl": null,
+            "stub_text": stub_txt
+        })
+        .to_string();
+        let res_many = parse_and_harden_response(
+            &req,
+            tx_cid,
+            TAG_TX_PROOF_SUBMIT,
+            "mathlib-v4.36.0",
+            &many_decls_resp,
+        )
+        .expect("129 exported_decls must downgrade to paid REJECT(4)");
+        assert_eq!(
+            res_many.outcome.verdict_kind,
+            CommitteeOutcome::VERDICT_REJECT
+        );
+        assert_eq!(
+            res_many.outcome.reject_kind,
+            CommitteeOutcome::REJECT_SYNTAX_OR_CANONICAL
+        );
+        assert_eq!(res_many.heartbeats_raw, 888);
+        assert!(res_many.outcome.validate_invariants().is_ok());
+
+        // 3. Non-ASCII Lean declaration name (`foo_α`) -> deterministic paid REJECT(4)!
+        let unicode_decl_resp = json!({
+            "schema_version": HARNESS_SCHEMA_VERSION,
+            "verify": {
+                "schema_version": HARNESS_SCHEMA_VERSION,
+                "export_profile": 0,
+                "verdict_kind": 1,
+                "reject_kind": 0,
+                "error": "",
+                "heartbeats_raw": 555,
+                "exported_decls": [{ "name": "foo_α", "kind": 1, "pe_type_hash": zero_hash }],
+                "transitive_axioms": [],
+                "used_dep_cids": [],
+                "stub_sha256": stub_hex
+            },
+            "goal_match": 0,
+            "matched_decl": null,
+            "stub_text": stub_txt
+        })
+        .to_string();
+        let res_unicode = parse_and_harden_response(
+            &req,
+            tx_cid,
+            TAG_TX_PROOF_SUBMIT,
+            "mathlib-v4.36.0",
+            &unicode_decl_resp,
+        )
+        .expect("non-ASCII decl name must downgrade to paid REJECT(4)");
+        assert_eq!(
+            res_unicode.outcome.reject_kind,
+            CommitteeOutcome::REJECT_SYNTAX_OR_CANONICAL
+        );
+        assert_eq!(res_unicode.heartbeats_raw, 555);
+
+        // 4. Genuine exporter bugs (malformed JSON, mismatched stub_sha256, empty decl name) MUST remain InternalExporterError!
+        assert!(matches!(
+            parse_and_harden_response(&req, tx_cid, TAG_TX_PROOF_SUBMIT, "mathlib-v4.36.0", "{bad json"),
+            Err(VerifierInfraError::InternalExporterError(_))
+        ));
+        let bad_stub_hash_resp = json!({
+            "schema_version": HARNESS_SCHEMA_VERSION,
+            "verify": {
+                "schema_version": HARNESS_SCHEMA_VERSION,
+                "export_profile": 0,
+                "verdict_kind": 1,
+                "reject_kind": 0,
+                "error": "",
+                "heartbeats_raw": 100,
+                "exported_decls": [{ "name": "ok_thm", "kind": 1, "pe_type_hash": zero_hash }],
+                "transitive_axioms": [],
+                "used_dep_cids": [],
+                "stub_sha256": zero_hash
+            },
+            "goal_match": 0,
+            "matched_decl": null,
+            "stub_text": stub_txt
+        })
+        .to_string();
+        assert!(matches!(
+            parse_and_harden_response(
+                &req,
+                tx_cid,
+                TAG_TX_PROOF_SUBMIT,
+                "mathlib-v4.36.0",
+                &bad_stub_hash_resp,
+            ),
+            Err(VerifierInfraError::InternalExporterError(_))
+        ));
+    }
+
+    #[test]
+    fn r2d10_validate_for_network_rejects_mock_on_mainnet_and_testnet() {
+        let mut cfg = HarnessIpcConfig::new(HarnessBackend::Mock, PathBuf::from("."));
+        cfg.use_bwrap = true;
+        cfg.use_cgroup = true;
+        cfg.enforce_prescreen = true;
+
+        assert!(
+            cfg.validate_for_network(Network::Devnet).is_ok(),
+            "Devnet must continue to allow HarnessBackend::Mock"
+        );
+
+        let err_main = cfg
+            .validate_for_network(Network::Mainnet)
+            .expect_err("Mainnet must reject HarnessBackend::Mock");
+        assert!(matches!(err_main, VerifierInfraError::SandboxStartupFailed(_)));
+        assert!(
+            err_main.to_string().contains("HarnessBackend::Mock"),
+            "unexpected Mainnet error: {err_main}"
+        );
+
+        let err_test = cfg
+            .validate_for_network(Network::Testnet)
+            .expect_err("Testnet must reject HarnessBackend::Mock");
+        assert!(matches!(err_test, VerifierInfraError::SandboxStartupFailed(_)));
+        assert!(
+            err_test.to_string().contains("HarnessBackend::Mock"),
+            "unexpected Testnet error: {err_test}"
+        );
+    }
+
+    #[test]
+    fn r2d03b_patch_root_dep_stubs_serialized_into_root_deps_json() {
+        let params = ProtocolParams::devnet_v1();
+        let cfg = HarnessIpcConfig::new(HarnessBackend::Sandbox, PathBuf::from("."));
+
+        let root_target = [0xCC; 32];
+        let patch_dep_root = [0x11; 32];
+        let patch_dep_active = [0x22; 32];
+        let orig_dep_root = [0x33; 32];
+        let orig_dep_active = [0x44; 32];
+
+        let patch_dep = DepStubInput {
+            module_name: "Demo.CleanDep".into(),
+            tx_cid: patch_dep_root,
+            active_cid: patch_dep_active,
+            stub_lean_utf8: "axiom clean_thm : True\n".into(),
+            transitive_axioms: vec!["propext".into()],
+        };
+        let orig_root_dep = DepStubInput {
+            module_name: "Demo.RevokedDep".into(),
+            tx_cid: orig_dep_root,
+            active_cid: orig_dep_active,
+            stub_lean_utf8: "axiom revoked_thm : True\n".into(),
+            transitive_axioms: vec!["Classical.choice".into()],
+        };
+
+        let patch_src = "public theorem fixed : True := trivial\n";
+        let tx_0x03 = sign_test_tx(TxPayloadHead::ProofPatch {
+            target_tx_cid: root_target,
+            foundation: "mathlib-v4.36.0".into(),
+            compute_units: 1,
+            priority_tip_lemma: 0,
+            deps_lock: BTreeMap::from([("Demo.CleanDep".into(), patch_dep_root)]),
+            content_manifest: vec![ContentBlobRef {
+                role: 6,
+                cid: sha256(patch_src.as_bytes()),
+                raw_bytes: patch_src.len() as u32,
+                chunk_root: sha256(patch_src.as_bytes()),
+            }],
+        });
+
+        // 1. 0x03 with `with_patch_root_deps(...)` serializes `"root_deps"` with exact `"deps"` schema
+        let req_with_root_deps = VerifyRequest::from_tx(
+            Network::Devnet,
+            [0x44; 32],
+            tx_0x03.clone(),
+            patch_src.into(),
+            [0x09; 32],
+            &params,
+        )
+        .with_context(vec![patch_dep.clone()], None)
+        .with_patch_context(root_target, "axiom fixed : True\n".into())
+        .with_patch_root_deps(vec![orig_root_dep]);
+
+        let PreSpawnDecision::Ready { payload, .. } =
+            prepare_verify_tx(&cfg, &req_with_root_deps).expect("0x03 with valid root_deps ready")
+        else {
+            panic!("expected PreSpawnDecision::Ready for valid 0x03 with root_deps");
+        };
+        assert_eq!(payload["action_tag"], TAG_TX_PROOF_PATCH);
+        assert_eq!(
+            payload["deps"],
+            json!([{
+                "mod_name": "Demo.CleanDep",
+                "tx_cid": hex::encode(patch_dep_root),
+                "active_cid": hex::encode(patch_dep_active),
+                "stub_lean": "axiom clean_thm : True\n",
+                "transitive_axioms": ["propext"],
+            }])
+        );
+        assert_eq!(
+            payload["root_deps"],
+            json!([{
+                "mod_name": "Demo.RevokedDep",
+                "tx_cid": hex::encode(orig_dep_root),
+                "active_cid": hex::encode(orig_dep_active),
+                "stub_lean": "axiom revoked_thm : True\n",
+                "transitive_axioms": ["Classical.choice"],
+            }])
+        );
+
+        // 2. 0x03 without `root_dep_stubs` omits `"root_deps"` for backwards compatibility
+        let req_without_root_deps = VerifyRequest::from_tx(
+            Network::Devnet,
+            [0x44; 32],
+            tx_0x03.clone(),
+            patch_src.into(),
+            [0x09; 32],
+            &params,
+        )
+        .with_context(vec![patch_dep], None)
+        .with_patch_context(root_target, "axiom fixed : True\n".into());
+        let PreSpawnDecision::Ready { payload: p_empty, .. } =
+            prepare_verify_tx(&cfg, &req_without_root_deps).unwrap()
+        else {
+            panic!("expected Ready for 0x03 without root_deps");
+        };
+        assert!(p_empty.get("root_deps").is_none());
+
+        // 3. Invalid `root_dep` module name -> deterministic pre-spawn REJECT(4)
+        let bad_root_dep = DepStubInput {
+            module_name: "../evil".into(),
+            tx_cid: orig_dep_root,
+            active_cid: orig_dep_active,
+            stub_lean_utf8: "axiom bad : True\n".into(),
+            transitive_axioms: vec![],
+        };
+        let req_bad_root_dep = VerifyRequest::from_tx(
+            Network::Devnet,
+            [0x44; 32],
+            tx_0x03,
+            patch_src.into(),
+            [0x09; 32],
+            &params,
+        )
+        .with_patch_context(root_target, "axiom fixed : True\n".into())
+        .with_patch_root_deps(vec![bad_root_dep]);
+        match prepare_verify_tx(&cfg, &req_bad_root_dep).unwrap() {
+            PreSpawnDecision::DeterministicReject(res) => {
+                assert_eq!(res.outcome.verdict_kind, CommitteeOutcome::VERDICT_REJECT);
+                assert_eq!(
+                    res.outcome.reject_kind,
+                    CommitteeOutcome::REJECT_SYNTAX_OR_CANONICAL
+                );
+            }
+            PreSpawnDecision::Ready { .. } => {
+                panic!("expected pre-spawn REJECT(4) for invalid root_dep module_name");
+            }
+        }
+
+        // 4. Non-0x03 tx (`0x01 PROOF_SUBMIT`) with `root_dep_stubs` attached does NOT emit `"root_deps"`
+        let tx_0x01 = make_proof_submit_tx("Demo.NoRootDeps", BTreeMap::new(), None, patch_src);
+        let req_0x01 = VerifyRequest::from_tx(
+            Network::Devnet,
+            [0x44; 32],
+            tx_0x01,
+            patch_src.into(),
+            [0x09; 32],
+            &params,
+        )
+        .with_patch_root_deps(vec![DepStubInput {
+            module_name: "Demo.IgnoredOn0x01".into(),
+            tx_cid: orig_dep_root,
+            active_cid: orig_dep_active,
+            stub_lean_utf8: "axiom ignored : True\n".into(),
+            transitive_axioms: vec![],
+        }]);
+        let PreSpawnDecision::Ready { payload: p_0x01, .. } =
+            prepare_verify_tx(&cfg, &req_0x01).unwrap()
+        else {
+            panic!("expected Ready for 0x01");
+        };
+        assert!(p_0x01.get("root_deps").is_none());
     }
 }

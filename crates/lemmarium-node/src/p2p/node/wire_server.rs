@@ -6,7 +6,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures_util::StreamExt;
@@ -22,12 +22,14 @@ use lemmarium_protocol::state_leaves::{
 };
 use lemmarium_protocol::state_view::{StateTreeId, StateView};
 use lemmarium_protocol::types::{
-    PeerHello, StreamStatus, TAG_ARCHIVE_AUDIT_PROOF, TAG_BLOCK_PRECOMMIT, TAG_BLOCK_PREVOTE,
-    TAG_BLOCK_PROPOSE, TAG_BLOCK_SHARD_PUSH, TAG_BLOCK_SHARD_SYNC, TAG_COMMITTEE_COMMIT,
-    TAG_COMMITTEE_PROPOSE, TAG_COMMITTEE_REVEAL, TAG_DA_PUSH_SOURCE, TAG_DA_RECEIPT,
-    TAG_DOUBLE_SIGN_REPORT, TAG_GENESIS_READY, TAG_LEDGER_TX_FORWARD, TAG_NODE_HEARTBEAT,
-    TAG_NODE_LEAVE, TAG_REVIEW_CERT, TAG_REVIEW_VOTE, TAG_WANT_BLOCK, TAG_WANT_PROPOSAL,
-    TAG_WANT_SOURCE, TAG_WANT_TX_RECORD, WIRE_ALPN,
+    BlockPropose, BlockShardPush, CommitteePropose, PeerHello, StreamStatus,
+    TAG_ARCHIVE_AUDIT_PROOF, TAG_BLOCK_FINALIZED_ANNOUNCE, TAG_BLOCK_PRECOMMIT, TAG_BLOCK_PREVOTE,
+    TAG_BLOCK_PROPOSE, TAG_BLOCK_RESPONSE, TAG_BLOCK_SHARD_PUSH, TAG_BLOCK_SHARD_SYNC,
+    TAG_COMMITTEE_COMMIT, TAG_COMMITTEE_CONFIRM, TAG_COMMITTEE_PROPOSE, TAG_COMMITTEE_REJECT,
+    TAG_COMMITTEE_REVEAL, TAG_DA_PUSH_SOURCE, TAG_DA_RECEIPT, TAG_DOUBLE_SIGN_REPORT,
+    TAG_GENESIS_READY, TAG_LEDGER_TX_FORWARD, TAG_NODE_HEARTBEAT, TAG_NODE_LEAVE, TAG_PEER_HELLO,
+    TAG_REVIEW_CERT, TAG_REVIEW_VOTE, TAG_SOURCE_RESPONSE, TAG_TX_RECORD_RESPONSE, TAG_WANT_BLOCK,
+    TAG_WANT_PROPOSAL, TAG_WANT_SOURCE, TAG_WANT_TX_RECORD, WIRE_ALPN,
 };
 use tokio::sync::{Semaphore, mpsc};
 
@@ -37,7 +39,8 @@ use crate::p2p::handshake::{
 };
 use crate::p2p::peer_dir::MAX_PEER_DIR_FRAME_BYTES;
 use crate::p2p::wire::{
-    DEFAULT_STREAM_IO_TIMEOUT, read_frame_budgeted, read_status, write_frame_timeout, write_status,
+    DEFAULT_STREAM_IO_TIMEOUT, ROSTER_PEER_INBOUND_BUDGET_KIB, UNBONDED_PEER_INBOUND_BUDGET_KIB,
+    WireIoError, read_frame_budgeted_checked, read_status, write_frame_timeout, write_status,
     write_typed_frame_timeout,
 };
 
@@ -49,10 +52,14 @@ use super::{
 /// on-chain `Roster` peers so unbonded Sybils can never eclipse validators/checkers/archives.
 const MAX_ACTIVE_PEERS: usize = 64;
 const MAX_UNBONDED_PEERS: usize = 16;
-/// Maximum concurrent inbound bidirectional wire streams per authenticated peer (`F-06`).
+/// Maximum concurrent inbound bidirectional wire streams per authenticated peer (`F-06`, `R2A-02`).
 /// Sized so rapid 45 B `0x7A(HAVE)` bursts on 1000ms WAN links never head-of-line block
-/// `WantShard` or BFT votes, while `inbound_bytes_sem` (`128 MiB`) & upload semaphores bound RAM/BW.
+/// `WantShard` or BFT votes, while isolated Roster/Unbonded byte budgets & upload semaphores bound RAM/BW.
 const MAX_STREAMS_PER_PEER: usize = 16;
+/// Tie-break window for simultaneous inbound+outbound dials between the same pair of peers (`R2A-02`).
+const SIMULTANEOUS_DIAL_WINDOW: Duration = Duration::from_secs(3);
+/// Unbonded peer maximum inbound wire frame size (`320 KiB`, `R2A-03`).
+const MAX_UNBONDED_INBOUND_FRAME_BYTES: usize = 320 * 1024;
 /// Hard bound on `known_endpoints` cache (`F-24`).
 pub(super) const MAX_KNOWN_ENDPOINTS: usize = 4096;
 /// Bounded decoupled gossip ingress queue capacity & worker concurrency (`F-16`).
@@ -138,41 +145,53 @@ impl std::fmt::Debug for LemmariumWireHandler {
 impl ProtocolHandler for LemmariumWireHandler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         let node = self.node.clone();
-        let local_hello = make_local_hello(&node);
-        let enabled_algs = {
-            let core = node.core.lock().unwrap();
-            let h = core.store.latest_height() + 1;
-            core.store.params_at(h).enabled_sig_algs
+        // R2A-02: Bound pre-handshake accept concurrency before running Stream 0 `0x40`!
+        let Ok(handshake_permit) = node.handshake_sem.clone().try_acquire_owned() else {
+            node.metrics
+                .handshakes_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            conn.close(3u32.into(), b"handshake_busy");
+            return Ok(());
         };
-        let verified = match perform_inbound_handshake_checked(
-            &conn,
-            &local_hello,
-            node.network,
-            &node.genesis_hash,
-            &enabled_algs,
-            |nid| lookup_roster_pk(&node, nid),
-            |nid| is_node_revoked_local(&node, nid),
-        )
-        .await
-        {
-            Ok(v) => v,
-            Err(_) => {
-                node.metrics
-                    .handshakes_rejected
-                    .fetch_add(1, Ordering::Relaxed);
-                conn.close(1u32.into(), b"peer_hello_rejected");
-                return Ok(());
+        let verified = {
+            let _handshake_permit = handshake_permit;
+            let local_hello = make_local_hello(&node);
+            let enabled_algs = {
+                let core = node.core.lock().unwrap();
+                let h = core.store.latest_height() + 1;
+                core.store.params_at(h).enabled_sig_algs
+            };
+            match perform_inbound_handshake_checked(
+                &conn,
+                &local_hello,
+                node.network,
+                &node.genesis_hash,
+                &enabled_algs,
+                |nid| lookup_roster_pk(&node, nid),
+                |nid| is_node_revoked_local(&node, nid),
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(_) => {
+                    node.metrics
+                        .handshakes_rejected
+                        .fetch_add(1, Ordering::Relaxed);
+                    conn.close(1u32.into(), b"peer_hello_rejected");
+                    return Ok(());
+                }
             }
         };
 
         let peer_nid = verified.node_id;
-        if !admit_peer_connection(&node, peer_nid, conn.clone()).await {
+        let Some((peer_stream_sem, peer_byte_sem)) =
+            admit_peer_connection(&node, peer_nid, conn.clone(), true).await
+        else {
             node.metrics
                 .handshakes_rejected
                 .fetch_add(1, Ordering::Relaxed);
-            conn.close(2u32.into(), b"peer_limit_reached");
             return Ok(());
-        }
+        };
 
         node.metrics.handshakes_ok.fetch_add(1, Ordering::Relaxed);
         let is_roster = is_on_chain_roster_peer(&node, &peer_nid);
@@ -189,7 +208,8 @@ impl ProtocolHandler for LemmariumWireHandler {
         // F-22: Replay our current-round WAL votes to reconnecting current-height witnesses!
         replay_wal_votes_to_peer(node.clone(), peer_nid, conn.clone());
 
-        run_authenticated_connection_loop(node, peer_nid, conn).await;
+        run_authenticated_connection_loop(node, peer_nid, conn, peer_stream_sem, peer_byte_sem)
+            .await;
         Ok(())
     }
 }
@@ -210,6 +230,21 @@ impl std::fmt::Debug for PeerDirHandler {
 impl ProtocolHandler for PeerDirHandler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         let node = self.node.clone();
+        // R2A-07: Reserve `>= 6` of the `8` PeerDir slots exclusively for known on-chain Roster
+        // endpoints so unbonded Sybils can never starve `/lemmarium/peerdir/1`!
+        let remote_ep = conn.remote_id();
+        let is_roster_ep = is_known_roster_endpoint(&node, &remote_ep).await;
+        let _unbonded_permit = if !is_roster_ep {
+            match node.unbonded_peer_dir_sem.clone().try_acquire_owned() {
+                Ok(p) => Some(p),
+                Err(_) => {
+                    conn.close(3u32.into(), b"peer_dir_busy");
+                    return Ok(());
+                }
+            }
+        } else {
+            None
+        };
         // F-15: Bound concurrent PeerDir handlers and enforce a strict 3s accept_bi timeout.
         let Ok(_permit) = node.peer_dir_sem.clone().try_acquire_owned() else {
             conn.close(3u32.into(), b"peer_dir_busy");
@@ -218,14 +253,17 @@ impl ProtocolHandler for PeerDirHandler {
         if let Ok(Ok((mut send, mut recv))) =
             tokio::time::timeout(Duration::from_secs(3), conn.accept_bi()).await
         {
-            if let Ok(Ok(raw)) = tokio::time::timeout(
+            let Ok(Ok(raw)) = tokio::time::timeout(
                 Duration::from_secs(3),
                 recv.read_to_end(MAX_PEER_DIR_FRAME_BYTES),
             )
             .await
-            {
-                committee_disputes::ingest_peer_dir_batch(&node, &raw).await;
-            }
+            else {
+                // R2A-07: Do NOT encode or write a 256 KiB batch if the peer failed/timed out!
+                let _ = send.finish();
+                return Ok(());
+            };
+            committee_disputes::ingest_peer_dir_batch(&node, &raw).await;
             let roster_ids = snapshot_active_roster_ids(&node);
             let reply = node
                 .core
@@ -269,12 +307,17 @@ pub(super) async fn run_gossip_blk_loop(node: Arc<NodeInner>, mut rx: GossipRece
                 node.metrics
                     .gossip_blk_received
                     .fetch_add(1, Ordering::Relaxed);
-                let _ = q_tx.try_send(msg.content);
+                if q_tx.try_send(msg.content).is_err() {
+                    // R2A-11: Schedule catch-up sync if an `0x82` block announce was dropped!
+                    node.sync_recheck_needed.store(true, Ordering::Release);
+                }
             }
             Ok(Some(Ok(Event::Lagged))) => {
                 node.metrics
                     .gossip_blk_lagged
                     .fetch_add(1, Ordering::Relaxed);
+                // R2A-11: Trigger `0x74` catch-up check after `TopicId_blk` lag!
+                node.sync_recheck_needed.store(true, Ordering::Release);
             }
             Ok(Some(Ok(_))) => {}
             Ok(Some(Err(_))) | Ok(None) => break,
@@ -333,12 +376,13 @@ fn run_authenticated_connection_loop(
     node: Arc<NodeInner>,
     peer_node_id: NodeId,
     conn: Connection,
+    peer_stream_sem: Arc<Semaphore>,
+    peer_byte_sem: Arc<Semaphore>,
 ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
     Box::pin(async move {
-        let peer_stream_sem = Arc::new(Semaphore::new(MAX_STREAMS_PER_PEER));
         let conn_id = conn.stable_id();
         while !node.stopped.load(Ordering::Acquire) {
-            // F-06: Bound concurrent streams per authenticated peer (`<= 8`) via QUIC backpressure.
+            // F-06 / R2A-02: Bound concurrent streams per authenticated `NodeId` via QUIC backpressure.
             let Ok(stream_permit) = peer_stream_sem.clone().acquire_owned().await else {
                 break;
             };
@@ -347,9 +391,10 @@ fn run_authenticated_connection_loop(
                 break;
             };
             let node_c = node.clone();
+            let byte_sem_c = peer_byte_sem.clone();
             tokio::spawn(async move {
                 let _stream_permit = stream_permit;
-                handle_wire_stream(node_c, peer_node_id, send, recv).await;
+                handle_wire_stream(node_c, peer_node_id, byte_sem_c, send, recv).await;
             });
         }
         // F-06: Remove closed connection entry from `node.peers` on loop exit!
@@ -365,17 +410,75 @@ fn run_authenticated_connection_loop(
 async fn handle_wire_stream(
     node: Arc<NodeInner>,
     peer_node_id: NodeId,
+    peer_byte_sem: Arc<Semaphore>,
     mut send: SendStream,
     mut recv: RecvStream,
 ) {
-    let (frame, val, _byte_guard) = match read_frame_budgeted(
+    // R2A-03: Resolve peer role ONCE before reading payload so Roster vs Unbonded pools stay
+    // strictly isolated and response-only / unauthorized large frames are rejected on the 5-byte header!
+    let (is_roster, is_current_witness) = {
+        let core = node.core.lock().unwrap();
+        let is_w = core.bft.cfg.witnesses.contains(&peer_node_id);
+        let h_next = core.store.latest_height() + 1;
+        let is_r = if is_w {
+            true
+        } else if core.store.recovery_for_block(h_next).is_none() {
+            core.store
+                .get_leaf(StateTreeId::Roster, &key_hash32(PREFIX_ROSTER_NODE, &peer_node_id))
+                .is_some()
+        } else {
+            bft_driver::resolve_effective_pre_roster(&core.store, h_next)
+                .is_some_and(|r| r.contains_key(&peer_node_id))
+        };
+        (is_r, is_w)
+    };
+    let pool_sem = if is_roster {
+        &node.inbound_bytes_sem
+    } else {
+        &node.unbonded_inbound_bytes_sem
+    };
+
+    let (frame, val, byte_guard) = match read_frame_budgeted_checked(
         &mut recv,
         Duration::from_secs(25),
-        &node.inbound_bytes_sem,
+        &peer_byte_sem,
+        pool_sem,
+        |msg_tag, body_len| {
+            // Reject response-only, Stream-0-only, and gossip-only tags before payload read!
+            if matches!(
+                msg_tag,
+                TAG_PEER_HELLO
+                    | TAG_TX_RECORD_RESPONSE
+                    | TAG_SOURCE_RESPONSE
+                    | TAG_BLOCK_RESPONSE
+                    | TAG_COMMITTEE_CONFIRM
+                    | TAG_COMMITTEE_REJECT
+                    | TAG_BLOCK_FINALIZED_ANNOUNCE
+            ) {
+                return Err(StreamStatus::InvalidMsg);
+            }
+            if msg_tag == TAG_BLOCK_PROPOSE && !is_current_witness {
+                return Err(StreamStatus::InvalidMsg);
+            }
+            if !is_roster && body_len > MAX_UNBONDED_INBOUND_FRAME_BYTES {
+                return Err(StreamStatus::InvalidMsg);
+            }
+            Ok(())
+        },
     )
     .await
     {
         Ok(x) => x,
+        Err(WireIoError::BudgetExhausted) => {
+            let _ = write_status(&mut send, StreamStatus::BusyOrFull).await;
+            let _ = send.finish();
+            return;
+        }
+        Err(WireIoError::RejectedByHeader(status)) => {
+            let _ = write_status(&mut send, status).await;
+            let _ = send.finish();
+            return;
+        }
         Err(_) => {
             let _ = write_status(&mut send, StreamStatus::InvalidMsg).await;
             let _ = send.finish();
@@ -383,73 +486,124 @@ async fn handle_wire_stream(
         }
     };
 
-    match frame.msg_tag {
+    let msg_tag = frame.msg_tag;
+    // Drop raw CBOR buffer immediately; decode large payloads and release `byte_guard` BEFORE
+    // any async wait (`ensure_missing_tx_records`, `verifier.verify`, `confirm_notify`, uploads)!
+    drop(frame);
+
+    match msg_tag {
         TAG_BLOCK_PROPOSE => {
-            bft_driver::handle_block_propose(node, peer_node_id, &val, send).await;
+            let Ok(prop) = BlockPropose::from_cbor(&val) else {
+                drop(val);
+                drop(byte_guard);
+                let _ = write_status(&mut send, StreamStatus::InvalidMsg).await;
+                let _ = send.finish();
+                return;
+            };
+            drop(val);
+            drop(byte_guard);
+            bft_driver::handle_block_propose(node, peer_node_id, prop, send).await;
         }
         TAG_BLOCK_PREVOTE => {
+            drop(byte_guard);
             bft_driver::handle_bft_vote(node, &val, false, send).await;
         }
         TAG_BLOCK_PRECOMMIT => {
+            drop(byte_guard);
             bft_driver::handle_bft_vote(node, &val, true, send).await;
         }
         TAG_LEDGER_TX_FORWARD => {
+            drop(byte_guard);
             committee_disputes::handle_ledger_tx_forward(&node, &val, send).await;
         }
         TAG_NODE_HEARTBEAT | TAG_NODE_LEAVE => {
-            committee_disputes::handle_node_control(&node, frame.msg_tag, &val, send).await;
+            drop(byte_guard);
+            committee_disputes::handle_node_control(&node, msg_tag, &val, send).await;
         }
         TAG_COMMITTEE_PROPOSE => {
-            committee_disputes::handle_committee_propose_stream(node, &val, send).await;
+            let Ok(prop) = CommitteePropose::from_cbor(&val) else {
+                drop(val);
+                drop(byte_guard);
+                let _ = write_status(&mut send, StreamStatus::InvalidMsg).await;
+                let _ = send.finish();
+                return;
+            };
+            drop(val);
+            drop(byte_guard);
+            committee_disputes::handle_committee_propose_stream(node, prop, send).await;
         }
         TAG_COMMITTEE_COMMIT => {
+            drop(byte_guard);
             committee_disputes::handle_committee_commit_stream(node, peer_node_id, &val, send)
                 .await;
         }
         TAG_COMMITTEE_REVEAL => {
+            drop(byte_guard);
             committee_disputes::handle_committee_reveal_stream(node, peer_node_id, &val, send)
                 .await;
         }
         TAG_REVIEW_VOTE => {
+            drop(byte_guard);
             committee_disputes::handle_review_vote_stream(node, &val, send).await;
         }
         TAG_REVIEW_CERT => {
+            drop(byte_guard);
             committee_disputes::handle_review_cert_stream(&node, &val, send).await;
         }
         TAG_GENESIS_READY => {
+            drop(byte_guard);
             committee_disputes::handle_genesis_ready_stream(&node, &val, send).await;
         }
         TAG_WANT_PROPOSAL => {
+            drop(byte_guard);
             bft_driver::handle_want_proposal(&node, peer_node_id, &val, send).await;
         }
         TAG_DOUBLE_SIGN_REPORT => {
+            drop(byte_guard);
             bft_driver::handle_double_sign_report(&node, &val, send).await;
         }
         TAG_WANT_TX_RECORD => {
-            archive_da::handle_want_tx_record_0x70(&node, &val, send).await;
+            drop(byte_guard);
+            archive_da::handle_want_tx_record_0x70(&node, peer_node_id, &val, send).await;
         }
         TAG_WANT_SOURCE => {
-            archive_da::handle_want_source_0x72(&node, &val, send).await;
+            drop(byte_guard);
+            archive_da::handle_want_source_0x72(&node, peer_node_id, &val, send).await;
         }
         TAG_ARCHIVE_AUDIT_PROOF => {
+            drop(byte_guard);
             archive_da::handle_archive_audit_proof_0x76(&node, &val, send).await;
         }
         TAG_DA_PUSH_SOURCE => {
+            drop(byte_guard);
             archive_da::handle_da_push_0x77(node, &val, send).await;
         }
         TAG_DA_RECEIPT => {
+            drop(byte_guard);
             archive_da::handle_da_receipt_0x78(&node, &val, send).await;
         }
         TAG_WANT_BLOCK => {
+            drop(byte_guard);
             s2d_sync::handle_want_block_0x74(&node, peer_node_id, &val, send).await;
         }
         TAG_BLOCK_SHARD_PUSH => {
-            s2d_sync::handle_shard_push_0x79(node, peer_node_id, &val, send).await;
+            let Ok(push) = BlockShardPush::from_cbor(&val) else {
+                drop(val);
+                drop(byte_guard);
+                let _ = write_status(&mut send, StreamStatus::InvalidMsg).await;
+                let _ = send.finish();
+                return;
+            };
+            drop(val);
+            drop(byte_guard);
+            s2d_sync::handle_shard_push_0x79(node, peer_node_id, push, send).await;
         }
         TAG_BLOCK_SHARD_SYNC => {
+            drop(byte_guard);
             s2d_sync::handle_want_shard_0x7a(node, peer_node_id, &val, send).await;
         }
         _ => {
+            drop(byte_guard);
             let _ = write_status(&mut send, StreamStatus::InvalidMsg).await;
             let _ = send.finish();
         }
@@ -545,17 +699,74 @@ pub(super) async fn insert_known_endpoint_bounded(
     }
 }
 
-async fn admit_peer_connection(node: &NodeInner, peer_nid: NodeId, conn: Connection) -> bool {
+async fn is_known_roster_endpoint(node: &NodeInner, remote_ep: &EndpointId) -> bool {
+    let roster_ids = snapshot_active_roster_ids(node);
+    {
+        let known = node.known_endpoints.read().await;
+        if known
+            .iter()
+            .any(|(nid, ep)| ep == remote_ep && roster_ids.contains(nid))
+        {
+            return true;
+        }
+    }
+    let core = node.core.lock().unwrap();
+    core.peer_dir.contains_roster_endpoint(remote_ep, &roster_ids)
+}
+
+async fn admit_peer_connection(
+    node: &NodeInner,
+    peer_nid: NodeId,
+    conn: Connection,
+    is_inbound: bool,
+) -> Option<(Arc<Semaphore>, Arc<Semaphore>)> {
     let roster_ids = snapshot_active_roster_ids(node);
     let is_roster = roster_ids.contains(&peer_nid);
+    let peer_byte_cap_kib = if is_roster {
+        ROSTER_PEER_INBOUND_BUDGET_KIB
+    } else {
+        UNBONDED_PEER_INBOUND_BUDGET_KIB
+    };
     let mut peers = node.peers.write().await;
-    peers.retain(|_, sess| sess.conn.close_reason().is_none());
+    peers.retain(|id, sess| *id == peer_nid || sess.conn.close_reason().is_none());
 
     if let Some(sess) = peers.get_mut(&peer_nid) {
         if sess.conn.close_reason().is_some() {
             sess.conn = conn;
+            sess.connected_at = Instant::now();
+            sess.is_inbound = is_inbound;
+            return Some((sess.stream_sem.clone(), sess.byte_sem.clone()));
         }
-        return true;
+        // R2A-02: Strict `<= 1` live connection per `NodeId` ALWAYS!
+        // 1. Within a brief simultaneous-dial window (`< 3s`) with opposing directions, apply a
+        //    symmetric deterministic tie-break so both peers converge on the exact same connection.
+        if sess.is_inbound != is_inbound
+            && sess.connected_at.elapsed() < SIMULTANEOUS_DIAL_WINDOW
+        {
+            let new_wins = (node.node_id < peer_nid) == is_inbound;
+            if new_wins {
+                sess.conn.close(2u32.into(), b"duplicate_peer_conn");
+                sess.conn = conn;
+                sess.connected_at = Instant::now();
+                sess.is_inbound = is_inbound;
+                return Some((sess.stream_sem.clone(), sess.byte_sem.clone()));
+            }
+            conn.close(2u32.into(), b"duplicate_peer_conn");
+            return None;
+        }
+        // 2. Outside the 3s churn cooldown, a freshly `0x40`-authenticated connection from the
+        //    same `NodeId` supersedes a stale/half-open zombie connection (crash-restart, NAT
+        //    rebinding, or WAN partition heal) while strictly keeping `<= 1` live connection and
+        //    reusing the per-`NodeId` `stream_sem` and `byte_sem`!
+        if sess.connected_at.elapsed() >= SIMULTANEOUS_DIAL_WINDOW {
+            sess.conn.close(2u32.into(), b"superseded_by_reconnect");
+            sess.conn = conn;
+            sess.connected_at = Instant::now();
+            sess.is_inbound = is_inbound;
+            return Some((sess.stream_sem.clone(), sess.byte_sem.clone()));
+        }
+        conn.close(2u32.into(), b"duplicate_peer_conn");
+        return None;
     }
     if !is_roster {
         let unbonded = peers
@@ -563,7 +774,8 @@ async fn admit_peer_connection(node: &NodeInner, peer_nid: NodeId, conn: Connect
             .filter(|id| !roster_ids.contains(*id))
             .count();
         if unbonded >= MAX_UNBONDED_PEERS || peers.len() >= MAX_ACTIVE_PEERS {
-            return false;
+            conn.close(2u32.into(), b"peer_limit_reached");
+            return None;
         }
     } else if peers.len() >= MAX_ACTIVE_PEERS {
         let Some(victim) = peers
@@ -571,14 +783,26 @@ async fn admit_peer_connection(node: &NodeInner, peer_nid: NodeId, conn: Connect
             .find(|id| !roster_ids.contains(*id))
             .copied()
         else {
-            return false;
+            conn.close(2u32.into(), b"peer_limit_reached");
+            return None;
         };
         if let Some(removed) = peers.remove(&victim) {
             removed.conn.close(2u32.into(), b"peer_slot_reclaimed");
         }
     }
-    peers.insert(peer_nid, PeerSession { conn });
-    true
+    let stream_sem = Arc::new(Semaphore::new(MAX_STREAMS_PER_PEER));
+    let byte_sem = Arc::new(Semaphore::new(peer_byte_cap_kib));
+    peers.insert(
+        peer_nid,
+        PeerSession {
+            conn,
+            connected_at: Instant::now(),
+            is_inbound,
+            stream_sem: stream_sem.clone(),
+            byte_sem: byte_sem.clone(),
+        },
+    );
+    Some((stream_sem, byte_sem))
 }
 
 /// F-22: Replay current-round WAL prevote/precommit votes to a reconnecting witness peer at
@@ -670,10 +894,18 @@ pub(super) async fn get_or_connect_peer(
         conn.close(1u32.into(), b"node_id_mismatch");
         return Err("peer NodeId mismatch after 0x40".into());
     }
-    if !admit_peer_connection(&node, peer_node_id, conn.clone()).await {
-        conn.close(2u32.into(), b"peer_limit_reached");
+    let Some((peer_stream_sem, peer_byte_sem)) =
+        admit_peer_connection(&node, peer_node_id, conn.clone(), false).await
+    else {
+        // R2A-02: If a simultaneous dial lost tie-break to an already-live inbound connection,
+        // seamlessly reuse the winning live connection!
+        if let Some(sess) = node.peers.read().await.get(&peer_node_id)
+            && sess.conn.close_reason().is_none()
+        {
+            return Ok(sess.conn.clone());
+        }
         return Err("peer connection table full".into());
-    }
+    };
 
     node.metrics.handshakes_ok.fetch_add(1, Ordering::Relaxed);
     let is_roster = is_on_chain_roster_peer(&node, &peer_node_id);
@@ -690,7 +922,14 @@ pub(super) async fn get_or_connect_peer(
     let node_c = node.clone();
     let conn_c = conn.clone();
     tokio::spawn(async move {
-        run_authenticated_connection_loop(node_c, peer_node_id, conn_c).await;
+        run_authenticated_connection_loop(
+            node_c,
+            peer_node_id,
+            conn_c,
+            peer_stream_sem,
+            peer_byte_sem,
+        )
+        .await;
     });
 
     Ok(conn)

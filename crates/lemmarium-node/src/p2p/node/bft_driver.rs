@@ -33,7 +33,9 @@ use lemmarium_protocol::types::{
 };
 use tokio::sync::Semaphore;
 
-use crate::bft::{BftAction, BftEngine, BftHeightConfig, BftStep};
+use crate::bft::{
+    BftAction, BftEngine, BftHeightConfig, BftStep, propose_timestamp_within_wall_clock,
+};
 use crate::p2p::rpc_bridge::{NodeEvent, prune_expired_rpc_tracked};
 use crate::p2p::wire::{
     read_status_and_frame, write_status, write_status_and_frame_timeout, write_typed_frame,
@@ -132,23 +134,32 @@ pub(super) fn ignition_seed_pubkeys(
     None
 }
 
-fn ignition_barrier_satisfied(core: &NodeCore, height: u64) -> bool {
+/// Enforce `SPEC-01 §3.3` 100% (`N-of-N`) `0x60 GENESIS_READY` ignition barrier on production
+/// networks (`Mainnet | Testnet`), persisting ignition state in SQLite so restarts never re-block (`R2A-10`).
+pub(super) fn ignition_barrier_satisfied(core: &NodeCore, height: u64) -> bool {
     if !core.store.network().is_production() || !is_ignition_height(&core.store, height) {
+        return true;
+    }
+    let ctx = core.store.active_chain_hash(height);
+    if core.store.is_ignition_persisted(&ctx) {
         return true;
     }
     let Some(seeds) = ignition_seed_pubkeys(&core.store, height) else {
         return false;
     };
-    let params = core.store.params_at(height);
-    let Some(req_q) = bft_quorum_for_roster(core.store.network(), &params, seeds.len()) else {
+    if seeds.is_empty() {
         return false;
-    };
-    let ctx = core.store.active_chain_hash(height);
+    }
     let count = core
         .genesis_ready_sigs
         .get(&ctx)
         .map_or(0, |by_seed| by_seed.keys().filter(|id| seeds.contains_key(*id)).count());
-    count >= req_q
+    if count >= seeds.len() {
+        let _ = core.store.persist_ignition(&ctx);
+        true
+    } else {
+        false
+    }
 }
 
 /// Build `BftHeightConfig` for `height` using recovery-aware effective pre-roster and
@@ -249,27 +260,40 @@ pub(super) async fn run_bft_auto_produce_tick(node: &Arc<NodeInner>) {
 pub(super) async fn handle_block_propose(
     node: Arc<NodeInner>,
     peer_node_id: NodeId,
-    val: &CborValue,
+    prop: BlockPropose,
     mut send: SendStream,
 ) {
-    let Ok(prop) = BlockPropose::from_cbor(val) else {
-        let _ = write_status(&mut send, StreamStatus::InvalidMsg).await;
-        let _ = send.finish();
-        return;
-    };
-    // F-05: Cryptographically verify height, proposer seat, body_hash, LMR_BLOCK_PROPOSE_V1
-    // signature, locked_qc, and executed_tx_refs quota BEFORE triggering any `0x70` pulls!
-    let precheck_ok = {
+    // R2A-10 + F-05 + R2A-01: Enforce 100% ignition barrier, wall-clock future-timestamp guard,
+    // and cryptographic header/signature/quota precheck BEFORE triggering any `0x70` pulls!
+    let precheck_status: Result<(), StreamStatus> = {
         let core = node.core.lock().unwrap();
-        let params = core.store.params_at(core.bft.cfg.height);
-        core.bft.precheck_propose_before_pulls(
-            &prop,
-            params.max_executed_txs_per_block,
-            params.max_block_body_bytes,
-        )
+        let h = core.bft.cfg.height;
+        if !ignition_barrier_satisfied(&core, h) {
+            Err(StreamStatus::BusyOrFull)
+        } else {
+            let now_utc = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let hh = prop.header.header_hash();
+            let ts_ok = core.bft.has_quorum_qc_backing(&hh)
+                || propose_timestamp_within_wall_clock(node.network, &prop, now_utc);
+            let params = core.store.params_at(h);
+            if ts_ok
+                && core.bft.precheck_propose_before_pulls(
+                    &prop,
+                    params.max_executed_txs_per_block,
+                    params.max_block_body_bytes,
+                )
+            {
+                Ok(())
+            } else {
+                Err(StreamStatus::InvalidMsg)
+            }
+        }
     };
-    if !precheck_ok {
-        let _ = write_status(&mut send, StreamStatus::InvalidMsg).await;
+    if let Err(st) = precheck_status {
+        let _ = write_status(&mut send, st).await;
         let _ = send.finish();
         return;
     }
@@ -309,7 +333,9 @@ pub(super) async fn handle_bft_vote(
 
     let acts = {
         let mut core = node.core.lock().unwrap();
-        if vote.block_height != core.bft.cfg.height {
+        let h = core.bft.cfg.height;
+        // R2A-10: Ignore inbound `0x62`/`0x63` votes until the 100% ignition barrier is satisfied!
+        if vote.block_height != h || !ignition_barrier_satisfied(&core, h) {
             Vec::new()
         } else {
             let prev_r = core.bft.round;
@@ -342,18 +368,39 @@ pub(super) async fn handle_want_proposal(
         let _ = send.finish();
         return;
     };
+    // R2A-08: Enforce witness-only `0x65 WANT_PROPOSAL` BEFORE acquiring upload slots or encoding!
+    let is_witness = {
+        let core = node.core.lock().unwrap();
+        core.bft.cfg.witnesses.contains(&peer_node_id)
+    };
+    if !is_witness {
+        let _ = write_status(&mut send, StreamStatus::InvalidMsg).await;
+        let _ = send.finish();
+        return;
+    }
+    let Ok(_upload_permit) = node.proposal_upload_sem.clone().try_acquire_owned() else {
+        let _ = write_status(&mut send, StreamStatus::BusyOrFull).await;
+        let _ = send.finish();
+        return;
+    };
     let maybe_prop = {
         let core = node.core.lock().unwrap();
         core.bft.on_want_proposal(peer_node_id, &req)
     };
     if let Some(BftAction::RespondProposal { propose, .. }) = maybe_prop {
-        let _ = write_status_and_frame_timeout(
+        if write_status_and_frame_timeout(
             &mut send,
             TAG_BLOCK_PROPOSE,
             propose.encode_canonical(),
             Duration::from_secs(25),
         )
-        .await;
+        .await
+        .is_ok()
+        {
+            let _ = send.finish();
+            let _ = tokio::time::timeout(Duration::from_secs(5), send.stopped()).await;
+            return;
+        }
     } else {
         let _ = write_status(&mut send, StreamStatus::NotFound).await;
     }
@@ -434,7 +481,17 @@ fn try_propose_current_round(node: &NodeInner) -> Vec<BftAction> {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let ts = now_utc.max(prev_meta.timestamp_utc + 1);
+    // R2A-01: Checked monotonic timestamp increment & i64::MAX guard!
+    let Some(min_ts) = prev_meta.timestamp_utc.checked_add(1) else {
+        return Vec::new();
+    };
+    if min_ts > i64::MAX as u64 {
+        return Vec::new();
+    }
+    let ts = now_utc.max(min_ts);
+    if ts > i64::MAX as u64 {
+        return Vec::new();
+    }
     let reveal = node.bls_secret.sign_pop(&bls_seed_reveal_digest(
         node.network,
         &ctx,
@@ -624,6 +681,16 @@ fn try_propose_current_round(node: &NodeInner) -> Vec<BftAction> {
         });
     }
 
+    let mut slashed_phase2: BTreeSet<NodeId> = BTreeSet::new();
+    for ds in &body.double_sign_slashes {
+        slashed_phase2.insert(ds.witness_id);
+    }
+    for cert in &body.resolved_disputes {
+        if cert.ruling.verdict == 1 {
+            slashed_phase2.extend(cert.ruling.offending_nodes.iter().copied());
+        }
+    }
+
     if !is_recovery {
         // 5. Pack ready confirmed `TxExecutionRecord`s into `body.executed_tx_refs` (strictly ascending, in-window)
         if body.executed_tx_refs.is_empty() && !core.pending_records.is_empty() {
@@ -662,15 +729,6 @@ fn try_propose_current_round(node: &NodeInner) -> Vec<BftAction> {
         }
 
         // 6. Pack ready `da_confirmed_txs` + supporting `evidence.da_receipts` (`SPEC-01 §6.1 / SPEC-03 §2.2`)
-        let mut slashed_phase2: BTreeSet<NodeId> = BTreeSet::new();
-        for ds in &body.double_sign_slashes {
-            slashed_phase2.insert(ds.witness_id);
-        }
-        for cert in &body.resolved_disputes {
-            if cert.ruling.verdict == 1 {
-                slashed_phase2.extend(cert.ruling.offending_nodes.iter().copied());
-            }
-        }
         if body.da_confirmed_txs.is_empty() && !core.pending_da_receipts.is_empty() {
             let valid_archives: BTreeSet<NodeId> = core
                 .store
@@ -753,9 +811,47 @@ fn try_propose_current_round(node: &NodeInner) -> Vec<BftAction> {
                 body.da_confirmed_txs.sort();
             }
         }
+    }
 
-        // 7. Pack verified `0x31 NODE_LEAVE` + `0x32 NODE_HEARTBEAT` (`NODE_LEAVE > NODE_HEARTBEAT`),
-        //    then validate & pack `reason = 2 (LEASE_EXPIRED)` ONLY for non-renewed expired nodes (`F-01`)!
+    // 7 (was Step 8, moved BEFORE LEASE_EXPIRED and OUTSIDE `!is_recovery`, `R2A-04`):
+    // SPEC-01 §6.1 Phase 6a: archive audit slice (`h % archive_audit_interval_blocks == 0`).
+    // Must populate `passed_archive_nodes = slice` on BOTH normal AND recovery blocks when
+    // `archivable_list_len(h - 1) == 0` so recovery at audit heights never deadlocks!
+    if h.is_multiple_of(params_h.archive_audit_interval_blocks)
+        && body.passed_archive_nodes.is_empty()
+    {
+        let slice = compute_archive_audit_slice(&core.store, &core.store, h, &slashed_phase2);
+        if !slice.is_empty() {
+            if core.store.archivable_list_len(h - 1) == 0 {
+                body.passed_archive_nodes = slice;
+            } else if !is_recovery
+                && let Some(proofs_for_h) = core.pending_archive_audits.get(&h)
+            {
+                for &nid in &slice {
+                    if evidence.archive_audits.len() >= params_h.max_archive_audits_per_block {
+                        break;
+                    }
+                    if let Some(proof) = proofs_for_h.get(&nid)
+                        && verify_archive_audit_proof(&core.store, &core.store, proof, h, &slice)
+                            .is_ok()
+                    {
+                        body.passed_archive_nodes.push(nid);
+                        evidence.archive_audits.push(proof.clone());
+                        if !body_was_queued && !fits_budgets(&body, &evidence) {
+                            body.passed_archive_nodes.pop();
+                            evidence.archive_audits.pop();
+                            break;
+                        }
+                    }
+                }
+                body.passed_archive_nodes.sort();
+            }
+        }
+    }
+
+    if !is_recovery {
+        // 8. Pack verified `0x31 NODE_LEAVE` + `0x32 NODE_HEARTBEAT` (`NODE_LEAVE > NODE_HEARTBEAT`),
+        //    then validate & pack `reason = 2 (LEASE_EXPIRED)` ONLY for non-renewed expired nodes (`F-01`, `R2A-04`)!
         if body.dropped_nodes.is_empty() && !core.pending_node_leaves.is_empty() {
             for (&nid, env) in &core.pending_node_leaves {
                 if slashed_phase2.contains(&nid) {
@@ -804,13 +900,27 @@ fn try_propose_current_round(node: &NodeInner) -> Vec<BftAction> {
             }
             body.node_updates.sort_by_key(|u| u.node_id);
         }
-        // F-01: Emit `reason = 2 (LEASE_EXPIRED)` ONLY AFTER checking `node_updates` renewals
-        // and ONLY when `leaf.lease_until_block < h` — NEVER drop a node with a valid renewal!
+        // F-01 / R2A-04: Emit `reason = 2 (LEASE_EXPIRED)` ONLY AFTER accounting for ALL Phase 6b
+        // automatic & explicit lease renewals (`orig_proposer_id`, Phase 4 checkers,
+        // `passed_archive_nodes`, and `node_updates`)!
         if !body_was_queued
             && let Some(pre_roster) = resolve_effective_pre_roster(&core.store, h)
         {
-            let renewed_ids: BTreeSet<NodeId> =
+            let mut renewed_ids: BTreeSet<NodeId> =
                 body.node_updates.iter().map(|u| u.node_id).collect();
+            renewed_ids.insert(node.node_id);
+            renewed_ids.extend(body.passed_archive_nodes.iter().copied());
+            for (tx_cid, cert_hash) in &body.executed_tx_refs {
+                if let Some(rec) = core
+                    .records_by_cert
+                    .get(&(*tx_cid, *cert_hash))
+                    .or_else(|| core.pending_records.get(tx_cid))
+                {
+                    for att in &rec.outcome_cert.attestations {
+                        renewed_ids.insert(att.checker_node_id);
+                    }
+                }
+            }
             for (&nid, leaf) in &pre_roster {
                 if body.dropped_nodes.len() >= MAX_DROPPED_NODES_PER_BLOCK {
                     break;
@@ -832,37 +942,6 @@ fn try_propose_current_round(node: &NodeInner) -> Vec<BftAction> {
         }
         body.dropped_nodes.sort_by_key(|x| x.0);
         body.dropped_nodes.dedup_by_key(|x| x.0);
-
-        // 8. SPEC-01 §6.1 Phase 6a: archive audit slice (`h % archive_audit_interval_blocks == 0`)
-        if h.is_multiple_of(params_h.archive_audit_interval_blocks)
-            && body.passed_archive_nodes.is_empty()
-        {
-            let slice = compute_archive_audit_slice(&core.store, &core.store, h, &slashed_phase2);
-            if !slice.is_empty() {
-                if core.store.archivable_list_len(h - 1) == 0 {
-                    body.passed_archive_nodes = slice;
-                } else if let Some(proofs_for_h) = core.pending_archive_audits.get(&h) {
-                    for &nid in &slice {
-                        if evidence.archive_audits.len() >= params_h.max_archive_audits_per_block {
-                            break;
-                        }
-                        if let Some(proof) = proofs_for_h.get(&nid)
-                            && verify_archive_audit_proof(&core.store, &core.store, proof, h, &slice)
-                                .is_ok()
-                        {
-                            body.passed_archive_nodes.push(nid);
-                            evidence.archive_audits.push(proof.clone());
-                            if !body_was_queued && !fits_budgets(&body, &evidence) {
-                                body.passed_archive_nodes.pop();
-                                evidence.archive_audits.pop();
-                                break;
-                            }
-                        }
-                    }
-                    body.passed_archive_nodes.sort();
-                }
-            }
-        }
     }
 
     for nid in evict_leave_nodes {
@@ -906,15 +985,41 @@ fn try_propose_current_round(node: &NodeInner) -> Vec<BftAction> {
             return None;
         }
 
-        // F-01 Zero-Halt Incremental Dry-Run Fallback: one conflicting/poisoned mempool entry
-        // MUST NEVER halt block production! Incrementally pack only mutually valid items.
-        let mut safe_body = BlockBody::default();
+        // F-01 / R2A-04 Zero-Halt Incremental Dry-Run Fallback: one conflicting/poisoned mempool entry
+        // MUST NEVER halt block production! Pre-populate mandatory `passed_archive_nodes` on audit
+        // heights with empty `ArchivableList[h-1]` so dry-run trials and safety net always succeed!
+        let empty_archivable_audit = h.is_multiple_of(params_h.archive_audit_interval_blocks)
+            && store.archivable_list_len(h - 1) == 0;
+        let base_empty_body = |slashed: &BTreeSet<NodeId>| -> BlockBody {
+            let mut b = BlockBody::default();
+            if empty_archivable_audit {
+                b.passed_archive_nodes = compute_archive_audit_slice(store, store, h, slashed);
+            }
+            b
+        };
+        let phase2_slashed_of = |b: &BlockBody| -> BTreeSet<NodeId> {
+            let mut s = BTreeSet::new();
+            for ds in &b.double_sign_slashes {
+                s.insert(ds.witness_id);
+            }
+            for cert in &b.resolved_disputes {
+                if cert.ruling.verdict == 1 {
+                    s.extend(cert.ruling.offending_nodes.iter().copied());
+                }
+            }
+            s
+        };
+        let mut safe_body = base_empty_body(&BTreeSet::new());
         let mut safe_ev = ProposeEvidence::default();
         let mut bad_ledger_cids = BTreeSet::new();
 
         for ds in &body.double_sign_slashes {
             let mut trial = safe_body.clone();
             trial.double_sign_slashes.push(ds.clone());
+            if empty_archivable_audit {
+                trial.passed_archive_nodes =
+                    compute_archive_audit_slice(store, store, h, &phase2_slashed_of(&trial));
+            }
             if fits_budgets(&trial, &safe_ev)
                 && build_candidate_block(
                     store,
@@ -938,6 +1043,10 @@ fn try_propose_current_round(node: &NodeInner) -> Vec<BftAction> {
             let mut trial = safe_body.clone();
             trial.resolved_disputes.push(cert.clone());
             trial.resolved_disputes.sort_by_key(|c| c.ruling.case_id);
+            if empty_archivable_audit {
+                trial.passed_archive_nodes =
+                    compute_archive_audit_slice(store, store, h, &phase2_slashed_of(&trial));
+            }
             if fits_budgets(&trial, &safe_ev)
                 && build_candidate_block(
                     store,
@@ -1121,29 +1230,39 @@ fn try_propose_current_round(node: &NodeInner) -> Vec<BftAction> {
                 safe_ev = trial_ev;
             }
         }
-        if !body.passed_archive_nodes.is_empty() {
-            let mut trial = safe_body.clone();
-            trial.passed_archive_nodes = body.passed_archive_nodes.clone();
-            let mut trial_ev = safe_ev.clone();
-            trial_ev.archive_audits = evidence.archive_audits.clone();
-            if fits_budgets(&trial, &trial_ev)
-                && build_candidate_block(
-                    store,
-                    store,
-                    lips,
-                    h,
-                    node.node_id,
-                    round,
-                    ts,
-                    reveal.clone(),
-                    trial.clone(),
-                    pending_records,
-                    false,
-                )
-                .is_ok()
-            {
-                safe_body = trial;
-                safe_ev = trial_ev;
+        if !empty_archivable_audit && !body.passed_archive_nodes.is_empty() {
+            for &nid in &body.passed_archive_nodes {
+                let mut trial = safe_body.clone();
+                trial.passed_archive_nodes.push(nid);
+                trial.passed_archive_nodes.sort();
+                trial.passed_archive_nodes.dedup();
+                let mut trial_ev = safe_ev.clone();
+                if let Some(proof) = evidence
+                    .archive_audits
+                    .iter()
+                    .find(|p| p.archive_node_id == nid)
+                {
+                    trial_ev.archive_audits.push(proof.clone());
+                }
+                if fits_budgets(&trial, &trial_ev)
+                    && build_candidate_block(
+                        store,
+                        store,
+                        lips,
+                        h,
+                        node.node_id,
+                        round,
+                        ts,
+                        reveal.clone(),
+                        trial.clone(),
+                        pending_records,
+                        false,
+                    )
+                    .is_ok()
+                {
+                    safe_body = trial;
+                    safe_ev = trial_ev;
+                }
             }
         }
 
@@ -1163,7 +1282,7 @@ fn try_propose_current_round(node: &NodeInner) -> Vec<BftAction> {
             return Some((hdr, body_built, safe_ev));
         }
 
-        // Ultimate safety net: empty valid block so consensus NEVER halts on mempool poison!
+        // Ultimate safety net: empty valid block (with mandatory empty-list audit slice if audit height!)
         let (hdr, body_built, _) = build_candidate_block(
             store,
             store,
@@ -1173,7 +1292,7 @@ fn try_propose_current_round(node: &NodeInner) -> Vec<BftAction> {
             round,
             ts,
             reveal,
-            BlockBody::default(),
+            base_empty_body(&BTreeSet::new()),
             pending_records,
             false,
         )
@@ -1185,7 +1304,19 @@ fn try_propose_current_round(node: &NodeInner) -> Vec<BftAction> {
 
 fn verify_and_handle_propose(node: &NodeInner, prop: BlockPropose) -> Vec<BftAction> {
     let mut core = node.core.lock().unwrap();
-    if prop.block_height != core.bft.cfg.height {
+    let h = core.bft.cfg.height;
+    if prop.block_height != h || !ignition_barrier_satisfied(&core, h) {
+        return Vec::new();
+    }
+    // R2A-01: Enforce `SPEC-01 §4.2` witness future-timestamp guard for fresh proposals before voting!
+    let now_utc = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let hh = prop.header.header_hash();
+    if !core.bft.has_quorum_qc_backing(&hh)
+        && !propose_timestamp_within_wall_clock(node.network, &prop, now_utc)
+    {
         return Vec::new();
     }
     let is_fresh = prop.locked_qc.is_none();
@@ -1384,11 +1515,24 @@ pub(super) fn dispatch_bft_actions(
                             .await
                                 && let Ok(prop) = BlockPropose::from_cbor(&val)
                             {
-                                // F-05: Pre-check pulled `0x65` proposal signature/hash/quota BEFORE `0x70` pulls!
+                                // F-05 + R2A-01: Pre-check pulled `0x65` proposal signature/hash/timestamp/quota BEFORE `0x70` pulls!
                                 let pre_ok = {
                                     let core = node_c.core.lock().unwrap();
+                                    let now_utc = SystemTime::now()
+                                        .duration_since(UNIX_EPOCH)
+                                        .unwrap_or_default()
+                                        .as_secs();
                                     let params = core.store.params_at(core.bft.cfg.height);
-                                    prop.header.header_hash() == request.header_hash
+                                    let ts_ok = core
+                                        .bft
+                                        .has_quorum_qc_backing(&request.header_hash)
+                                        || propose_timestamp_within_wall_clock(
+                                            node_c.network,
+                                            &prop,
+                                            now_utc,
+                                        );
+                                    ts_ok
+                                        && prop.header.header_hash() == request.header_hash
                                         && core.bft.precheck_propose_before_pulls(
                                             &prop,
                                             params.max_executed_txs_per_block,
@@ -1410,7 +1554,21 @@ pub(super) fn dispatch_bft_actions(
                                 if !acts.is_empty() {
                                     dispatch_bft_actions(node_c.clone(), acts).await;
                                 }
-                                break;
+                                // R2A-09: Only stop pulling once `request.header_hash` was actually
+                                // accepted (or height/step moved on), so a Byzantine witness stripping
+                                // unsigned `ProposeEvidence` cannot abort fallback to honest witnesses!
+                                let accepted_or_done = {
+                                    let core = node_c.core.lock().unwrap();
+                                    core.bft.proposals.contains_key(&request.header_hash)
+                                        || core.bft.cfg.height != request.block_height
+                                        || matches!(
+                                            core.bft.step,
+                                            BftStep::Finalized | BftStep::SafetyHalted
+                                        )
+                                };
+                                if accepted_or_done {
+                                    break;
+                                }
                             }
                         }
                     });
@@ -1609,11 +1767,13 @@ fn commit_precomputed_block(
         core.pending_records.remove(tx_cid);
         core.records_by_cert.retain(|(cid, _), _| cid != tx_cid);
     }
+    // R2C-11: Evict superseded compile txs sharing a finalized `(sender, seq_num)` as well as expired ones!
     core.committee_escalations.retain(|_, (env, _, _)| {
-        h < env
-            .header
-            .block_ref
-            .saturating_add(params_h.tx_inclusion_window_blocks)
+        !finalized_sender_seqs.contains(&(env.header.sender, env.header.seq_num))
+            && h < env
+                .header
+                .block_ref
+                .saturating_add(params_h.tx_inclusion_window_blocks)
     });
     for cert in &block.body.resolved_disputes {
         let cid = cert.ruling.case_id;
@@ -1708,6 +1868,8 @@ fn commit_precomputed_block(
         .retain(|_, env| h < env.block_ref.saturating_add(2));
 
     core.committee
+        .prune_finalized_sender_seqs(&finalized_sender_seqs);
+    core.committee
         .prune_expired(h, params_h.tx_inclusion_window_blocks);
     core.pending_archive_audits.retain(|&ah, _| ah > h);
     // F-10: Prune incomplete S2d entries for already-committed heights!
@@ -1798,11 +1960,25 @@ fn commit_precomputed_block(
     for sk in &finalized_sender_seqs {
         core.rpc_seq_locks.remove(sk);
     }
+    let mut superseded_cids: Vec<Hash32> = Vec::new();
     for (cid, tr) in core.rpc_tracked.iter_mut() {
-        if finalized_sender_seqs.contains(&(tr.sender, tr.seq_num)) && !finalized_cids_all.contains(cid) {
+        if finalized_sender_seqs.contains(&(tr.sender, tr.seq_num))
+            && !finalized_cids_all.contains(cid)
+            && tr.status != "SUPERSEDED"
+        {
             tr.in_flight_compile = false;
             tr.status = "SUPERSEDED".to_string();
+            superseded_cids.push(*cid);
         }
+    }
+    // R2C-11: Emit WS `TxStatus("SUPERSEDED")` so clients tracking superseded txs stop polling!
+    for tx_cid in superseded_cids {
+        let _ = node.event_tx.send(NodeEvent::TxStatus {
+            tx_cid,
+            status: "SUPERSEDED".to_string(),
+            included_block: None,
+            da_confirmed: false,
+        });
     }
 
     for cid in included_cids.iter().chain(filed_set.iter()) {

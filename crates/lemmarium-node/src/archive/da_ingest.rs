@@ -15,10 +15,10 @@ use lemmarium_protocol::types::{
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 use super::{
-    ArchiveDaStore, ArchiveError, ChallengeStagedEntry, MAX_CHALLENGE_POOL_BYTES,
-    MAX_CHALLENGE_POOL_ENTRIES, MAX_GOAL_STMT_RAW_BYTES, MAX_RAW_BLOB_BYTES,
-    MAX_TX_TOTAL_RAW_BYTES, MAX_WIRE_ZSTD_BYTES, STORAGE_KIND_TAIL_ZST, StagedTxEntry,
-    archivable_chunk_count, decode_wire_zstd, encode_wire_zstd,
+    ArchiveDaStore, ArchiveError, BlobReadPlan, ChallengeStagedEntry, MAX_CHALLENGE_POOL_BYTES,
+    MAX_CHALLENGE_POOL_BYTES_PER_SENDER, MAX_CHALLENGE_POOL_ENTRIES, MAX_GOAL_STMT_RAW_BYTES,
+    MAX_RAW_BLOB_BYTES, MAX_TX_TOTAL_RAW_BYTES, MAX_WIRE_ZSTD_BYTES, STORAGE_KIND_TAIL_ZST,
+    StagedTxEntry, TailReadSource, archivable_chunk_count, decode_wire_zstd, encode_wire_zstd,
 };
 
 /// Result of handling an inbound `0x77 DA_PUSH_SOURCE` on a node (`SPEC-03 §2.1`).
@@ -43,6 +43,17 @@ pub enum SourceLookupOutcome {
     /// reply `0x00 || SourceResponse { blob_zstd: None }`.
     Evicted(SourceResponse),
     /// Completely unknown `(tx_cid, blob_index)`: reply outer status `0x01 NOT_FOUND`.
+    NotFound,
+}
+
+/// Immutable pre-computed plan for serving `0x72 WANT_SOURCE` strictly OUTSIDE `node.core` (`R2D-05`).
+#[derive(Clone, Debug)]
+pub enum SourceLookupPlan {
+    /// Local blob found -> execute Sloth-256 / Zstd decode + re-encode in `spawn_blocking`.
+    Read(BlobReadPlan),
+    /// Known in `ArchivableList` but evicted from local hot cache -> reply `blob_zstd: None`.
+    Evicted,
+    /// Completely unknown `(tx_cid, blob_index)` -> reply outer status `0x01 NOT_FOUND`.
     NotFound,
 }
 
@@ -78,12 +89,13 @@ impl ArchiveDaStore {
         }
     }
 
-    /// Explicitly evict a resolved `0x02 PROOF_CHALLENGE` entry from `challenge_pool`.
+    /// Explicitly evict a resolved `0x02 PROOF_CHALLENGE` entry from `challenge_pool` and disk.
     pub fn prune_resolved_challenge(&mut self, tx_cid: &Hash32) {
         if let Some(removed) = self.challenge_pool.remove(tx_cid) {
             self.challenge_pool_bytes = self
                 .challenge_pool_bytes
                 .saturating_sub(removed.raw_bytes_total);
+            self.remove_challenge_staged_from_disk(tx_cid);
         }
     }
 
@@ -210,14 +222,22 @@ impl ArchiveDaStore {
     ) -> Result<DaPushOutcome, ArchiveError> {
         let tx_cid = tx_header.tx_cid();
 
-        // Branch 1: `0x02 PROOF_CHALLENGE` (`role = 5`) fast evidence staging (`SPEC-03 §2.1 #2`)
-        if matches!(tx_header.payload_head, TxPayloadHead::ProofChallenge { .. }) {
+        // Branch 1: `0x02 PROOF_CHALLENGE` (`role = 5`) durable evidence staging (`SPEC-03 §2.1 #2`, `R2D-02`)
+        if let TxPayloadHead::ProofChallenge { target_tx_cid, .. } = &tx_header.payload_head {
             if decoded.iter().any(|(_, r, _)| r.role != 5) {
                 return Err(ArchiveError::IntegrityMismatch(
                     "0x02 challenge evidence must have role == 5",
                 ));
             }
-            self.insert_challenge_staged(tx_cid, tx_header.clone(), decoded);
+            // Persist durably to `challenge_staging/` (fsync + atomic rename) STRICTLY BEFORE
+            // signing and returning `0x78 DA_RECEIPT`!
+            self.insert_challenge_staged(
+                tx_cid,
+                tx_header.clone(),
+                *target_tx_cid,
+                decoded,
+                self.is_archive,
+            )?;
             if self.is_archive {
                 let receipt = sign_da_receipt(
                     tx_cid,
@@ -243,13 +263,16 @@ impl ArchiveDaStore {
         }
 
         // Archive node: if `0x80` already confirmed (or already persisted), persist atomically to
-        // active `tail_<gen:06>.zst`, prune `confirmed_cids`, & sign `0x78`!
+        // active `tail_<gen:06>.zst` with `expire_after_height` (`R2D-09`), prune `confirmed_cids`, & sign `0x78`!
         let already_archived = decoded
             .iter()
             .all(|(idx, _, _)| self.has_archived_blob(&tx_cid, *idx));
         if already_archived || self.confirmed_cids.contains(&tx_cid) {
             if !already_archived {
-                self.persist_blobs_to_tail_atomic(tx_cid, &decoded)?;
+                let expire_after = tx_header
+                    .block_ref
+                    .saturating_add(self.last_known_inclusion_window);
+                self.persist_blobs_to_tail_atomic(tx_cid, &decoded, Some(expire_after))?;
             }
             self.confirmed_cids.remove(&tx_cid);
             let receipt = sign_da_receipt(
@@ -292,7 +315,11 @@ impl ArchiveDaStore {
         };
         self.staging_bytes = self.staging_bytes.saturating_sub(staged.raw_bytes_total);
         self.staging_order.retain(|cid| cid != &tx_cid);
-        self.persist_blobs_to_tail_atomic(tx_cid, &staged.blobs)?;
+        let expire_after = staged
+            .tx_header
+            .block_ref
+            .saturating_add(self.last_known_inclusion_window);
+        self.persist_blobs_to_tail_atomic(tx_cid, &staged.blobs, Some(expire_after))?;
         self.confirmed_cids.remove(&tx_cid);
         let receipt = sign_da_receipt(
             tx_cid,
@@ -307,13 +334,14 @@ impl ArchiveDaStore {
 
     /// Promote a `0x02` challenge's `role = 5` evidence from staging into `tail_<gen:06>.zst` when
     /// `Block[filed_height]` commits, and prune expired challenges (`local_head > block_ref + window`)
-    /// regardless of `is_archive` (`SPEC-03 §2.1 #2`, `P3D-13`).
+    /// from BOTH RAM and disk regardless of `is_archive` (`SPEC-03 §2.1 #2`, `P3D-13`, `R2D-02`, `R2D-09`).
     pub fn on_block_committed(
         &mut self,
         height: u64,
         tx_inclusion_window_blocks: u64,
         filed_dispute_tx_cids: &[Hash32],
     ) -> Result<(), ArchiveError> {
+        self.set_chain_tip_params(height, tx_inclusion_window_blocks);
         for cid in filed_dispute_tx_cids {
             if let Some(entry) = self.challenge_pool.get_mut(cid) {
                 entry.filed_height = Some(height);
@@ -323,7 +351,7 @@ impl ArchiveDaStore {
                     .map(|(&idx, (r, raw))| (idx, r.clone(), raw.clone()))
                     .collect();
                 if self.is_archive {
-                    self.persist_blobs_to_tail_atomic(*cid, &blobs)?;
+                    self.persist_blobs_to_tail_atomic(*cid, &blobs, None)?;
                 } else {
                     for (idx, _, raw) in blobs {
                         self.insert_hot_cache(*cid, idx, raw);
@@ -331,24 +359,37 @@ impl ArchiveDaStore {
                 }
             }
         }
-        // Height-bounded cleanup (`SPEC-03 §2.1 #2` / `P3D-13`): drop archive-promoted challenges
-        // immediately AND prune expired challenges regardless of `is_archive`!
+        // Height-bounded cleanup (`SPEC-03 §2.1 #2`, `R2D-02`): remove promoted (archive) and
+        // expired (`height > block_ref + tx_inclusion_window_blocks`) entries from BOTH RAM and disk!
         let is_archive = self.is_archive;
-        self.challenge_pool.retain(|_, entry| {
-            if is_archive && entry.filed_height.is_some() {
-                return false;
-            }
-            height
-                <= entry
-                    .tx_header
-                    .block_ref
-                    .saturating_add(tx_inclusion_window_blocks)
-        });
-        self.challenge_pool_bytes = self
+        let to_remove: Vec<Hash32> = self
             .challenge_pool
-            .values()
-            .map(|e| e.raw_bytes_total)
-            .sum();
+            .iter()
+            .filter_map(|(&cid, entry)| {
+                let promoted_to_archive = is_archive && entry.filed_height.is_some();
+                let expired = height
+                    > entry
+                        .tx_header
+                        .block_ref
+                        .saturating_add(tx_inclusion_window_blocks);
+                if promoted_to_archive || expired {
+                    Some(cid)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for cid in to_remove {
+            if let Some(removed) = self.challenge_pool.remove(&cid) {
+                self.challenge_pool_bytes = self
+                    .challenge_pool_bytes
+                    .saturating_sub(removed.raw_bytes_total);
+                self.remove_challenge_staged_from_disk(&cid);
+            }
+        }
+        if self.is_archive && self.has_expired_tail_orphans(height) {
+            self.needs_tail_compaction_check = true;
+        }
         Ok(())
     }
 
@@ -376,6 +417,7 @@ impl ArchiveDaStore {
         self.persist_blobs_to_tail_atomic(
             item.tx_cid,
             &[(item.blob_index, blob_ref, raw.to_vec())],
+            None,
         )
     }
 
@@ -407,6 +449,68 @@ impl ArchiveDaStore {
         }
     }
 
+    /// Snapshot a lightweight immutable read plan for `0x72 WANT_SOURCE` so all heavy Sloth-256
+    /// decryption, SHA-256/`chunk_root` verification, and Wire Zstd compression run strictly
+    /// OUTSIDE `node.core` (`tokio::task::spawn_blocking`, `R2D-05`)!
+    pub fn prepare_source_lookup_plan(
+        &self,
+        tx_cid: &Hash32,
+        blob_index: u16,
+        known_in_archivable_index: bool,
+    ) -> Result<SourceLookupPlan, ArchiveError> {
+        if let Some(plan) = self.prepare_archived_blob_read_plan(tx_cid, blob_index, false)? {
+            return Ok(SourceLookupPlan::Read(plan));
+        }
+        if let Some(ch) = self.challenge_pool.get(tx_cid)
+            && let Some((_, raw)) = ch.blobs.get(&blob_index)
+        {
+            return Ok(SourceLookupPlan::Read(BlobReadPlan::ReadyRaw(raw.clone())));
+        }
+        if let Some(st) = self.staging.get(tx_cid)
+            && let Some((_, _, raw)) = st.blobs.iter().find(|(i, _, _)| *i == blob_index)
+        {
+            return Ok(SourceLookupPlan::Read(BlobReadPlan::ReadyRaw(raw.clone())));
+        }
+        if let Some(raw) = self.hot_cache.get(&(*tx_cid, blob_index)) {
+            return Ok(SourceLookupPlan::Read(BlobReadPlan::ReadyRaw(raw.clone())));
+        }
+        if known_in_archivable_index {
+            return Ok(SourceLookupPlan::Evicted);
+        }
+        Ok(SourceLookupPlan::NotFound)
+    }
+
+    /// Execute a pre-snapshotted `SourceLookupPlan` strictly off-mutex (safe in `spawn_blocking`).
+    pub fn execute_source_lookup_plan(
+        tx_cid: Hash32,
+        blob_index: u16,
+        plan: SourceLookupPlan,
+    ) -> Result<SourceLookupOutcome, ArchiveError> {
+        match plan {
+            SourceLookupPlan::NotFound => Ok(SourceLookupOutcome::NotFound),
+            SourceLookupPlan::Evicted => Ok(SourceLookupOutcome::Evicted(SourceResponse {
+                tx_cid,
+                blob_index,
+                blob_zstd: None,
+            })),
+            SourceLookupPlan::Read(read_plan) => {
+                let raw = Self::execute_blob_read_plan(&read_plan)?;
+                let wire_zstd = match read_plan {
+                    BlobReadPlan::TailZst {
+                        source: TailReadSource::Bytes(comp),
+                        ..
+                    } if !comp.is_empty() && comp.len() <= MAX_WIRE_ZSTD_BYTES => comp,
+                    _ => encode_wire_zstd(&raw)?,
+                };
+                Ok(SourceLookupOutcome::Hit(SourceResponse {
+                    tx_cid,
+                    blob_index,
+                    blob_zstd: Some(wire_zstd),
+                }))
+            }
+        }
+    }
+
     /// Serve `0x72 WANT_SOURCE` enforcing the exact `SPEC-03 §2.1 #2` two-level miss contract:
     /// - Found locally (in `tail_<gen:06>.zst` OR decoded on-the-fly from `pack_*.sealed`!) ->
     ///   `SourceLookupOutcome::Hit(SourceResponse { blob_zstd: Some(wire_zstd) })`
@@ -420,22 +524,9 @@ impl ArchiveDaStore {
         blob_index: u16,
         known_in_archivable_index: bool,
     ) -> Result<SourceLookupOutcome, ArchiveError> {
-        if let Some(raw) = self.read_raw_blob_any_tier(tx_cid, blob_index)? {
-            let wire_zstd = encode_wire_zstd(&raw)?;
-            return Ok(SourceLookupOutcome::Hit(SourceResponse {
-                tx_cid: *tx_cid,
-                blob_index,
-                blob_zstd: Some(wire_zstd),
-            }));
-        }
-        if known_in_archivable_index {
-            return Ok(SourceLookupOutcome::Evicted(SourceResponse {
-                tx_cid: *tx_cid,
-                blob_index,
-                blob_zstd: None,
-            }));
-        }
-        Ok(SourceLookupOutcome::NotFound)
+        let plan =
+            self.prepare_source_lookup_plan(tx_cid, blob_index, known_in_archivable_index)?;
+        Self::execute_source_lookup_plan(*tx_cid, blob_index, plan)
     }
 
     /// Read raw blob bytes from permanent Archive store (`tail_<gen:06>.zst` or on-the-fly Sloth decode
@@ -464,6 +555,54 @@ impl ArchiveDaStore {
         Ok(None)
     }
 
+    /// Snapshot an immutable `BlobReadPlan` for an archived blob (`storage_kind == 0` or `1`).
+    /// When `lazy_tail_file == true` (e.g. during single-flight sector sealing), disk-backed tail
+    /// blobs record the tail file path with ZERO disk I/O under lock; otherwise compressed bytes
+    /// (`<= 256 KiB`) are copied eagerly so concurrent tail compaction can never race with `0x72`.
+    pub(super) fn prepare_archived_blob_read_plan(
+        &self,
+        tx_cid: &Hash32,
+        blob_index: u16,
+        lazy_tail_file: bool,
+    ) -> Result<Option<BlobReadPlan>, ArchiveError> {
+        let Some(entry) = self.lookup_index(tx_cid, blob_index)? else {
+            return Ok(None);
+        };
+        if entry.storage_kind == STORAGE_KIND_TAIL_ZST {
+            let source = if lazy_tail_file
+                && let Some(dir) = &self.archive_dir
+            {
+                TailReadSource::FilePath(Self::tail_path_for_gen(dir, self.tail_gen))
+            } else {
+                TailReadSource::Bytes(
+                    self.read_tail_slice(entry.tail_offset, entry.comp_len as usize)?,
+                )
+            };
+            Ok(Some(BlobReadPlan::TailZst {
+                source,
+                tail_offset: entry.tail_offset,
+                comp_len: entry.comp_len,
+                raw_len: entry.raw_len,
+                cid: entry.cid,
+                chunk_root: entry.chunk_root,
+                content_role: entry.content_role,
+            }))
+        } else {
+            let c_start = entry.global_chunk_start.ok_or(ArchiveError::IntegrityMismatch(
+                "sealed blob missing global_chunk_start",
+            ))?;
+            self.prepare_sealed_blob_read_plan(
+                c_start,
+                entry.num_chunks,
+                entry.raw_len,
+                entry.cid,
+                entry.chunk_root,
+                entry.content_role,
+            )
+            .map(Some)
+        }
+    }
+
     /// Read a single permanent blob either from active `archive/tail_<gen:06>.zst` (`storage_kind == 0`)
     /// or via on-the-fly Sloth-256 decode directly from `archive/pack_<P:06>.sealed` (`storage_kind == 1`),
     /// verifying `raw_len`, `SHA256(raw) == cid`, and `chunk_root(raw) == entry.chunk_root`!
@@ -472,28 +611,10 @@ impl ArchiveDaStore {
         tx_cid: &Hash32,
         blob_index: u16,
     ) -> Result<Option<Vec<u8>>, ArchiveError> {
-        let Some(entry) = self.lookup_index(tx_cid, blob_index)? else {
+        let Some(plan) = self.prepare_archived_blob_read_plan(tx_cid, blob_index, false)? else {
             return Ok(None);
         };
-        let raw = if entry.storage_kind == STORAGE_KIND_TAIL_ZST {
-            let comp = self.read_tail_slice(entry.tail_offset, entry.comp_len as usize)?;
-            decode_wire_zstd(&comp, entry.raw_len as usize)?
-        } else {
-            let c_start = entry.global_chunk_start.ok_or(ArchiveError::IntegrityMismatch(
-                "sealed blob missing global_chunk_start",
-            ))?;
-            self.decode_blob_from_sealed_packs(c_start, entry.num_chunks, entry.raw_len as usize)?
-        };
-        if raw.len() != entry.raw_len as usize
-            || sha256(&raw) != entry.cid
-            || chunk_root(&raw).ok() != Some(entry.chunk_root)
-            || entry.content_role == 0
-        {
-            return Err(ArchiveError::IntegrityMismatch(
-                "archived blob corrupted on disk",
-            ));
-        }
-        Ok(Some(raw))
+        Ok(Some(Self::execute_blob_read_plan(&plan)?))
     }
 
     // -----------------------------------------------------------------------
@@ -504,64 +625,160 @@ impl ArchiveDaStore {
         &mut self,
         tx_cid: Hash32,
         tx_header: TxHeader,
+        target_tx_cid: Hash32,
         decoded: Vec<(u16, ContentBlobRef, Vec<u8>)>,
-    ) {
-        if let Some(old) = self.challenge_pool.remove(&tx_cid) {
-            self.challenge_pool_bytes = self
-                .challenge_pool_bytes
-                .saturating_sub(old.raw_bytes_total);
+        will_sign_receipt: bool,
+    ) -> Result<(), ArchiveError> {
+        // Opportunistically GC expired entries first whenever we have a known chain height.
+        if self.last_known_height > 0 {
+            let cur_h = self.last_known_height;
+            let win = self.last_known_inclusion_window;
+            let expired_cids: Vec<Hash32> = self
+                .challenge_pool
+                .iter()
+                .filter_map(|(&cid, e)| {
+                    (cur_h > e.tx_header.block_ref.saturating_add(win)).then_some(cid)
+                })
+                .collect();
+            for cid in expired_cids {
+                if let Some(removed) = self.challenge_pool.remove(&cid) {
+                    self.challenge_pool_bytes = self
+                        .challenge_pool_bytes
+                        .saturating_sub(removed.raw_bytes_total);
+                    self.remove_challenge_staged_from_disk(&cid);
+                }
+            }
         }
+
+        // Exact idempotent re-push of an already-staged `tx_cid`: ensure durable persistence if
+        // upgrading to signed receipt, without double-counting bytes or rejecting honest retries!
+        if let Some(existing) = self.challenge_pool.get(&tx_cid) {
+            if will_sign_receipt && !existing.has_signed_receipt {
+                let mut updated = existing.clone();
+                updated.has_signed_receipt = true;
+                self.persist_challenge_staged_to_disk(&tx_cid, &updated)?;
+                if let Some(slot) = self.challenge_pool.get_mut(&tx_cid) {
+                    slot.has_signed_receipt = true;
+                }
+            }
+            return Ok(());
+        }
+
         let mut blob_map = BTreeMap::new();
         let mut raw_bytes_total = 0usize;
         for (idx, r, raw) in decoded {
             raw_bytes_total = raw_bytes_total.saturating_add(raw.len());
             blob_map.insert(idx, (r, raw));
         }
-        self.challenge_pool.insert(
-            tx_cid,
-            ChallengeStagedEntry {
-                tx_header,
-                blobs: blob_map,
-                raw_bytes_total,
-                filed_height: None,
-            },
-        );
-        self.challenge_pool_bytes = self.challenge_pool_bytes.saturating_add(raw_bytes_total);
 
-        while self.challenge_pool.len() > MAX_CHALLENGE_POOL_ENTRIES
-            || self.challenge_pool_bytes > MAX_CHALLENGE_POOL_BYTES
+        // Per-sender limits (`R2D-02`):
+        // - At most 1 active staged entry per `(sender, seq_num)`
+        // - At most 1 active staged entry per `(sender, target_tx_cid)`
+        // - At most `MAX_CHALLENGE_POOL_BYTES_PER_SENDER` (`2 MiB`) total per sender
+        let mut sender_bytes = 0usize;
+        for e in self.challenge_pool.values() {
+            if e.tx_header.sender == tx_header.sender {
+                if e.tx_header.seq_num == tx_header.seq_num {
+                    return Err(ArchiveError::ChallengePoolRejected(
+                        "duplicate (sender, seq_num) in challenge_pool",
+                    ));
+                }
+                if e.target_tx_cid == target_tx_cid {
+                    return Err(ArchiveError::ChallengePoolRejected(
+                        "duplicate (sender, target_tx_cid) in challenge_pool",
+                    ));
+                }
+                sender_bytes = sender_bytes.saturating_add(e.raw_bytes_total);
+            }
+        }
+        if sender_bytes.saturating_add(raw_bytes_total) > MAX_CHALLENGE_POOL_BYTES_PER_SENDER {
+            return Err(ArchiveError::ChallengePoolFull);
+        }
+
+        // Global cap (`256` entries / `32 MiB`): NEVER evict any `0x02` entry that already has a
+        // signed `0x78 DA_RECEIPT` before expiry! Pre-check signed footprint so we don't evict
+        // anything if admitting `tx_cid` still wouldn't fit.
+        let mut signed_entries = 0usize;
+        let mut signed_bytes = 0usize;
+        for e in self.challenge_pool.values() {
+            if e.has_signed_receipt {
+                signed_entries += 1;
+                signed_bytes = signed_bytes.saturating_add(e.raw_bytes_total);
+            }
+        }
+        if signed_entries >= MAX_CHALLENGE_POOL_ENTRIES
+            || signed_bytes.saturating_add(raw_bytes_total) > MAX_CHALLENGE_POOL_BYTES
+        {
+            return Err(ArchiveError::ChallengePoolFull);
+        }
+
+        while self.challenge_pool.len() >= MAX_CHALLENGE_POOL_ENTRIES
+            || self.challenge_pool_bytes.saturating_add(raw_bytes_total) > MAX_CHALLENGE_POOL_BYTES
         {
             let Some(evict_cid) = self
                 .challenge_pool
                 .iter()
-                .filter(|(cid, _)| **cid != tx_cid)
+                .filter(|(_, e)| !e.has_signed_receipt)
                 .min_by_key(|(cid, e)| (e.tx_header.block_ref, **cid))
                 .map(|(&cid, _)| cid)
             else {
-                break;
+                return Err(ArchiveError::ChallengePoolFull);
             };
             if let Some(removed) = self.challenge_pool.remove(&evict_cid) {
                 self.challenge_pool_bytes = self
                     .challenge_pool_bytes
                     .saturating_sub(removed.raw_bytes_total);
+                self.remove_challenge_staged_from_disk(&evict_cid);
             }
         }
+
+        let entry = ChallengeStagedEntry {
+            tx_header,
+            target_tx_cid,
+            blobs: blob_map,
+            raw_bytes_total,
+            filed_height: None,
+            has_signed_receipt: will_sign_receipt,
+        };
+        // Durable disk `fsync` STRICTLY BEFORE inserting and before caller signs `0x78`!
+        self.persist_challenge_staged_to_disk(&tx_cid, &entry)?;
+        self.challenge_pool.insert(tx_cid, entry);
+        self.challenge_pool_bytes = self.challenge_pool_bytes.saturating_add(raw_bytes_total);
+        Ok(())
     }
 
     fn persist_blobs_to_tail_atomic(
         &mut self,
         tx_cid: Hash32,
         blobs: &[(u16, ContentBlobRef, Vec<u8>)],
+        expire_after_height: Option<u64>,
     ) -> Result<(), ArchiveError> {
         let mut to_write: Vec<(u16, &ContentBlobRef, Vec<u8>)> = Vec::new();
+        let mut existing_to_make_permanent: Vec<u16> = Vec::new();
         for (idx, r, raw) in blobs {
             if self.lookup_index(&tx_cid, *idx)?.is_some() {
+                if expire_after_height.is_none() {
+                    existing_to_make_permanent.push(*idx);
+                }
                 continue;
             }
             let comp = encode_wire_zstd(raw)?;
             to_write.push((*idx, r, comp));
         }
         if to_write.is_empty() {
+            if !existing_to_make_permanent.is_empty() {
+                let tx = self
+                    .conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                for idx in existing_to_make_permanent {
+                    tx.execute(
+                        "UPDATE archive_blobs SET expire_after_height = NULL
+                         WHERE tx_cid = ?1 AND blob_index = ?2",
+                        params![tx_cid.as_slice(), idx as i64],
+                    )?;
+                }
+                tx.commit()?;
+            }
             return Ok(());
         }
 
@@ -588,13 +805,15 @@ impl ArchiveDaStore {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let exp_sql: Option<i64> = expire_after_height.map(|h| h as i64);
         for (idx, r, offset, comp_len) in written_meta {
             let num_chunks = archivable_chunk_count(r.raw_bytes) as u32;
             tx.execute(
                 "INSERT OR IGNORE INTO archive_blobs (
                     tx_cid, blob_index, storage_kind, tail_offset, comp_len, raw_len,
-                    cid, chunk_root, content_role, global_chunk_start, num_chunks
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10)",
+                    cid, chunk_root, content_role, global_chunk_start, num_chunks,
+                    expire_after_height
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, ?11)",
                 params![
                     tx_cid.as_slice(),
                     idx as i64,
@@ -606,7 +825,15 @@ impl ArchiveDaStore {
                     r.chunk_root.as_slice(),
                     r.role as i64,
                     num_chunks as i64,
+                    exp_sql,
                 ],
+            )?;
+        }
+        for idx in existing_to_make_permanent {
+            tx.execute(
+                "UPDATE archive_blobs SET expire_after_height = NULL
+                 WHERE tx_cid = ?1 AND blob_index = ?2",
+                params![tx_cid.as_slice(), idx as i64],
             )?;
         }
         tx.commit()?;
@@ -962,5 +1189,181 @@ mod tests {
             "expired challenges MUST be pruned on non-archive nodes too!"
         );
         assert_eq!(witness.challenge_pool_bytes(), 0);
+    }
+
+    #[test]
+    fn challenge_0x02_survives_disk_reopen_and_resists_eviction_dos() {
+        use crate::archive::{DaPushOutcome, MAX_RAW_BLOB_BYTES};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "lemmarium_archive_r2d02_unit_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x88; 32]).unwrap();
+        let nid = kp.public_key().derive_node_id();
+        let ctx = [0x11; 32];
+
+        let make_push = |sender: [u8; 32],
+                         block_ref: u64,
+                         seq_num: u64,
+                         target: [u8; 32],
+                         raw: &[u8]|
+         -> DaPushSource {
+            let z = encode_wire_zstd(raw).unwrap();
+            let bref = ContentBlobRef {
+                role: 5,
+                cid: sha256(raw),
+                raw_bytes: raw.len() as u32,
+                chunk_root: chunk_root(raw).unwrap(),
+            };
+            let hdr = TxHeader {
+                version: 1,
+                network: Network::Devnet,
+                chain_context_hash: ctx,
+                sender,
+                sender_pubkey_opt: None,
+                seq_num,
+                block_ref,
+                payload_head: TxPayloadHead::ProofChallenge {
+                    challenge_kind: 3,
+                    target_tx_cid: target,
+                    foundation: "mathlib-v4.36.0".into(),
+                    max_bond_lemma: 1_000_000_000,
+                    max_fee_lemma: 10_000_000,
+                    content_manifest: vec![bref],
+                },
+                sig: AuthSig {
+                    alg_id: SIG_ALG_ED25519,
+                    sig_bytes: vec![0u8; 64],
+                },
+            };
+            DaPushSource {
+                tx_header: hdr,
+                blobs: vec![(0, z)],
+            }
+        };
+
+        let honest_sender = [0x01; 32];
+        let honest_target = sha256(b"honest-target");
+        let honest_raw = vec![0xABu8; 64 * 1024];
+        let honest_push = make_push(honest_sender, 10, 1, honest_target, &honest_raw);
+        let honest_cid = honest_push.tx_header.tx_cid();
+
+        // (a) Push honest 0x02 to disk-backed archive -> signs 0x78 -> drop & reopen -> MUST survive!
+        {
+            let mut arch =
+                ArchiveDaStore::open(&tmp, true, DEFAULT_HOT_CACHE_MAX_BYTES).unwrap();
+            let out = arch
+                .ingest_da_push(&honest_push, Network::Devnet, &ctx, nid, &kp, Instant::now())
+                .unwrap();
+            assert!(matches!(out, DaPushOutcome::SignedReceipt(_)));
+            assert!(
+                tmp.join("archive")
+                    .join("challenge_staging")
+                    .join(format!("{}.cbor", hex::encode(honest_cid)))
+                    .exists(),
+                "0x02 challenge MUST be durably persisted in challenge_staging/ before signing 0x78"
+            );
+        }
+
+        let mut arch = ArchiveDaStore::open(&tmp, true, DEFAULT_HOT_CACHE_MAX_BYTES).unwrap();
+        assert_eq!(
+            arch.read_raw_blob_any_tier(&honest_cid, 0).unwrap(),
+            Some(honest_raw.clone()),
+            "signed 0x02 MUST survive ArchiveDaStore restart/reopen from disk!"
+        );
+
+        // Per-sender duplicate `(sender, seq_num)` and `(sender, target_tx_cid)` MUST be rejected!
+        let dup_seq = make_push(honest_sender, 10, 1, sha256(b"other-target"), b"other-ev");
+        assert!(matches!(
+            arch.ingest_da_push(&dup_seq, Network::Devnet, &ctx, nid, &kp, Instant::now()),
+            Err(ArchiveError::ChallengePoolRejected(_))
+        ));
+        let dup_target = make_push(honest_sender, 10, 2, honest_target, b"other-ev-2");
+        assert!(matches!(
+            arch.ingest_da_push(&dup_target, Network::Devnet, &ctx, nid, &kp, Instant::now()),
+            Err(ArchiveError::ChallengePoolRejected(_))
+        ));
+
+        // (b) 129 attacker 0x02 pushes (256 KiB each) from ONE wallet hit the 2 MiB per-sender cap
+        //     and CANNOT evict the honest signed 0x02!
+        let attacker_wallet = [0xEE; 32];
+        let mut big_blob = vec![0x5Au8; MAX_RAW_BLOB_BYTES];
+        let mut single_wallet_accepted = 0usize;
+        let mut single_wallet_rejected = 0usize;
+        for i in 1..=129u64 {
+            big_blob[0..8].copy_from_slice(&i.to_be_bytes());
+            let p = make_push(
+                attacker_wallet,
+                11,
+                i,
+                sha256(&[b"att-1-".as_slice(), &i.to_be_bytes()].concat()),
+                &big_blob,
+            );
+            match arch.ingest_da_push(&p, Network::Devnet, &ctx, nid, &kp, Instant::now()) {
+                Ok(DaPushOutcome::SignedReceipt(_)) => single_wallet_accepted += 1,
+                Err(ArchiveError::ChallengePoolFull) => single_wallet_rejected += 1,
+                other => panic!("unexpected result on single-wallet flood: {other:?}"),
+            }
+        }
+        assert_eq!(single_wallet_accepted, 8, "2 MiB / 256 KiB = 8 per-sender cap");
+        assert_eq!(single_wallet_rejected, 121);
+        assert_eq!(
+            arch.read_raw_blob_any_tier(&honest_cid, 0).unwrap(),
+            Some(honest_raw.clone()),
+            "129 attacker pushes from one wallet MUST NOT evict honest signed 0x02!"
+        );
+
+        // (c) Even 129 attacker 0x02 pushes from 129 DISTINCT wallets (> 32 MiB global cap)
+        //     MUST reject with ChallengePoolFull and NEVER evict the honest signed 0x02!
+        let mut multi_wallet_rejected = 0usize;
+        for i in 1..=129u64 {
+            let mut sybil_wallet = [0u8; 32];
+            sybil_wallet[0..8].copy_from_slice(&i.to_be_bytes());
+            sybil_wallet[8] = 0xCC;
+            big_blob[0..8].copy_from_slice(&(1000 + i).to_be_bytes());
+            let p = make_push(
+                sybil_wallet,
+                12,
+                1,
+                sha256(&[b"sybil-".as_slice(), &i.to_be_bytes()].concat()),
+                &big_blob,
+            );
+            if matches!(
+                arch.ingest_da_push(&p, Network::Devnet, &ctx, nid, &kp, Instant::now()),
+                Err(ArchiveError::ChallengePoolFull)
+            ) {
+                multi_wallet_rejected += 1;
+            }
+        }
+        assert!(
+            multi_wallet_rejected > 0,
+            "32 MiB global cap MUST reject overflow instead of evicting signed 0x02!"
+        );
+        assert_eq!(
+            arch.read_raw_blob_any_tier(&honest_cid, 0).unwrap(),
+            Some(honest_raw),
+            "honest signed 0x02 MUST NEVER be evicted before expiry!"
+        );
+
+        // (d) Once local_head > block_ref + window, expired 0x02 entries are GC'd from RAM & disk!
+        arch.on_block_committed(50, 15, &[]).unwrap();
+        assert_eq!(arch.challenge_pool_len(), 0);
+        assert_eq!(arch.challenge_pool_bytes(), 0);
+        assert!(
+            !tmp.join("archive")
+                .join("challenge_staging")
+                .join(format!("{}.cbor", hex::encode(honest_cid)))
+                .exists(),
+            "expired 0x02 staging file MUST be deleted from disk on GC!"
+        );
+
+        drop(arch);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

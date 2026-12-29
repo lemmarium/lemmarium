@@ -959,4 +959,92 @@ mod tests {
         }
         assert_eq!(store.get_active_stub_axioms(&fake_cid), None);
     }
+
+    #[test]
+    fn ignition_persistence_and_tx_record_raw_cbor_roundtrip() {
+        use rusqlite::params;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "lemmarium_storage_r2a10_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("state.sqlite");
+
+        let kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x91; 32]).unwrap();
+        let bls = BlsSecretKey::keygen_ietf(&[0x92; 32], b"r2a10-ign").unwrap();
+        let mut params_cfg = ProtocolParams::devnet_v1();
+        params_cfg.allow_single_node_bootstrap = true;
+        let lips = LipRegistry::new();
+        let g_entry = GenesisGoalEntry {
+            goal_id: "g-ign-0".into(),
+            title: "Ign Goal 0".into(),
+            foundation: "mathlib-v4.36.0".into(),
+            deps_lock: BTreeMap::new(),
+            escrow_lemma: 1_000_000_000,
+            statement_raw_bytes: b"def IgnGoal0 : Prop := True\n".to_vec(),
+        };
+        let enc = lemmarium_protocol::cbor::CanonicalCbor::encode_canonical(&g_entry);
+        let groot = merkle_root(&[(b"g-ign-0".as_slice(), enc.as_slice())]);
+        let genesis = GenesisConfig {
+            version: 1,
+            network: Network::Devnet,
+            genesis_seed: [0x21; 32],
+            initial_foundation: "mathlib-v4.36.0".into(),
+            mathlib_manifest_sha256: [0x22; 32],
+            genesis_seeds: vec![GenesisSeed {
+                auth_pubkey: kp.public_key(),
+                seed_pubkey: bls.public_key(),
+                reward_wallet: [0x23; 32],
+                is_archive: true,
+            }],
+            genesis_goals_merkle_root: groot,
+        };
+
+        let ctx_a = genesis.genesis_hash();
+        let ctx_b = [0xEEu8; 32];
+        {
+            let store = SqliteChainStore::open(
+                &db_path,
+                &genesis,
+                std::slice::from_ref(&g_entry),
+                params_cfg.clone(),
+                lips.clone(),
+            )
+            .unwrap();
+            assert!(!store.is_ignition_persisted(&ctx_a));
+            assert!(!store.is_ignition_persisted(&ctx_b));
+            store.persist_ignition(&ctx_a).unwrap();
+            assert!(store.is_ignition_persisted(&ctx_a));
+            assert!(!store.is_ignition_persisted(&ctx_b));
+
+            // Test raw CBOR lookup helper (`R2D-05`)
+            let cid = [0x55u8; 32];
+            let ch = [0x66u8; 32];
+            let raw_payload = b"raw-cbor-record-bytes".to_vec();
+            store
+                .conn
+                .execute(
+                    "INSERT INTO tx_records (tx_cid, cert_hash, included_height, record_cbor) VALUES (?1, ?2, 1, ?3)",
+                    params![cid.as_slice(), ch.as_slice(), raw_payload.as_slice()],
+                )
+                .unwrap();
+            assert_eq!(
+                store.get_tx_record_raw_cbor(&cid).unwrap(),
+                Some((ch, raw_payload))
+            );
+            assert_eq!(store.get_tx_record_raw_cbor(&[0x77; 32]).unwrap(), None);
+        }
+
+        // Reopen from disk -> ignition flag MUST survive restart!
+        let reopened =
+            SqliteChainStore::open(&db_path, &genesis, &[g_entry], params_cfg, lips).unwrap();
+        assert!(reopened.is_ignition_persisted(&ctx_a));
+        assert!(!reopened.is_ignition_persisted(&ctx_b));
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

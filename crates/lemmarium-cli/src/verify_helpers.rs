@@ -1,22 +1,142 @@
-//! Shared zero-trust verification & security guard helpers for `lemmarium-cli` (`P3C-01`, `P3C-07`).
+//! Shared zero-trust verification & security guard helpers for `lemmarium-cli` (`P3C-01`, `P3C-07`, `R2C-01`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
 
-use lemmarium_crypto::{Hash32, NodeId, verify_auth_sig};
+use lemmarium_crypto::{Hash32, NodeId, validate_seed_pubkey, verify_auth_sig};
+use lemmarium_node::archive::{MAX_DECODE_ZSTD_RAW_BYTES, decode_wire_zstd};
 use lemmarium_node::rpc::codec::{network_to_str, parse_auth_sig, parse_tx_header};
 use lemmarium_node::rpc::strict_json::{
-    deny_unknown_keys, parse_hash32_hex, parse_u8_int, parse_u32_int, parse_u64_dec_str,
-    req_field, req_str,
+    deny_unknown_keys, parse_hash32_hex, parse_hash32_str, parse_u8_int, parse_u32_int,
+    parse_u64_dec_str, req_field, req_str,
 };
-use lemmarium_protocol::cbor::{CanonicalCbor, decode_strict_cbor};
+use lemmarium_protocol::cbor::{CanonicalCbor, CborValue, decode_strict_cbor};
 use lemmarium_protocol::executor::{bft_quorum_for_roster, select_witnesses};
-use lemmarium_protocol::params::ProtocolParams;
-use lemmarium_protocol::state_leaves::{PREFIX_ROSTER_NODE, RosterNodeLeaf};
+use lemmarium_protocol::merkle::JmtTree;
+use lemmarium_protocol::params::{GenesisConfig, GenesisGoalEntry, GenesisSeed, ProtocolParams};
+use lemmarium_protocol::state_leaves::{PREFIX_ROSTER_NODE, RosterNodeLeaf, key_hash32};
 use lemmarium_protocol::types::{
     BlockHeader, CommitteeAttestation, CommitteeOutcome, CommitteeOutcomeCert, ExportedDecl,
     FinalityCert, Network, TxExecutionRecord, Vote,
 };
 use serde_json::Value;
+
+const MAX_GENESIS_FILE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Parse `--trusted-checkpoint <height>:<64-hex-manifest-sha256>` (`SPEC-03 §4.1`, `R2C-01`).
+pub(crate) fn parse_trusted_checkpoint(raw: &str) -> Result<(u64, Hash32), String> {
+    let (h_str, hash_str) = raw.split_once(':').ok_or_else(|| {
+        "--trusted-checkpoint must use '<height>:<64-hex-manifest-sha256>' format".to_string()
+    })?;
+    let height: u64 = h_str
+        .trim()
+        .parse()
+        .map_err(|e| format!("invalid --trusted-checkpoint height '{h_str}': {e}"))?;
+    if height == 0 {
+        return Err(
+            "--trusted-checkpoint height must be >= 1 (for height 0 cold boot use --genesis)".into(),
+        );
+    }
+    let digest = parse_hash32_str(hash_str.trim(), "--trusted-checkpoint manifest_sha256")?;
+    Ok((height, digest))
+}
+
+/// Load and strictly Canonical-CBOR decode a `GenesisConfig` file (`--genesis <path>`, `R2C-01`).
+pub(crate) fn load_genesis_file(path: &Path) -> Result<GenesisConfig, String> {
+    let raw = fs::read(path)
+        .map_err(|e| format!("failed to read --genesis '{}': {e}", path.display()))?;
+    if raw.len() > MAX_GENESIS_FILE_BYTES {
+        return Err(format!(
+            "--genesis '{}' exceeds {} B hard cap",
+            path.display(),
+            MAX_GENESIS_FILE_BYTES
+        ));
+    }
+    GenesisConfig::decode_canonical(&raw)
+        .map_err(|e| format!("invalid Canonical CBOR in --genesis '{}': {e}", path.display()))
+}
+
+/// Load and decode a Zstd-compressed Canonical-CBOR `genesis-goals.cbor.zst` file (`R2C-01`, `R2C-02`).
+pub(crate) fn load_genesis_goals_file(path: &Path) -> Result<Vec<GenesisGoalEntry>, String> {
+    let compressed = fs::read(path)
+        .map_err(|e| format!("failed to read --genesis-goals '{}': {e}", path.display()))?;
+    let raw = decode_wire_zstd(&compressed, MAX_DECODE_ZSTD_RAW_BYTES)
+        .map_err(|e| format!("failed to decompress --genesis-goals '{}': {e}", path.display()))?;
+    let cv = decode_strict_cbor(&raw)
+        .map_err(|e| format!("invalid CBOR in --genesis-goals '{}': {e}", path.display()))?;
+    let CborValue::Array(items) = cv else {
+        return Err("--genesis-goals CBOR root must be an array".into());
+    };
+    items
+        .iter()
+        .map(|item| {
+            GenesisGoalEntry::from_cbor(item)
+                .map_err(|e| format!("invalid GenesisGoalEntry in --genesis-goals: {e}"))
+        })
+        .collect()
+}
+
+pub(crate) type RosterLeafMap = BTreeMap<Vec<u8>, Vec<u8>>;
+
+/// Deterministically derive exact `State[0]` Tree 0 `Roster` leaves and `roster_merkle_root_0`
+/// from `GenesisConfig`, validating all seed keys and ordering identically to `compute_genesis_state_roots`
+/// (`R2C-01`).
+pub(crate) fn build_genesis_roster_leaves_and_root(
+    genesis: &GenesisConfig,
+    params: &ProtocolParams,
+) -> Result<(RosterLeafMap, Hash32), String> {
+    if genesis.network.is_production() && genesis.genesis_seeds.len() < params.min_genesis_nodes {
+        return Err(format!(
+            "SECURITY VIOLATION: production genesis has {} seeds (need >= {})",
+            genesis.genesis_seeds.len(),
+            params.min_genesis_nodes
+        ));
+    }
+    let seed_ids: Vec<NodeId> = genesis
+        .genesis_seeds
+        .iter()
+        .map(GenesisSeed::node_id)
+        .collect();
+    for w in seed_ids.windows(2) {
+        if w[0] >= w[1] {
+            return Err("SECURITY VIOLATION: genesis_seeds not strictly sorted ascending by node_id".into());
+        }
+    }
+    let mut seen_seed_pks = BTreeSet::new();
+    let mut leaves = BTreeMap::new();
+    let mut jmt = JmtTree::new();
+    for (s, &nid) in genesis.genesis_seeds.iter().zip(seed_ids.iter()) {
+        s.auth_pubkey
+            .validate_shape()
+            .map_err(|e| format!("SECURITY VIOLATION: genesis seed invalid auth_pubkey: {e}"))?;
+        if !params.enabled_sig_algs.contains(&s.auth_pubkey.alg_id) {
+            return Err("SECURITY VIOLATION: genesis seed uses disabled sig_alg".into());
+        }
+        validate_seed_pubkey(&s.seed_pubkey, &params.enabled_seed_algs)
+            .map_err(|e| format!("SECURITY VIOLATION: genesis seed invalid seed_pubkey: {e}"))?;
+        if !seen_seed_pks.insert(s.seed_pubkey.clone()) {
+            return Err("SECURITY VIOLATION: duplicate seed_pubkey in genesis_seeds".into());
+        }
+        let leaf = RosterNodeLeaf {
+            auth_pubkey: s.auth_pubkey.clone(),
+            seed_pubkey: s.seed_pubkey.clone(),
+            reward_wallet: s.reward_wallet,
+            is_archive: s.is_archive,
+            joined_block: 0,
+            lease_until_block: params.lease_expiry_blocks,
+            kernel_stack: "lean-cpp-4.36.0".to_string(),
+            supported_foundations_sorted: vec![genesis.initial_foundation.clone()],
+            supported_features_sorted: Vec::new(),
+            leave_deferred: false,
+        };
+        let key = key_hash32(PREFIX_ROSTER_NODE, &nid);
+        let val = leaf.encode_canonical();
+        jmt.insert_raw(&key, &val);
+        leaves.insert(key, val);
+    }
+    Ok((leaves, jmt.root()))
+}
 
 /// Parse `--network` CLI flag (`mainnet | testnet | devnet`, case-insensitive).
 pub(crate) fn parse_network_flag(raw: &str) -> Result<Network, String> {
@@ -592,5 +712,46 @@ mod tests {
             &params
         )
         .is_err());
+    }
+
+    #[test]
+    fn trusted_checkpoint_parser_and_genesis_roster_derivation_match_protocol() {
+        let digest = sha256(b"checkpoint-manifest");
+        let spec = format!("42:{}", hex::encode(digest));
+        assert_eq!(parse_trusted_checkpoint(&spec).unwrap(), (42, digest));
+        assert!(parse_trusted_checkpoint(&format!("0:{}", hex::encode(digest))).is_err());
+        assert!(parse_trusted_checkpoint("no-colon").is_err());
+        assert!(parse_trusted_checkpoint("42:not-hex").is_err());
+
+        let mut seeds = Vec::new();
+        for i in 0..4u8 {
+            let mut s = [0u8; 32];
+            s[0] = i + 5;
+            let kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &s).unwrap();
+            let bls = BlsSecretKey::keygen_ietf(&s, b"gen-roster").unwrap();
+            seeds.push(GenesisSeed {
+                auth_pubkey: kp.public_key(),
+                seed_pubkey: bls.public_key(),
+                reward_wallet: sha256(&[i + 100]),
+                is_archive: true,
+            });
+        }
+        seeds.sort_by_key(GenesisSeed::node_id);
+        let genesis = GenesisConfig {
+            version: 1,
+            network: Network::Devnet,
+            genesis_seed: sha256(b"g-seed"),
+            initial_foundation: "mathlib-v4.36.0".into(),
+            mathlib_manifest_sha256: sha256(b"mathlib"),
+            genesis_seeds: seeds,
+            genesis_goals_merkle_root: lemmarium_protocol::merkle::merkle_root(&[]),
+        };
+        let params = ProtocolParams::devnet_v1();
+        let (leaves, root) = build_genesis_roster_leaves_and_root(&genesis, &params).unwrap();
+        let (mem0, roots0) =
+            lemmarium_protocol::state_leaves::MemStateStore::from_genesis(&genesis, &[], &params)
+                .unwrap();
+        assert_eq!(root, roots0.roster_merkle_root_0);
+        assert_eq!(leaves, mem0.trees()[0]);
     }
 }

@@ -127,7 +127,11 @@ pub(super) fn validate_and_apply_double_sign(
     let hist_meta = history
         .block_meta(bh_prev)
         .ok_or(BlockError::ProtocolRule("missing meta for 0x66 block_height - 1"))?;
-    let hist_params = history.params_at(report.block_height);
+    let hist_params = if report.block_height == h {
+        params_h.clone()
+    } else {
+        history.params_at(report.block_height)
+    };
     let hist_roster = if report.block_height == h {
         pre_roster.clone()
     } else {

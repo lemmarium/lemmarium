@@ -1,12 +1,16 @@
 //! Async HTTP JSON-RPC 2.0, Binary Bundle Chunk, Admin RPC, and WebSocket Subscription Client
-//! hardened against OOM / redirect / timeout attacks (`P3C-07`).
+//! hardened against OOM / redirect / timeout / protocol-violation attacks (`P3C-07`, `R2C-09`).
 
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use lemmarium_node::rpc::is_terminal_tx_status;
 use serde_json::{Value, json};
+use tokio::net::TcpStream;
+use tokio::time::{Instant, timeout};
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::verify_helpers::validate_loopback_admin_url;
 
@@ -16,12 +20,110 @@ pub const MAX_RPC_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_HEALTH_RESPONSE_BYTES: usize = 64 * 1024;
 /// Hard response body cap for binary bundle chunks (`2 MiB`, protocol chunk max is `1 MiB`, `P3C-07`).
 pub const MAX_BUNDLE_CHUNK_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
-/// Hard WebSocket text frame cap (`2 MiB`).
+/// Hard WebSocket text frame & message cap (`2 MiB`, `P3C-07`, `R2C-09`).
 pub const MAX_WS_TEXT_FRAME_BYTES: usize = 2 * 1024 * 1024;
 /// TCP connect timeout for HTTP requests (`10s`, `P3C-07`).
 pub const HTTP_CONNECT_TIMEOUT_SECS: u64 = 10;
 /// Total request timeout for HTTP requests (`30s`, `P3C-07`).
 pub const HTTP_REQUEST_TIMEOUT_SECS: u64 = 30;
+/// WebSocket connect + upgrade timeout (`15s`, `R2C-09`).
+pub const WS_CONNECT_TIMEOUT_SECS: u64 = 15;
+/// WebSocket send timeout (`10s`, `R2C-09`).
+pub const WS_SEND_TIMEOUT_SECS: u64 = 10;
+/// WebSocket per-frame read/idle timeout (`60s` — server pings every `30s`, `R2C-09`).
+pub const WS_READ_TIMEOUT_SECS: u64 = 60;
+/// Total deadline for `wait_for_tx_terminal` (`300s`, `R2C-09`).
+pub const WS_TX_WAIT_TOTAL_TIMEOUT_SECS: u64 = 300;
+
+pub(crate) type HardenedWsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// Build a hardened `WebSocketConfig` enforcing transport-layer message & frame caps (`R2C-09`).
+pub(crate) fn build_hardened_ws_config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .max_message_size(Some(MAX_WS_TEXT_FRAME_BYTES))
+        .max_frame_size(Some(MAX_WS_TEXT_FRAME_BYTES))
+}
+
+/// Connect to a WebSocket endpoint with strict connect timeout and bounded `WebSocketConfig` (`R2C-09`).
+pub(crate) async fn connect_hardened_ws(
+    ws_url: &str,
+    connect_timeout: Duration,
+) -> Result<HardenedWsStream, String> {
+    let cfg = build_hardened_ws_config();
+    let (ws, _) = timeout(
+        connect_timeout,
+        tokio_tungstenite::connect_async_with_config(ws_url, Some(cfg), true),
+    )
+    .await
+    .map_err(|_| {
+        format!(
+            "WS connect {ws_url} timed out after {}ms",
+            connect_timeout.as_millis()
+        )
+    })?
+    .map_err(|e| format!("WS connect {ws_url} failed: {e}"))?;
+    Ok(ws)
+}
+
+/// Send a WebSocket text frame with an explicit timeout (`R2C-09`).
+pub(crate) async fn send_ws_text_timeout(
+    ws: &mut HardenedWsStream,
+    text: String,
+    send_timeout: Duration,
+) -> Result<(), String> {
+    timeout(send_timeout, ws.send(Message::Text(text.into())))
+        .await
+        .map_err(|_| format!("WS send timed out after {}ms", send_timeout.as_millis()))?
+        .map_err(|e| format!("WS send failed: {e}"))
+}
+
+/// Read the next JSON-RPC text frame with explicit timeout, responding to `Ping`,
+/// rejecting unexpected `Binary` frames, and propagating errors / closes (`R2C-09`).
+pub(crate) async fn read_next_ws_json(
+    ws: &mut HardenedWsStream,
+    read_timeout: Duration,
+) -> Result<Value, String> {
+    loop {
+        let next_opt = timeout(read_timeout, ws.next()).await.map_err(|_| {
+            format!(
+                "WS read timed out after {}ms",
+                read_timeout.as_millis()
+            )
+        })?;
+        let Some(msg_res) = next_opt else {
+            return Err("WS connection closed unexpectedly".into());
+        };
+        let msg = msg_res.map_err(|e| format!("WS recv error: {e}"))?;
+        match msg {
+            Message::Text(txt) => {
+                if txt.len() > MAX_WS_TEXT_FRAME_BYTES {
+                    return Err(format!(
+                        "WS frame exceeds hard cap of {MAX_WS_TEXT_FRAME_BYTES} bytes"
+                    ));
+                }
+                let val: Value =
+                    serde_json::from_str(&txt).map_err(|e| format!("WS invalid JSON: {e}"))?;
+                return Ok(val);
+            }
+            Message::Binary(_) => {
+                return Err("WS protocol violation: unexpected binary frame".into());
+            }
+            Message::Ping(payload) => {
+                timeout(
+                    Duration::from_secs(WS_SEND_TIMEOUT_SECS),
+                    ws.send(Message::Pong(payload)),
+                )
+                .await
+                .map_err(|_| "WS pong send timed out".to_string())?
+                .map_err(|e| format!("WS pong send error: {e}"))?;
+            }
+            Message::Pong(_) | Message::Frame(_) => {}
+            Message::Close(frame) => {
+                return Err(format!("WS closed by remote peer: {frame:?}"));
+            }
+        }
+    }
+}
 
 /// Build a hardened `reqwest::Client` with redirects disabled and strict connect/request timeouts.
 pub(crate) fn build_hardened_http_client() -> reqwest::Client {
@@ -205,42 +307,63 @@ impl RpcClient {
         read_bounded_body(resp, cap, &format!("GET bundle chunk {kind}/{height}/{index}")).await
     }
 
-    /// Wait via `GET /ws` `lmr_subscribeTx` until `tx_cid` reaches a terminal status.
+    /// Wait via `GET /ws` `lmr_subscribeTx` until `tx_cid` reaches a terminal status (`R2C-09`).
     pub async fn wait_for_tx_terminal(&self, tx_cid_hex: &str) -> Result<Value, String> {
+        self.wait_for_tx_terminal_with_timeouts(
+            tx_cid_hex,
+            Duration::from_secs(WS_CONNECT_TIMEOUT_SECS),
+            Duration::from_secs(WS_READ_TIMEOUT_SECS),
+            Duration::from_secs(WS_TX_WAIT_TOTAL_TIMEOUT_SECS),
+        )
+        .await
+    }
+
+    pub(crate) async fn wait_for_tx_terminal_with_timeouts(
+        &self,
+        tx_cid_hex: &str,
+        connect_timeout: Duration,
+        read_timeout: Duration,
+        total_timeout: Duration,
+    ) -> Result<Value, String> {
         let ws_url = self.ws_url();
-        let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
-            .await
-            .map_err(|e| format!("WS connect {ws_url} failed: {e}"))?;
+        let mut ws = connect_hardened_ws(&ws_url, connect_timeout).await?;
         let sub_req = json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": "lmr_subscribeTx",
             "params": { "tx_cid": tx_cid_hex },
         });
-        ws.send(Message::Text(sub_req.to_string().into()))
-            .await
-            .map_err(|e| format!("WS send failed: {e}"))?;
+        send_ws_text_timeout(
+            &mut ws,
+            sub_req.to_string(),
+            Duration::from_secs(WS_SEND_TIMEOUT_SECS),
+        )
+        .await?;
 
+        let deadline = Instant::now() + total_timeout;
         let mut sub_id: Option<String> = None;
-        while let Some(msg_res) = ws.next().await {
-            let msg = msg_res.map_err(|e| format!("WS recv error: {e}"))?;
-            let Message::Text(txt) = msg else { continue };
-            if txt.len() > MAX_WS_TEXT_FRAME_BYTES {
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 return Err(format!(
-                    "WS frame exceeds hard cap of {MAX_WS_TEXT_FRAME_BYTES} bytes"
+                    "WS lmr_subscribeTx timed out after {}ms waiting for terminal status",
+                    total_timeout.as_millis()
                 ));
             }
-            let val: Value =
-                serde_json::from_str(&txt).map_err(|e| format!("WS invalid JSON: {e}"))?;
+            let step_timeout = read_timeout.min(remaining);
+            let val = read_next_ws_json(&mut ws, step_timeout).await?;
+            if let Some(err) = val.get("error") {
+                return Err(format!("WS lmr_subscribeTx error: {err}"));
+            }
             if val.get("id").is_some() {
-                if let Some(err) = val.get("error") {
-                    return Err(format!("WS lmr_subscribeTx error: {err}"));
-                }
-                sub_id = val
+                let sid = val
                     .get("result")
                     .and_then(|r| r.get("subscription_id"))
                     .and_then(Value::as_str)
-                    .map(ToString::to_string);
+                    .ok_or_else(|| {
+                        "WS lmr_subscribeTx response missing result.subscription_id".to_string()
+                    })?;
+                sub_id = Some(sid.to_string());
                 continue;
             }
             if val.get("method").and_then(Value::as_str) == Some("lmr_subscription")
@@ -259,7 +382,6 @@ impl RpcClient {
                 }
             }
         }
-        Err("WS closed before transaction reached terminal status".into())
     }
 }
 
@@ -335,5 +457,157 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("SECURITY VIOLATION"));
         assert!(err.contains("non-loopback"));
+    }
+
+    #[tokio::test]
+    async fn hardened_ws_client_enforces_config_rejects_binary_errors_and_timeouts() {
+        let cfg = build_hardened_ws_config();
+        assert_eq!(cfg.max_message_size, Some(MAX_WS_TEXT_FRAME_BYTES));
+        assert_eq!(cfg.max_frame_size, Some(MAX_WS_TEXT_FRAME_BYTES));
+
+        // 1. Reject unexpected Binary frame
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await
+                && let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await
+            {
+                let _ = ws.next().await;
+                let _ = ws.send(Message::Binary(vec![0xDE, 0xAD].into())).await;
+            }
+        });
+        let err = RpcClient::new(&format!("http://{addr}"))
+            .wait_for_tx_terminal_with_timeouts(
+                &"aa".repeat(32),
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("binary"),
+            "expected binary frame rejection, got: {err}"
+        );
+
+        // 2. Propagate JSON-RPC subscription error
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await
+                && let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await
+            {
+                let _ = ws.next().await;
+                let err_msg = json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "error": { "code": -32602, "message": "bad tx_cid" }
+                });
+                let _ = ws.send(Message::Text(err_msg.to_string().into())).await;
+            }
+        });
+        let err = RpcClient::new(&format!("http://{addr}"))
+            .wait_for_tx_terminal_with_timeouts(
+                &"aa".repeat(32),
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("lmr_subscribeTx error"),
+            "expected JSON-RPC error propagation, got: {err}"
+        );
+
+        // 3. Enforce explicit read timeout against stalled server
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await
+                && let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await
+            {
+                let _ = ws.next().await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+        let err = RpcClient::new(&format!("http://{addr}"))
+            .wait_for_tx_terminal_with_timeouts(
+                &"aa".repeat(32),
+                Duration::from_secs(2),
+                Duration::from_millis(120),
+                Duration::from_millis(250),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("timed out"),
+            "expected timeout rejection, got: {err}"
+        );
+
+        // 4. Reject oversized text frame at transport layer (> MAX_WS_TEXT_FRAME_BYTES)
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await
+                && let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await
+            {
+                let _ = ws.next().await;
+                let huge = "x".repeat(MAX_WS_TEXT_FRAME_BYTES + 1024);
+                let _ = ws.send(Message::Text(huge.into())).await;
+            }
+        });
+        let err = RpcClient::new(&format!("http://{addr}"))
+            .wait_for_tx_terminal_with_timeouts(
+                &"aa".repeat(32),
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("WS recv error") || err.contains("exceeds hard cap"),
+            "expected oversized WS frame rejection, got: {err}"
+        );
+
+        // 5. Valid Ping + subscription_id + FINALIZED terminal notification succeeds
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await
+                && let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await
+            {
+                let _ = ws.next().await;
+                let _ = ws.send(Message::Ping(vec![1, 2, 3].into())).await;
+                let ack = json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": { "subscription_id": "sub-7" }
+                });
+                let _ = ws.send(Message::Text(ack.to_string().into())).await;
+                let notif = json!({
+                    "jsonrpc": "2.0",
+                    "method": "lmr_subscription",
+                    "params": {
+                        "subscription_id": "sub-7",
+                        "event": "tx_status",
+                        "data": { "status": "FINALIZED", "included_block": "42" }
+                    }
+                });
+                let _ = ws.send(Message::Text(notif.to_string().into())).await;
+            }
+        });
+        let ok = RpcClient::new(&format!("http://{addr}"))
+            .wait_for_tx_terminal_with_timeouts(
+                &"aa".repeat(32),
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok["status"], "FINALIZED");
+        assert_eq!(ok["included_block"], "42");
     }
 }

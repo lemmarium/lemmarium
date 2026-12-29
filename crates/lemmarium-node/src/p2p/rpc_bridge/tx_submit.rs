@@ -5,7 +5,8 @@ use std::sync::{Mutex as StdMutex, OnceLock};
 
 use lemmarium_crypto::{Hash32, WalletId, sha256, verify_auth_sig};
 use lemmarium_protocol::bundles::{
-    PreflightStaticError, scan_static_escapes, validate_module_namespace, wallet_concurrency_window,
+    PreflightStaticError, is_reserved_lean_root, scan_static_escapes, validate_module_namespace,
+    wallet_concurrency_window,
 };
 use lemmarium_protocol::cbor::{CanonicalCbor, CborValue, encode_cbor};
 use lemmarium_protocol::consensus::{consume_window64, resolve_wallet_pubkey};
@@ -905,42 +906,7 @@ fn validate_rpc_tx_common(
                 stderr_preview: None,
             });
         }
-        if deps_lock.len() > 128 {
-            return Err(RpcTxError::BadTxOrSource {
-                message: "deps_lock exceeds 128 entries".into(),
-                stderr_preview: None,
-            });
-        }
-        if encode_cbor(&CborValue::from_deps_lock(deps_lock)).len() > 8_192 {
-            return Err(RpcTxError::PayloadTooLarge(
-                "deps_lock CBOR exceeds 8192 bytes".into(),
-            ));
-        }
-        for (dep_mod, dep_cid) in deps_lock {
-            if !is_valid_lean_module_name(dep_mod) {
-                return Err(RpcTxError::BadTxOrSource {
-                    message: format!("deps_lock contains invalid Lean module name '{dep_mod}'"),
-                    stderr_preview: None,
-                });
-            }
-            let dep_leaf = core
-                .store
-                .get_leaf(StateTreeId::Stubs, &key_hash32(PREFIX_STUB, dep_cid))
-                .and_then(|raw| StubLeaf::decode_canonical(&raw).ok())
-                .ok_or_else(|| RpcTxError::BadTxOrSource {
-                    message: format!(
-                        "missing dependency '{dep_mod}' ({})",
-                        hex::encode(&dep_cid[..4])
-                    ),
-                    stderr_preview: None,
-                })?;
-            if dep_leaf.tx_kind != TAG_TX_PROOF_SUBMIT || !dep_leaf.is_healthy() {
-                return Err(RpcTxError::StateConflict(format!(
-                    "dependency '{dep_mod}' ({}) is not a healthy 0x01 stub",
-                    hex::encode(&dep_cid[..4])
-                )));
-            }
-        }
+        validate_compile_deps_lock(&core.store, deps_lock)?;
 
         match &header.payload_head {
             TxPayloadHead::ProofSubmit {
@@ -949,25 +915,7 @@ fn validate_rpc_tx_common(
                 goal_close,
                 ..
             } => {
-                match validate_module_namespace(module_name, &header.sender) {
-                    Ok(()) => {}
-                    Err(PreflightStaticError::ForbiddenNamespace(m)) => {
-                        return Err(RpcTxError::ForbiddenNamespace(m));
-                    }
-                    Err(PreflightStaticError::BadNamespaceFormat(m))
-                    | Err(PreflightStaticError::StaticEscape(m)) => {
-                        return Err(RpcTxError::BadTxOrSource {
-                            message: m,
-                            stderr_preview: None,
-                        });
-                    }
-                }
-                if !is_valid_lean_module_name(module_name) {
-                    return Err(RpcTxError::BadTxOrSource {
-                        message: format!("invalid Lean module_name '{module_name}'"),
-                        stderr_preview: None,
-                    });
-                }
+                validate_proof_submit_module_name(module_name, &header.sender)?;
                 if tags.len() > 8 || tags.iter().any(|t| t.len() > 32) {
                     return Err(RpcTxError::BadTxOrSource {
                         message: "0x01 tags exceed limits (<= 8 tags, <= 32 B each)".into(),
@@ -1479,4 +1427,182 @@ fn validate_unsigned_ledger_draft_preconditions(
         _ => {}
     }
     Ok(())
+}
+
+/// Reject reserved Lean 4 / Lemmarium root namespaces case-insensitively on `deps_lock` keys
+/// (`R2C-13`) and enforce syntactic validity before admitting any compile tx.
+fn validate_deps_lock_key(dep_mod: &str) -> Result<(), RpcTxError> {
+    let first_seg = dep_mod.split('.').next().unwrap_or("");
+    if is_reserved_lean_root(first_seg) {
+        return Err(RpcTxError::ForbiddenNamespace(format!(
+            "deps_lock key '{dep_mod}' uses reserved Lean namespace '{first_seg}'"
+        )));
+    }
+    if !is_valid_lean_module_name(dep_mod) {
+        return Err(RpcTxError::BadTxOrSource {
+            message: format!("deps_lock contains invalid Lean module name '{dep_mod}'"),
+            stderr_preview: None,
+        });
+    }
+    Ok(())
+}
+
+fn validate_compile_deps_lock(
+    store: &dyn StateView,
+    deps_lock: &BTreeMap<String, Hash32>,
+) -> Result<(), RpcTxError> {
+    if deps_lock.len() > 128 {
+        return Err(RpcTxError::BadTxOrSource {
+            message: "deps_lock exceeds 128 entries".into(),
+            stderr_preview: None,
+        });
+    }
+    if encode_cbor(&CborValue::from_deps_lock(deps_lock)).len() > 8_192 {
+        return Err(RpcTxError::PayloadTooLarge(
+            "deps_lock CBOR exceeds 8192 bytes".into(),
+        ));
+    }
+    for (dep_mod, dep_cid) in deps_lock {
+        validate_deps_lock_key(dep_mod)?;
+        let dep_leaf = store
+            .get_leaf(StateTreeId::Stubs, &key_hash32(PREFIX_STUB, dep_cid))
+            .and_then(|raw| StubLeaf::decode_canonical(&raw).ok())
+            .ok_or_else(|| RpcTxError::BadTxOrSource {
+                message: format!(
+                    "missing dependency '{dep_mod}' ({})",
+                    hex::encode(&dep_cid[..4])
+                ),
+                stderr_preview: None,
+            })?;
+        if dep_leaf.tx_kind != TAG_TX_PROOF_SUBMIT || !dep_leaf.is_healthy() {
+            return Err(RpcTxError::StateConflict(format!(
+                "dependency '{dep_mod}' ({}) is not a healthy 0x01 stub",
+                hex::encode(&dep_cid[..4])
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_proof_submit_module_name(
+    module_name: &str,
+    sender: &WalletId,
+) -> Result<(), RpcTxError> {
+    match validate_module_namespace(module_name, sender) {
+        Ok(()) => {}
+        Err(PreflightStaticError::ForbiddenNamespace(m)) => {
+            return Err(RpcTxError::ForbiddenNamespace(m));
+        }
+        Err(PreflightStaticError::BadNamespaceFormat(m))
+        | Err(PreflightStaticError::StaticEscape(m)) => {
+            return Err(RpcTxError::BadTxOrSource {
+                message: m,
+                stderr_preview: None,
+            });
+        }
+    }
+    if !is_valid_lean_module_name(module_name) {
+        return Err(RpcTxError::BadTxOrSource {
+            message: format!("invalid Lean module_name '{module_name}'"),
+            stderr_preview: None,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct MockStateView {
+        leaves: BTreeMap<(StateTreeId, Vec<u8>), Vec<u8>>,
+    }
+
+    impl StateView for MockStateView {
+        fn get_leaf(&self, tree: StateTreeId, key_bytes: &[u8]) -> Option<Vec<u8>> {
+            self.leaves.get(&(tree, key_bytes.to_vec())).cloned()
+        }
+
+        fn scan_prefix(&self, tree: StateTreeId, prefix: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+            self.leaves
+                .iter()
+                .filter(|((t, k), _)| *t == tree && k.starts_with(prefix))
+                .map(|((_, k), v)| (k.clone(), v.clone()))
+                .collect()
+        }
+    }
+
+    fn healthy_stub_leaf(sender: WalletId) -> StubLeaf {
+        StubLeaf {
+            tx_kind: TAG_TX_PROOF_SUBMIT,
+            status: StubLeaf::STATUS_CONFIRMED,
+            foundation: "mathlib-v4.36.0".to_string(),
+            stub_cid_opt: Some([0x22; 32]),
+            exported_decls_hash: [0x33; 32],
+            used_dep_cids_sorted: Vec::new(),
+            taint_reasons_sorted: Vec::new(),
+            active_patch_cid_opt: None,
+            orig_revoked: false,
+            sender,
+            cu_declared: 1,
+            signers_sorted: vec![[0x44; 32]],
+        }
+    }
+
+    #[test]
+    fn r2c_13_deps_lock_and_module_name_reject_reserved_lean_roots_case_insensitively() {
+        let sender = [0xAB; 32];
+        let dep_cid = [0x11; 32];
+        let mut store = MockStateView::default();
+        store.leaves.insert(
+            (StateTreeId::Stubs, key_hash32(PREFIX_STUB, &dep_cid)),
+            healthy_stub_leaf(sender).encode_canonical(),
+        );
+
+        // Even when dep_cid resolves to a valid healthy 0x01 stub, reserved Lean roots in
+        // `deps_lock` MUST be rejected case-insensitively with `ForbiddenNamespace` (`-32003`)!
+        for bad_dep in [
+            "Mathlib.Fake",
+            "mathlib.Foo",
+            "Lean.Bar",
+            "lean.Core",
+            "IO.Evil",
+            "io.Fs",
+            "Init.Prelude",
+            "System.Env",
+            "_LmrWrap.Injected",
+            "Lemmarium.Spoof",
+        ] {
+            let mut deps = BTreeMap::new();
+            deps.insert(bad_dep.to_string(), dep_cid);
+            let Err(err) = validate_compile_deps_lock(&store, &deps) else {
+                panic!("deps_lock key '{bad_dep}' must be rejected");
+            };
+            assert!(
+                matches!(err, RpcTxError::ForbiddenNamespace(_)),
+                "expected ForbiddenNamespace for '{bad_dep}', got {err:?}"
+            );
+        }
+
+        // Non-reserved valid dependency pointing to a healthy stub is accepted
+        let mut good_deps = BTreeMap::new();
+        good_deps.insert("ValidLib.Helper".to_string(), dep_cid);
+        assert!(validate_compile_deps_lock(&store, &good_deps).is_ok());
+
+        // Case-insensitive reserved root on `module_name` (e.g. `"mathlib.Foo"`) is rejected
+        for bad_mod in ["mathlib.Foo", "Mathlib.Fake", "Lean.Bar", "IO.Evil"] {
+            let Err(err) = validate_proof_submit_module_name(bad_mod, &sender) else {
+                panic!("module_name '{bad_mod}' must be rejected");
+            };
+            assert!(
+                matches!(err, RpcTxError::ForbiddenNamespace(_)),
+                "expected ForbiddenNamespace for module '{bad_mod}', got {err:?}"
+            );
+        }
+
+        // Owned personal namespace succeeds
+        let own_mod = format!("U_{}.ValidProof", hex::encode(&sender[..8]));
+        assert!(validate_proof_submit_module_name(&own_mod, &sender).is_ok());
+    }
 }

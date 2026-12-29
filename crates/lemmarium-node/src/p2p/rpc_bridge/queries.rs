@@ -1,6 +1,7 @@
 //! Read & admin query methods on `LiveNodeHandle` (`SPEC-05 §3.1, §3.3, §3.4, §6`).
 
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 use lemmarium_crypto::{Hash32, NodeId, WalletId};
 use lemmarium_protocol::bundles::{StubStateStatus, wallet_concurrency_window};
@@ -8,20 +9,22 @@ use lemmarium_protocol::cbor::{CanonicalCbor, decode_strict_cbor};
 use lemmarium_protocol::executor::{BlockHistoryView, bft_quorum_for_roster};
 use lemmarium_protocol::merkle::chunk_root;
 use lemmarium_protocol::state_leaves::{
-    GasSingletonLeaf, LipStateLeaf, PREFIX_DA_CONFIRMED, PREFIX_LIP_STATE, PREFIX_REJECT,
-    PREFIX_STUB, PREFIX_WALLET, RejectLeaf, StubLeaf, U64Leaf, WalletLeaf, key_gas_singleton,
-    key_hash32,
+    GasSingletonLeaf, LipStateLeaf, PREFIX_DA_CONFIRMED, PREFIX_GAS_SINGLETON, PREFIX_LIP_STATE,
+    PREFIX_REJECT, PREFIX_STUB, PREFIX_WALLET, RejectLeaf, StubLeaf, U64Leaf, WalletLeaf,
+    key_gas_singleton, key_hash32,
 };
 use lemmarium_protocol::state_view::{StateTreeId, StateView};
 use lemmarium_protocol::types::{
-    ArchiveSealCommitment, Block, BlockHeader, CommitteeOutcome, FinalityCert,
+    ArchiveSealCommitment, Block, BlockBody, BlockHeader, CommitteeOutcome, FinalityCert,
+    TxEnvelope, TxExecutionRecord, TxHeader,
 };
 
 use crate::archive::{SourceLookupOutcome, decode_wire_zstd};
 use crate::bundles::{BundleKind, BundleLookupError, BundleManifest};
 use crate::p2p::node::{
-    NodeCore, maybe_seal_new_sectors_and_heartbeat, seal_pending_sectors_inner,
+    NodeCore, RpcTrackedTx, maybe_seal_new_sectors_and_heartbeat, seal_pending_sectors_inner,
 };
+use crate::storage::StateLeafMutation;
 
 use super::{
     AccountInfoSnapshot, AdminNodeInfo, AdminPeerInfo, BlockDetailMode, BlockPageItem,
@@ -528,67 +531,17 @@ impl LiveNodeHandle {
             }));
         }
 
-        // 4. Check preconfirmed `0x80` / `0x81` in `pending_records` or `records_by_cert`
-        if let Some(rec) = core.pending_records.get(tx_cid).or_else(|| {
-            core.records_by_cert
-                .iter()
-                .find(|((cid, _), _)| cid == tx_cid)
-                .map(|(_, r)| r)
-        }) {
-            let status = if rec.outcome_cert.outcome.verdict_kind == CommitteeOutcome::VERDICT_PASS {
-                "PRECONFIRMED"
-            } else {
-                "REJECTED_UNINCLUDED"
-            };
-            return Ok(Some(TxInfoSnapshot {
-                tx_cid: *tx_cid,
-                status: status.to_string(),
-                included_block: None,
-                da_confirmed: false,
-                da_confirmed_block: None,
-                execution_record_opt: Some(rec.clone()),
-                stderr_preview,
-            }));
-        }
-
-        // 5. Check in-committee / queued / expired mempools & RPC tracker
-        if core.committee_escalations.contains_key(tx_cid) {
-            return Ok(Some(TxInfoSnapshot {
-                tx_cid: *tx_cid,
-                status: "IN_COMMITTEE".to_string(),
-                included_block: None,
-                da_confirmed: false,
-                da_confirmed_block: None,
-                execution_record_opt: None,
-                stderr_preview,
-            }));
-        }
-        if core.pending_ledger_txs.iter().any(|t| &t.tx_cid() == tx_cid)
-            || core.pending_disputes.iter().any(|t| &t.tx_cid() == tx_cid)
-        {
-            return Ok(Some(TxInfoSnapshot {
-                tx_cid: *tx_cid,
-                status: "QUEUED_RPC".to_string(),
-                included_block: None,
-                da_confirmed: false,
-                da_confirmed_block: None,
-                execution_record_opt: None,
-                stderr_preview,
-            }));
-        }
-        if let Some(tr) = core.rpc_tracked.get(tx_cid) {
-            return Ok(Some(TxInfoSnapshot {
-                tx_cid: *tx_cid,
-                status: tr.status.clone(),
-                included_block: None,
-                da_confirmed: false,
-                da_confirmed_block: None,
-                execution_record_opt: None,
-                stderr_preview: tr.stderr_preview.clone(),
-            }));
-        }
-
-        Ok(None)
+        // 4-5. Check terminal RPC tracker states (`SUPERSEDED` / `EXPIRED`, `R2C-11`),
+        //      preconfirmed records, in-committee escalations & queued mempools.
+        Ok(lookup_uncommitted_tx_info(
+            tx_cid,
+            &core.rpc_tracked,
+            &core.pending_records,
+            &core.records_by_cert,
+            &core.committee_escalations,
+            &core.pending_ledger_txs,
+            &core.pending_disputes,
+        ))
     }
 
     pub fn blocks_range(
@@ -618,7 +571,7 @@ impl LiveNodeHandle {
             });
         }
         let soft_cap_bytes: usize = 4 * 1024 * 1024;
-        let first_block_floor_bytes: usize = 8 * 1024 * 1024;
+        let first_block_ceiling_bytes: usize = 16 * 1024 * 1024;
         let mut approx_bytes = 0usize;
         let mut blocks = Vec::new();
         let mut cur = start;
@@ -633,15 +586,12 @@ impl LiveNodeHandle {
                     else {
                         break;
                     };
-                    let est = header
-                        .encode_canonical()
-                        .len()
-                        .saturating_add(finality_cert.encode_canonical().len());
+                    let est = estimate_header_and_cert_json_bytes(&header, &finality_cert);
                     if !blocks.is_empty() && approx_bytes.saturating_add(est) > soft_cap_bytes {
                         break;
                     }
-                    if blocks.is_empty() && est > first_block_floor_bytes {
-                        return Err("single block header exceeds 8 MiB response ceiling".into());
+                    if blocks.is_empty() && est > first_block_ceiling_bytes {
+                        return Err("single block header exceeds 16 MiB response ceiling".into());
                     }
                     approx_bytes = approx_bytes.saturating_add(est);
                     BlockPageItem {
@@ -663,16 +613,13 @@ impl LiveNodeHandle {
                     else {
                         break;
                     };
-                    let est = header
-                        .encode_canonical()
-                        .len()
-                        .saturating_add(body.encode_canonical().len())
-                        .saturating_add(finality_cert.encode_canonical().len());
+                    let est = estimate_header_and_cert_json_bytes(&header, &finality_cert)
+                        .saturating_add(estimate_body_json_bytes(&body));
                     if !blocks.is_empty() && approx_bytes.saturating_add(est) > soft_cap_bytes {
                         break;
                     }
-                    if blocks.is_empty() && est > first_block_floor_bytes {
-                        return Err("single block exceeds 8 MiB response ceiling".into());
+                    if blocks.is_empty() && est > first_block_ceiling_bytes {
+                        return Err("single block exceeds 16 MiB response ceiling".into());
                     }
                     approx_bytes = approx_bytes.saturating_add(est);
                     BlockPageItem {
@@ -701,27 +648,19 @@ impl LiveNodeHandle {
                         .store
                         .get_block_state_deltas(cur)
                         .map_err(|e| e.to_string())?;
-                    let est: usize = header
-                        .encode_canonical()
-                        .len()
-                        .saturating_add(finality_cert.encode_canonical().len())
+                    let est: usize = estimate_header_and_cert_json_bytes(&header, &finality_cert)
                         .saturating_add(
                             records
                                 .iter()
-                                .map(|r| r.encode_canonical().len())
+                                .map(estimate_tx_record_json_bytes)
                                 .fold(0usize, usize::saturating_add),
                         )
-                        .saturating_add(
-                            deltas
-                                .iter()
-                                .map(|(_, k, v)| k.len().saturating_add(v.as_ref().map_or(0, Vec::len)))
-                                .fold(0usize, usize::saturating_add),
-                        );
+                        .saturating_add(estimate_state_deltas_json_bytes(&deltas));
                     if !blocks.is_empty() && approx_bytes.saturating_add(est) > soft_cap_bytes {
                         break;
                     }
-                    if blocks.is_empty() && est > first_block_floor_bytes {
-                        return Err("single block results exceeds 8 MiB response ceiling".into());
+                    if blocks.is_empty() && est > first_block_ceiling_bytes {
+                        return Err("single block results exceeds 16 MiB response ceiling".into());
                     }
                     approx_bytes = approx_bytes.saturating_add(est);
                     BlockPageItem {
@@ -751,28 +690,20 @@ impl LiveNodeHandle {
                         .store
                         .get_block_state_deltas(cur)
                         .map_err(|e| e.to_string())?;
-                    let est: usize = header
-                        .encode_canonical()
-                        .len()
-                        .saturating_add(body.encode_canonical().len())
-                        .saturating_add(finality_cert.encode_canonical().len())
+                    let est: usize = estimate_header_and_cert_json_bytes(&header, &finality_cert)
+                        .saturating_add(estimate_body_json_bytes(&body))
                         .saturating_add(
                             records
                                 .iter()
-                                .map(|r| r.encode_canonical().len())
+                                .map(estimate_tx_record_json_bytes)
                                 .fold(0usize, usize::saturating_add),
                         )
-                        .saturating_add(
-                            deltas
-                                .iter()
-                                .map(|(_, k, v)| k.len().saturating_add(v.as_ref().map_or(0, Vec::len)))
-                                .fold(0usize, usize::saturating_add),
-                        );
+                        .saturating_add(estimate_state_deltas_json_bytes(&deltas));
                     if !blocks.is_empty() && approx_bytes.saturating_add(est) > soft_cap_bytes {
                         break;
                     }
-                    if blocks.is_empty() && est > first_block_floor_bytes {
-                        return Err("single full block exceeds 8 MiB response ceiling".into());
+                    if blocks.is_empty() && est > first_block_ceiling_bytes {
+                        return Err("single full block exceeds 16 MiB response ceiling".into());
                     }
                     approx_bytes = approx_bytes.saturating_add(est);
                     BlockPageItem {
@@ -801,6 +732,20 @@ impl LiveNodeHandle {
         })
     }
 
+    /// Offload SQLite/decompression `blocks_range` work onto a Tokio blocking thread (`R2C-08`)
+    /// so async RPC workers and `tokio::time::timeout` never stall under global `core` mutex load.
+    pub async fn blocks_range_async(
+        &self,
+        from_height_opt: Option<u64>,
+        count: usize,
+        detail: BlockDetailMode,
+    ) -> Result<BlocksRangeSnapshot, String> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || this.blocks_range(from_height_opt, count, detail))
+            .await
+            .map_err(|e| format!("blocks_range blocking task failed: {e}"))?
+    }
+
     pub fn get_bundle_manifest(
         &self,
         kind: BundleKind,
@@ -818,6 +763,21 @@ impl LiveNodeHandle {
     ) -> Result<Vec<u8>, BundleLookupError> {
         let core = self.inner.core.lock().unwrap();
         core.bundles.get_chunk(kind, height, index)
+    }
+
+    /// Offload disk-backed rolling bundle chunk reads onto a Tokio blocking thread (`R2C-08`).
+    pub async fn get_bundle_chunk_async(
+        &self,
+        kind: BundleKind,
+        height: u64,
+        index: usize,
+    ) -> Result<Vec<u8>, BundleLookupError> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || this.get_bundle_chunk(kind, height, index))
+            .await
+            .map_err(|e| {
+                BundleLookupError::Io(format!("get_bundle_chunk blocking task failed: {e}"))
+            })?
     }
 
     pub fn export_bundle_now(&self, kind: BundleKind) -> Result<BundleManifest, String> {
@@ -975,4 +935,356 @@ fn compute_unknown_lip_alerts(
 
     alerts.sort_by_key(|a| a.lip_id);
     alerts
+}
+
+fn lookup_uncommitted_tx_info(
+    tx_cid: &Hash32,
+    rpc_tracked: &BTreeMap<Hash32, RpcTrackedTx>,
+    pending_records: &BTreeMap<Hash32, TxExecutionRecord>,
+    records_by_cert: &BTreeMap<(Hash32, Hash32), TxExecutionRecord>,
+    committee_escalations: &BTreeMap<Hash32, (TxEnvelope, u8, Instant)>,
+    pending_ledger_txs: &[TxHeader],
+    pending_disputes: &[TxHeader],
+) -> Option<TxInfoSnapshot> {
+    let tracked_opt = rpc_tracked.get(tx_cid);
+    let stderr_preview = tracked_opt.and_then(|t| t.stderr_preview.clone());
+
+    // Terminal tracker statuses (`SUPERSEDED` / `EXPIRED`, `R2C-11`) take precedence over any
+    // stale escalation, preconfirm, or mempool entries once committed on-chain lookups miss.
+    if let Some(tr) = tracked_opt
+        && matches!(tr.status.as_str(), "SUPERSEDED" | "EXPIRED")
+    {
+        return Some(TxInfoSnapshot {
+            tx_cid: *tx_cid,
+            status: tr.status.clone(),
+            included_block: None,
+            da_confirmed: false,
+            da_confirmed_block: None,
+            execution_record_opt: None,
+            stderr_preview: tr.stderr_preview.clone(),
+        });
+    }
+
+    // 4. Check preconfirmed `0x80` / `0x81` in `pending_records` or `records_by_cert`
+    if let Some(rec) = pending_records.get(tx_cid).or_else(|| {
+        records_by_cert
+            .iter()
+            .find(|((cid, _), _)| cid == tx_cid)
+            .map(|(_, r)| r)
+    }) {
+        let status = if rec.outcome_cert.outcome.verdict_kind == CommitteeOutcome::VERDICT_PASS {
+            "PRECONFIRMED"
+        } else {
+            "REJECTED_UNINCLUDED"
+        };
+        return Some(TxInfoSnapshot {
+            tx_cid: *tx_cid,
+            status: status.to_string(),
+            included_block: None,
+            da_confirmed: false,
+            da_confirmed_block: None,
+            execution_record_opt: Some(rec.clone()),
+            stderr_preview,
+        });
+    }
+
+    // 5. Check in-committee / queued / tracked mempools
+    if committee_escalations.contains_key(tx_cid) {
+        return Some(TxInfoSnapshot {
+            tx_cid: *tx_cid,
+            status: "IN_COMMITTEE".to_string(),
+            included_block: None,
+            da_confirmed: false,
+            da_confirmed_block: None,
+            execution_record_opt: None,
+            stderr_preview,
+        });
+    }
+    if pending_ledger_txs.iter().any(|t| &t.tx_cid() == tx_cid)
+        || pending_disputes.iter().any(|t| &t.tx_cid() == tx_cid)
+    {
+        return Some(TxInfoSnapshot {
+            tx_cid: *tx_cid,
+            status: "QUEUED_RPC".to_string(),
+            included_block: None,
+            da_confirmed: false,
+            da_confirmed_block: None,
+            execution_record_opt: None,
+            stderr_preview,
+        });
+    }
+    if let Some(tr) = tracked_opt {
+        return Some(TxInfoSnapshot {
+            tx_cid: *tx_cid,
+            status: tr.status.clone(),
+            included_block: None,
+            da_confirmed: false,
+            da_confirmed_block: None,
+            execution_record_opt: None,
+            stderr_preview: tr.stderr_preview.clone(),
+        });
+    }
+
+    None
+}
+
+fn json_escaped_str_len(bytes: &[u8]) -> usize {
+    let mut len = 2usize; // enclosing quotes
+    for &b in bytes {
+        len = len.saturating_add(match b {
+            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 2,
+            0x00..=0x1f => 6,
+            _ => 1,
+        });
+    }
+    len
+}
+
+fn estimate_header_and_cert_json_bytes(header: &BlockHeader, fc: &FinalityCert) -> usize {
+    header
+        .encode_canonical()
+        .len()
+        .saturating_mul(2)
+        .saturating_add(512)
+        .saturating_add(
+            fc.encode_canonical()
+                .len()
+                .saturating_mul(2)
+                .saturating_add(fc.precommits.len().saturating_mul(64))
+                .saturating_add(64),
+        )
+}
+
+fn estimate_body_json_bytes(body: &BlockBody) -> usize {
+    body.encode_canonical()
+        .len()
+        .saturating_mul(2)
+        .saturating_add(256)
+        .saturating_add(body.ledger_txs.len().saturating_mul(256))
+        .saturating_add(body.filed_disputes.len().saturating_mul(256))
+        .saturating_add(body.executed_tx_refs.len().saturating_mul(48))
+        .saturating_add(body.resolved_disputes.len().saturating_mul(160))
+        .saturating_add(body.double_sign_slashes.len().saturating_mul(256))
+        .saturating_add(body.node_updates.len().saturating_mul(128))
+        .saturating_add(body.dropped_nodes.len().saturating_mul(48))
+}
+
+/// Estimate JSON size of a `TxExecutionRecord` (`R2C-08`), accounting for `2×` hex expansion on
+/// binary hashes/signatures AND actual Zstd-decompressed UTF-8 sizes of `stub_lean_zstd` and
+/// `goal_statements_zstd` (mirroring `rpc::codec::tx_execution_record_to_json`).
+fn estimate_tx_record_json_bytes(rec: &TxExecutionRecord) -> usize {
+    let header_and_cert = rec
+        .tx_header
+        .encode_canonical()
+        .len()
+        .saturating_mul(2)
+        .saturating_add(rec.outcome_cert.encode_canonical().len().saturating_mul(2))
+        .saturating_add(512)
+        .saturating_add(rec.outcome_cert.attestations.len().saturating_mul(96));
+
+    let stub_json = rec
+        .stub_lean_zstd
+        .as_deref()
+        .and_then(|z| decode_wire_zstd(z, 65_536).ok())
+        .map_or(4, |b| json_escaped_str_len(&b));
+
+    let goals_json: usize = rec
+        .goal_statements_zstd
+        .iter()
+        .filter_map(|z| decode_wire_zstd(z, 131_072).ok())
+        .map(|b| json_escaped_str_len(&b).saturating_add(1))
+        .fold(0usize, usize::saturating_add);
+
+    header_and_cert
+        .saturating_add(stub_json)
+        .saturating_add(goals_json)
+}
+
+/// Estimate JSON size of 4-tree state leaf deltas (`R2C-08`), accounting for `2×` hex encoding
+/// of binary keys and CBOR leaf values plus JSON object overhead.
+fn estimate_state_deltas_json_bytes(deltas: &[StateLeafMutation]) -> usize {
+    let mut total = 160usize;
+    for (_, k, v_opt) in deltas {
+        let key_hex = k.len().saturating_mul(2);
+        let val_hex = v_opt.as_ref().map_or(4, |v| v.len().saturating_mul(2));
+        total = total
+            .saturating_add(key_hex)
+            .saturating_add(val_hex)
+            .saturating_add(64);
+        if k.as_slice() == [PREFIX_GAS_SINGLETON]
+            && let Some(raw) = v_opt
+        {
+            total = total
+                .saturating_add(raw.len().saturating_mul(2))
+                .saturating_add(256);
+        }
+    }
+    total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lemmarium_crypto::{AuthSig, SIG_ALG_ED25519};
+    use lemmarium_protocol::types::{
+        CommitteeOutcomeCert, Network, TxPayloadHead,
+    };
+
+    use crate::archive::encode_wire_zstd;
+
+    fn dummy_tx_header(seq: u64) -> TxHeader {
+        TxHeader {
+            version: 1,
+            network: Network::Devnet,
+            chain_context_hash: [1u8; 32],
+            sender: [2u8; 32],
+            sender_pubkey_opt: None,
+            seq_num: seq,
+            block_ref: 0,
+            payload_head: TxPayloadHead::DevnetAirdrop { recipient: [3u8; 32] },
+            sig: AuthSig {
+                alg_id: SIG_ALG_ED25519,
+                sig_bytes: vec![0u8; 64],
+            },
+        }
+    }
+
+    #[test]
+    fn r2c_08_estimator_counts_decompressed_zstd_and_hex_expansion() {
+        let stub_plain = "theorem foo : True := trivial\n".repeat(2_000); // 60,000 B raw
+        let goal_plain = "def GoalStmt : Prop := True\n".repeat(4_000); // 112,000 B raw
+        let stub_z = encode_wire_zstd(stub_plain.as_bytes()).unwrap();
+        let goal_z = encode_wire_zstd(goal_plain.as_bytes()).unwrap();
+        assert!(
+            stub_z.len() < 512 && goal_z.len() < 512,
+            "test payloads should be highly compressed"
+        );
+
+        let hdr = dummy_tx_header(1);
+        let rec = TxExecutionRecord {
+            tx_header: hdr.clone(),
+            outcome_cert: CommitteeOutcomeCert {
+                attempt: 0,
+                outcome: CommitteeOutcome {
+                    tx_cid: hdr.tx_cid(),
+                    block_ref: 0,
+                    verdict_kind: CommitteeOutcome::VERDICT_PASS,
+                    reject_kind: 0,
+                    verdict_hash: [4u8; 32],
+                    stub_cid: Some([5u8; 32]),
+                    goal_match: 0,
+                    matched_decl: None,
+                    used_dep_cids: Vec::new(),
+                    transitive_axioms: Vec::new(),
+                    exported_decls: Vec::new(),
+                },
+                attestations: Vec::new(),
+            },
+            stub_lean_zstd: Some(stub_z),
+            goal_statements_zstd: vec![goal_z],
+        };
+
+        let raw_cbor_len = rec.encode_canonical().len();
+        let est_json_len = estimate_tx_record_json_bytes(&rec);
+        assert!(raw_cbor_len < 4_096);
+        assert!(
+            est_json_len >= stub_plain.len() + goal_plain.len(),
+            "estimator ({est_json_len}) MUST reflect decompressed UTF-8 sizes, not compressed CBOR ({raw_cbor_len})"
+        );
+
+        let deltas = [(StateTreeId::Stubs, vec![0x11; 33], Some(vec![0xAB; 10_000]))];
+        let delta_est = estimate_state_deltas_json_bytes(&deltas);
+        assert!(
+            delta_est >= 20_066,
+            "state delta estimator ({delta_est}) MUST reflect 2x hex expansion"
+        );
+    }
+
+    #[test]
+    fn r2c_11_superseded_and_expired_override_stale_committee_escalation() {
+        let hdr_sup = dummy_tx_header(10);
+        let cid_sup = hdr_sup.tx_cid();
+        let hdr_exp = dummy_tx_header(11);
+        let cid_exp = hdr_exp.tx_cid();
+        let hdr_act = dummy_tx_header(12);
+        let cid_act = hdr_act.tx_cid();
+
+        let mut rpc_tracked = BTreeMap::new();
+        rpc_tracked.insert(
+            cid_sup,
+            RpcTrackedTx {
+                sender: hdr_sup.sender,
+                seq_num: hdr_sup.seq_num,
+                expires_at_block: 100,
+                in_flight_compile: false,
+                status: "SUPERSEDED".to_string(),
+                stderr_preview: None,
+            },
+        );
+        rpc_tracked.insert(
+            cid_exp,
+            RpcTrackedTx {
+                sender: hdr_exp.sender,
+                seq_num: hdr_exp.seq_num,
+                expires_at_block: 1,
+                in_flight_compile: false,
+                status: "EXPIRED".to_string(),
+                stderr_preview: None,
+            },
+        );
+
+        let mut escalations = BTreeMap::new();
+        for (cid, hdr) in [(cid_sup, hdr_sup), (cid_exp, hdr_exp), (cid_act, hdr_act)] {
+            escalations.insert(
+                cid,
+                (
+                    TxEnvelope {
+                        header: hdr,
+                        blobs: Vec::new(),
+                    },
+                    0u8,
+                    Instant::now(),
+                ),
+            );
+        }
+
+        let empty_rec = BTreeMap::new();
+        let empty_cert = BTreeMap::new();
+
+        let sup_info = lookup_uncommitted_tx_info(
+            &cid_sup,
+            &rpc_tracked,
+            &empty_rec,
+            &empty_cert,
+            &escalations,
+            &[],
+            &[],
+        )
+        .expect("superseded tx must resolve");
+        assert_eq!(sup_info.status, "SUPERSEDED");
+
+        let exp_info = lookup_uncommitted_tx_info(
+            &cid_exp,
+            &rpc_tracked,
+            &empty_rec,
+            &empty_cert,
+            &escalations,
+            &[],
+            &[],
+        )
+        .expect("expired tx must resolve");
+        assert_eq!(exp_info.status, "EXPIRED");
+
+        let act_info = lookup_uncommitted_tx_info(
+            &cid_act,
+            &rpc_tracked,
+            &empty_rec,
+            &empty_cert,
+            &escalations,
+            &[],
+            &[],
+        )
+        .expect("active escalation tx must resolve");
+        assert_eq!(act_info.status, "IN_COMMITTEE");
+    }
 }

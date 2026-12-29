@@ -77,7 +77,6 @@ fn make_rpc_genesis(
     params.archive_audit_interval_blocks = 5;
     params.da_required_copies = 2;
     params.tx_inclusion_window_blocks = 4; // short window to verify N07 auto-release quickly!
-    params.lease_expiry_blocks = 80;
     params.seal_sector_chunks = 2;
     params.seal_sloth_rounds = 2;
     params.seal_grace_blocks = 2;
@@ -1243,7 +1242,15 @@ async fn test_m3_rpc_01_public_4_routes_10_methods_strict_json_n07_ws_bundles_ad
     // 7d. `stub --module ... --verify` (light-client 256-bit JMT + explicit freshness unconfirmed banner!)
     let cli_stub = run_cli(
         &cli_bin,
-        &["stub", "--rpc", &rpc_url, "--module", &cli_mod, "--verify"],
+        &[
+            "stub",
+            "--rpc",
+            &rpc_url,
+            "--module",
+            &cli_mod,
+            "--verify",
+            "--allow-unanchored-devnet",
+        ],
     )
     .await;
     assert_eq!(cli_stub["light_client_verification"]["verified"], true);
@@ -1256,17 +1263,51 @@ async fn test_m3_rpc_01_public_4_routes_10_methods_strict_json_n07_ws_bundles_ad
         "single-RPC light verification MUST display SPEC-05 §5 unconfirmed freshness banner!"
     );
 
-    // 7e. `sync-catalog`: cold GoalBundle + StubBundle JMT verification + intraday `results` catch-up!
+    // 7e. `sync-catalog`: zero-trust `--genesis` + `--trusted-checkpoint` StateSnapshot + StubBundle + intraday `results` catch-up!
+    let genesis_cbor_path = root_dir.join("genesis.cbor");
+    std::fs::write(&genesis_cbor_path, genesis.encode_canonical()).unwrap();
+    let genesis_cbor_str = genesis_cbor_path.to_string_lossy().to_string();
     let cat_dir = root_dir.join("local_catalog");
     let cat_dir_str = cat_dir.to_string_lossy().to_string();
+    let trusted_cp = format!("{}:{}", st_man.height, hex::encode(expected_st_sha));
     let cli_sync = run_cli(
         &cli_bin,
-        &["sync-catalog", "--rpc", &rpc_url, "--out", &cat_dir_str],
+        &[
+            "sync-catalog",
+            "--rpc",
+            &rpc_url,
+            "--out",
+            &cat_dir_str,
+            "--genesis",
+            &genesis_cbor_str,
+            "--trusted-checkpoint",
+            &trusted_cp,
+        ],
     )
     .await;
     assert!(cli_sync["cold_boot_height"].is_string());
     assert_eq!(cli_sync["goals_verified"], 1);
     assert!(cli_sync["stubs_verified"].as_u64().unwrap() >= 1);
+    // Catalog-anchored `stub --verify --catalog` MUST succeed with cryptographic FinalityCert quorum!
+    let cli_stub_anchored = run_cli(
+        &cli_bin,
+        &[
+            "stub",
+            "--rpc",
+            &rpc_url,
+            "--module",
+            &cli_mod,
+            "--verify",
+            "--catalog",
+            &cat_dir_str,
+        ],
+    )
+    .await;
+    assert_eq!(cli_stub_anchored["light_client_verification"]["verified"], true);
+    assert_eq!(
+        cli_stub_anchored["light_client_verification"]["status"],
+        "FINALIZED"
+    );
     // Verify local catalog.sqlite has BOTH the original proof stub AND the newer CLI ML-DSA-44 stub!
     let cat_conn = rusqlite::Connection::open(cat_dir.join("catalog.sqlite")).unwrap();
     let stub_cnt: i64 = cat_conn
@@ -1846,21 +1887,73 @@ async fn test_m3_rpc_03_standalone_lemmarium_node_binary_startup_flags_and_cli_e
 
     let stub_verify = run_cli(
         &cli_bin,
-        &["stub", "--rpc", &rpc_url, "--module", &mod_name, "--verify"],
+        &[
+            "stub",
+            "--rpc",
+            &rpc_url,
+            "--module",
+            &mod_name,
+            "--verify",
+            "--allow-unanchored-devnet",
+        ],
     )
     .await;
     assert_eq!(stub_verify["light_client_verification"]["verified"], true);
     assert_eq!(stub_verify["light_client_verification"]["status"], "FINALIZED");
 
-    // Zero-trust cold catalog sync (verifies `devnet/welcome` GoalBundle + intraday `StandaloneProof`!)
+    // Zero-trust cold catalog sync via `--trusted-checkpoint` StateSnapshot + StubBundle + intraday `StandaloneProof`!
+    let snap_man_resp = rpc_call(
+        &http,
+        &rpc_url,
+        "lmr_getBundleManifest",
+        json!({ "kind": "state" }),
+    )
+    .await;
+    let snap_res = &snap_man_resp["result"];
+    let trusted_cp = format!(
+        "{}:{}",
+        snap_res["height"].as_str().expect("state snapshot height"),
+        snap_res["manifest_sha256"]
+            .as_str()
+            .expect("state snapshot manifest_sha256"),
+    );
     let cat_dir = root_dir.join("cat_out");
     let cat_dir_str = cat_dir.to_string_lossy().to_string();
+    let genesis_cbor_str = data_dir.join("genesis.cbor").to_string_lossy().to_string();
     let cat_sync = run_cli(
         &cli_bin,
-        &["sync-catalog", "--rpc", &rpc_url, "--out", &cat_dir_str],
+        &[
+            "sync-catalog",
+            "--rpc",
+            &rpc_url,
+            "--out",
+            &cat_dir_str,
+            "--genesis",
+            &genesis_cbor_str,
+            "--trusted-checkpoint",
+            &trusted_cp,
+        ],
     )
     .await;
     assert_eq!(cat_sync["goals_verified"], 1);
+    let stub_verify_anchored = run_cli(
+        &cli_bin,
+        &[
+            "stub",
+            "--rpc",
+            &rpc_url,
+            "--module",
+            &mod_name,
+            "--verify",
+            "--catalog",
+            &cat_dir_str,
+        ],
+    )
+    .await;
+    assert_eq!(
+        stub_verify_anchored["light_client_verification"]["verified"],
+        true
+    );
     let cat_conn = rusqlite::Connection::open(cat_dir.join("catalog.sqlite")).unwrap();
     let welcome_stmt: String = cat_conn
         .query_row(

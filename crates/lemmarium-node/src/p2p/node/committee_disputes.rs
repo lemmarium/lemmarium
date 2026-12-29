@@ -20,6 +20,7 @@ use lemmarium_protocol::executor::{
     verify_review_vote_for_pool,
 };
 use lemmarium_protocol::merkle::chunk_root;
+use lemmarium_protocol::params::ProtocolParams;
 use lemmarium_protocol::state_leaves::{
     CaseLeaf, GasSingletonLeaf, Hash32Leaf, PREFIX_CASE, PREFIX_MODULE_LOCK, PREFIX_REJECT,
     PREFIX_STUB, PREFIX_WALLET, StubLeaf, WalletLeaf, key_gas_singleton, key_hash32,
@@ -31,9 +32,11 @@ use lemmarium_protocol::types::{
     NodeControlEnvelope, NodeHeartbeatUpdate, ReviewCert, ReviewRuling, ReviewVote, StreamStatus,
     TAG_COMMITTEE_COMMIT, TAG_COMMITTEE_CONFIRM, TAG_COMMITTEE_PROPOSE, TAG_COMMITTEE_REJECT,
     TAG_COMMITTEE_REVEAL, TAG_DA_PUSH_SOURCE, TAG_GENESIS_READY, TAG_LEDGER_TX_FORWARD,
-    TAG_REVIEW_CERT, TAG_REVIEW_VOTE, TxEnvelope, TxExecutionRecord, TxHeader, TxPayloadHead,
+    TAG_REVIEW_CERT, TAG_REVIEW_VOTE, TAG_TX_PROOF_SUBMIT, TxEnvelope, TxExecutionRecord, TxHeader,
+    TxPayloadHead,
 };
 use lemmarium_verifier::{DepStubInput, VerifyRequest};
+use tokio::sync::OwnedSemaphorePermit;
 
 use crate::archive::{DaPushOutcome, decode_wire_zstd};
 use crate::p2p::peer_dir::{
@@ -47,7 +50,9 @@ use super::archive_da::{
     broadcast_da_receipt_to_witnesses, ingest_committee_record, on_chain_sealed_sectors,
     verify_and_store_da_receipt,
 };
-use super::bft_driver::{ignition_seed_pubkeys, resolve_effective_pre_roster};
+use super::bft_driver::{
+    ignition_barrier_satisfied, ignition_seed_pubkeys, resolve_effective_pre_roster,
+};
 use super::wire_server::{
     get_or_connect_peer, insert_known_endpoint_bounded, send_one_way_typed_timeout,
     snapshot_active_roster_ids,
@@ -210,9 +215,14 @@ impl LiveP2pNode {
                 .auth_keypair
                 .sign_deterministic(&dig)
                 .map_err(|e| e.to_string())?;
-            let entry = core.genesis_ready_sigs.entry(ctx).or_default();
-            entry.insert(self.inner.node_id, msg.clone());
-            (msg, entry.len())
+            let count = {
+                let entry = core.genesis_ready_sigs.entry(ctx).or_default();
+                entry.insert(self.inner.node_id, msg.clone());
+                entry.len()
+            };
+            // R2A-10: Persist ignition immediately once 100% of seeds have signed!
+            let _ = ignition_barrier_satisfied(&core, h_next);
+            (msg, count)
         };
         let peers: Vec<NodeId> = self.inner.peers.read().await.keys().copied().collect();
         for p in peers {
@@ -448,17 +458,29 @@ pub(super) async fn handle_node_control(
 
 pub(super) async fn handle_committee_propose_stream(
     node: Arc<NodeInner>,
-    val: &CborValue,
+    prop: CommitteePropose,
     mut send: SendStream,
 ) {
-    if let Ok(prop) = CommitteePropose::from_cbor(val) {
-        let _ = write_status(&mut send, StreamStatus::Ok).await;
-        let _ = send.finish();
-        let _ = handle_committee_propose(node, prop).await;
-        return;
+    // R2A-05: Perform ONLY fast synchronous admission checks on the wire stream so
+    // `peer_stream_sem` and inbound byte permits are released immediately! Heavy Zstd,
+    // dependency loading, and `verifier.verify` run asynchronously under `committee_queue_sem`.
+    match admit_committee_propose_fast(&node, &prop) {
+        Ok(CommitteeAdmit::AlreadyDone) => {
+            let _ = write_status(&mut send, StreamStatus::Ok).await;
+            let _ = send.finish();
+        }
+        Ok(CommitteeAdmit::Admitted(work)) => {
+            let _ = write_status(&mut send, StreamStatus::Ok).await;
+            let _ = send.finish();
+            tokio::spawn(async move {
+                let _ = run_committee_propose_work(node, prop, *work).await;
+            });
+        }
+        Err(status) => {
+            let _ = write_status(&mut send, status).await;
+            let _ = send.finish();
+        }
     }
-    let _ = write_status(&mut send, StreamStatus::InvalidMsg).await;
-    let _ = send.finish();
 }
 
 pub(super) async fn handle_committee_commit_stream(
@@ -617,6 +639,8 @@ pub(super) async fn handle_genesis_ready_stream(
                     .entry(gr.chain_context_hash)
                     .or_default()
                     .insert(gr.seed_node_id, gr);
+                // R2A-10: Persist ignition immediately once 100% of seeds have signed!
+                let _ = ignition_barrier_satisfied(&core, h_next);
                 true
             } else {
                 false
@@ -893,43 +917,61 @@ fn select_committee_for_tx(
     .ok_or_else(|| "no valid committee for block_ref".to_string())
 }
 
-async fn handle_committee_propose(
-    node: Arc<NodeInner>,
-    prop: CommitteePropose,
-) -> Result<(), String> {
+struct AdmittedCommitteeWork {
+    _queue_permit: OwnedSemaphorePermit,
+    pool: Vec<NodeId>,
+    params_ref: ProtocolParams,
+    ctx_ref: Hash32,
+}
+
+enum CommitteeAdmit {
+    AlreadyDone,
+    Admitted(Box<AdmittedCommitteeWork>),
+}
+
+/// Fast synchronous admission for `0x50 COMMITTEE_PROPOSE` (`F-09`, `R2A-05`):
+/// validates `TxHeader`, window, committee membership, 64-slot seq, balance, wallet signature,
+/// bounded background queue capacity, `(sender, seq_num)` uniqueness, per-sender session cap,
+/// and reserved balance accounting STRICTLY BEFORE Zstd decompression or spawning verification!
+fn admit_committee_propose_fast(
+    node: &NodeInner,
+    prop: &CommitteePropose,
+) -> Result<CommitteeAdmit, StreamStatus> {
     let hdr = &prop.tx_envelope.header;
     let tx_cid = hdr.tx_cid();
     let attempt = prop.attempt;
     let block_ref = hdr.block_ref;
 
-    // F-09: Full `TxHeader` admission + committee membership + 64-slot seq + balance + wallet sig
-    // STRICTLY BEFORE Zstd decompression (`verify_tx_envelope_blobs`)!
-    let (pool, required_votes, params_ref, ctx_ref) = {
+    let (pool, required_votes, params_ref, ctx_ref, pk, total_debit) = {
         let core = node.core.lock().unwrap();
         if attempt > MAX_COMMITTEE_ATTEMPT {
-            return Err("0x50 attempt > MAX_COMMITTEE_ATTEMPT".into());
+            return Err(StreamStatus::InvalidMsg);
         }
-        if hdr.version != 1 || hdr.network != node.network || !hdr.payload_head.is_compile_tx() {
-            return Err("0x50 invalid TxHeader version/network/kind".into());
+        if hdr.version != 1
+            || hdr.network != node.network
+            || !hdr.payload_head.is_compile_tx()
+            || prop.tx_envelope.blobs.len() != hdr.payload_head.content_manifest().len()
+        {
+            return Err(StreamStatus::InvalidMsg);
         }
         let local_head = core.store.latest_height();
         let h_next = local_head + 1;
         let params_ref = core.store.params_at(block_ref);
         if hdr.encode_canonical().len() > params_ref.max_tx_header_bytes {
-            return Err("0x50 TxHeader exceeds max_tx_header_bytes".into());
+            return Err(StreamStatus::InvalidMsg);
         }
         if block_ref > local_head
             || h_next > block_ref.saturating_add(params_ref.tx_inclusion_window_blocks)
         {
-            return Err("0x50 outside inclusion window".into());
+            return Err(StreamStatus::InvalidMsg);
         }
         // F-09: Freshness guard on initial `attempt == 0` proposals (`local_head - block_ref <= 2`)
         if attempt == 0 && local_head.saturating_sub(block_ref) > 2 {
-            return Err("0x50 stale block_ref for attempt 0".into());
+            return Err(StreamStatus::InvalidMsg);
         }
         let ctx_ref = core.store.active_chain_hash(block_ref);
         if hdr.chain_context_hash != ctx_ref || ctx_ref != core.store.active_chain_hash(h_next) {
-            return Err("0x50 chain_context_hash mismatch".into());
+            return Err(StreamStatus::InvalidMsg);
         }
         if core.committee.is_tx_sealed(&tx_cid)
             || core.pending_records.contains_key(&tx_cid)
@@ -942,36 +984,36 @@ async fn handle_committee_propose(
                 .get_leaf(StateTreeId::Stubs, &key_hash32(PREFIX_REJECT, &tx_cid))
                 .is_some()
         {
-            return Ok(());
+            return Ok(CommitteeAdmit::AlreadyDone);
         }
 
-        let cu_declared = hdr
-            .payload_head
-            .compute_units_opt()
-            .ok_or_else(|| "missing cu_declared".to_string())?;
+        let Some(cu_declared) = hdr.payload_head.compute_units_opt() else {
+            return Err(StreamStatus::InvalidMsg);
+        };
         if cu_declared == 0 || cu_declared > params_ref.max_tx_cu {
-            return Err("0x50 cu_declared out of bounds".into());
+            return Err(StreamStatus::InvalidMsg);
         }
         if matches!(hdr.payload_head, TxPayloadHead::GoalCreate { .. }) && cu_declared > 10 {
-            return Err("0x20 cu_declared > 10".into());
+            return Err(StreamStatus::InvalidMsg);
         }
-        let foundation = hdr
-            .payload_head
-            .foundation_opt()
-            .ok_or_else(|| "missing foundation".to_string())?;
+        let Some(foundation) = hdr.payload_head.foundation_opt() else {
+            return Err(StreamStatus::InvalidMsg);
+        };
         if !core
             .store
             .active_foundations_at(block_ref)
             .iter()
             .any(|f| f == foundation)
         {
-            return Err("0x50 foundation not active at block_ref".into());
+            return Err(StreamStatus::InvalidMsg);
         }
 
         // Verify local node is actually in the committee pool BEFORE Zstd decompression!
-        let (pool, req) = select_committee_for_tx(&core.store, hdr, attempt)?;
+        let Ok((pool, req)) = select_committee_for_tx(&core.store, hdr, attempt) else {
+            return Err(StreamStatus::InvalidMsg);
+        };
         if !pool.contains(&node.node_id) {
-            return Err("local node not in committee pool".into());
+            return Err(StreamStatus::InvalidMsg);
         }
 
         // 64-slot sequence window + real-time balance check (`>= total_fee + action_principal`)
@@ -980,13 +1022,13 @@ async fn handle_committee_propose(
             .get_leaf(StateTreeId::Gas, &key_hash32(PREFIX_WALLET, &hdr.sender))
             .and_then(|raw| WalletLeaf::decode_canonical(&raw).ok())
             .unwrap_or_default();
-        consume_window64(wallet_leaf.base_seq, wallet_leaf.bitmap, hdr.seq_num)
-            .map_err(|_| "0x50 seq_num outside 64-slot window or already consumed".to_string())?;
+        if consume_window64(wallet_leaf.base_seq, wallet_leaf.bitmap, hdr.seq_num).is_err() {
+            return Err(StreamStatus::InvalidMsg);
+        }
 
-        let meta_ref = core
-            .store
-            .block_meta(block_ref)
-            .ok_or_else(|| "missing block_meta[block_ref]".to_string())?;
+        let Some(meta_ref) = core.store.block_meta(block_ref) else {
+            return Err(StreamStatus::InvalidMsg);
+        };
         let (priority_tip, action_principal) = match &hdr.payload_head {
             TxPayloadHead::ProofSubmit {
                 priority_tip_lemma, ..
@@ -1004,225 +1046,101 @@ async fn handle_committee_propose(
                 sincerity_deposit_lemma,
                 ..
             } => (*priority_tip_lemma, *sincerity_deposit_lemma),
-            _ => return Err("not a compile tx".into()),
+            _ => return Err(StreamStatus::InvalidMsg),
         };
-        let total_raw_bytes: u64 = hdr
+        let Some(total_raw_bytes) = hdr
             .payload_head
             .content_manifest()
             .iter()
             .try_fold(0u64, |acc, b| acc.checked_add(b.raw_bytes as u64))
-            .ok_or_else(|| "0x50 content_manifest raw_bytes overflow".to_string())?;
-        let f_base = u64::try_from((cu_declared as u128) * (meta_ref.next_base_rate as u128))
-            .map_err(|_| "0x50 f_base overflow".to_string())?;
-        let f_tip = u64::try_from((cu_declared as u128) * (priority_tip as u128))
-            .map_err(|_| "0x50 f_tip overflow".to_string())?;
+        else {
+            return Err(StreamStatus::InvalidMsg);
+        };
+        let Ok(f_base) = u64::try_from((cu_declared as u128) * (meta_ref.next_base_rate as u128))
+        else {
+            return Err(StreamStatus::InvalidMsg);
+        };
+        let Ok(f_tip) = u64::try_from((cu_declared as u128) * (priority_tip as u128)) else {
+            return Err(StreamStatus::InvalidMsg);
+        };
         let stor_rate = calc_storage_rate_per_kib(meta_ref.next_ema_base_rate, &params_ref);
         let f_storage = if total_raw_bytes == 0 {
             0
         } else {
-            u64::try_from((total_raw_bytes.div_ceil(1024) as u128) * (stor_rate as u128))
-                .map_err(|_| "0x50 f_storage overflow".to_string())?
+            let Ok(v) =
+                u64::try_from((total_raw_bytes.div_ceil(1024) as u128) * (stor_rate as u128))
+            else {
+                return Err(StreamStatus::InvalidMsg);
+            };
+            v
         };
-        let total_debit = f_base
+        let Some(total_debit) = f_base
             .checked_add(f_tip)
             .and_then(|x| x.checked_add(f_storage))
             .and_then(|x| x.checked_add(action_principal))
-            .ok_or_else(|| "0x50 total_debit overflow".to_string())?;
+        else {
+            return Err(StreamStatus::InvalidMsg);
+        };
         if wallet_leaf.balance < total_debit {
-            return Err("0x50 insufficient sender balance".into());
+            return Err(StreamStatus::InvalidMsg);
         }
-
-        // Verify wallet signature BEFORE Zstd decompression!
-        let pk = resolve_wallet_pubkey(
+        let Ok(pk) = resolve_wallet_pubkey(
             &hdr.sender,
             wallet_leaf.auth_pubkey_opt.as_ref(),
             hdr.sender_pubkey_opt.as_ref(),
-        )
-        .map_err(|_| "wallet pubkey resolution failed".to_string())?;
-        verify_auth_sig(&pk, &tx_cid, &hdr.sig, &params_ref.enabled_sig_algs)
-            .map_err(|_| "invalid TxHeader signature".to_string())?;
-
-        (pool, req, params_ref, ctx_ref)
+        ) else {
+            return Err(StreamStatus::InvalidMsg);
+        };
+        (pool, req, params_ref, ctx_ref, pk, total_debit)
     };
 
-    // F-07 + P3D-03: Decompress & verify ALL blobs (outside `core` mutex!), returning ALL UTF-8 sources!
-    let decoded_blobs = verify_tx_envelope_blobs(&prop.tx_envelope)?;
-    let source_utf8 = decoded_blobs
-        .first()
-        .cloned()
-        .ok_or_else(|| "missing primary source blob".to_string())?;
-    let subgoal_sources_utf8: Vec<String> = if decoded_blobs.len() > 1 {
-        decoded_blobs[1..].to_vec()
-    } else {
-        Vec::new()
-    };
+    // Verify wallet signature OUTSIDE `node.core` mutex BEFORE admitting a committee session!
+    if verify_auth_sig(&pk, &tx_cid, &hdr.sig, &params_ref.enabled_sig_algs).is_err() {
+        return Err(StreamStatus::InvalidMsg);
+    }
 
-    // F-07 + P3D-02/03/05/09/12/18: Collect transitive `deps_lock` closure, `0x22` parent goal
-    // statement, `0x03` root Stub.lean, and `0x01` goal_close statement. Abort cleanly as
-    // Priority-0 `DepsUnavailable` if ANY required upstream stub/axioms/statement is missing!
-    let (dep_stubs, goal_close_stmt, parent_goal_stmt, patch_target_opt, root_stub_opt) = {
+    // Reserve a bounded background committee worker slot BEFORE mutating `CommitteeManager` (`R2A-05`)!
+    let queue_permit = node
+        .committee_queue_sem
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| StreamStatus::BusyOrFull)?;
+
+    {
         let mut core = node.core.lock().unwrap();
-        if core.committee.is_tx_sealed(&tx_cid) || core.pending_records.contains_key(&tx_cid) {
-            return Ok(());
-        }
-
-        // 0x03 PROOF_PATCH: check target root stub & forbid self-reference in `deps_lock`
-        let (patch_target_opt, root_stub_opt) =
-            if let TxPayloadHead::ProofPatch {
-                target_tx_cid,
-                deps_lock,
-                ..
-            } = &prop.tx_envelope.header.payload_head
-            {
-                if deps_lock.values().any(|c| c == target_tx_cid) {
-                    return Err("0x03 deps_lock must not reference target_tx_cid".into());
-                }
-                let Some(target_leaf) = core
-                    .store
-                    .get_leaf(StateTreeId::Stubs, &key_hash32(PREFIX_STUB, target_tx_cid))
-                    .and_then(|raw| StubLeaf::decode_canonical(&raw).ok())
-                else {
-                    return Err("DepsUnavailable: 0x03 target StubLeaf missing".into());
-                };
-                if target_leaf.status == StubLeaf::STATUS_REVOKED_UNSOUND {
-                    return Err("0x03 target root stub is permanently revoked".into());
-                }
-                let root_stub = load_stub_lean_utf8(&core.store, target_tx_cid)
-                    .ok_or_else(|| "DepsUnavailable: 0x03 target root Stub.lean missing".to_string())?;
-                (Some(*target_tx_cid), Some(root_stub))
-            } else {
-                (None, None)
-            };
-
-        // Transitive closure of `deps_lock` via `StubLeaf.used_dep_cids_sorted` (`P3D-05/09/18`)
-        let mut dep_stubs = Vec::new();
-        let is_patch = patch_target_opt.is_some();
-        if let Some(deps_lock) = prop.tx_envelope.header.payload_head.deps_lock_opt() {
-            let mut queue: VecDeque<(Option<String>, Hash32)> = deps_lock
-                .iter()
-                .map(|(dep_mod, &dep_cid)| (Some(dep_mod.clone()), dep_cid))
-                .collect();
-            let mut visited: BTreeSet<Hash32> = BTreeSet::new();
-            while let Some((mod_opt, root_cid)) = queue.pop_front() {
-                if !visited.insert(root_cid) {
-                    continue;
-                }
-                if visited.len() > MAX_TRANSITIVE_DEPS {
-                    return Err("DepsUnavailable: transitive dependency closure exceeds cap".into());
-                }
-                let Some(leaf) = core
-                    .store
-                    .get_leaf(StateTreeId::Stubs, &key_hash32(PREFIX_STUB, &root_cid))
-                    .and_then(|raw| StubLeaf::decode_canonical(&raw).ok())
-                else {
-                    return Err("DepsUnavailable: upstream StubLeaf missing locally".into());
-                };
-                if is_patch && !leaf.is_healthy() {
-                    return Err("0x03 deps_lock references tainted or revoked upstream stub".into());
-                }
-                let active_cid = leaf.active_patch_cid_opt.unwrap_or(root_cid);
-                let module_name = match mod_opt {
-                    Some(m) => m,
-                    None => resolve_stub_module_name(&core.store, &root_cid)
-                        .ok_or_else(|| "DepsUnavailable: transitive dep module_name missing".to_string())?,
-                };
-                let stub_lean_utf8 = load_stub_lean_utf8(&core.store, &active_cid)
-                    .ok_or_else(|| "DepsUnavailable: upstream Stub.lean missing locally".to_string())?;
-                let transitive_axioms = load_stub_transitive_axioms(&core.store, &active_cid)
-                    .ok_or_else(|| {
-                        "DepsUnavailable: upstream transitive_axioms missing locally".to_string()
-                    })?;
-
-                // Queue transitive dependencies from root leaf (and active patch if patched)
-                for &t_cid in &leaf.used_dep_cids_sorted {
-                    if !visited.contains(&t_cid) {
-                        queue.push_back((None, t_cid));
-                    }
-                }
-                if active_cid != root_cid {
-                    if let Some(patch_leaf) = core
-                        .store
-                        .get_leaf(StateTreeId::Stubs, &key_hash32(PREFIX_STUB, &active_cid))
-                        .and_then(|raw| StubLeaf::decode_canonical(&raw).ok())
-                    {
-                        for &t_cid in &patch_leaf.used_dep_cids_sorted {
-                            if !visited.contains(&t_cid) {
-                                queue.push_back((None, t_cid));
-                            }
-                        }
-                    } else if let Ok(Some(patch_rec)) = core.store.get_tx_record(&active_cid) {
-                        for &t_cid in &patch_rec.outcome_cert.outcome.used_dep_cids {
-                            if !visited.contains(&t_cid) {
-                                queue.push_back((None, t_cid));
-                            }
-                        }
-                    }
-                }
-
-                dep_stubs.push(DepStubInput {
-                    module_name,
-                    tx_cid: root_cid,
-                    active_cid,
-                    stub_lean_utf8,
-                    transitive_axioms,
-                });
-            }
-        }
-
-        let goal_close_stmt = if let TxPayloadHead::ProofSubmit {
-            goal_close: Some(gc),
-            ..
-        } = &prop.tx_envelope.header.payload_head
-        {
-            let raw = core
+        if core.committee.is_tx_sealed(&tx_cid)
+            || core.pending_records.contains_key(&tx_cid)
+            || core
                 .store
-                .get_goal_statement_raw(&gc.goal_id)
-                .ok()
-                .flatten()
-                .ok_or_else(|| "DepsUnavailable: goal_close statement missing locally".to_string())?;
-            let stmt = String::from_utf8(raw)
-                .map_err(|_| "DepsUnavailable: goal_close statement invalid UTF-8".to_string())?;
-            Some(stmt)
-        } else {
-            None
-        };
-
-        let parent_goal_stmt = if let TxPayloadHead::GoalDecompose { parent_goal_id, .. } =
-            &prop.tx_envelope.header.payload_head
-        {
-            let raw = core
+                .get_leaf(StateTreeId::Stubs, &key_hash32(PREFIX_STUB, &tx_cid))
+                .is_some()
+            || core
                 .store
-                .get_goal_statement_raw(parent_goal_id)
-                .ok()
-                .flatten()
-                .ok_or_else(|| {
-                    "DepsUnavailable: 0x22 parent goal statement missing locally".to_string()
-                })?;
-            let stmt = String::from_utf8(raw)
-                .map_err(|_| "DepsUnavailable: 0x22 parent goal statement invalid UTF-8".to_string())?;
-            Some(stmt)
-        } else {
-            None
-        };
-
-        // Cache already-decoded source blobs in bounded hot cache so this Checker can serve `0x72`!
-        for (idx, text) in decoded_blobs.iter().enumerate() {
-            core.archive
-                .insert_hot_cache(tx_cid, idx as u16, text.as_bytes().to_vec());
+                .get_leaf(StateTreeId::Stubs, &key_hash32(PREFIX_REJECT, &tx_cid))
+                .is_some()
+        {
+            return Ok(CommitteeAdmit::AlreadyDone);
         }
-
-        let Some(sess) =
-            core.committee
-                .get_or_create(tx_cid, attempt, block_ref, pool.clone(), required_votes)
-        else {
-            return Ok(());
-        };
-        if sess.tx_envelope.is_some() {
-            // Already running verification for this `(tx_cid, attempt)`
-            return Ok(());
+        let wallet_balance = core
+            .store
+            .get_leaf(StateTreeId::Gas, &key_hash32(PREFIX_WALLET, &hdr.sender))
+            .and_then(|raw| WalletLeaf::decode_canonical(&raw).ok())
+            .map_or(0, |w| w.balance);
+        let admitted = core.committee.admit_propose_session(
+            tx_cid,
+            attempt,
+            block_ref,
+            pool.clone(),
+            required_votes,
+            hdr.sender,
+            hdr.seq_num,
+            total_debit,
+            wallet_balance,
+            prop.tx_envelope.clone(),
+        )?;
+        if !admitted {
+            return Ok(CommitteeAdmit::AlreadyDone);
         }
-        sess.tx_envelope = Some(prop.tx_envelope.clone());
-
         // Drain any early `0x51 COMMITTEE_COMMIT` messages that raced ahead of `0x50`!
         let early = core.committee.drain_early_commits(&tx_cid, attempt);
         if !early.is_empty()
@@ -1247,45 +1165,405 @@ async fn handle_committee_propose(
                 }
             }
         }
+    }
 
-        (
-            dep_stubs,
-            goal_close_stmt,
-            parent_goal_stmt,
-            patch_target_opt,
-            root_stub_opt,
-        )
+    Ok(CommitteeAdmit::Admitted(Box::new(AdmittedCommitteeWork {
+        _queue_permit: queue_permit,
+        pool,
+        params_ref,
+        ctx_ref,
+    })))
+}
+
+async fn handle_committee_propose(
+    node: Arc<NodeInner>,
+    prop: CommitteePropose,
+) -> Result<(), String> {
+    match admit_committee_propose_fast(&node, &prop) {
+        Ok(CommitteeAdmit::AlreadyDone) => Ok(()),
+        Ok(CommitteeAdmit::Admitted(work)) => run_committee_propose_work(node, prop, *work).await,
+        Err(st) => Err(format!("0x50 committee admission rejected ({st:?})")),
+    }
+}
+
+async fn run_committee_propose_work(
+    node: Arc<NodeInner>,
+    prop: CommitteePropose,
+    work: AdmittedCommitteeWork,
+) -> Result<(), String> {
+    let tx_cid = prop.tx_envelope.header.tx_cid();
+    let attempt = prop.attempt;
+    let res = run_committee_propose_work_inner(node.clone(), prop, &work).await;
+    if res.is_err() {
+        // R2A-05: Clean up failed session immediately so bad blobs / DepsUnavailable / infra errors
+        // never pin `(sender, seq_num)`, per-sender slots, or reserved balance!
+        node.core
+            .lock()
+            .unwrap()
+            .committee
+            .remove_session(&tx_cid, attempt);
+    }
+    res
+}
+
+async fn run_committee_propose_work_inner(
+    node: Arc<NodeInner>,
+    prop: CommitteePropose,
+    work: &AdmittedCommitteeWork,
+) -> Result<(), String> {
+    let tx_cid = prop.tx_envelope.header.tx_cid();
+    let attempt = prop.attempt;
+    let pool = &work.pool;
+    let params_ref = &work.params_ref;
+    let ctx_ref = work.ctx_ref;
+
+    // F-07 + P3D-03: Decompress & verify ALL blobs (outside `core` mutex!), returning ALL UTF-8 sources!
+    let decoded_blobs = verify_tx_envelope_blobs(&prop.tx_envelope)?;
+    let source_utf8 = decoded_blobs
+        .first()
+        .cloned()
+        .ok_or_else(|| "missing primary source blob".to_string())?;
+    let subgoal_sources_utf8: Vec<String> = if decoded_blobs.len() > 1 {
+        decoded_blobs[1..].to_vec()
+    } else {
+        Vec::new()
+    };
+
+    // Cache decoded source blobs in bounded hot cache so this Checker can serve `0x72`,
+    // and check for a cached local `VerifyResult` (`SPEC-01 §3.2`, `R2A-05`) so `attempt = 1 / 2`
+    // reuses `attempt = 0`'s verification output without re-running `ProofVerifier`!
+    let cached_vres = {
+        let mut core = node.core.lock().unwrap();
+        if core.committee.is_tx_sealed(&tx_cid) || core.pending_records.contains_key(&tx_cid) {
+            return Ok(());
+        }
+        for (idx, text) in decoded_blobs.iter().enumerate() {
+            core.archive
+                .insert_hot_cache(tx_cid, idx as u16, text.as_bytes().to_vec());
+        }
+        core.committee.get_cached_verify_result(&tx_cid)
     };
 
     node.metrics
         .committee_proposes_handled
         .fetch_add(1, Ordering::Relaxed);
 
-    // Run `ProofVerifier::verify` on blocking threadpool gated by `node.verify_sem` (`F-09`)!
-    let verify_req = VerifyRequest::from_tx(
-        node.network,
-        node.genesis_hash,
-        prop.tx_envelope.header.clone(),
-        source_utf8,
-        node.node_id,
-        &params_ref,
-    )
-    .with_context(dep_stubs, goal_close_stmt)
-    .with_decompose_context(parent_goal_stmt, subgoal_sources_utf8)
-    .with_patch_context_opt(patch_target_opt, root_stub_opt);
+    let vres = if let Some(cached) = cached_vres {
+        cached
+    } else {
+        // F-07 + P3D-02/03/05/09/12/18 + R2D-03a/b: Collect transitive `deps_lock` closure,
+        // `0x22` parent goal statement, `0x03` root Stub.lean + `root_dep_stubs`, and `0x01`
+        // goal_close statement. Abort cleanly as Priority-0 `DepsUnavailable` if missing!
+        let (dep_stubs, goal_close_stmt, parent_goal_stmt, patch_target_opt, root_stub_opt, root_dep_stubs) = {
+            let core = node.core.lock().unwrap();
+            if core.committee.is_tx_sealed(&tx_cid) || core.pending_records.contains_key(&tx_cid) {
+                return Ok(());
+            }
 
-    let verify_permit = node
-        .verify_sem
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| "verifier semaphore closed".to_string())?;
-    let verifier = node.verifier.clone();
-    let vres = tokio::task::spawn_blocking(move || verifier.verify(&verify_req))
-        .await
-        .map_err(|e| format!("verifier join error: {e}"))?
-        .map_err(|e| format!("verifier infra error (Priority 0): {e}"))?;
-    drop(verify_permit);
+            // 0x03 PROOF_PATCH (`R2D-03a/b` & `R2C-13`): allow patching BOTH `TAINTED` and
+            // `REVOKED_UNSOUND` 0x01 roots, forbid self-reference in `deps_lock`, and collect
+            // transitive `root_dep_stubs` for re-projecting the root's `Stub.lean`!
+            let (patch_target_opt, root_stub_opt, root_dep_stubs) =
+                if let TxPayloadHead::ProofPatch {
+                    target_tx_cid,
+                    deps_lock,
+                    ..
+                } = &prop.tx_envelope.header.payload_head
+                {
+                    if deps_lock.values().any(|c| c == target_tx_cid) {
+                        return Err("0x03 deps_lock must not reference target_tx_cid".into());
+                    }
+                    let Some(target_leaf) = core
+                        .store
+                        .get_leaf(StateTreeId::Stubs, &key_hash32(PREFIX_STUB, target_tx_cid))
+                        .and_then(|raw| StubLeaf::decode_canonical(&raw).ok())
+                    else {
+                        return Err("DepsUnavailable: 0x03 target StubLeaf missing".into());
+                    };
+                    if target_leaf.tx_kind != TAG_TX_PROOF_SUBMIT {
+                        return Err("0x03 target root stub must be a 0x01 ProofSubmit stub".into());
+                    }
+                    if !matches!(
+                        target_leaf.status,
+                        StubLeaf::STATUS_TAINTED | StubLeaf::STATUS_REVOKED_UNSOUND
+                    ) {
+                        return Err(
+                            "0x03 target root stub must be TAINTED or REVOKED_UNSOUND".into(),
+                        );
+                    }
+                    let root_stub = load_stub_lean_utf8(&core.store, target_tx_cid)
+                        .ok_or_else(|| {
+                            "DepsUnavailable: 0x03 target root Stub.lean missing".to_string()
+                        })?;
+
+                    let mut root_deps = Vec::new();
+                    if !target_leaf.used_dep_cids_sorted.is_empty() {
+                        let mut r_queue: VecDeque<Hash32> = target_leaf
+                            .used_dep_cids_sorted
+                            .iter()
+                            .copied()
+                            .collect();
+                        let mut r_visited: BTreeSet<Hash32> = BTreeSet::new();
+                        while let Some(root_cid) = r_queue.pop_front() {
+                            if !r_visited.insert(root_cid) {
+                                continue;
+                            }
+                            if r_visited.len() > MAX_TRANSITIVE_DEPS {
+                                return Err(
+                                    "DepsUnavailable: 0x03 root transitive deps exceed cap".into(),
+                                );
+                            }
+                            let Some(leaf) = core
+                                .store
+                                .get_leaf(StateTreeId::Stubs, &key_hash32(PREFIX_STUB, &root_cid))
+                                .and_then(|raw| StubLeaf::decode_canonical(&raw).ok())
+                            else {
+                                return Err(
+                                    "DepsUnavailable: 0x03 root dep StubLeaf missing locally"
+                                        .into(),
+                                );
+                            };
+                            let active_cid = leaf.active_patch_cid_opt.unwrap_or(root_cid);
+                            let module_name = resolve_stub_module_name(&core.store, &root_cid)
+                                .ok_or_else(|| {
+                                    "DepsUnavailable: 0x03 root dep module_name missing".to_string()
+                                })?;
+                            let (resolved_active_cid, stub_lean_utf8) =
+                                if let Some(s) = load_stub_lean_utf8(&core.store, &active_cid) {
+                                    (active_cid, s)
+                                } else if active_cid != root_cid
+                                    && let Some(s) = load_stub_lean_utf8(&core.store, &root_cid)
+                                {
+                                    (root_cid, s)
+                                } else {
+                                    return Err(
+                                        "DepsUnavailable: 0x03 root dep Stub.lean missing locally"
+                                            .into(),
+                                    );
+                                };
+                            let transitive_axioms =
+                                load_stub_transitive_axioms(&core.store, &resolved_active_cid)
+                                    .or_else(|| {
+                                        (resolved_active_cid != root_cid)
+                                            .then(|| {
+                                                load_stub_transitive_axioms(&core.store, &root_cid)
+                                            })
+                                            .flatten()
+                                    })
+                                    .unwrap_or_default();
+
+                            for &t_cid in &leaf.used_dep_cids_sorted {
+                                if !r_visited.contains(&t_cid) {
+                                    r_queue.push_back(t_cid);
+                                }
+                            }
+                            if resolved_active_cid != root_cid {
+                                if let Some(patch_leaf) = core
+                                    .store
+                                    .get_leaf(
+                                        StateTreeId::Stubs,
+                                        &key_hash32(PREFIX_STUB, &resolved_active_cid),
+                                    )
+                                    .and_then(|raw| StubLeaf::decode_canonical(&raw).ok())
+                                {
+                                    for &t_cid in &patch_leaf.used_dep_cids_sorted {
+                                        if !r_visited.contains(&t_cid) {
+                                            r_queue.push_back(t_cid);
+                                        }
+                                    }
+                                } else if let Ok(Some(patch_rec)) =
+                                    core.store.get_tx_record(&resolved_active_cid)
+                                {
+                                    for &t_cid in &patch_rec.outcome_cert.outcome.used_dep_cids {
+                                        if !r_visited.contains(&t_cid) {
+                                            r_queue.push_back(t_cid);
+                                        }
+                                    }
+                                }
+                            }
+
+                            root_deps.push(DepStubInput {
+                                module_name,
+                                tx_cid: root_cid,
+                                active_cid: resolved_active_cid,
+                                stub_lean_utf8,
+                                transitive_axioms,
+                            });
+                        }
+                    }
+                    (Some(*target_tx_cid), Some(root_stub), root_deps)
+                } else {
+                    (None, None, Vec::new())
+                };
+
+            // Transitive closure of `deps_lock` via `StubLeaf.used_dep_cids_sorted` (`P3D-05/09/18`)
+            let mut dep_stubs = Vec::new();
+            let is_patch = patch_target_opt.is_some();
+            if let Some(deps_lock) = prop.tx_envelope.header.payload_head.deps_lock_opt() {
+                let mut queue: VecDeque<(Option<String>, Hash32)> = deps_lock
+                    .iter()
+                    .map(|(dep_mod, &dep_cid)| (Some(dep_mod.clone()), dep_cid))
+                    .collect();
+                let mut visited: BTreeSet<Hash32> = BTreeSet::new();
+                while let Some((mod_opt, root_cid)) = queue.pop_front() {
+                    if !visited.insert(root_cid) {
+                        continue;
+                    }
+                    if visited.len() > MAX_TRANSITIVE_DEPS {
+                        return Err(
+                            "DepsUnavailable: transitive dependency closure exceeds cap".into(),
+                        );
+                    }
+                    let Some(leaf) = core
+                        .store
+                        .get_leaf(StateTreeId::Stubs, &key_hash32(PREFIX_STUB, &root_cid))
+                        .and_then(|raw| StubLeaf::decode_canonical(&raw).ok())
+                    else {
+                        return Err("DepsUnavailable: upstream StubLeaf missing locally".into());
+                    };
+                    if is_patch && !leaf.is_healthy() {
+                        return Err(
+                            "0x03 deps_lock references tainted or revoked upstream stub".into(),
+                        );
+                    }
+                    let active_cid = leaf.active_patch_cid_opt.unwrap_or(root_cid);
+                    let module_name = match mod_opt {
+                        Some(m) => m,
+                        None => resolve_stub_module_name(&core.store, &root_cid).ok_or_else(
+                            || "DepsUnavailable: transitive dep module_name missing".to_string(),
+                        )?,
+                    };
+                    let stub_lean_utf8 = load_stub_lean_utf8(&core.store, &active_cid)
+                        .ok_or_else(|| {
+                            "DepsUnavailable: upstream Stub.lean missing locally".to_string()
+                        })?;
+                    let transitive_axioms = load_stub_transitive_axioms(&core.store, &active_cid)
+                        .ok_or_else(|| {
+                            "DepsUnavailable: upstream transitive_axioms missing locally"
+                                .to_string()
+                        })?;
+
+                    // Queue transitive dependencies from root leaf (and active patch if patched)
+                    for &t_cid in &leaf.used_dep_cids_sorted {
+                        if !visited.contains(&t_cid) {
+                            queue.push_back((None, t_cid));
+                        }
+                    }
+                    if active_cid != root_cid {
+                        if let Some(patch_leaf) = core
+                            .store
+                            .get_leaf(StateTreeId::Stubs, &key_hash32(PREFIX_STUB, &active_cid))
+                            .and_then(|raw| StubLeaf::decode_canonical(&raw).ok())
+                        {
+                            for &t_cid in &patch_leaf.used_dep_cids_sorted {
+                                if !visited.contains(&t_cid) {
+                                    queue.push_back((None, t_cid));
+                                }
+                            }
+                        } else if let Ok(Some(patch_rec)) = core.store.get_tx_record(&active_cid) {
+                            for &t_cid in &patch_rec.outcome_cert.outcome.used_dep_cids {
+                                if !visited.contains(&t_cid) {
+                                    queue.push_back((None, t_cid));
+                                }
+                            }
+                        }
+                    }
+
+                    dep_stubs.push(DepStubInput {
+                        module_name,
+                        tx_cid: root_cid,
+                        active_cid,
+                        stub_lean_utf8,
+                        transitive_axioms,
+                    });
+                }
+            }
+
+            let goal_close_stmt = if let TxPayloadHead::ProofSubmit {
+                goal_close: Some(gc),
+                ..
+            } = &prop.tx_envelope.header.payload_head
+            {
+                let raw = core
+                    .store
+                    .get_goal_statement_raw(&gc.goal_id)
+                    .ok()
+                    .flatten()
+                    .ok_or_else(|| {
+                        "DepsUnavailable: goal_close statement missing locally".to_string()
+                    })?;
+                let stmt = String::from_utf8(raw).map_err(|_| {
+                    "DepsUnavailable: goal_close statement invalid UTF-8".to_string()
+                })?;
+                Some(stmt)
+            } else {
+                None
+            };
+
+            let parent_goal_stmt = if let TxPayloadHead::GoalDecompose { parent_goal_id, .. } =
+                &prop.tx_envelope.header.payload_head
+            {
+                let raw = core
+                    .store
+                    .get_goal_statement_raw(parent_goal_id)
+                    .ok()
+                    .flatten()
+                    .ok_or_else(|| {
+                        "DepsUnavailable: 0x22 parent goal statement missing locally".to_string()
+                    })?;
+                let stmt = String::from_utf8(raw).map_err(|_| {
+                    "DepsUnavailable: 0x22 parent goal statement invalid UTF-8".to_string()
+                })?;
+                Some(stmt)
+            } else {
+                None
+            };
+
+            (
+                dep_stubs,
+                goal_close_stmt,
+                parent_goal_stmt,
+                patch_target_opt,
+                root_stub_opt,
+                root_dep_stubs,
+            )
+        };
+
+        // Run `ProofVerifier::verify` on blocking threadpool gated by `node.verify_sem` (`F-09`)!
+        let verify_req = VerifyRequest::from_tx(
+            node.network,
+            node.genesis_hash,
+            prop.tx_envelope.header.clone(),
+            source_utf8,
+            node.node_id,
+            params_ref,
+        )
+        .with_context(dep_stubs, goal_close_stmt)
+        .with_decompose_context(parent_goal_stmt, subgoal_sources_utf8)
+        .with_patch_context_opt(patch_target_opt, root_stub_opt)
+        .with_patch_root_deps(root_dep_stubs);
+
+        let verify_permit = node
+            .verify_sem
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| "verifier semaphore closed".to_string())?;
+        let verifier = node.verifier.clone();
+        let res = tokio::task::spawn_blocking(move || verifier.verify(&verify_req))
+            .await
+            .map_err(|e| format!("verifier join error: {e}"))?
+            .map_err(|e| format!("verifier infra error (Priority 0): {e}"))?;
+        drop(verify_permit);
+
+        // R2A-05: Cache local `VerifyResult` per `tx_cid` so `attempt = 1 / 2` reuses it!
+        node.core
+            .lock()
+            .unwrap()
+            .committee
+            .cache_verify_result(tx_cid, res.clone());
+        res
+    };
 
     if vres.simulated_delay_ms > 0 {
         tokio::time::sleep(Duration::from_millis(vres.simulated_delay_ms)).await;
@@ -1340,10 +1618,7 @@ async fn handle_committee_propose(
         {
             tracked.stderr_preview = Some(sanitize_stderr_preview(&verifier_error));
         }
-        let Some(sess) =
-            core.committee
-                .get_or_create(tx_cid, attempt, block_ref, pool.clone(), required_votes)
-        else {
+        let Some(sess) = core.committee.get_mut(&tx_cid, attempt) else {
             return Ok(());
         };
         sess.commits.insert(node.node_id, commit.clone());
@@ -1359,7 +1634,7 @@ async fn handle_committee_propose(
     node.metrics
         .committee_commits_sent
         .fetch_add(1, Ordering::Relaxed);
-    for &peer in &pool {
+    for &peer in pool {
         if peer == node.node_id {
             continue;
         }
@@ -1648,40 +1923,65 @@ pub(super) async fn ingest_peer_dir_batch(node: &NodeInner, raw: &[u8]) {
         (algs, pks, ids)
     };
 
-    let mut verified_recs: Vec<(SignedEndpointRecord, EndpointId, Option<EndpointAddr>)> = Vec::new();
+    // R2A-07: Deduplicate repeated `node_id`s within a single incoming batch (verifying
+    // descending by `seq` and keeping only the highest valid record per `node_id`, capped at 4
+    // verification attempts per `node_id` so forged high-seq spam cannot shadow valid records!).
+    let mut grouped_by_node: BTreeMap<NodeId, Vec<SignedEndpointRecord>> = BTreeMap::new();
     for rec in records {
         if rec.node_id == node.node_id {
             continue;
         }
-        if rec
-            .verify(node.network, &node.genesis_hash, &enabled_algs, |nid| {
-                roster_pks.get(nid).cloned()
-            })
-            .is_err()
-        {
-            continue;
+        grouped_by_node.entry(rec.node_id).or_default().push(rec);
+    }
+
+    let mut verified_recs: Vec<(SignedEndpointRecord, EndpointId, Option<EndpointAddr>)> = Vec::new();
+    for (_, mut candidates) in grouped_by_node {
+        candidates.sort_by_key(|a| std::cmp::Reverse(a.seq));
+        for rec in candidates.into_iter().take(4) {
+            if rec
+                .verify(node.network, &node.genesis_hash, &enabled_algs, |nid| {
+                    roster_pks.get(nid).cloned()
+                })
+                .is_err()
+            {
+                continue;
+            }
+            let Ok(ep_id) = EndpointId::from_bytes(&rec.iroh_endpoint_id) else {
+                continue;
+            };
+            let ep_addr = rec.to_endpoint_addr();
+            verified_recs.push((rec, ep_id, ep_addr));
+            break;
         }
-        let Ok(ep_id) = EndpointId::from_bytes(&rec.iroh_endpoint_id) else {
-            continue;
-        };
-        let ep_addr = rec.to_endpoint_addr();
-        verified_recs.push((rec, ep_id, ep_addr));
     }
 
     let mut newly_learned: Vec<(NodeId, EndpointId, Option<EndpointAddr>)> = Vec::new();
+    let mut stale_eps: Vec<EndpointId> = Vec::new();
     if !verified_recs.is_empty() {
         let mut core = node.core.lock().unwrap();
         for (rec, ep_id, ep_addr) in verified_recs {
             let nid = rec.node_id;
-            if core.peer_dir.insert_verified_with_roster(rec, &roster_ids) {
+            let (inserted, evicted_eps) =
+                core.peer_dir.insert_verified_with_roster(rec, &roster_ids);
+            if inserted {
                 newly_learned.push((nid, ep_id, ep_addr));
+                stale_eps.extend(evicted_eps);
             }
+        }
+    }
+    // R2A-07: Purge superseded/evicted EndpointIds from `MemoryLookup` BEFORE adding newly
+    // learned Roster endpoints so `MemoryLookup` NEVER leaks unboundedly!
+    if let Some(lk) = &node.udp_lookup {
+        for old_ep in stale_eps {
+            lk.remove_endpoint_info(old_ep);
         }
     }
     if !newly_learned.is_empty() {
         for (nid, ep_id, ep_addr) in newly_learned {
             insert_known_endpoint_bounded(node, nid, ep_id).await;
-            if let (Some(lk), Some(addr)) = (&node.udp_lookup, ep_addr) {
+            if roster_ids.contains(&nid)
+                && let (Some(lk), Some(addr)) = (&node.udp_lookup, ep_addr)
+            {
                 lk.add_endpoint_info(addr);
             }
             node.metrics
@@ -1693,7 +1993,7 @@ pub(super) async fn ingest_peer_dir_batch(node: &NodeInner, raw: &[u8]) {
 
 pub(super) async fn sync_peer_directory_with_peers(node: Arc<NodeInner>, max_peers: usize) {
     let roster_ids = snapshot_active_roster_ids(&node);
-    let batch = {
+    let (batch, stale_self_eps) = {
         let mut core = node.core.lock().unwrap();
         // Only re-sign own endpoint record if addresses actually changed (avoids O(N^2) seq churn!)
         let self_addr = node.endpoint.addr();
@@ -1708,6 +2008,7 @@ pub(super) async fn sync_peer_directory_with_peers(node: Arc<NodeInner>, max_pee
             .peer_dir
             .get(&node.node_id)
             .is_none_or(|r| r.direct_addrs != cur_addrs);
+        let mut stale_eps = Vec::new();
         if needs_refresh {
             let seq = node.peer_dir_seq.fetch_add(1, Ordering::Relaxed);
             let self_rec = SignedEndpointRecord::build_signed(
@@ -1718,12 +2019,22 @@ pub(super) async fn sync_peer_directory_with_peers(node: Arc<NodeInner>, max_pee
                 seq,
                 true,
             );
-            core.peer_dir
+            let (_, evicted) = core
+                .peer_dir
                 .insert_verified_with_roster(self_rec, &roster_ids);
+            stale_eps = evicted;
         }
-        core.peer_dir
-            .encode_batch_prioritized(MAX_PEER_DIR_FRAME_BYTES, &roster_ids)
+        (
+            core.peer_dir
+                .encode_batch_prioritized(MAX_PEER_DIR_FRAME_BYTES, &roster_ids),
+            stale_eps,
+        )
     };
+    if let Some(lk) = &node.udp_lookup {
+        for old_ep in stale_self_eps {
+            lk.remove_endpoint_info(old_ep);
+        }
+    }
     let peer_eps: Vec<EndpointId> = {
         let peers_guard = node.peers.read().await;
         let known_guard = node.known_endpoints.read().await;

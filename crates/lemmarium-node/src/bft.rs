@@ -65,6 +65,38 @@ pub struct BftHeightConfig {
 /// Maximum future rounds accepted ahead of `self.round` (`F-12` memory/DoS bound).
 pub const MAX_FUTURE_ROUND_WINDOW: u32 = 16;
 
+/// Maximum future wall-clock drift (`SPEC-01 §4.2`, `R2A-01`) allowed for fresh `0x61 BLOCK_PROPOSE`
+/// on production networks (`Mainnet | Testnet`).
+pub const MAX_PROPOSE_FUTURE_DRIFT_PROD_SECS: u64 = 120;
+/// Relaxed future wall-clock drift window on `Devnet` for rapid burst SimNet runs (`R2A-01`).
+pub const MAX_PROPOSE_FUTURE_DRIFT_DEVNET_SECS: u64 = 600;
+
+/// Enforce `SPEC-01 §4.2` witness wall-clock future-timestamp ceiling (`R2A-01`):
+/// - Always rejects `timestamp_utc > i64::MAX as u64`.
+/// - For fresh proposals (`locked_qc.is_none()`), enforces `timestamp_utc <= now_utc + 120s`
+///   on `Mainnet | Testnet` (`+600s` on `Devnet`).
+/// - Quorum-backed re-proposals (`locked_qc.is_some()`) bypass local wall-clock drift so
+///   locked round advances and `0x65` lock pulls never stall across clock skew.
+pub fn propose_timestamp_within_wall_clock(
+    network: Network,
+    propose: &BlockPropose,
+    now_utc: u64,
+) -> bool {
+    let ts = propose.header.timestamp_utc;
+    if ts > i64::MAX as u64 {
+        return false;
+    }
+    if propose.locked_qc.is_some() {
+        return true;
+    }
+    let drift = if network.is_production() {
+        MAX_PROPOSE_FUTURE_DRIFT_PROD_SECS
+    } else {
+        MAX_PROPOSE_FUTURE_DRIFT_DEVNET_SECS
+    };
+    ts <= now_utc.saturating_add(drift)
+}
+
 /// Votes indexed by `round -> header_hash_opt -> witness_id -> Vote` (`F-11`),
 /// allowing up to 2 distinct votes per `(round, witness_id)` so same-round equivocating
 /// quorums always trigger `SafetyHalt` in addition to emitting `0x66 DOUBLE_SIGN_REPORT`.
@@ -204,6 +236,9 @@ impl BftEngine {
         }
         if propose.block_height != self.cfg.height || propose.header.block_height != self.cfg.height
         {
+            return false;
+        }
+        if propose.header.timestamp_utc > i64::MAX as u64 {
             return false;
         }
         if propose.round > self.round.saturating_add(MAX_FUTURE_ROUND_WINDOW) {
@@ -387,6 +422,9 @@ impl BftEngine {
         {
             return Ok(Vec::new());
         }
+        if propose.header.timestamp_utc > i64::MAX as u64 {
+            return Ok(Vec::new());
+        }
         if propose.round > self.round.saturating_add(MAX_FUTURE_ROUND_WINDOW) {
             return Ok(Vec::new());
         }
@@ -405,6 +443,7 @@ impl BftEngine {
         }
 
         let hh = propose.header.header_hash();
+        let mut actions = Vec::new();
         // Validate fresh proposal vs re-proposal (`locked_qc`)
         if let Some(qc) = &propose.locked_qc {
             if propose.header.orig_round > qc.locked_round
@@ -416,21 +455,76 @@ impl BftEngine {
             if !self.verify_prevote_qc(qc) {
                 return Ok(Vec::new());
             }
+            // R2A-12: Ingest every verified prevote from `locked_qc` into `seen_prevotes` /
+            // `prevotes_by_witness` at `qc.locked_round` (emitting `0x66` on conflicting votes)
+            // so conflicting `locked_qc`s at `qc.locked_round` deterministically trigger both
+            // `EmitDoubleSign` and `SafetyHalted`!
+            let qc_r = qc.locked_round;
+            let qc_h_opt = Some(qc.header_hash);
+            for (nid, sig) in &qc.votes {
+                let already_exact = self
+                    .seen_prevotes
+                    .get(&qc_r)
+                    .and_then(|by_h| by_h.get(&qc_h_opt))
+                    .is_some_and(|by_w| by_w.contains_key(nid));
+                if already_exact {
+                    continue;
+                }
+                let vote = Vote {
+                    block_height: self.cfg.height,
+                    round: qc_r,
+                    header_hash_opt: qc_h_opt,
+                    witness_id: *nid,
+                    sig: sig.clone(),
+                };
+                let prior_hashes = self
+                    .prevotes_by_witness
+                    .get(&(qc_r, *nid))
+                    .cloned()
+                    .unwrap_or_default();
+                if prior_hashes.len() >= 2 {
+                    continue;
+                }
+                if let Some(&first_h) = prior_hashes.first()
+                    && let Some(prev) = self
+                        .seen_prevotes
+                        .get(&qc_r)
+                        .and_then(|by_h| by_h.get(&first_h))
+                        .and_then(|by_w| by_w.get(nid))
+                        .cloned()
+                    && let Some(ds) =
+                        self.make_double_sign_report(WAL_STEP_PREVOTE, &prev, &vote, keypair)
+                {
+                    actions.push(BftAction::EmitDoubleSign(ds));
+                }
+                self.seen_prevotes
+                    .entry(qc_r)
+                    .or_default()
+                    .entry(qc_h_opt)
+                    .or_default()
+                    .insert(*nid, vote);
+                self.prevotes_by_witness
+                    .entry((qc_r, *nid))
+                    .or_default()
+                    .push(qc_h_opt);
+            }
             // F-11: Detect conflicting PrevoteQC at equal round against our WAL lock or seen prevotes!
             if let Some(lock) = wal.get_lock(self.cfg.height)
                 && qc.locked_round == lock.locked_round
                 && qc.header_hash != lock.locked_hash
             {
                 self.step = BftStep::SafetyHalted;
-                return Ok(vec![BftAction::SafetyHalt(
+                actions.push(BftAction::SafetyHalt(
                     "conflicting PrevoteQC in locked_qc at same round",
-                )]);
+                ));
+                return Ok(actions);
             }
             if self.has_other_prevote_quorum(qc.locked_round, qc.header_hash) {
                 self.step = BftStep::SafetyHalted;
-                return Ok(vec![BftAction::SafetyHalt(
+                actions.push(BftAction::SafetyHalt(
                     "conflicting PrevoteQC in locked_qc vs seen prevotes",
-                )]);
+                ));
+                return Ok(actions);
             }
         } else if propose.header.orig_round != propose.round {
             return Ok(Vec::new());
@@ -445,20 +539,19 @@ impl BftEngine {
             .is_some_and(|&existing| existing != hh)
             && !quorum_backed
         {
-            return Ok(Vec::new());
+            return Ok(actions);
         }
         if self.proposals.len() >= 64 && !self.proposals.contains_key(&hh) && !quorum_backed {
-            return Ok(Vec::new());
+            return Ok(actions);
         }
 
         // Full 8-phase execution verification
         if !verify_block(&propose.header, &propose.body) {
-            return Ok(Vec::new());
+            return Ok(actions);
         }
 
         self.proposals.insert(hh, propose.clone());
         self.proposals_by_round.entry(propose.round).or_insert(hh);
-        let mut actions = Vec::new();
 
         // Check if any already-seen >= Q(W) prevotes (including late 0x65 pull!) can now update lock
         self.try_complete_prevote_qc_for_hash(hh, keypair, wal, &mut actions)?;
@@ -556,9 +649,9 @@ impl BftEngine {
         Ok(actions)
     }
 
-    /// Process an incoming `0x65 WANT_PROPOSAL` request.
+    /// Process an incoming `0x65 WANT_PROPOSAL` request (witness-only per `R2A-08`).
     pub fn on_want_proposal(&self, from_witness: NodeId, req: &WantProposal) -> Option<BftAction> {
-        if req.block_height != self.cfg.height {
+        if !self.cfg.witnesses.contains(&from_witness) || req.block_height != self.cfg.height {
             return None;
         }
         self.proposals
@@ -568,6 +661,17 @@ impl BftEngine {
                 to_witness: from_witness,
                 propose,
             })
+    }
+
+    /// Returns `true` iff `hh` already has a verified `>= quorum` prevote or precommit set at any round.
+    pub fn has_quorum_qc_backing(&self, hh: &Hash32) -> bool {
+        self.seen_prevotes.values().any(|by_h| {
+            by_h.get(&Some(*hh))
+                .is_some_and(|by_w| by_w.len() >= self.cfg.quorum)
+        }) || self.seen_precommits.values().any(|by_h| {
+            by_h.get(&Some(*hh))
+                .is_some_and(|by_w| by_w.len() >= self.cfg.quorum)
+        })
     }
 
     /// Process an incoming `0x63 BLOCK_PRECOMMIT`.
@@ -1495,6 +1599,133 @@ mod tests {
         // Conflicting FinalityCert at same height halts (F-11)
         let conflict = eng.on_finalized_block(blk_b, |_, _| true);
         assert!(matches!(conflict.as_slice(), [BftAction::SafetyHalt(_)]));
+        assert_eq!(eng.step, BftStep::SafetyHalted);
+    }
+
+    #[test]
+    fn bft_future_timestamp_guard_and_i64_max_rejection_r2a01() {
+        let (kps, cfg) = make_witness_set(4);
+        let body = BlockBody::default();
+        let now_utc = 1_750_000_000u64;
+
+        // Fresh proposal within +120s allowed on Mainnet/Testnet/Devnet
+        let hdr_ok = make_header(&cfg, cfg.witnesses[0], 0, now_utc + 120, &body);
+        let prop_ok = sign_propose(&cfg, &kps[0], 0, hdr_ok, body.clone(), None);
+        assert!(propose_timestamp_within_wall_clock(Network::Mainnet, &prop_ok, now_utc));
+        assert!(propose_timestamp_within_wall_clock(Network::Testnet, &prop_ok, now_utc));
+        assert!(propose_timestamp_within_wall_clock(Network::Devnet, &prop_ok, now_utc));
+
+        // Fresh proposal at +121s rejected on Mainnet/Testnet (SPEC-01 §4.2), allowed within +600s on Devnet
+        let hdr_drift = make_header(&cfg, cfg.witnesses[0], 0, now_utc + 121, &body);
+        let prop_drift = sign_propose(&cfg, &kps[0], 0, hdr_drift, body.clone(), None);
+        assert!(!propose_timestamp_within_wall_clock(Network::Mainnet, &prop_drift, now_utc));
+        assert!(!propose_timestamp_within_wall_clock(Network::Testnet, &prop_drift, now_utc));
+        assert!(propose_timestamp_within_wall_clock(Network::Devnet, &prop_drift, now_utc));
+
+        // Fresh proposal beyond +600s rejected on Devnet too
+        let hdr_far = make_header(&cfg, cfg.witnesses[0], 0, now_utc + 601, &body);
+        let prop_far = sign_propose(&cfg, &kps[0], 0, hdr_far, body.clone(), None);
+        assert!(!propose_timestamp_within_wall_clock(Network::Devnet, &prop_far, now_utc));
+
+        // Re-proposal with `locked_qc = Some(...)` bypasses local wall-clock drift (as long as <= i64::MAX)
+        let hdr_re = make_header(&cfg, cfg.witnesses[0], 0, now_utc + 5_000, &body);
+        let hh_re = hdr_re.header_hash();
+        let qc_re = PrevoteQc {
+            locked_round: 0,
+            header_hash: hh_re,
+            votes: Vec::new(),
+        };
+        let prop_re = sign_propose(&cfg, &kps[1], 1, hdr_re, body.clone(), Some(qc_re));
+        assert!(propose_timestamp_within_wall_clock(Network::Mainnet, &prop_re, now_utc));
+
+        // `timestamp_utc > i64::MAX as u64` rejected everywhere (including `precheck_propose_before_pulls` & `on_propose`)
+        let hdr_ovf = make_header(&cfg, cfg.witnesses[0], 0, (i64::MAX as u64) + 1, &body);
+        let prop_ovf = sign_propose(&cfg, &kps[0], 0, hdr_ovf, body, None);
+        assert!(!propose_timestamp_within_wall_clock(Network::Devnet, &prop_ovf, now_utc));
+        let mut wal = ConsensusWal::in_memory();
+        let mut eng = BftEngine::new(cfg.witnesses[1], cfg, &wal);
+        assert!(!eng.precheck_propose_before_pulls(&prop_ovf, 64, 4 * 1024 * 1024));
+        assert!(eng.on_propose(prop_ovf, &kps[1], &mut wal, |_, _| true).unwrap().is_empty());
+    }
+
+    #[test]
+    fn bft_want_proposal_rejects_non_witness_r2a08() {
+        let (kps, cfg) = make_witness_set(4);
+        let mut wal = ConsensusWal::in_memory();
+        let mut eng = BftEngine::new(cfg.witnesses[1], cfg.clone(), &wal);
+        let body = BlockBody::default();
+        let hdr = make_header(&cfg, cfg.witnesses[0], 0, 100, &body);
+        let hh = hdr.header_hash();
+        let prop = sign_propose(&cfg, &kps[0], 0, hdr, body, None);
+        eng.on_propose(prop, &kps[1], &mut wal, |_, _| true).unwrap();
+
+        let req = WantProposal {
+            block_height: cfg.height,
+            round: 0,
+            header_hash: hh,
+        };
+        // Current-height witness succeeds
+        assert!(eng.on_want_proposal(cfg.witnesses[2], &req).is_some());
+        // Non-witness is strictly rejected
+        let outsider = [0xEE; 32];
+        assert!(eng.on_want_proposal(outsider, &req).is_none());
+    }
+
+    #[test]
+    fn bft_conflicting_locked_qc_ingests_votes_emits_double_sign_and_halts_r2a12() {
+        let (kps, cfg) = make_witness_set(4);
+        let body = BlockBody::default();
+        let hdr_a = make_header(&cfg, cfg.witnesses[0], 0, 100, &body);
+        let hh_a = hdr_a.header_hash();
+        let hdr_b = make_header(&cfg, cfg.witnesses[0], 0, 200, &body);
+        let hh_b = hdr_b.header_hash();
+
+        let mut votes_a: Vec<(NodeId, AuthSig)> = (0..3)
+            .map(|i| {
+                let v = sign_vote(&cfg, &kps[i], 0, WAL_STEP_PREVOTE, Some(hh_a));
+                (v.witness_id, v.sig)
+            })
+            .collect();
+        votes_a.sort_by_key(|(nid, _)| *nid);
+        let qc_a = PrevoteQc {
+            locked_round: 0,
+            header_hash: hh_a,
+            votes: votes_a,
+        };
+
+        let mut votes_b: Vec<(NodeId, AuthSig)> = (0..3)
+            .map(|i| {
+                let v = sign_vote(&cfg, &kps[i], 0, WAL_STEP_PREVOTE, Some(hh_b));
+                (v.witness_id, v.sig)
+            })
+            .collect();
+        votes_b.sort_by_key(|(nid, _)| *nid);
+        let qc_b = PrevoteQc {
+            locked_round: 0,
+            header_hash: hh_b,
+            votes: votes_b,
+        };
+
+        // Witness 3 starts with EMPTY WAL and NO prior direct prevotes.
+        // Even if `prop_a` fails `verify_block` (so WAL never locks!), `qc_a` votes are recorded in
+        // `seen_prevotes[0]`, so when `prop_b` arrives with conflicting `qc_b` at `locked_round = 0`,
+        // `on_propose` emits `EmitDoubleSign` reports AND triggers `SafetyHalted`!
+        let mut wal = ConsensusWal::in_memory();
+        let mut eng = BftEngine::new(cfg.witnesses[3], cfg.clone(), &wal);
+        let prop_a1 = sign_propose(&cfg, &kps[1], 1, hdr_a, body.clone(), Some(qc_a));
+        let acts1 = eng.on_propose(prop_a1, &kps[3], &mut wal, |_, _| false).unwrap();
+        assert!(acts1.is_empty());
+        assert!(wal.get_lock(cfg.height).is_none());
+        assert!(eng.has_quorum_qc_backing(&hh_a));
+
+        let prop_b2 = sign_propose(&cfg, &kps[2], 2, hdr_b, body, Some(qc_b));
+        let acts2 = eng.on_propose(prop_b2, &kps[3], &mut wal, |_, _| true).unwrap();
+        let ds_count = acts2
+            .iter()
+            .filter(|a| matches!(a, BftAction::EmitDoubleSign(_)))
+            .count();
+        assert_eq!(ds_count, 3, "all 3 equivocating witnesses in locked_qc must emit 0x66");
+        assert!(acts2.iter().any(|a| matches!(a, BftAction::SafetyHalt(_))));
         assert_eq!(eng.step, BftStep::SafetyHalted);
     }
 }

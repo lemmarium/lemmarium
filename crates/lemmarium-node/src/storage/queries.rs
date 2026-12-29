@@ -1,6 +1,8 @@
 //! Read-only SQLite queries for blocks, state deltas, tx records/index, active stubs,
 //! open goal statements, lock lookups, archivable items, and historical roster snapshots.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use lemmarium_crypto::Hash32;
 use lemmarium_protocol::cbor::{CanonicalCbor, decode_strict_cbor};
 use lemmarium_protocol::snapshot::RawKvLeaf;
@@ -11,7 +13,8 @@ use lemmarium_protocol::state_leaves::{
 };
 use lemmarium_protocol::state_view::{StateTreeId, StateView};
 use lemmarium_protocol::types::{
-    ArchivableItem, Block, BlockBody, BlockHeader, FinalityCert, RecoveryTuple, TxExecutionRecord,
+    ArchivableItem, Block, BlockBody, BlockHeader, FinalityCert, RecoveryTuple,
+    TAG_TX_PROOF_PATCH, TAG_TX_PROOF_SUBMIT, TxExecutionRecord,
 };
 use rusqlite::{OptionalExtension, params};
 
@@ -243,10 +246,15 @@ impl SqliteChainStore {
         serde_json::from_str::<Vec<String>>(&json).ok()
     }
 
-    /// Return all active un-superseded `(tx_cid, stub_lean_utf8_bytes)` strictly ascending by `tx_cid`
-    /// (`SPEC-05 §4.2 #2 StubBundle`).
+    /// Return all healthy active un-superseded `(tx_cid, stub_lean_utf8_bytes)` strictly ascending
+    /// by `tx_cid` (`SPEC-05 §4.2 #2 StubBundle`, `R2D-03c`):
+    /// - Includes healthy unpatched `0x01 PROOF_SUBMIT` roots (`is_healthy() && active_patch_cid_opt.is_none()`)
+    /// - Includes healthy `0x03 PROOF_PATCH` stubs actively referenced by a healthy `0x01` root
+    /// - Strictly excludes revoked/tainted/superseded roots (even though `active_stubs` retains
+    ///   immutable `0x01` root rows for `0x03` patching) and superseded historical `0x03` patches!
     pub fn get_all_active_stubs_raw_sorted(&self) -> Result<Vec<(Hash32, Vec<u8>)>, StorageError> {
-        let mut out = Vec::new();
+        let mut stubs: BTreeMap<Hash32, StubLeaf> = BTreeMap::new();
+        let mut referenced_patches: BTreeSet<Hash32> = BTreeSet::new();
         for (k, v) in self.scan_prefix(StateTreeId::Stubs, &[PREFIX_STUB]) {
             if k.len() != 33 {
                 continue;
@@ -255,12 +263,27 @@ impl SqliteChainStore {
             cid.copy_from_slice(&k[1..33]);
             let cv = decode_strict_cbor(&v).map_err(|e| StorageError::Protocol(e.to_string()))?;
             let leaf = StubLeaf::from_cbor(&cv).map_err(|e| StorageError::Protocol(e.to_string()))?;
-            if matches!(leaf.status, StubLeaf::STATUS_CONFIRMED | StubLeaf::STATUS_HEALED)
-                && leaf.active_patch_cid_opt.is_none()
-                && leaf.stub_cid_opt.is_some()
-                && let Some(raw) = self.get_active_stub_utf8(&cid)?
+            if leaf.tx_kind == TAG_TX_PROOF_SUBMIT
+                && leaf.is_healthy()
+                && let Some(patch_cid) = leaf.active_patch_cid_opt
             {
-                out.push((cid, raw));
+                referenced_patches.insert(patch_cid);
+            }
+            stubs.insert(cid, leaf);
+        }
+
+        let mut out = Vec::new();
+        for (cid, leaf) in &stubs {
+            if !leaf.is_healthy() || leaf.active_patch_cid_opt.is_some() || leaf.stub_cid_opt.is_none() {
+                continue;
+            }
+            let is_active_bundle_stub = match leaf.tx_kind {
+                TAG_TX_PROOF_SUBMIT => true,
+                TAG_TX_PROOF_PATCH => referenced_patches.contains(cid),
+                _ => false,
+            };
+            if is_active_bundle_stub && let Some(raw) = self.get_active_stub_utf8(cid)? {
+                out.push((*cid, raw));
             }
         }
         out.sort_by_key(|a| a.0);
@@ -417,6 +440,28 @@ impl SqliteChainStore {
         Ok(item)
     }
 
+    /// Fetch raw `(cert_hash, record_cbor)` directly from `tx_records` without decoding CBOR (`R2D-05`).
+    pub fn get_tx_record_raw_cbor(
+        &self,
+        tx_cid: &Hash32,
+    ) -> Result<Option<(Hash32, Vec<u8>)>, StorageError> {
+        let row: Option<(Vec<u8>, Vec<u8>)> = self
+            .conn
+            .query_row(
+                "SELECT cert_hash, record_cbor FROM tx_records WHERE tx_cid = ?1",
+                params![tx_cid.as_slice()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((ch_bytes, raw)) = row else {
+            return Ok(None);
+        };
+        let Ok(ch) = ch_bytes.try_into() else {
+            return Ok(None);
+        };
+        Ok(Some((ch, raw)))
+    }
+
     pub fn get_tx_record(&self, tx_cid: &Hash32) -> Result<Option<TxExecutionRecord>, StorageError> {
         let raw: Option<Vec<u8>> = self
             .conn
@@ -535,6 +580,33 @@ impl SqliteChainStore {
 
     pub fn get_recoveries_sorted(&self) -> Vec<RecoveryTuple> {
         self.recoveries.values().cloned().collect()
+    }
+
+    /// Returns `true` if the `meta` table records durable ignition (`"1"`) for `chain_ctx_hash` (`R2A-10`).
+    pub fn is_ignition_persisted(&self, chain_ctx_hash: &Hash32) -> bool {
+        let key = format!("ignited_{}", hex::encode(chain_ctx_hash));
+        self.conn
+            .query_row("SELECT v FROM meta WHERE k = ?1", params![key], |r| {
+                Ok(match r.get_ref(0)? {
+                    rusqlite::types::ValueRef::Blob(b) => b == b"1",
+                    rusqlite::types::ValueRef::Text(t) => t == b"1",
+                    _ => false,
+                })
+            })
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or(false)
+    }
+
+    /// Durably persist ignition completion (`"1"`) for `chain_ctx_hash` in `meta` (`R2A-10`).
+    pub fn persist_ignition(&self, chain_ctx_hash: &Hash32) -> Result<(), StorageError> {
+        let key = format!("ignited_{}", hex::encode(chain_ctx_hash));
+        self.conn.execute(
+            "INSERT OR REPLACE INTO meta (k, v) VALUES (?1, ?2)",
+            params![key, b"1".as_slice()],
+        )?;
+        Ok(())
     }
 }
 

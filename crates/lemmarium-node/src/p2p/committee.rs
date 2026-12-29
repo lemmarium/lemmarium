@@ -9,20 +9,26 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use lemmarium_crypto::{Hash32, NodeId, sha256};
+use lemmarium_crypto::{Hash32, NodeId, WalletId, sha256};
 use lemmarium_protocol::types::{
     CommitteeAttestation, CommitteeCommit, CommitteeOutcome, CommitteeOutcomeCert, CommitteeReveal,
-    TxEnvelope, TxExecutionRecord, TxPayloadHead,
+    StreamStatus, TxEnvelope, TxExecutionRecord, TxPayloadHead,
 };
+use lemmarium_verifier::VerifyResult;
 
 use crate::archive::encode_wire_zstd;
 
 /// Maximum concurrent in-flight committee sessions held in memory.
 pub const MAX_ACTIVE_COMMITTEE_SESSIONS: usize = 1024;
+/// Maximum concurrent distinct active compile txs admitted per sender wallet (`R2A-05`).
+pub const MAX_ACTIVE_SESSIONS_PER_SENDER: usize = 4;
 /// Maximum buffered early `0x51 COMMITTEE_COMMIT` entries arriving before `0x50`.
 pub const MAX_EARLY_COMMIT_SESSIONS: usize = 512;
 /// Maximum recently-sealed `tx_cid`s remembered in FIFO order (`F-18`: never `.clear()` wipe!).
 pub const MAX_SEALED_TXS: usize = 8192;
+/// Maximum cached local `VerifyResult` entries per `tx_cid` in FIFO order (`SPEC-01 §3.2`, `R2A-05`)
+/// so `attempt = 1 / 2` reuses `attempt = 0`'s verification result without re-running `ProofVerifier`.
+pub const MAX_CACHED_VERIFY_RESULTS: usize = 256;
 
 #[derive(Clone, Debug)]
 pub struct CommitteeSession {
@@ -31,6 +37,9 @@ pub struct CommitteeSession {
     pub block_ref: u64,
     pub pool: Vec<NodeId>,
     pub required_votes: usize,
+    pub sender: Option<WalletId>,
+    pub seq_num: u64,
+    pub reserved_debit: u64,
     pub tx_envelope: Option<TxEnvelope>,
     pub commits: BTreeMap<NodeId, CommitteeCommit>,
     pub reveals: BTreeMap<NodeId, CommitteeReveal>,
@@ -56,6 +65,9 @@ impl CommitteeSession {
             block_ref,
             pool,
             required_votes,
+            sender: None,
+            seq_num: 0,
+            reserved_debit: 0,
             tx_envelope: None,
             commits: BTreeMap::new(),
             reveals: BTreeMap::new(),
@@ -169,6 +181,9 @@ pub struct CommitteeManager {
     /// Tracks which `tx_cid`s already sealed a certificate (first-seen-immutable, FIFO bounded).
     sealed_txs: BTreeSet<Hash32>,
     sealed_order: VecDeque<Hash32>,
+    /// Bounded FIFO cache of local `VerifyResult` per `tx_cid` (`SPEC-01 §3.2`, `R2A-05`).
+    verify_cache: BTreeMap<Hash32, VerifyResult>,
+    verify_cache_order: VecDeque<Hash32>,
 }
 
 impl CommitteeManager {
@@ -194,6 +209,139 @@ impl CommitteeManager {
         self.sessions.retain(|(cid, _), _| cid != &tx_cid);
         self.early_commits.retain(|(cid, _), _| cid != &tx_cid);
         self.early_commit_order.retain(|(cid, _)| cid != &tx_cid);
+        if self.verify_cache.remove(&tx_cid).is_some() {
+            self.verify_cache_order.retain(|cid| cid != &tx_cid);
+        }
+    }
+
+    /// Store a local `VerifyResult` in the bounded FIFO cache so `attempt = 1 / 2` reuses
+    /// `attempt = 0`'s verification output without re-running `ProofVerifier` (`SPEC-01 §3.2`, `R2A-05`).
+    pub fn cache_verify_result(&mut self, tx_cid: Hash32, result: VerifyResult) {
+        if !self.verify_cache.contains_key(&tx_cid) {
+            while self.verify_cache.len() >= MAX_CACHED_VERIFY_RESULTS {
+                if let Some(oldest) = self.verify_cache_order.pop_front() {
+                    self.verify_cache.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            self.verify_cache_order.push_back(tx_cid);
+        }
+        self.verify_cache.insert(tx_cid, result);
+    }
+
+    pub fn get_cached_verify_result(&self, tx_cid: &Hash32) -> Option<VerifyResult> {
+        self.verify_cache.get(tx_cid).cloned()
+    }
+
+    /// Enforce `R2A-05` per-sender committee admission invariants across active sessions:
+    /// 1. Strict `(sender, seq_num)` uniqueness (rejects any 2nd distinct `tx_cid` sharing `(sender, seq_num)`).
+    /// 2. Per-sender concurrent active compile tx cap (`<= MAX_ACTIVE_SESSIONS_PER_SENDER`).
+    /// 3. Reserved balance accounting (`reserved_debit + total_debit <= wallet_balance`).
+    ///
+    /// Same `tx_cid` across escalated `attempt = 0 -> 1 -> 2` reuses its existing slot & debit reservation.
+    pub fn check_sender_admission(
+        &self,
+        tx_cid: &Hash32,
+        sender: &WalletId,
+        seq_num: u64,
+        total_debit: u64,
+        wallet_balance: u64,
+    ) -> Result<(), StreamStatus> {
+        let mut other_cids: BTreeMap<Hash32, u64> = BTreeMap::new();
+        for sess in self.sessions.values() {
+            if sess.sealed || sess.sender.as_ref() != Some(sender) {
+                continue;
+            }
+            if &sess.tx_cid == tx_cid {
+                continue;
+            }
+            if sess.seq_num == seq_num {
+                return Err(StreamStatus::InvalidMsg);
+            }
+            other_cids
+                .entry(sess.tx_cid)
+                .and_modify(|d| *d = (*d).max(sess.reserved_debit))
+                .or_insert(sess.reserved_debit);
+        }
+        if other_cids.len() >= MAX_ACTIVE_SESSIONS_PER_SENDER {
+            return Err(StreamStatus::BusyOrFull);
+        }
+        let mut reserved: u64 = 0;
+        for &debit in other_cids.values() {
+            reserved = reserved.checked_add(debit).ok_or(StreamStatus::InvalidMsg)?;
+        }
+        let needed = reserved
+            .checked_add(total_debit)
+            .ok_or(StreamStatus::InvalidMsg)?;
+        if needed > wallet_balance {
+            return Err(StreamStatus::InvalidMsg);
+        }
+        Ok(())
+    }
+
+    /// Atomically enforce `R2A-05` sender invariants and admit `(tx_cid, attempt)` with its
+    /// `TxEnvelope` into `sessions`. Returns:
+    /// - `Ok(true)` if newly admitted for execution
+    /// - `Ok(false)` if already sealed or already running for `(tx_cid, attempt)`
+    /// - `Err(status)` on policy/capacity rejection.
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_propose_session(
+        &mut self,
+        tx_cid: Hash32,
+        attempt: u8,
+        block_ref: u64,
+        pool: Vec<NodeId>,
+        required_votes: usize,
+        sender: WalletId,
+        seq_num: u64,
+        reserved_debit: u64,
+        wallet_balance: u64,
+        tx_envelope: TxEnvelope,
+    ) -> Result<bool, StreamStatus> {
+        if self.sealed_txs.contains(&tx_cid) {
+            return Ok(false);
+        }
+        let key = (tx_cid, attempt);
+        if let Some(existing) = self.sessions.get(&key)
+            && existing.tx_envelope.is_some()
+        {
+            return Ok(false);
+        }
+        self.check_sender_admission(&tx_cid, &sender, seq_num, reserved_debit, wallet_balance)?;
+        if !self.sessions.contains_key(&key) {
+            if self.sessions.len() >= MAX_ACTIVE_COMMITTEE_SESSIONS {
+                return Err(StreamStatus::BusyOrFull);
+            }
+            self.sessions.insert(
+                key,
+                CommitteeSession::new(tx_cid, attempt, block_ref, pool, required_votes),
+            );
+        }
+        if let Some(sess) = self.sessions.get_mut(&key) {
+            sess.sender = Some(sender);
+            sess.seq_num = seq_num;
+            sess.reserved_debit = reserved_debit;
+            sess.tx_envelope = Some(tx_envelope);
+        }
+        Ok(true)
+    }
+
+    /// Remove a failed/aborted session `(tx_cid, attempt)` so it does not pin `(sender, seq_num)`
+    /// or reserved balance after blob/dep/infra rejection (`R2A-05`).
+    pub fn remove_session(&mut self, tx_cid: &Hash32, attempt: u8) {
+        self.sessions.remove(&(*tx_cid, attempt));
+    }
+
+    /// Evict active committee sessions superseded by any finalized `(sender, seq_num)` (`R2A-05`).
+    pub fn prune_finalized_sender_seqs(&mut self, finalized: &BTreeSet<(WalletId, u64)>) {
+        if finalized.is_empty() {
+            return;
+        }
+        self.sessions.retain(|_, s| {
+            !s.sender
+                .is_some_and(|sender| finalized.contains(&(sender, s.seq_num)))
+        });
     }
 
     pub fn buffer_early_commit(&mut self, commit: CommitteeCommit) -> bool {
@@ -385,5 +533,233 @@ mod tests {
         assert_eq!(targets, vec![peer_b]);
         // Second call without new committers returns None
         assert!(sess.take_new_reveal_targets(peer_a).is_none());
+    }
+
+    #[test]
+    fn committee_sender_seq_uniqueness_cap_balance_and_verify_cache_r2a05() {
+        use lemmarium_protocol::types::{Network, TxHeader};
+
+        let make_env = |sender: WalletId, seq_num: u64, salt: u8| -> TxEnvelope {
+            TxEnvelope {
+                header: TxHeader {
+                    version: 1,
+                    network: Network::Devnet,
+                    chain_context_hash: [salt; 32],
+                    sender,
+                    sender_pubkey_opt: None,
+                    seq_num,
+                    block_ref: 1,
+                    payload_head: TxPayloadHead::DevnetAirdrop { recipient: [0u8; 32] },
+                    sig: dummy_sig(),
+                },
+                blobs: Vec::new(),
+            }
+        };
+
+        let mut mgr = CommitteeManager::new();
+        let sender_a: WalletId = [0xA1; 32];
+        let sender_b: WalletId = [0xB2; 32];
+        let pool = vec![[0x01; 32], [0x02; 32], [0x03; 32]];
+
+        // 1. Admit tx1 for (sender_a, seq=1) with debit 300 against balance 1000
+        let cid1 = sha256(b"tx1");
+        assert_eq!(
+            mgr.admit_propose_session(
+                cid1,
+                0,
+                1,
+                pool.clone(),
+                2,
+                sender_a,
+                1,
+                300,
+                1000,
+                make_env(sender_a, 1, 1),
+            ),
+            Ok(true)
+        );
+        // Duplicate same (cid1, attempt=0) is idempotent Ok(false)
+        assert_eq!(
+            mgr.admit_propose_session(
+                cid1,
+                0,
+                1,
+                pool.clone(),
+                2,
+                sender_a,
+                1,
+                300,
+                1000,
+                make_env(sender_a, 1, 1),
+            ),
+            Ok(false)
+        );
+        // 2. Second distinct tx_cid sharing (sender_a, seq=1) MUST be rejected!
+        let cid1_dup_seq = sha256(b"tx1-competing");
+        assert_eq!(
+            mgr.admit_propose_session(
+                cid1_dup_seq,
+                0,
+                1,
+                pool.clone(),
+                2,
+                sender_a,
+                1,
+                100,
+                1000,
+                make_env(sender_a, 1, 2),
+            ),
+            Err(StreamStatus::InvalidMsg)
+        );
+        // 3. Escalating SAME cid1 to attempt=1 succeeds without double-charging balance or cap!
+        assert_eq!(
+            mgr.admit_propose_session(
+                cid1,
+                1,
+                1,
+                pool.clone(),
+                2,
+                sender_a,
+                1,
+                300,
+                1000,
+                make_env(sender_a, 1, 1),
+            ),
+            Ok(true)
+        );
+        // 4. Admit 3 more distinct txs (seq=2, 3, 4; debit 100 each => total 600 <= 1000) -> fills cap of 4
+        for seq in 2..=4u64 {
+            let cid = sha256(&seq.to_be_bytes());
+            assert_eq!(
+                mgr.admit_propose_session(
+                    cid,
+                    0,
+                    1,
+                    pool.clone(),
+                    2,
+                    sender_a,
+                    seq,
+                    100,
+                    1000,
+                    make_env(sender_a, seq, seq as u8),
+                ),
+                Ok(true)
+            );
+        }
+        // 5th distinct tx for sender_a rejected by per-sender cap (4) with BusyOrFull
+        assert_eq!(
+            mgr.admit_propose_session(
+                sha256(b"tx5"),
+                0,
+                1,
+                pool.clone(),
+                2,
+                sender_a,
+                5,
+                100,
+                1000,
+                make_env(sender_a, 5, 5),
+            ),
+            Err(StreamStatus::BusyOrFull)
+        );
+
+        // 5. Reserved balance accounting across distinct txs for sender_b (balance 500)
+        let b1 = sha256(b"b1");
+        let b2 = sha256(b"b2");
+        assert_eq!(
+            mgr.admit_propose_session(
+                b1,
+                0,
+                1,
+                pool.clone(),
+                2,
+                sender_b,
+                1,
+                300,
+                500,
+                make_env(sender_b, 1, 10),
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            mgr.admit_propose_session(
+                b2,
+                0,
+                1,
+                pool.clone(),
+                2,
+                sender_b,
+                2,
+                250,
+                500,
+                make_env(sender_b, 2, 11),
+            ),
+            Err(StreamStatus::InvalidMsg)
+        );
+        // Removing b1 immediately releases its reserved balance & seq slot
+        mgr.remove_session(&b1, 0);
+        assert_eq!(
+            mgr.admit_propose_session(
+                b2,
+                0,
+                1,
+                pool,
+                2,
+                sender_b,
+                2,
+                250,
+                500,
+                make_env(sender_b, 2, 11),
+            ),
+            Ok(true)
+        );
+
+        // 6. prune_finalized_sender_seqs evicts finalized (sender, seq) sessions
+        let mut fin = BTreeSet::new();
+        fin.insert((sender_b, 2));
+        mgr.prune_finalized_sender_seqs(&fin);
+        assert!(mgr.get_mut(&b2, 0).is_none());
+
+        // 7. VerifyResult FIFO cache bounds at MAX_CACHED_VERIFY_RESULTS and evicts on mark_tx_sealed
+        let make_vres = |cid: Hash32| VerifyResult {
+            schema_version: "harness-protocol-v1",
+            export_profile: 0,
+            outcome: CommitteeOutcome {
+                tx_cid: cid,
+                block_ref: 1,
+                verdict_kind: CommitteeOutcome::VERDICT_PASS,
+                reject_kind: 0,
+                verdict_hash: [0x11; 32],
+                stub_cid: None,
+                goal_match: 0,
+                matched_decl: None,
+                used_dep_cids: Vec::new(),
+                transitive_axioms: Vec::new(),
+                exported_decls: Vec::new(),
+            },
+            heartbeats_raw: 100,
+            stub_lean_raw: None,
+            simulated_delay_ms: 0,
+            error: String::new(),
+        };
+        for i in 0u32..(MAX_CACHED_VERIFY_RESULTS as u32 + 3) {
+            let cid = sha256(&[b"vres-".as_slice(), i.to_be_bytes().as_slice()].concat());
+            mgr.cache_verify_result(cid, make_vres(cid));
+        }
+        assert_eq!(mgr.verify_cache.len(), MAX_CACHED_VERIFY_RESULTS);
+        let first_evicted = sha256(&[b"vres-".as_slice(), 0u32.to_be_bytes().as_slice()].concat());
+        assert!(mgr.get_cached_verify_result(&first_evicted).is_none());
+        let newest = sha256(
+            &[
+                b"vres-".as_slice(),
+                (MAX_CACHED_VERIFY_RESULTS as u32 + 2)
+                    .to_be_bytes()
+                    .as_slice(),
+            ]
+            .concat(),
+        );
+        assert!(mgr.get_cached_verify_result(&newest).is_some());
+        mgr.mark_tx_sealed(newest);
+        assert!(mgr.get_cached_verify_result(&newest).is_none());
     }
 }

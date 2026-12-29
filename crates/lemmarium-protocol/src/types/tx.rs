@@ -48,18 +48,8 @@ pub fn is_valid_lean_ident(s: &str) -> bool {
 }
 
 /// Validate a canonical ASCII Lean 4 module name (`1..=128` ASCII bytes, dot-separated segments
-/// matching `[A-Za-z][A-Za-z0-9_]*`, rejecting reserved root segments).
+/// matching `[A-Za-z][A-Za-z0-9_]*`, rejecting reserved root segments case-insensitively).
 pub fn is_valid_lean_module_name(s: &str) -> bool {
-    const RESERVED_ROOTS: &[&str] = &[
-        "Lean",
-        "Lake",
-        "Init",
-        "Std",
-        "Mathlib",
-        "Lemmarium",
-        "LeanExport",
-        "_LmrWrap",
-    ];
     if s.is_empty() || s.len() > 128 || !s.is_ascii() {
         return false;
     }
@@ -70,7 +60,7 @@ pub fn is_valid_lean_module_name(s: &str) -> bool {
             return false;
         }
         if first {
-            if RESERVED_ROOTS.contains(&seg) {
+            if crate::bundles::is_reserved_lean_root(seg) {
                 return false;
             }
             first = false;
@@ -88,10 +78,10 @@ pub fn is_valid_lean_module_name(s: &str) -> bool {
     true
 }
 
-/// `LMR_GOAL_COMMIT_V1` blind commitment hash (`SPEC-01 §1.8`).
+/// `LMR_GOAL_COMMIT_V1` blind commitment hash (`SPEC-01 §1.8`, bound to `genesis_hash`).
 pub fn calc_goal_commit_hash(
     network: Network,
-    chain_context_hash: &Hash32,
+    genesis_hash: &Hash32,
     sender: &WalletId,
     goal_id: &str,
     reopen_epoch: u32,
@@ -101,7 +91,7 @@ pub fn calc_goal_commit_hash(
     sha256(&encode_cbor(&CborValue::Array(vec![
         CborValue::text("LMR_GOAL_COMMIT_V1"),
         CborValue::uint(network as u8 as u64),
-        CborValue::hash32(chain_context_hash),
+        CborValue::hash32(genesis_hash),
         CborValue::hash32(sender),
         CborValue::text(goal_id),
         CborValue::uint(reopen_epoch as u64),
@@ -1340,6 +1330,11 @@ mod tests {
         assert!(!is_valid_lean_module_name("Mathlib.Data.Nat"));
         assert!(!is_valid_lean_module_name("Lemmarium.Stub"));
         assert!(!is_valid_lean_module_name("LeanExport.Foo"));
+        assert!(!is_valid_lean_module_name("lean.Core"));
+        assert!(!is_valid_lean_module_name("IO.Fs"));
+        assert!(!is_valid_lean_module_name("io.Fs"));
+        assert!(!is_valid_lean_module_name("System.Env"));
+        assert!(!is_valid_lean_module_name("system.Env"));
         assert!(!is_valid_lean_module_name("A..B"));
         assert!(!is_valid_lean_module_name("Mod'Quote"));
         assert!(!is_valid_lean_module_name(&"A".repeat(129)));

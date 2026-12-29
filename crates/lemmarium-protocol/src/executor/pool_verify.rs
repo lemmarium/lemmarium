@@ -324,6 +324,14 @@ pub fn verify_tx_execution_record_for_pool(
         {
             return Err(BlockError::ProtocolRule("PASS attestation heartbeats_raw > budget"));
         }
+        if outcome.verdict_kind == CommitteeOutcome::VERDICT_REJECT
+            && outcome.reject_kind == CommitteeOutcome::REJECT_HEARTBEAT_EXCEEDED
+            && att.heartbeats_raw <= max_hb_raw
+        {
+            return Err(BlockError::ProtocolRule(
+                "REJECT_HEARTBEAT_EXCEEDED attestation heartbeats_raw <= budget",
+            ));
+        }
         let checker_leaf = roster_ref
             .get(&att.checker_node_id)
             .ok_or(BlockError::ProtocolRule("attestation signer missing from roster"))?;

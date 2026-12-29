@@ -89,6 +89,50 @@ fn header_notification(
     })
 }
 
+/// Reconcile a lagged header broadcast stream (`P3C-10`, `R2C-11`), including subscribers that
+/// started at genesis height `0`, by backfilling up to `MAX_WS_HEADER_BACKFILL` headers or
+/// emitting an explicit `event: "lagged"` notification.
+fn reconcile_header_lag<F>(
+    sid: &str,
+    skipped: u64,
+    last_sent_header_height: &mut u64,
+    latest: u64,
+    mut get_header_and_cert: F,
+) -> Vec<Value>
+where
+    F: FnMut(u64) -> Option<(lemmarium_protocol::types::BlockHeader, lemmarium_protocol::types::FinalityCert)>,
+{
+    let mut frames = Vec::new();
+    if latest > *last_sent_header_height {
+        let gap = latest.saturating_sub(*last_sent_header_height);
+        if gap <= MAX_WS_HEADER_BACKFILL {
+            for h in last_sent_header_height.saturating_add(1)..=latest {
+                if let Some((hdr, fc)) = get_header_and_cert(h) {
+                    let hh = hdr.header_hash();
+                    frames.push(header_notification(sid, h, &hh, &hdr, &fc));
+                    *last_sent_header_height = h;
+                }
+            }
+        } else {
+            frames.push(json!({
+                "jsonrpc": "2.0",
+                "method": "lmr_subscription",
+                "params": {
+                    "subscription_id": sid,
+                    "event": "lagged",
+                    "data": {
+                        "skipped": u64_str(skipped),
+                        "from_height": u64_str(last_sent_header_height.saturating_add(1)),
+                        "latest_height": u64_str(latest),
+                    }
+                }
+            }));
+            *last_sent_header_height = latest;
+        }
+    }
+    frames
+}
+
 async fn run_ws_session(socket: WebSocket, state: RpcAppState, peer_ip: IpAddr) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     // Dedicated header broadcast channel (`P3C-10`) prevents tx-status bursts from starving header subs!
@@ -194,44 +238,23 @@ async fn run_ws_session(socket: WebSocket, state: RpcAppState, peer_ip: IpAddr) 
                     }
                     Ok(NodeEvent::TxStatus { .. }) => {}
                     Err(RecvError::Lagged(skipped)) => {
-                        // Reconcile header lag cleanly from chain store or emit explicit lag notice (`P3C-10`)
+                        // Reconcile header lag cleanly from chain store or emit explicit lag notice (`P3C-10`, `R2C-11`)
                         let header_sid = subs
                             .iter()
                             .find(|(_, kind)| matches!(kind, WsSub::Headers))
                             .map(|(sid, _)| sid.clone());
                         if let Some(sid) = header_sid {
                             let latest = state.node.latest_height();
-                            if last_sent_header_height > 0 && latest > last_sent_header_height {
-                                let gap = latest.saturating_sub(last_sent_header_height);
-                                if gap <= MAX_WS_HEADER_BACKFILL {
-                                    for h in (last_sent_header_height + 1)..=latest {
-                                        if let Some((hdr, fc)) = state.node.get_header_and_cert(h) {
-                                            let hh = hdr.header_hash();
-                                            let notif = header_notification(&sid, h, &hh, &hdr, &fc);
-                                            if !send_ws_json(&mut ws_tx, &notif).await {
-                                                return;
-                                            }
-                                            last_sent_header_height = h;
-                                        }
-                                    }
-                                } else {
-                                    let lag_notif = json!({
-                                        "jsonrpc": "2.0",
-                                        "method": "lmr_subscription",
-                                        "params": {
-                                            "subscription_id": sid,
-                                            "event": "lagged",
-                                            "data": {
-                                                "skipped": u64_str(skipped),
-                                                "from_height": u64_str(last_sent_header_height.saturating_add(1)),
-                                                "latest_height": u64_str(latest),
-                                            }
-                                        }
-                                    });
-                                    if !send_ws_json(&mut ws_tx, &lag_notif).await {
-                                        return;
-                                    }
-                                    last_sent_header_height = latest;
+                            let frames = reconcile_header_lag(
+                                &sid,
+                                skipped,
+                                &mut last_sent_header_height,
+                                latest,
+                                |h| state.node.get_header_and_cert(h),
+                            );
+                            for frame in frames {
+                                if !send_ws_json(&mut ws_tx, &frame).await {
+                                    return;
                                 }
                             }
                         }
@@ -491,5 +514,78 @@ fn handle_ws_text_frame(
             })]
         }
         other => vec![RpcError::method_not_found(other).to_rpc_envelope(id)],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lemmarium_crypto::{BLS12_381_SIG_LEN, SEED_ALG_BLS12_381, SeedReveal};
+    use lemmarium_protocol::types::{BlockHeader, FinalityCert};
+
+    fn dummy_header_and_cert(height: u64) -> (BlockHeader, FinalityCert) {
+        let hdr = BlockHeader {
+            genesis_hash: [1u8; 32],
+            block_height: height,
+            prev_block_hash: [2u8; 32],
+            orig_proposer_id: [3u8; 32],
+            orig_round: 0,
+            timestamp_utc: 1_700_000_000 + height,
+            body_hash: [4u8; 32],
+            proposer_bls_reveal: SeedReveal {
+                seed_alg_id: SEED_ALG_BLS12_381,
+                sig_bytes: vec![0u8; BLS12_381_SIG_LEN],
+            },
+            roster_merkle_root: [5u8; 32],
+            stubs_merkle_root: [6u8; 32],
+            goals_state_merkle_root: [7u8; 32],
+            gas_state_merkle_root: [8u8; 32],
+            next_block_seed: [9u8; 32],
+            next_base_rate: 1_000,
+            next_ema_base_rate: 1_000,
+            next_transfer_fee_lemma: 500,
+        };
+        let fc = FinalityCert {
+            round: 0,
+            precommits: Vec::new(),
+        };
+        (hdr, fc)
+    }
+
+    #[test]
+    fn r2c_11_height_zero_header_lag_backfills_and_emits_lagged() {
+        // Case 1: Subscribed at genesis height 0, lagged within backfill cap -> backfills 1..=3
+        let mut last_sent = 0u64;
+        let frames = reconcile_header_lag("sub_1", 3, &mut last_sent, 3, |h| {
+            Some(dummy_header_and_cert(h))
+        });
+        assert_eq!(frames.len(), 3);
+        assert_eq!(last_sent, 3);
+        assert_eq!(frames[0]["params"]["event"], "header");
+        assert_eq!(frames[0]["params"]["data"]["height"], "1");
+        assert_eq!(frames[2]["params"]["data"]["height"], "3");
+
+        // Case 2: Subscribed at genesis height 0, lagged beyond MAX_WS_HEADER_BACKFILL -> emits "lagged"
+        let mut last_sent_big = 0u64;
+        let latest = MAX_WS_HEADER_BACKFILL + 25;
+        let lagged = reconcile_header_lag("sub_2", latest, &mut last_sent_big, latest, |h| {
+            Some(dummy_header_and_cert(h))
+        });
+        assert_eq!(lagged.len(), 1);
+        assert_eq!(last_sent_big, latest);
+        assert_eq!(lagged[0]["params"]["subscription_id"], "sub_2");
+        assert_eq!(lagged[0]["params"]["event"], "lagged");
+        assert_eq!(lagged[0]["params"]["data"]["from_height"], "1");
+        assert_eq!(
+            lagged[0]["params"]["data"]["latest_height"],
+            latest.to_string()
+        );
+        assert_eq!(lagged[0]["params"]["data"]["skipped"], latest.to_string());
+
+        // Case 3: No lag when latest == last_sent (including 0 == 0)
+        let mut zero = 0u64;
+        let none = reconcile_header_lag("sub_3", 0, &mut zero, 0, |_| None);
+        assert!(none.is_empty());
+        assert_eq!(zero, 0);
     }
 }
