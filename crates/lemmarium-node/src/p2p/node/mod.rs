@@ -14,7 +14,7 @@ pub(super) use committee_disputes::submit_tx_envelope_inner;
 pub use committee_disputes::{LocalHeartbeatTarget, LocalLipSignal};
 pub use s2d_sync::SyncOutcome;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -64,7 +64,41 @@ use crate::storage::SqliteChainStore;
 use crate::wal::{ConsensusWal, WalContext};
 
 pub(super) const MAX_PENDING_LEDGER_TXS: usize = 4096;
+pub(in crate::p2p) const MAX_COMMITTEE_STDERR_PREVIEWS: usize = 256;
 const DEFAULT_COMMITTEE_ATTEMPT_TIMEOUT_MS: u64 = 12_000;
+
+/// Bounded non-consensus FIFO cache of sanitized Lean verifier diagnostics (`stderr_preview`)
+/// captured by VRF-elected committee checkers so non-ingress committee nodes also serve
+/// `stderr_preview` on `lmr_getTx` without unbounded memory growth.
+#[derive(Default)]
+pub(in crate::p2p) struct CommitteeStderrCache {
+    entries: BTreeMap<Hash32, String>,
+    order: VecDeque<Hash32>,
+}
+
+impl CommitteeStderrCache {
+    pub(in crate::p2p) fn record(&mut self, tx_cid: Hash32, raw_error: &str) -> Option<String> {
+        if raw_error.is_empty() {
+            return None;
+        }
+        let sanitized = crate::rpc::error::sanitize_stderr_preview(raw_error);
+        let is_new = !self.entries.contains_key(&tx_cid);
+        self.entries.insert(tx_cid, sanitized.clone());
+        if is_new {
+            self.order.push_back(tx_cid);
+            while self.order.len() > MAX_COMMITTEE_STDERR_PREVIEWS {
+                if let Some(evicted) = self.order.pop_front() {
+                    self.entries.remove(&evicted);
+                }
+            }
+        }
+        Some(sanitized)
+    }
+
+    pub(in crate::p2p) fn get(&self, tx_cid: &Hash32) -> Option<&String> {
+        self.entries.get(tx_cid)
+    }
+}
 
 /// Optional adversarial behavior for live-QUIC Byzantine torture testing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -296,6 +330,8 @@ pub(super) struct NodeCore {
     /// RPC-submitted transactions tracked for `N07` sequence idempotency/expiry & `W(w)` concurrency caps.
     pub(super) rpc_tracked: BTreeMap<Hash32, RpcTrackedTx>,
     pub(super) rpc_seq_locks: BTreeMap<(WalletId, u64), Hash32>,
+    /// Bounded local diagnostic cache for committee-verified txs (including non-ingress committee nodes).
+    pub(super) committee_stderr_previews: CommitteeStderrCache,
     pub(super) proposed_rounds: BTreeSet<(u64, u32)>,
     pub(super) round_started_at: Instant,
     pub(super) last_block_committed_at: Instant,
@@ -318,6 +354,14 @@ impl NodeCore {
             self.cached_roster_key = Some(key);
         }
         self.cached_roster_ids.clone()
+    }
+
+    pub(super) fn record_committee_stderr_preview(&mut self, tx_cid: Hash32, raw_error: &str) {
+        if let Some(sanitized) = self.committee_stderr_previews.record(tx_cid, raw_error)
+            && let Some(tracked) = self.rpc_tracked.get_mut(&tx_cid)
+        {
+            tracked.stderr_preview = Some(sanitized);
+        }
     }
 }
 
@@ -782,6 +826,7 @@ impl LiveP2pNode {
                 committee_escalations: BTreeMap::new(),
                 rpc_tracked: BTreeMap::new(),
                 rpc_seq_locks: BTreeMap::new(),
+                committee_stderr_previews: CommitteeStderrCache::default(),
                 proposed_rounds: BTreeSet::new(),
                 round_started_at: now,
                 last_block_committed_at: now,

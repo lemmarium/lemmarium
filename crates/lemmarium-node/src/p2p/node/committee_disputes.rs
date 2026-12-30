@@ -46,7 +46,6 @@ use crate::p2p::peer_dir::{
 };
 use crate::p2p::peer_score::PeerScoreTable;
 use crate::p2p::wire::{read_status, write_status, write_typed_frame_timeout};
-use crate::rpc::error::sanitize_stderr_preview;
 use crate::storage::SqliteChainStore;
 
 use super::archive_da::{
@@ -1794,10 +1793,8 @@ async fn run_committee_propose_work_inner(
     let verifier_error = vres.error;
     let (reveal_dispatch, sealed_record) = {
         let mut core = node.core.lock().unwrap();
-        if !verifier_error.is_empty()
-            && let Some(tracked) = core.rpc_tracked.get_mut(&tx_cid)
-        {
-            tracked.stderr_preview = Some(sanitize_stderr_preview(&verifier_error));
+        if !verifier_error.is_empty() {
+            core.record_committee_stderr_preview(tx_cid, &verifier_error);
         }
         let Some(sess) = core.committee.get_mut(&tx_cid, attempt) else {
             return Ok(());

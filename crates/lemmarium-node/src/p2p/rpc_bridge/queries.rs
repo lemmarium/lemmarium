@@ -439,7 +439,8 @@ impl LiveNodeHandle {
         let stderr_preview = core
             .rpc_tracked
             .get(tx_cid)
-            .and_then(|t| t.stderr_preview.clone());
+            .and_then(|t| t.stderr_preview.clone())
+            .or_else(|| core.committee_stderr_previews.get(tx_cid).cloned());
 
         // 1. Check committed `0x11` StubLeaf (covers finalized compile txs + revoked/tainted/healed)
         if let Some(raw) = core
@@ -536,6 +537,7 @@ impl LiveNodeHandle {
         Ok(lookup_uncommitted_tx_info(
             tx_cid,
             &core.rpc_tracked,
+            &core.committee_stderr_previews,
             &core.pending_records,
             &core.records_by_cert,
             &core.committee_escalations,
@@ -937,9 +939,11 @@ fn compute_unknown_lip_alerts(
     alerts
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lookup_uncommitted_tx_info(
     tx_cid: &Hash32,
     rpc_tracked: &BTreeMap<Hash32, RpcTrackedTx>,
+    committee_stderr_previews: &crate::p2p::node::CommitteeStderrCache,
     pending_records: &BTreeMap<Hash32, TxExecutionRecord>,
     records_by_cert: &BTreeMap<(Hash32, Hash32), TxExecutionRecord>,
     committee_escalations: &BTreeMap<Hash32, (TxEnvelope, u8, Instant)>,
@@ -947,7 +951,9 @@ fn lookup_uncommitted_tx_info(
     pending_disputes: &[TxHeader],
 ) -> Option<TxInfoSnapshot> {
     let tracked_opt = rpc_tracked.get(tx_cid);
-    let stderr_preview = tracked_opt.and_then(|t| t.stderr_preview.clone());
+    let stderr_preview = tracked_opt
+        .and_then(|t| t.stderr_preview.clone())
+        .or_else(|| committee_stderr_previews.get(tx_cid).cloned());
 
     // Terminal tracker statuses (`SUPERSEDED` / `EXPIRED`, `R2C-11`) take precedence over any
     // stale escalation, preconfirm, or mempool entries once committed on-chain lookups miss.
@@ -961,7 +967,7 @@ fn lookup_uncommitted_tx_info(
             da_confirmed: false,
             da_confirmed_block: None,
             execution_record_opt: None,
-            stderr_preview: tr.stderr_preview.clone(),
+            stderr_preview,
         });
     }
 
@@ -1021,7 +1027,7 @@ fn lookup_uncommitted_tx_info(
             da_confirmed: false,
             da_confirmed_block: None,
             execution_record_opt: None,
-            stderr_preview: tr.stderr_preview.clone(),
+            stderr_preview,
         });
     }
 
@@ -1250,10 +1256,12 @@ mod tests {
 
         let empty_rec = BTreeMap::new();
         let empty_cert = BTreeMap::new();
+        let empty_stderr = crate::p2p::node::CommitteeStderrCache::default();
 
         let sup_info = lookup_uncommitted_tx_info(
             &cid_sup,
             &rpc_tracked,
+            &empty_stderr,
             &empty_rec,
             &empty_cert,
             &escalations,
@@ -1266,6 +1274,7 @@ mod tests {
         let exp_info = lookup_uncommitted_tx_info(
             &cid_exp,
             &rpc_tracked,
+            &empty_stderr,
             &empty_rec,
             &empty_cert,
             &escalations,
@@ -1278,6 +1287,7 @@ mod tests {
         let act_info = lookup_uncommitted_tx_info(
             &cid_act,
             &rpc_tracked,
+            &empty_stderr,
             &empty_rec,
             &empty_cert,
             &escalations,
@@ -1286,5 +1296,82 @@ mod tests {
         )
         .expect("active escalation tx must resolve");
         assert_eq!(act_info.status, "IN_COMMITTEE");
+    }
+
+    #[test]
+    fn non_ingress_committee_stderr_cache_serves_sanitized_preview_and_evicts_fifo() {
+        use crate::p2p::node::{CommitteeStderrCache, MAX_COMMITTEE_STDERR_PREVIEWS};
+
+        let mut cache = CommitteeStderrCache::default();
+        let hdr = dummy_tx_header(99);
+        let tx_cid = hdr.tx_cid();
+        let raw_err = "\x1b[31merror\x1b[0m: /home/secret/work/LanBadType.lean:3:33: type mismatch";
+        let sanitized = cache
+            .record(tx_cid, raw_err)
+            .expect("non-empty error should be cached");
+        assert!(!sanitized.contains('\x1b'));
+        assert!(!sanitized.contains("/home/secret/"));
+        assert!(sanitized.contains("type mismatch"));
+
+        // Non-ingress committee node has empty `rpc_tracked`, yet `lookup_uncommitted_tx_info`
+        // serves the sanitized preview from `committee_stderr_previews`.
+        let mut pending_records = BTreeMap::new();
+        pending_records.insert(
+            tx_cid,
+            TxExecutionRecord {
+                tx_header: hdr,
+                outcome_cert: CommitteeOutcomeCert {
+                    attempt: 0,
+                    outcome: CommitteeOutcome {
+                        tx_cid,
+                        block_ref: 0,
+                        verdict_kind: CommitteeOutcome::VERDICT_REJECT,
+                        reject_kind: 2,
+                        verdict_hash: [9u8; 32],
+                        stub_cid: None,
+                        goal_match: 0,
+                        matched_decl: None,
+                        used_dep_cids: Vec::new(),
+                        transitive_axioms: Vec::new(),
+                        exported_decls: Vec::new(),
+                    },
+                    attestations: Vec::new(),
+                },
+                stub_lean_zstd: None,
+                goal_statements_zstd: Vec::new(),
+            },
+        );
+        let info = lookup_uncommitted_tx_info(
+            &tx_cid,
+            &BTreeMap::new(),
+            &cache,
+            &pending_records,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &[],
+            &[],
+        )
+        .expect("rejected uncommitted record must resolve");
+        assert_eq!(info.status, "REJECTED_UNINCLUDED");
+        assert_eq!(info.stderr_preview.as_deref(), Some(sanitized.as_str()));
+
+        // Verify strict FIFO eviction at `MAX_COMMITTEE_STDERR_PREVIEWS` (256).
+        let mut fifo = CommitteeStderrCache::default();
+        let total = MAX_COMMITTEE_STDERR_PREVIEWS + 44;
+        for i in 0..total {
+            let mut cid = [0u8; 32];
+            cid[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            fifo.record(cid, &format!("err #{i}"));
+        }
+        for i in 0..44 {
+            let mut cid = [0u8; 32];
+            cid[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            assert!(fifo.get(&cid).is_none(), "oldest entry {i} must be evicted");
+        }
+        for i in 44..total {
+            let mut cid = [0u8; 32];
+            cid[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            assert_eq!(fifo.get(&cid).map(String::as_str), Some(format!("err #{i}").as_str()));
+        }
     }
 }
