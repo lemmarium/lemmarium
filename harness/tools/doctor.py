@@ -7,7 +7,7 @@ Verifies the full validator sandbox stack on Linux `x86_64` (native or WSL2):
   2. `RLIMIT_STACK` ceiling (`>= 512 MiB` or `unlimited`)
   3. `bwrap` binary & unprivileged userns execution
   4. `lmr-seccomp-v1` kernel `CONFIG_SECCOMP_FILTER` & live syscall allowlist probe
-  5. `cgroup v2` + `systemd-run [--user] --scope` (`MemoryMax=8G`, `MemorySwapMax=0`, `TasksMax=48`, `OOMPolicy=kill`)
+  5. `cgroup v2` + `systemd-run [--user] --scope` (`MemoryMax=6G`, `MemorySwapMax=0`, `TasksMax=48`, `OOMPolicy=kill`)
   6. Lean 4.36.0 toolchain version match (`lean-toolchain`)
   7. Stripped Mathlib store (`ro_mathlib` + `import_arts_{host,bwrap}.json` + zero `.olean.private` + optional manifest)
   8. `Lemmarium.Harness` compiled `.olean` integrity (`harness_manifest.json` SHA-256 vs source tree)
@@ -315,7 +315,7 @@ def run_doctor(
             )
         else:
             sd_prefix, unit_name, use_user = build_systemd_cgroup_prefix(
-                mem_max="8G", tasks_max="48", unit_prefix="lmr-doc"
+                mem_max="6G", tasks_max="48", unit_prefix="lmr-doc"
             )
             rc, out, err, timed_out = run_bounded_subprocess(
                 sd_prefix + ["/bin/true"], timeout=15
@@ -327,7 +327,7 @@ def run_doctor(
                     _item(
                         "cgroup_v2",
                         "OK",
-                        f"systemd-run ({bus}) --scope active (MemoryMax=8G, MemorySwapMax=0, TasksMax=48, OOMPolicy=kill)",
+                        f"systemd-run ({bus}) --scope active (MemoryMax=6G, MemorySwapMax=0, TasksMax=48, OOMPolicy=kill)",
                     )
                 )
             else:

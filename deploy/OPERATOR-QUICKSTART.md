@@ -8,9 +8,9 @@
 
 | 角色 / 阶段 | CPU (`x86_64` 高单核 IPC) | 内存 (RAM) | 磁盘 (NVMe SSD) | 备注 |
 | :--- | :--- | :--- | :--- | :--- |
-| **早期 Devnet (轻负载)** | 2–4 核 | 8–12 GiB (推荐 16 GiB) | 30 GiB+ | 单沙箱上限 `MemoryMax=8G` |
-| **生产热节点 (Hot)** | 6–8 核+ | 16–32 GiB (底线 12 GiB) | 100 GiB+ | 含 `bwrap + lmr-seccomp-v1 + cgroup v2` |
-| **生产归档节点 (Archive DA)** | 8 核+ | 32 GiB | 250 GiB–1 TB+ | 永久保存源文本 Sector 与 DA 证明 |
+| **早期 Devnet (轻负载)** | 2–4 核 | 8 GiB | 30 GiB+ | 单沙箱串行上限 `MemoryMax=6G`（默认 `--verify-lanes 1`） |
+| **生产热节点 (Hot)** | 4–8 核 | 8–16 GiB (底线 8 GiB) | 100 GiB+ | 含 `bwrap + lmr-seccomp-v1 + cgroup v2`；16+ GiB 可开多通道 |
+| **生产归档节点 (Archive DA)** | 4–8 核 | 8–16 GiB (推荐 16 GiB) | 250 GiB–1 TB+ | 永久保存源文本 Sector 与 DA 证明；若同机跑 `lemmascan` 建议 16 GiB |
 
 安装系统依赖（Ubuntu / Debian）：
 

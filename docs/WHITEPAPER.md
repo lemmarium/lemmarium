@@ -83,7 +83,7 @@ Lemmarium 利用类型论中的**证明无关性（Proof Irrelevance）**——�
 Lean 4 允许元编程与外部调用，直接在宿主机执行未经隔离的 `.lean` 源码存在远程代码执行（RCE）风险。Lemmarium 强制实施两层纵深防御：
 
 1. **词法规范化与静态预筛（`< 10 ms`）**：客户端签名前须通过带完整插值栈与精确 `Lean.isIdRest` 字符类的词法规范化器（消除注释、CRLF、尾随空格差异，同时逐字节保护原始字符串与字符字面量）；静态预筛直接拒收 `run_cmd`、`#eval`、`elab`、`macro`、`syntax`、`initialize`、`extern`、`unsafe`、`implemented_by`、`import Lean`、`import Init.System.IO` 等逃逸原语，而零误杀纯数学声明式 `notation` / `infixl`。
-2. **OS 级硬沙盒**：每次核验在独立的 Linux **`bubblewrap` (`--unshare-all --die-with-parent`) + `lmr-seccomp-v1` + `cgroup v2`** 容器中执行，文件系统仅只读挂载本次最小 Mathlib 闭包与上游存根，网络命名空间完全切断（包括宿主机 `127.0.0.1`），并硬锁单通道 **`8 GiB` RSS**、`TasksMax` 与动态墙钟熔断。验证器默认以**单通道串行（`--verify-lanes 1`）**运行，确保 16 GiB RAM 普通服务器在遭遇满载重型证明时亦绝不 OOM 抖动。
+2. **OS 级硬沙盒**：每次核验在独立的 Linux **`bubblewrap` (`--unshare-all --die-with-parent`) + `lmr-seccomp-v1` + `cgroup v2`** 容器中执行，文件系统仅只读挂载本次最小 Mathlib 闭包与上游存根，网络命名空间完全切断（包括宿主机 `127.0.0.1`），并硬锁单通道 **`6 GiB` RSS**、`TasksMax` 与动态墙钟熔断。验证器默认以**单通道串行（`--verify-lanes 1`）**运行，配合 `512 MiB` 默认热缓存上限，确保 8 GiB RAM 普通云服务器在遭遇满载重型证明时亦绝不 OOM 抖动。
 
 ---
 
@@ -292,7 +292,7 @@ $$T_{\text{wall}}(\text{CU}) = \max\!\left(120\text{ s},\; \left\lceil \frac{\te
 为彻底杜绝“提交垃圾代码自我刷单”或“构造极端 OOM / 墙钟炸弹耗尽验证者 CPU 却免单”的攻击，协议严格设定销毁与分账规则：
 - **`PASS` 通过**：基础计算费 `F_base` 销毁 **`10%`**，余量加小费 `5%` 归打包人、`95%` 由实际签票委员会均分；
 - **`REJECT(1..5)` 确定性驳回**：基础计算费销毁 **`50%`**（其余比例同上），让无效尝试承担更高销毁成本；
-- **`REJECT(6)` 资源超限（`8 GiB` OOM 或动态墙钟强杀）**：计算费 + 小费 **`95%` 永久销毁、`5%` 归打包人、`0%` 归 Checker**，既对恶意资源炸弹全额扣费，又剥夺恶节点互相勾结假报超限刷费的动机。
+- **`REJECT(6)` 资源超限（`6 GiB` OOM 或动态墙钟强杀）**：计算费 + 小费 **`95%` 永久销毁、`5%` 归打包人、`0%` 归 Checker**，既对恶意资源炸弹全额扣费，又剥夺恶节点互相勾结假报超限刷费的动机。
 
 ### 7.2 双通道动态费率控制器（通道 A 算力 / 通道 B 账本与字节负载）
 

@@ -315,7 +315,7 @@ class VerifyFileRequest:
     workdir: str | None = None
     use_bwrap: bool = False
     use_cgroup: bool = False
-    mem_max: str = "8G"
+    mem_max: str = "6G"
     wall_timeout_sec: int = 120
     schema_version: str = SCHEMA_VERSION
 

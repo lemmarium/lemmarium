@@ -530,7 +530,7 @@ async fn run_committee_propose_work_inner(
     } else {
         // Singleflight deduplication by `tx_cid`: if an earlier `attempt` on this node is already
         // verifying the exact same `tx_cid`, await its completion instead of consuming a second
-        // `verify_sem` lane and spawning a duplicate 8 GiB Lean sandbox!
+        // `verify_sem` lane and spawning a duplicate 6 GiB Lean sandbox!
         let role = {
             let mut inflight = node.in_flight_verifications.lock().unwrap();
             if let Some(rx) = inflight.get(&tx_cid) {

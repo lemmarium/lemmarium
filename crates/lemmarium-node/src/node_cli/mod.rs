@@ -128,7 +128,7 @@ pub(crate) struct Cli {
     #[arg(long)]
     pub(crate) archive: bool,
 
-    /// Override hot-node bounded LRU source cache size in MiB (default 1536 MiB = 1.5 GiB)
+    /// Override hot-node bounded LRU source cache size in MiB (default 512 MiB)
     #[arg(long)]
     pub(crate) hot_cache_mib: Option<u64>,
 
@@ -221,14 +221,14 @@ pub(crate) struct Cli {
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     pub(crate) use_bwrap: Option<bool>,
 
-    /// Enable Linux `systemd-run` cgroup v2 (`MemoryMax=8G`, `TasksMax=48`) isolation inside Lean verifier
+    /// Enable Linux `systemd-run` cgroup v2 (`MemoryMax=6G`, `TasksMax=48`) isolation inside Lean verifier
     /// (defaults to `true` on Linux for `mainnet`/`testnet`, `false` on `devnet`)
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     pub(crate) use_cgroup: Option<bool>,
 
     /// Maximum concurrent Lean 4 proof verification lanes (`1..=16`; default `1` = serial, safe
-    /// for 16 GiB RAM machines since each sandbox lane allows up to 8 GiB RSS; increase explicitly
-    /// on 32+ GiB servers)
+    /// for 8 GiB RAM machines since each sandbox lane allows up to 6 GiB RSS; increase explicitly
+    /// on 16+ GiB servers)
     #[arg(long, default_value_t = 1)]
     pub(crate) verify_lanes: usize,
 

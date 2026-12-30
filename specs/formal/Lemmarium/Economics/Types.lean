@@ -56,7 +56,7 @@ structure FeeSplit where
   checkerPool : Nat
   deriving Repr, DecidableEq
 
-/-- `reject_kind = 6` (`RESOURCE_LIMIT_EXCEEDED`: 8 GiB OOM / 墙钟超时) 分账结果。 -/
+/-- `reject_kind = 6` (`RESOURCE_LIMIT_EXCEEDED`: 6 GiB OOM / 墙钟超时) 分账结果。 -/
 structure ResourceLimitSplit where
   billedTotal : Nat
   proposerFee : Nat

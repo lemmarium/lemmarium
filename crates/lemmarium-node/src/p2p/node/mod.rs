@@ -65,8 +65,8 @@ use crate::wal::{ConsensusWal, WalContext};
 
 pub(super) const MAX_PENDING_LEDGER_TXS: usize = 4096;
 pub(in crate::p2p) const MAX_COMMITTEE_STDERR_PREVIEWS: usize = 256;
-/// Safe default concurrent Lean 4 proof verification lanes (`1` = serial, safe for 16 GiB RAM
-/// validators where each `cgroup v2` lane permits up to `8 GiB` RSS). Operators with 32+ GiB
+/// Safe default concurrent Lean 4 proof verification lanes (`1` = serial, safe for 8 GiB RAM
+/// validators where each `cgroup v2` lane permits up to `6 GiB` RSS). Operators with 16+ GiB
 /// hosts may explicitly opt into multi-lane concurrency via `--verify-lanes <N>`.
 pub const DEFAULT_VERIFY_LANES: usize = 1;
 /// Hard ceiling for operator-configured `--verify-lanes`.

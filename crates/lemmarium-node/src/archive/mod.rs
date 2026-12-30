@@ -63,7 +63,7 @@ pub const MAX_GENESIS_GOALS_ZSTD_BYTES: usize = 1024 * 1024;
 pub const MAX_GENESIS_GOALS_RAW_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_STAGING_MAX_BYTES: usize = 32 * 1024 * 1024; // 32 MiB (`SPEC-03 §2.1 #3`)
 pub const DEFAULT_STAGING_TTL: Duration = Duration::from_secs(300); // 300 s (`SPEC-03 §2.1 #3`)
-pub const DEFAULT_HOT_CACHE_MAX_BYTES: usize = 1536 * 1024 * 1024; // 1.5 GiB (`SPEC-03 §3.1`)
+pub const DEFAULT_HOT_CACHE_MAX_BYTES: usize = 512 * 1024 * 1024; // 512 MiB (safe for 8 GiB VPS + 6 GiB sandbox)
 pub const MAX_CHALLENGE_POOL_ENTRIES: usize = 256;
 pub const MAX_CHALLENGE_POOL_BYTES: usize = 32 * 1024 * 1024; // 32 MiB
 /// Per-sender byte cap inside `challenge_pool` (`2 MiB` out of `32 MiB`, `R2D-02`).

@@ -105,7 +105,7 @@ def replay_ndjson_with_kernel(
     use_bwrap: bool = False,
     timeout: int = 60,
     use_cgroup: bool = False,
-    mem_max: str = "8G",
+    mem_max: str = "6G",
     tasks_max: str = "48",
 ) -> ExternalKernelReplayResult:
     """

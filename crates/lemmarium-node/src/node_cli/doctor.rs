@@ -258,45 +258,23 @@ fn check_host_ram(net: Network) -> CheckItem {
                         "total_gib": (total_gib * 10.0).round() / 10.0,
                         "available_gib": (avail_gib * 10.0).round() / 10.0,
                     }));
-                    // Single Lean sandbox allows up to 8 GiB cgroup MemoryMax (`SPEC-02 §2.2`).
-                    if total_gib < 7.5 {
+                    // Single Lean sandbox allows up to 6 GiB cgroup MemoryMax (`SPEC-02 §2.2`).
+                    if total_gib < 7.0 {
                         fail_item(
                             "host_ram",
                             format!(
-                                "Total RAM {total_gib:.1} GiB (available {avail_gib:.1} GiB) < 8 GiB minimum for single Lean 8 GiB sandbox"
+                                "Total RAM {total_gib:.1} GiB (available {avail_gib:.1} GiB) < 8 GiB minimum for single Lean 6 GiB sandbox"
                             ),
                             true,
-                            Some("Provision >= 16 GiB RAM (12 GiB minimum floor; 8 GiB only for tiny smoke tests).".into()),
+                            Some("Provision >= 8 GiB RAM (16 GiB recommended for multi-lane concurrency or co-located explorer).".into()),
                             metrics,
                         )
-                    } else if total_gib < 11.5 {
-                        if net.is_production() {
-                            fail_item(
-                                "host_ram",
-                                format!(
-                                    "Total RAM {total_gib:.1} GiB (available {avail_gib:.1} GiB) below 12 GiB production floor (16 GiB recommended)"
-                                ),
-                                true,
-                                Some("Upgrade node memory to >= 16 GiB RAM (12 GiB minimum floor) for production networks.".into()),
-                                metrics,
-                            )
-                        } else {
-                            warn_item(
-                                "host_ram",
-                                format!(
-                                    "Total RAM {total_gib:.1} GiB (available {avail_gib:.1} GiB): ok for light early Devnet, >= 16 GiB recommended for heavy proofs"
-                                ),
-                                None,
-                                metrics,
-                            )
-                        }
-                    } else if total_gib < 15.0 && net.is_production() {
-                        warn_item(
+                    } else if total_gib < 11.5 && net.is_production() {
+                        ok_item(
                             "host_ram",
                             format!(
-                                "Total RAM {total_gib:.1} GiB (available {avail_gib:.1} GiB): meets 12 GiB floor; 16-32 GiB recommended for production"
+                                "Total RAM {total_gib:.1} GiB (available {avail_gib:.1} GiB): meets 8 GiB floor for serial 6 GiB sandbox (--verify-lanes 1)"
                             ),
-                            None,
                             metrics,
                         )
                     } else {

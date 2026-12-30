@@ -154,7 +154,7 @@ impl ProtocolParams {
             seal_sloth_rounds: 20,     // ~140s seal / ~0.5s decode / ~3µs verify (`rc17`)
             seal_grace_blocks: 10,     // 10-block sealing grace window (`rc17`)
             heartbeats_raw_per_cu: 20_000_000,
-            max_lane_rss_mib: 8_192,
+            max_lane_rss_mib: 6_144,
             max_top_level_decls: 128,
             export_profile: EXPORT_PROFILE_PROP_ONLY,
             enabled_sig_algs: DEFAULT_ENABLED_SIG_ALGS.to_vec(),

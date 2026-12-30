@@ -7,7 +7,7 @@ Supports both:
 - `export_profile = 1` (`SLIM_ROUTE_C` — Option A Devnet Experimental / Track-2 LIP Target)
 
 Provides host execution, `bwrap --unshare-all --die-with-parent --seccomp <FD>` sandbox + kernel
-syscall-allowlist isolation, optional `systemd-run [--user] --scope` cgroup v2 (`MemoryMax=8G`,
+syscall-allowlist isolation, optional `systemd-run [--user] --scope` cgroup v2 (`MemoryMax=6G`,
 `MemorySwapMax=0`, `TasksMax=48`, `OOMPolicy=kill`) with explicit `oom-kill` / `memory.events`
 detection, and deterministic `LMR_VERDICT_V1` VerdictHash computation.
 """
@@ -325,7 +325,7 @@ def _make_child_rlimit_preexec(stack_limit_bytes: int | None) -> Callable[[], No
 
 
 def build_systemd_cgroup_prefix(
-    mem_max: str = "8G",
+    mem_max: str = "6G",
     tasks_max: str = "48",
     unit_prefix: str = "lmr-verif",
 ) -> tuple[list[str], str, bool]:
@@ -579,7 +579,7 @@ class LemmariumRunner:
         lean_args: list[str],
         use_bwrap: bool = False,
         use_cgroup: bool = False,
-        mem_max: str = "8G",
+        mem_max: str = "6G",
         tasks_max: str = "48",
         timeout: int = 120,
         extra_ro_binds: list[tuple[str, str]] | None = None,
@@ -671,7 +671,7 @@ class LemmariumRunner:
         emit_ndjson: bool = False,
         use_bwrap: bool = False,
         use_cgroup: bool = False,
-        mem_max: str = "8G",
+        mem_max: str = "6G",
         timeout: int = 120,
     ) -> dict[str, Any]:
         if not cid_hex:
@@ -829,7 +829,7 @@ meta import Lemmarium.Harness
         emit_olean: bool = True,
         use_bwrap: bool = False,
         use_cgroup: bool = False,
-        mem_max: str = "8G",
+        mem_max: str = "6G",
         timeout: int = 60,
         max_hb_cli: int | None = None,
     ) -> dict[str, Any]:
@@ -872,7 +872,7 @@ meta import Lemmarium.Harness
         mod_to_cid: dict | None = None,
         use_bwrap: bool = False,
         use_cgroup: bool = False,
-        mem_max: str = "8G",
+        mem_max: str = "6G",
         timeout: int = 60,
     ) -> dict[str, Any] | None:
         # P3D-01 / P3D-02: Strict validation before generating any driver code or writing files
@@ -955,7 +955,7 @@ meta import Lemmarium.Harness
         raw_src: str,
         use_bwrap: bool = False,
         use_cgroup: bool = False,
-        mem_max: str = "8G",
+        mem_max: str = "6G",
         timeout: int = 30,
     ) -> dict[str, Any] | None:
         safe_tag = _safe_tag_slug(tag)
@@ -1010,7 +1010,7 @@ meta import Lemmarium.Harness
         mod_to_cid: dict | None = None,
         use_bwrap: bool = False,
         use_cgroup: bool = False,
-        mem_max: str = "8G",
+        mem_max: str = "6G",
         timeout: int = 60,
     ) -> dict[str, Any] | None:
         ok_bm, bm_reason = validate_module_name(bridge_mod, allow_internal=True)
