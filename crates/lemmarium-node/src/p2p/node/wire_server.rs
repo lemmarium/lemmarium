@@ -1283,11 +1283,18 @@ pub(super) async fn get_or_connect_peer(
     if is_node_revoked_local(&node, &peer_node_id) {
         return Err("peer is revoked on-chain".into());
     }
-    if let Some(sess) = node.peers.read().await.get(&peer_node_id)
-        && sess.conn.close_reason().is_none()
-    {
-        return Ok(sess.conn.clone());
-    }
+    let live_connected_peers = {
+        let guard = node.peers.read().await;
+        if let Some(sess) = guard.get(&peer_node_id)
+            && sess.conn.close_reason().is_none()
+        {
+            return Ok(sess.conn.clone());
+        }
+        guard
+            .values()
+            .filter(|sess| sess.conn.close_reason().is_none())
+            .count()
+    };
     let ep_id = match explicit_ep {
         Some(e) => e,
         None => *node
@@ -1298,7 +1305,8 @@ pub(super) async fn get_or_connect_peer(
             .ok_or_else(|| "unknown peer EndpointId".to_string())?,
     };
     // Skip automatic outbound dials to non-witness peers in active cooldown or hard ban;
-    // NEVER block explicit operator `connect_peer` (`explicit_ep.is_some()`) or active witnesses!
+    // NEVER block explicit operator `connect_peer` (`explicit_ep.is_some()`), active witnesses,
+    // or soft-cooldown recovery when live connected peers dropped below the starvation floor (< 3)!
     if explicit_ep.is_none() {
         let blocked_by_score = {
             let core = node.core.lock().unwrap();
@@ -1308,10 +1316,12 @@ pub(super) async fn get_or_connect_peer(
                 false
             } else {
                 let now = Instant::now();
-                core.peer_scores.is_dial_cooled_down(&peer_node_id, now)
-                    || core
-                        .peer_scores
-                        .is_hard_banned(Some(&peer_node_id), Some(&ep_id), now)
+                core.peer_scores.should_block_outbound_dial(
+                    &peer_node_id,
+                    Some(&ep_id),
+                    live_connected_peers,
+                    now,
+                )
             }
         };
         if blocked_by_score {
@@ -2009,8 +2019,10 @@ mod tests {
                 true,
                 now,
             );
-            for _ in 0..3 {
-                core.peer_scores.record_timeout(soft.node_id(), false, now);
+            let t_base = now.checked_sub(Duration::from_secs(6)).unwrap_or(now);
+            for k in 0..3u64 {
+                core.peer_scores
+                    .record_timeout(soft.node_id(), false, t_base + Duration::from_secs(k * 3));
             }
             assert!(core.peer_scores.is_hard_banned(
                 Some(&bad.node_id()),

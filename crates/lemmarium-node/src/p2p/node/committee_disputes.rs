@@ -3555,12 +3555,14 @@ mod tests {
         cooled_non_witness[0] = 2;
         let mut cooled_witness = [0u8; 32];
         cooled_witness[0] = 5;
-        for _ in 0..3 {
-            scores.record_timeout(cooled_non_witness, true, now);
-            scores.record_timeout(cooled_witness, true, now);
+        for k in 0..3u64 {
+            let ts = now + std::time::Duration::from_secs(k * 3);
+            scores.record_timeout(cooled_non_witness, true, ts);
+            scores.record_timeout(cooled_witness, true, ts);
         }
-        assert!(scores.is_dial_cooled_down(&cooled_non_witness, now));
-        assert!(scores.is_dial_cooled_down(&cooled_witness, now));
+        let now_after = now + std::time::Duration::from_secs(6);
+        assert!(scores.is_dial_cooled_down(&cooled_non_witness, now_after));
+        assert!(scores.is_dial_cooled_down(&cooled_witness, now_after));
 
         let mut protected_set = BTreeSet::new();
         protected_set.insert(cooled_witness);
@@ -3573,7 +3575,7 @@ mod tests {
                 &protected_set,
                 &mut cursor2,
                 3,
-                now,
+                now_after,
             );
             for (nid, _) in chosen {
                 seen_filtered.insert(nid);

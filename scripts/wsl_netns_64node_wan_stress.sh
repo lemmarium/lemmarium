@@ -1148,7 +1148,7 @@ for node in manifest["nodes"]:
 
         rows = conn.execute(
             "SELECT height, header_hash, header_cbor, body_cbor, has_body, active_chain_hash "
-            "FROM blocks ORDER BY height ASC"
+            "FROM blocks WHERE height >= 1 ORDER BY height ASC"
         ).fetchall()
 
         got_heights = [int(r[0]) for r in rows]

@@ -2837,11 +2837,14 @@ mod tests {
                 Some(25.0),
                 now,
             );
-            for _ in 0..3 {
+            // Space 3 distinct-window timeouts across the 2s burst-coalesce window
+            // (using `now - 6s`, `now - 3s`, `now` so cooldown is active at current `Instant::now()`).
+            let t_base = now.checked_sub(Duration::from_secs(6)).unwrap_or(now);
+            for k in 0..3u64 {
                 core.peer_scores.record_timeout(
                     keys[2].auth.public_key().derive_node_id(),
                     true,
-                    now,
+                    t_base + Duration::from_secs(k * 3),
                 );
             }
         }
