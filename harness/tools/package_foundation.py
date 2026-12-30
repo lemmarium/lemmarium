@@ -124,11 +124,16 @@ def _compress_tar_zstd(src_tar: Path, dst_zst: Path, level: int) -> None:
     """Compress `src_tar` -> `dst_zst` using `zstd` CLI (fastest multi-thread), Python 3.14 `compression.zstd`, or `zstandard`."""
     zstd_bin = shutil.which("zstd")
     if zstd_bin:
-        proc = subprocess.run(
-            [zstd_bin, f"-{int(level)}", "-T0", "--force", "-o", str(dst_zst), str(src_tar)],
-            capture_output=True,
-            text=True,
-        )
+        lvl = int(level)
+        cmd = [zstd_bin]
+        if lvl > 19:
+            cmd.append("--ultra")
+            threads = min(4, os.cpu_count() or 1)
+            cmd.append(f"-T{threads}")
+        else:
+            cmd.append("-T0")
+        cmd.extend([f"-{lvl}", "--force", "-o", str(dst_zst), str(src_tar)])
+        proc = subprocess.run(cmd, capture_output=True, text=True)
         if proc.returncode != 0:
             raise RuntimeError(f"zstd compression failed: {proc.stderr}")
         return
