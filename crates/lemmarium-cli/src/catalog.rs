@@ -531,6 +531,77 @@ pub(crate) fn load_catalog_trust_context(
     })
 }
 
+/// Read-only lookup of an active stub (`(active_cid, stub_lean_utf8, transitive_axioms)`) from a
+/// synced local `catalog.sqlite`, following `active_patch_cid_opt` if the root `0x01` stub was healed.
+pub(crate) fn lookup_catalog_active_stub(
+    catalog_dir: &Path,
+    root_tx_cid: &Hash32,
+) -> Result<Option<(Hash32, String, Vec<String>)>, String> {
+    let db_path = catalog_dir.join("catalog.sqlite");
+    if !db_path.is_file() {
+        return Ok(None);
+    }
+    let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| format!("failed to open catalog '{}': {e}", db_path.display()))?;
+
+    // Check `tree1_leaves` for `0x11 || root_tx_cid` to resolve any `active_patch_cid_opt`
+    let leaf_key_hex = hex::encode(key_hash32(PREFIX_STUB, root_tx_cid));
+    let mut effective_cid = *root_tx_cid;
+    if let Some(val_hex) = conn
+        .query_row(
+            "SELECT val_cbor_hex FROM tree1_leaves WHERE key_hex = ?1",
+            params![leaf_key_hex],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        && let Ok(raw) = hex::decode(val_hex.trim())
+        && let Ok(cv) = decode_strict_cbor(&raw)
+        && let Ok(leaf) = StubLeaf::from_cbor(&cv)
+        && let Some(patch_cid) = leaf.active_patch_cid_opt
+    {
+        effective_cid = patch_cid;
+    }
+
+    let eff_hex = hex::encode(effective_cid);
+    let row: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT stub_lean_utf8, transitive_axioms_json FROM active_stubs WHERE tx_cid = ?1",
+            params![eff_hex],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some((stub_utf8, axs_json)) = row else {
+        return Ok(None);
+    };
+    let axioms: Vec<String> = match axs_json {
+        Some(raw) if !raw.trim().is_empty() => serde_json::from_str(&raw).unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    Ok(Some((effective_cid, stub_utf8, axioms)))
+}
+
+/// Read-only lookup of an open goal's canonical Lean `GoalStatement` from a synced `catalog.sqlite`.
+pub(crate) fn lookup_catalog_open_goal(
+    catalog_dir: &Path,
+    goal_id: &str,
+) -> Result<Option<String>, String> {
+    let db_path = catalog_dir.join("catalog.sqlite");
+    if !db_path.is_file() {
+        return Ok(None);
+    }
+    let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| format!("failed to open catalog '{}': {e}", db_path.display()))?;
+    conn.query_row(
+        "SELECT statement_utf8 FROM open_goal_statements WHERE goal_id = ?1",
+        params![goal_id],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(|e| e.to_string())
+}
+
 /// Load & verify persisted SQLite pins against CLI flags and RPC-reported chain identity (`R2C-01`, `R2C-02`).
 fn load_and_verify_tip_state(
     conn: &Connection,

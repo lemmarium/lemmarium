@@ -5,7 +5,9 @@
 
 mod catalog;
 mod commands;
+mod local_check;
 mod rpc_client;
+mod shake;
 mod verify_helpers;
 mod wallet;
 
@@ -276,6 +278,135 @@ pub(crate) enum Commands {
         #[arg(long)]
         allow_unanchored_devnet: bool,
     },
+    /// Canonicalize Lean patch source, sign offline, and submit `0x03 PROOF_PATCH` (heals a tainted/revoked `0x01` root)
+    SubmitPatch {
+        #[arg(long, default_value = "http://127.0.0.1:8545")]
+        rpc: String,
+        #[arg(long)]
+        key: PathBuf,
+        /// Target `0x01` root `tx_cid` (64-hex) being healed
+        #[arg(long)]
+        target_tx_cid: String,
+        /// Replacement Lean 4.36.0 proof file (exports identical `exported_decls_hash` as target root)
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        foundation: Option<String>,
+        #[arg(long, default_value_t = 2)]
+        cu: u16,
+        #[arg(long, default_value_t = 0)]
+        tip: u64,
+        /// Safety ceiling on estimated compile fee + tip in whole QED (default: 5 QED)
+        #[arg(long)]
+        max_fee_qed: Option<u64>,
+        /// Repeatable upstream module dependency lock: `--dep <MOD_NAME>=<TX_CID_HEX>`
+        #[arg(long = "dep")]
+        deps: Vec<String>,
+        #[arg(long)]
+        preflight_only: bool,
+        #[arg(long)]
+        wait: bool,
+        #[arg(long)]
+        network: Option<String>,
+        #[arg(long)]
+        genesis_hash: Option<String>,
+        #[arg(long)]
+        catalog: Option<PathBuf>,
+        #[arg(long)]
+        peer_rpc: Option<String>,
+        #[arg(long)]
+        allow_unanchored_devnet: bool,
+    },
+    /// Canonicalize bridge + 2..=32 subgoals, sign offline, and submit `0x22 GOAL_DECOMPOSE`
+    GoalDecompose {
+        #[arg(long, default_value = "http://127.0.0.1:8545")]
+        rpc: String,
+        #[arg(long)]
+        key: PathBuf,
+        /// Open parent `goal_id` to decompose
+        #[arg(long)]
+        parent_goal_id: String,
+        /// Lean 4.36.0 bridge proof file proving parent `GoalStatement` from subgoal `GoalStatement`s
+        #[arg(long)]
+        bridge_file: PathBuf,
+        /// Bridge author share in basis points (`bridge_weight_bps + sum(subgoal weights) == 10_000`)
+        #[arg(long)]
+        bridge_weight_bps: u16,
+        /// Repeatable subgoal spec (`2..=32`): `<SUBGOAL_ID>=<WEIGHT_BPS>=<STATEMENT_FILE.lean>`
+        #[arg(long = "subgoal")]
+        subgoals: Vec<String>,
+        #[arg(long)]
+        foundation: Option<String>,
+        #[arg(long, default_value_t = 5)]
+        cu: u16,
+        #[arg(long, default_value_t = 0)]
+        tip: u64,
+        /// Safety ceiling on estimated compile fee + tip in whole QED (default: 5 QED)
+        #[arg(long)]
+        max_fee_qed: Option<u64>,
+        /// Safety ceiling on `sincerity_deposit_lemma` in whole QED (default: 20 QED)
+        #[arg(long)]
+        max_sincerity_qed: Option<u64>,
+        /// Repeatable upstream module dependency lock: `--dep <MOD_NAME>=<TX_CID_HEX>`
+        #[arg(long = "dep")]
+        deps: Vec<String>,
+        #[arg(long)]
+        preflight_only: bool,
+        #[arg(long)]
+        wait: bool,
+        #[arg(long)]
+        network: Option<String>,
+        #[arg(long)]
+        genesis_hash: Option<String>,
+        #[arg(long)]
+        catalog: Option<PathBuf>,
+        #[arg(long)]
+        peer_rpc: Option<String>,
+        #[arg(long)]
+        allow_unanchored_devnet: bool,
+    },
+    /// File a bonded `0x02 PROOF_CHALLENGE` dispute (kinds 1..=5: unsound-reverify, axiom-violation, counterexample, soundness-witness, wrongful-reject)
+    ProofChallenge {
+        #[arg(long, default_value = "http://127.0.0.1:8545")]
+        rpc: String,
+        #[arg(long)]
+        key: PathBuf,
+        /// Challenge kind (`1`|`unsound-reverify`, `2`|`axiom-violation`, `3`|`counterexample`, `4`|`soundness-witness`, `5`|`wrongful-reject`)
+        #[arg(long)]
+        kind: String,
+        /// Target `tx_cid` (64-hex) in `0x11` (kinds 1..=4) or `0x15` (kind 5)
+        #[arg(long)]
+        target_tx_cid: String,
+        /// Optional foundation override (defaults to target stub foundation for kinds 1/2, or active chain foundation for kinds 3..=5)
+        #[arg(long)]
+        foundation: Option<String>,
+        /// Repeatable evidence blob files (0 for kinds 1/2, 1 for kinds 3/4, 1..=33 for kind 5; role=5)
+        #[arg(long = "evidence")]
+        evidence_files: Vec<PathBuf>,
+        /// Optional explicit target CU (used if RPC cannot report `cu_declared` for a kind-5 rejected tx)
+        #[arg(long)]
+        target_cu: Option<u16>,
+        /// Optional explicit `max_bond_lemma` ceiling (defaults to exact `calc_required_challenge_bond`)
+        #[arg(long)]
+        max_bond: Option<u64>,
+        /// Safety ceiling on required challenge bond in whole QED (default: 50 QED)
+        #[arg(long)]
+        max_bond_qed: Option<u64>,
+        #[arg(long)]
+        max_fee: Option<u64>,
+        #[arg(long)]
+        max_fee_qed: Option<u64>,
+        #[arg(long)]
+        wait: bool,
+        #[arg(long)]
+        network: Option<String>,
+        #[arg(long)]
+        genesis_hash: Option<String>,
+    },
+    /// Run fast local preflight (canonicalization, static escapes, namespace, Zstd size) and optional `--local` real Lean 4.36.0 verification & CU estimation
+    Check(Box<local_check::CheckArgs>),
+    /// Adapt external Lean 4 / Mathlib files to Lemmarium (`module`, `public import`, `public theorem`, `U_<hex16>`) and optionally prune imports via `--local`
+    Shake(Box<shake::ShakeArgs>),
     /// Query `lmr_getTx`
     Tx {
         #[arg(long, default_value = "http://127.0.0.1:8545")]
