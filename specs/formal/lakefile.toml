@@ -1,0 +1,10 @@
+name = "lemmarium-lean"
+version = "0.1.0"
+defaultTargets = ["Lemmarium", "export_vectors"]
+
+[[lean_lib]]
+name = "Lemmarium"
+
+[[lean_exe]]
+name = "export_vectors"
+root = "Main"

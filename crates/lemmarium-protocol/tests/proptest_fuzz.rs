@@ -1,5 +1,5 @@
 //! Comprehensive property-based, structured-decoder, `lean_canon`, `4 MiB` `16+4` RS-FEC,
-//! and arithmetic boundary fuzzing suite (`dev-roadmap.md §4 M1/M2.5`).
+//! and arithmetic boundary fuzzing suite.
 
 use proptest::prelude::*;
 

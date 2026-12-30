@@ -1,0 +1,189 @@
+{
+  "schema_version": "lemmarium-formal-core-2-economics-v1",
+  "spec_version": "v1.0.0-rc11-delta",
+  "lean_toolchain": "leanprover/lean4:v4.36.0",
+  "goal_commit_curve_a": [
+    {
+      "prev_escrow_lemma": 10000000000000,
+      "ema_base_rate": 1000000,
+      "window_blocks": 10,
+      "ppm": 500,
+      "floor_lemma": 10000000000,
+      "required_deposit_lemma": 10000000000
+    },
+    {
+      "prev_escrow_lemma": 10000000000000,
+      "ema_base_rate": 1000000,
+      "window_blocks": 60,
+      "ppm": 1000,
+      "floor_lemma": 30000000000,
+      "required_deposit_lemma": 30000000000
+    },
+    {
+      "prev_escrow_lemma": 10000000000000,
+      "ema_base_rate": 1000000,
+      "window_blocks": 360,
+      "ppm": 4000,
+      "floor_lemma": 150000000000,
+      "required_deposit_lemma": 150000000000
+    },
+    {
+      "prev_escrow_lemma": 180000000000000,
+      "ema_base_rate": 1000000,
+      "window_blocks": 10,
+      "ppm": 500,
+      "floor_lemma": 10000000000,
+      "required_deposit_lemma": 90000000000
+    },
+    {
+      "prev_escrow_lemma": 180000000000000,
+      "ema_base_rate": 1000000,
+      "window_blocks": 60,
+      "ppm": 1000,
+      "floor_lemma": 30000000000,
+      "required_deposit_lemma": 180000000000
+    },
+    {
+      "prev_escrow_lemma": 180000000000000,
+      "ema_base_rate": 1000000,
+      "window_blocks": 180,
+      "ppm": 2200,
+      "floor_lemma": 78000000000,
+      "required_deposit_lemma": 396000000000
+    },
+    {
+      "prev_escrow_lemma": 180000000000000,
+      "ema_base_rate": 1000000,
+      "window_blocks": 360,
+      "ppm": 4000,
+      "floor_lemma": 150000000000,
+      "required_deposit_lemma": 720000000000
+    },
+    {
+      "prev_escrow_lemma": 1000000000000000,
+      "ema_base_rate": 1000000,
+      "window_blocks": 10,
+      "ppm": 500,
+      "floor_lemma": 10000000000,
+      "required_deposit_lemma": 500000000000
+    },
+    {
+      "prev_escrow_lemma": 1000000000000000,
+      "ema_base_rate": 1000000,
+      "window_blocks": 60,
+      "ppm": 1000,
+      "floor_lemma": 30000000000,
+      "required_deposit_lemma": 1000000000000
+    },
+    {
+      "prev_escrow_lemma": 1000000000000000,
+      "ema_base_rate": 1000000,
+      "window_blocks": 360,
+      "ppm": 4000,
+      "floor_lemma": 150000000000,
+      "required_deposit_lemma": 4000000000000
+    },
+    {
+      "prev_escrow_lemma": 10000000000000,
+      "ema_base_rate": 5000000,
+      "window_blocks": 10,
+      "ppm": 500,
+      "floor_lemma": 50000000000,
+      "required_deposit_lemma": 50000000000
+    },
+    {
+      "prev_escrow_lemma": 10000000000000,
+      "ema_base_rate": 5000000,
+      "window_blocks": 360,
+      "ppm": 4000,
+      "floor_lemma": 750000000000,
+      "required_deposit_lemma": 750000000000
+    }
+  ],
+  "challenge_bonds": [
+    {
+      "target_cu": 15,
+      "ema_base_rate": 1000000,
+      "required_bond_lemma": 10000000000,
+      "odd_bond_dismissed_reviewers": 5000000000,
+      "odd_bond_dismissed_burned": 5000000001
+    },
+    {
+      "target_cu": 300,
+      "ema_base_rate": 1000000,
+      "required_bond_lemma": 10000000000,
+      "odd_bond_dismissed_reviewers": 5000000000,
+      "odd_bond_dismissed_burned": 5000000001
+    },
+    {
+      "target_cu": 300,
+      "ema_base_rate": 10000000,
+      "required_bond_lemma": 42000000000,
+      "odd_bond_dismissed_reviewers": 21000000000,
+      "odd_bond_dismissed_burned": 21000000001
+    },
+    {
+      "target_cu": 300,
+      "ema_base_rate": 100000000,
+      "required_bond_lemma": 420000000000,
+      "odd_bond_dismissed_reviewers": 210000000000,
+      "odd_bond_dismissed_burned": 210000000001
+    }
+  ],
+  "ema_epoch_end_vector": {
+    "prev_ema": 1000000,
+    "block_height": 1439,
+    "blocks_per_epoch": 1440,
+    "next_ema": 2125000,
+    "next_sum": 0,
+    "next_blocks": 0
+  },
+  "same_block_sponsor_immune_commit": {
+    "pre_block_escrow": 100000000000,
+    "live_escrow_after_phase3": 500100000000000,
+    "accepted": true,
+    "locked_deposit": 10000000000,
+    "fee_paid": 2000000,
+    "new_owner_free_bal": 90000000000
+  },
+  "b_group_odd_proposer_route": {
+    "amount": 4505625,
+    "to_bond": 2252812,
+    "to_queue": 2252813,
+    "mature_block": 1500
+  },
+  "distribute_equal_dust_100_3": [34, 33, 33],
+  "channel_b_option_a_vectors": {
+    "byte_quantum_bytes": 2048,
+    "ed25519_1024_bytes_256k_mult": 10000,
+    "exact_2mib_mult": 10000,
+    "two_mib_plus_1b_mult": 11000,
+    "mldsa_first_spend_1000_u_eff": 1895,
+    "mldsa_first_spend_1000_mult": 18505,
+    "mldsa_first_spend_1000_fee_lemma": 3701000,
+    "full_4mib_block_content_u_eff": 2040,
+    "full_4mib_block_content_mult": 19921
+  },
+  "mixed_trace_conservation": {
+    "initial": {
+      "wallets_total": 1000000000000,
+      "bonds_total": 200000000000,
+      "unmatured_total": 0,
+      "escrows_total": 500000000000000,
+      "commit_deposits_total": 0,
+      "burned_total": 0,
+      "archive_da_minted": 0,
+      "conservation_sum": 501200000000000
+    },
+    "final": {
+      "wallets_total": 849642999999,
+      "bonds_total": 150500000000,
+      "unmatured_total": 55551500000,
+      "escrows_total": 500140000000000,
+      "commit_deposits_total": 0,
+      "burned_total": 5305500001,
+      "archive_da_minted": 1000000000,
+      "conservation_sum": 501201000000000
+    }
+  }
+}

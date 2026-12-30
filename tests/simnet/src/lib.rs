@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Deterministic in-memory multi-node `SimNet` harness (`dev-roadmap.md §2 & §4 M2`).
+//! Deterministic in-memory multi-node `SimNet` harness.
 //!
 //! Wires together real `lemmarium-crypto` (ML-DSA-44 / Ed25519 + RFC 9380 BLS12-381),
 //! `lemmarium-protocol` (8-phase `apply_block` + `build_candidate_block`),

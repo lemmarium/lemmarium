@@ -1,4 +1,6 @@
 /target
+specs/formal/.lake/
+**/__pycache__/
 **/*.rs.bk
 *.pdb
 .DS_Store

@@ -1,4 +1,4 @@
-//! Pure synchronous `StateView` trait & `StateDelta` / `BlockError` boundary (`dev-roadmap.md §2.1 #1`).
+//! Pure synchronous `StateView` trait & `StateDelta` / `BlockError` boundary.
 //!
 //! Keeps `lemmarium-protocol` 100% decoupled from SQLite, tokio, filesystem IO, and clocks,
 //! enabling both deterministic `SimNet` testing and `wasm32-unknown-unknown` builds.

@@ -1,0 +1,1612 @@
+{
+  "schema_version": "lemmarium-pilot-1a-unbond-0x02-v1",
+  "spec_version": "v1.0.0-rc7",
+  "lean_toolchain": "leanprover/lean4:v4.36.0",
+  "rule": "unlock_block <= h",
+  "proved_theorems": ["prop1_retain_bond_when_not_due_or_blocked", "prop2_slash_precedence_same_and_future_blocks", "prop3_timely_refund_when_due_and_unblocked", "prop4a_phase5_idempotent", "prop4b_phase5_exact_delta_conservation", "prop4c_at_most_once_and_trace_conservation", "stepBlockChecked_ok", "runTraceChecked_ok", "eq_rule_strands_bond_after_due_block"],
+  "scenarios": [
+    {
+      "id": "delayed_refund_after_due_block",
+      "description": "主表场景：u-1 未到期，u 同块立案阻断，u+1 仍未决，u+2 最后一案结案未罚没立即全额退款 B，u+3 幂等为 0；等号对照在 u+2 首次出现差异。",
+      "spec_ref": "SPEC-01 §6.1 / SPEC-04 §1.2 / formalize_proposal.md §3",
+      "initial_state": {
+        "tracked_node_id": "node_alpha",
+        "bond_0x02": {
+          "node_id": "node_alpha",
+          "reward_wallet": "wallet_alpha",
+          "bond_lemma": 100000000000,
+          "unlock_block": 1540
+        },
+        "revoked_0x03": false,
+        "cases_0x24": [],
+        "wallets_0x31": {
+          "wallet_alpha": 0
+        },
+        "burned_total": 0
+      },
+      "blocks": [
+        {
+          "height": 1539,
+          "phase2_events": [],
+          "phase65_events": []
+        },
+        {
+          "height": 1540,
+          "phase2_events": [
+            {
+              "type": "file_dispute",
+              "case_id": "case_1",
+              "at_risk_nodes": ["node_alpha"]
+            }
+          ],
+          "phase65_events": [
+            {
+              "type": "seat_panel",
+              "case_id": "case_1"
+            }
+          ]
+        },
+        {
+          "height": 1541,
+          "phase2_events": [],
+          "phase65_events": []
+        },
+        {
+          "height": 1542,
+          "phase2_events": [
+            {
+              "type": "resolve_dispute",
+              "case_id": "case_1",
+              "ruling": {"kind": "DISMISSED"},
+              "offending_nodes": []
+            }
+          ],
+          "phase65_events": []
+        },
+        {
+          "height": 1543,
+          "phase2_events": [],
+          "phase65_events": []
+        }
+      ],
+      "expected_steps": [
+        {
+          "height": 1539,
+          "slashed_in_phase2": false,
+          "slashed_amount": 0,
+          "bond_after_phase2": {
+            "node_id": "node_alpha",
+            "reward_wallet": "wallet_alpha",
+            "bond_lemma": 100000000000,
+            "unlock_block": 1540
+          },
+          "blocked_at_phase5": false,
+          "refund_amount": 0,
+          "refund_recipient": null,
+          "bond_after_phase5": {
+            "node_id": "node_alpha",
+            "reward_wallet": "wallet_alpha",
+            "bond_lemma": 100000000000,
+            "unlock_block": 1540
+          },
+          "cases_after_block": [],
+          "wallets_after": {
+            "wallet_alpha": 0
+          },
+          "burned_after": 0,
+          "revoked_after": false
+        },
+        {
+          "height": 1540,
+          "slashed_in_phase2": false,
+          "slashed_amount": 0,
+          "bond_after_phase2": {
+            "node_id": "node_alpha",
+            "reward_wallet": "wallet_alpha",
+            "bond_lemma": 100000000000,
+            "unlock_block": 1540
+          },
+          "blocked_at_phase5": true,
+          "refund_amount": 0,
+          "refund_recipient": null,
+          "bond_after_phase5": {
+            "node_id": "node_alpha",
+            "reward_wallet": "wallet_alpha",
+            "bond_lemma": 100000000000,
+            "unlock_block": 1540
+          },
+          "cases_after_block": [
+            {
+              "case_id": "case_1",
+              "status_code": 2,
+              "status": "IN_REVIEW",
+              "at_risk_nodes": ["node_alpha"]
+            }
+          ],
+          "wallets_after": {
+            "wallet_alpha": 0
+          },
+          "burned_after": 0,
+          "revoked_after": false
+        },
+        {
+          "height": 1541,
+          "slashed_in_phase2": false,
+          "slashed_amount": 0,
+          "bond_after_phase2": {
+            "node_id": "node_alpha",
+            "reward_wallet": "wallet_alpha",
+            "bond_lemma": 100000000000,
+            "unlock_block": 1540
+          },
+          "blocked_at_phase5": true,
+          "refund_amount": 0,
+          "refund_recipient": null,
+          "bond_after_phase5": {
+            "node_id": "node_alpha",
+            "reward_wallet": "wallet_alpha",
+            "bond_lemma": 100000000000,
+            "unlock_block": 1540
+          },
+          "cases_after_block": [
+            {
+              "case_id": "case_1",
+              "status_code": 2,
+              "status": "IN_REVIEW",
+              "at_risk_nodes": ["node_alpha"]
+            }
+          ],
+          "wallets_after": {
+            "wallet_alpha": 0
+          },
+          "burned_after": 0,
+          "revoked_after": false
+        },
+        {
+          "height": 1542,
+          "slashed_in_phase2": false,
+          "slashed_amount": 0,
+          "bond_after_phase2": {
+            "node_id": "node_alpha",
+            "reward_wallet": "wallet_alpha",
+            "bond_lemma": 100000000000,
+            "unlock_block": 1540
+          },
+          "blocked_at_phase5": false,
+          "refund_amount": 100000000000,
+          "refund_recipient": "wallet_alpha",
+          "bond_after_phase5": null,
+          "cases_after_block": [
+            {
+              "case_id": "case_1",
+              "status_code": 5,
+              "status": "DISMISSED",
+              "at_risk_nodes": ["node_alpha"]
+            }
+          ],
+          "wallets_after": {
+            "wallet_alpha": 100000000000
+          },
+          "burned_after": 0,
+          "revoked_after": false
+        },
+        {
+          "height": 1543,
+          "slashed_in_phase2": false,
+          "slashed_amount": 0,
+          "bond_after_phase2": null,
+          "blocked_at_phase5": false,
+          "refund_amount": 0,
+          "refund_recipient": null,
+          "bond_after_phase5": null,
+          "cases_after_block": [
+            {
+              "case_id": "case_1",
+              "status_code": 5,
+              "status": "DISMISSED",
+              "at_risk_nodes": ["node_alpha"]
+            }
+          ],
+          "wallets_after": {
+            "wallet_alpha": 100000000000
+          },
+          "burned_after": 0,
+          "revoked_after": false
+        }
+      ],
+      "expected_final_state": {
+        "tracked_node_id": "node_alpha",
+        "bond_0x02": null,
+        "revoked_0x03": false,
+        "cases_0x24": [
+          {
+            "case_id": "case_1",
+            "status_code": 5,
+            "status": "DISMISSED",
+            "at_risk_nodes": ["node_alpha"]
+          }
+        ],
+        "wallets_0x31": {
+          "wallet_alpha": 100000000000
+        },
+        "burned_total": 0
+      },
+      "eq_control": {
+        "rule": "unlock_block == h",
+        "first_divergence_height": 1542,
+        "final_bond_present": true,
+        "refund_sequence": [0, 0, 0, 0, 0]
+      }
+    },
+    {
+      "id": "due_no_case_direct_refund",
+      "description": "到期无案直接退款：u-1 保留，u 当块立即全额退还 B，u+1 幂等不再退款。",
+      "spec_ref": "SPEC-01 §6.1 / formalize_proposal.md §3",
+      "initial_state": {
+        "tracked_node_id": "node_alpha",
+        "bond_0x02": {
+          "node_id": "node_alpha",
+          "reward_wallet": "wallet_alpha",
+          "bond_lemma": 100000000000,
+          "unlock_block": 1540
+        },
+        "revoked_0x03": false,
+        "cases_0x24": [],
+        "wallets_0x31": {
+          "wallet_alpha": 0
+        },
+        "burned_total": 0
+      },
+      "blocks": [
+        {
+          "height": 1539,
+          "phase2_events": [],
+          "phase65_events": []
+        },
+        {
+          "height": 1540,
+          "phase2_events": [],
+          "phase65_events": []
+        },
+        {
+          "height": 1541,
+          "phase2_events": [],
+          "phase65_events": []
+        }
+      ],
+      "expected_steps": [
+        {
+          "height": 1539,
+          "slashed_in_phase2": false,
+          "slashed_amount": 0,
+          "bond_after_phase2": {
+            "node_id": "node_alpha",
+            "reward_wallet": "wallet_alpha",
+            "bond_lemma": 100000000000,
+            "unlock_block": 1540
+          },
+          "blocked_at_phase5": false,
+          "refund_amount": 0,
+          "refund_recipient": null,
+          "bond_after_phase5": {
+            "node_id": "node_alpha",
+            "reward_wallet": "wallet_alpha",
+            "bond_lemma": 100000000000,
+            "unlock_block": 1540
+          },
+          "cases_after_block": [],
+          "wallets_after": {
+            "wallet_alpha": 0
+          },
+          "burned_after": 0,
+          "revoked_after": false
+        },
+        {
+          "height": 1540,
+          "slashed_in_phase2": false,
+          "slashed_amount": 0,
+          "bond_after_phase2": {
+            "node_id": "node_alpha",
+            "reward_wallet": "wallet_alpha",
+            "bond_lemma": 100000000000,
+            "unlock_block": 1540
+          },
+          "blocked_at_phase5": false,
+          "refund_amount": 100000000000,
+          "refund_recipient": "wallet_alpha",
+          "bond_after_phase5": null,
+          "cases_after_block": [],
+          "wallets_after": {
+            "wallet_alpha": 100000000000
+          },
+          "burned_after": 0,
+          "revoked_after": false
+        },
+        {
+          "height": 1541,
+          "slashed_in_phase2": false,
+          "slashed_amount": 0,
+          "bond_after_phase2": null,
+          "blocked_at_phase5": false,
+          "refund_amount": 0,
+          "refund_recipient": null,
+          "bond_after_phase5": null,
+          "cases_after_block": [],
+          "wallets_after": {
+            "wallet_alpha": 100000000000
+          },
+          "burned_after": 0,
+          "revoked_after": false
+        }
+      ],
+      "expected_final_state": {
+        "tracked_node_id": "node_alpha",
+        "bond_0x02": null,
+        "revoked_0x03": false,
+        "cases_0x24": [],
+        "wallets_0x31": {
+          "wallet_alpha": 100000000000
+        },
+        "burned_total": 0
+      },
+      "eq_control": {
+        "rule": "unlock_block == h",
+        "first_divergence_height": null,
+        "final_bond_present": false,
+        "refund_sequence": [0, 100000000000, 0]
+      }
+    },
+    {
+      "id": "due_same_block_double_sign_slash",
+      "description": "到期同块双签罚没：阶段 2 先于阶段 5 扫清 0x02，50% 向下取整奖举报人、余数销毁，当块及后续块退款恒为 0。",
+      "spec_ref": "SPEC-01 §6.1 (Phase 2 -> Phase 5) / SPEC-04 §1.2",
+      "initial_state": {
+        "tracked_node_id": "node_alpha",
+        "bond_0x02": {
+          "node_id": "node_alpha",
+          "reward_wallet": "wallet_alpha",
+          "bond_lemma": 100000000001,
+          "unlock_block": 1540
+        },
+        "revoked_0x03": false,
+        "cases_0x24": [],
+        "wallets_0x31": {
+          "wallet_alpha": 0
+        },
+        "burned_total": 0
+      },
+      "blocks": [
+        {
+          "height": 1539,
+          "phase2_events": [],
+          "phase65_events": []
+        },
+        {
+          "height": 1540,
+          "phase2_events": [
+            {
+              "type": "double_sign_slash",
+              "target_node": "node_alpha",
+              "whistleblower_wallet": "wallet_whistleblower"
+            }
+          ],
+          "phase65_events": []
+        },
+        {
+          "height": 1541,
+          "phase2_events": [],
+          "phase65_events": []
+        }
+      ],
+      "expected_steps": [
+        {
+          "height": 1539,
+          "slashed_in_phase2": false,
+          "slashed_amount": 0,
+          "bond_after_phase2": {
+            "node_id": "node_alpha",
+            "reward_wallet": "wallet_alpha",
+            "bond_lemma": 100000000001,
+            "unlock_block": 1540
+          },
+          "blocked_at_phase5": false,
+          "refund_amount": 0,
+          "refund_recipient": null,
+          "bond_after_phase5": {
+            "node_id": "node_alpha",
+            "reward_wallet": "wallet_alpha",
+            "bond_lemma": 100000000001,
+            "unlock_block": 1540
+          },
+          "cases_after_block": [],
+          "wallets_after": {
+            "wallet_alpha": 0
+          },
+          "burned_after": 0,
+          "revoked_after": false
+        },
+        {
+          "height": 1540,
+          "slashed_in_phase2": true,
+          "slashed_amount": 100000000001,
+          "bond_after_phase2": null,
+          "blocked_at_phase5": false,
+          "refund_amount": 0,
+          "refund_recipient": null,
+          "bond_after_phase5": null,
+          "cases_after_block": [],
+          "wallets_after": {
+            "wallet_alpha": 0,
+            "wallet_whistleblower": 50000000000
+          },
+          "burned_after": 50000000001,
+          "revoked_after": true
+        },
+        {
+          "height": 1541,
+          "slashed_in_phase2": false,
+          "slashed_amount": 0,
+          "bond_after_phase2": null,
+          "blocked_at_phase5": false,
+          "refund_amount": 0,
+          "refund_recipient": null,
+          "bond_after_phase5": null,
+          "cases_after_block": [],
+          "wallets_after": {
+            "wallet_alpha": 0,
+            "wallet_whistleblower": 50000000000
+          },
+          "burned_after": 50000000001,
+          "revoked_after": true
+        }
+      ],
+      "expected_final_state": {
+        "tracked_node_id": "node_alpha",
+        "bond_0x02": null,
+        "revoked_0x03": true,
+        "cases_0x24": [],
+        "wallets_0x31": {
+          "wallet_alpha": 0,
+          "wallet_whistleblower": 50000000000
+        },
+        "burned_total": 50000000001
+      }
+    },
+    {
+      "id": "due_same_block_upheld_lie_slash",
+      "description": "到期同块复审实锤罚没：已组庭案件在 u 块阶段 2 裁定 UPHELD_COMMITTEE_LIE 罚没 node_alpha，当块及后续块退款恒为 0。",
+      "spec_ref": "SPEC-01 §6.1 (Phase 2 resolved_disputes -> Phase 5)",
+      "initial_state": {
+        "tracked_node_id": "node_alpha",
+        "bond_0x02": {
+          "node_id": "node_alpha",
+          "reward_wallet": "wallet_alpha",
+          "bond_lemma": 100000000000,
+          "unlock_block": 1540
+        },
+        "revoked_0x03": false,
+        "cases_0x24": [
+          {
+            "case_id": "case_lie",
+            "status_code": 2,
+            "status": "IN_REVIEW",
+            "at_risk_nodes": ["node_alpha"]
+          }
+        ],
+        "wallets_0x31": {
+          "wallet_alpha": 0
+        },
+        "burned_total": 0
+      },
+      "blocks": [
+        {
+          "height": 1539,
+          "phase2_events": [],
+          "phase65_events": []
+        },
+        {
+          "height": 1540,
+          "phase2_events": [
+            {
+              "type": "resolve_dispute",
+              "case_id": "case_lie",
+              "ruling": {"kind": "UPHELD_COMMITTEE_LIE", "payout_wallet": "wallet_challenger"},
+              "offending_nodes": ["node_alpha"]
+            }
+          ],
+          "phase65_events": []
+        },
+        {
+          "height": 1541,
+          "phase2_events": [],
+          "phase65_events": []
+        }
+      ],
+      "expected_steps": [
+        {
+          "height": 1539,
+          "slashed_in_phase2": false,
+          "slashed_amount": 0,
+          "bond_after_phase2": {
+            "node_id": "node_alpha",
+            "reward_wallet": "wallet_alpha",
+            "bond_lemma": 100000000000,
+            "unlock_block": 1540
+          },
+          "blocked_at_phase5": true,
+          "refund_amount": 0,
+          "refund_recipient": null,
+          "bond_after_phase5": {
+            "node_id": "node_alpha",
+            "reward_wallet": "wallet_alpha",
+            "bond_lemma": 100000000000,
+            "unlock_block": 1540
+          },
+          "cases_after_block": [
+            {
+              "case_id": "case_lie",
+              "status_code": 2,
+              "status": "IN_REVIEW",
+              "at_risk_nodes": ["node_alpha"]
+            }
+          ],
+          "wallets_after": {
+            "wallet_alpha": 0
+          },
+          "burned_after": 0,
+          "revoked_after": false
+        },
+        {
+          "height": 1540,
+          "slashed_in_phase2": true,
+          "slashed_amount": 100000000000,
+          "bond_after_phase2": null,
+          "blocked_at_phase5": false,
+          "refund_amount": 0,
+          "refund_recipient": null,
+          "bond_after_phase5": null,
+          "cases_after_block": [
+            {
+              "case_id": "case_lie",
+              "status_code": 3,
+              "status": "UPHELD_LIE",
+              "at_risk_nodes": ["node_alpha"]
+            }
+          ],
+          "wallets_after": {
+            "wallet_alpha": 0,
+            "wallet_challenger": 50000000000
+          },
+          "burned_after": 50000000000,
+          "revoked_after": true
+        },
+        {
+          "height": 1541,
+          "slashed_in_phase2": false,
+          "slashed_amount": 0,
+          "bond_after_phase2": null,
+          "blocked_at_phase5": false,
+          "refund_amount": 0,
+          "refund_recipient": null,
+          "bond_after_phase5": null,
+          "cases_after_block": [
+            {
+              "case_id": "case_lie",
+              "status_code": 3,
+              "status": "UPHELD_LIE",
+              "at_risk_nodes": ["node_alpha"]
+            }
+          ],
+          "wallets_after": {
+            "wallet_alpha": 0,
+            "wallet_challenger": 50000000000
+          },
+          "burned_after": 50000000000,
+          "revoked_after": true
+        }
+      ],
+      "expected_final_state": {
+        "tracked_node_id": "node_alpha",
+        "bond_0x02": null,
+        "revoked_0x03": true,
+        "cases_0x24": [
+          {
+            "case_id": "case_lie",
+            "status_code": 3,
+            "status": "UPHELD_LIE",
+            "at_risk_nodes": ["node_alpha"]
+          }
+        ],
+        "wallets_0x31": {
+          "wallet_alpha": 0,
+          "wallet_challenger": 50000000000
+        },
+        "burned_total": 50000000000
+      }
+    },
+    {
+      "id": "multi_case_partial_close_then_release",
+      "description": "多案仅结一案：case_1 与 case_2 同涉 node_alpha；u+1 仅结 case_1 仍受 case_2 阻断，u+3 结 case_2（UPHELD_BUG 不罚节点）后立即退还 B。",
+      "spec_ref": "SPEC-01 §6.1 / formalize_proposal.md §3",
+      "initial_state": {
+        "tracked_node_id": "node_alpha",
+        "bond_0x02": {
+          "node_id": "node_alpha",
+          "reward_wallet": "wallet_alpha",
+          "bond_lemma": 100000000000,
+          "unlock_block": 1540
+        },
+        "revoked_0x03": false,
+        "cases_0x24": [
+          {
+            "case_id": "case_1",
+            "status_code": 2,
+            "status": "IN_REVIEW",
+            "at_risk_nodes": ["node_alpha"]
+          },
+          {
+            "case_id": "case_2",
+            "status_code": 2,
+            "status": "IN_REVIEW",
+            "at_risk_nodes": ["node_alpha", "node_beta"]
+          }
+        ],
+        "wallets_0x31": {
+          "wallet_alpha": 0
+        },
+        "burned_total": 0
+      },
+      "blocks": [
+        {
+          "height": 1540,
+          "phase2_events": [],
+          "phase65_events": []
+        },
+        {
+          "height": 1541,
+          "phase2_events": [
+            {
+              "type": "resolve_dispute",
+              "case_id": "case_1",
+              "ruling": {"kind": "DISMISSED"},
+              "offending_nodes": []
+            }
+          ],
+          "phase65_events": []
+        },
+        {
+          "height": 1542,
+          "phase2_events": [],
+          "phase65_events": []
+        },
+        {
+          "height": 1543,
+          "phase2_events": [
+            {
+              "type": "resolve_dispute",
+              "case_id": "case_2",
+              "ruling": {"kind": "UPHELD_KERNEL_OR_EXPORT_BUG"},
+              "offending_nodes": []
+            }
+          ],
+          "phase65_events": []
+        },
+        {
+          "height": 1544,
+          "phase2_events": [],
+          "phase65_events": []
+        }
+      ],
+      "expected_steps": [
+        {
+          "height": 1540,
+          "slashed_in_phase2": false,
+          "slashed_amount": 0,
+          "bond_after_phase2": {
+            "node_id": "node_alpha",
+            "reward_wallet": "wallet_alpha",
+            "bond_lemma": 100000000000,
+            "unlock_block": 1540
+          },
+          "blocked_at_phase5": true,
+          "refund_amount": 0,
+          "refund_recipient": null,
+          "bond_after_phase5": {
+            "node_id": "node_alpha",
+            "reward_wallet": "wallet_alpha",
+            "bond_lemma": 100000000000,
+            "unlock_block": 1540
+          },
+          "cases_after_block": [
+            {
+              "case_id": "case_1",
+              "status_code": 2,
+              "status": "IN_REVIEW",
+              "at_risk_nodes": ["node_alpha"]
+            },
+            {
+              "case_id": "case_2",
+              "status_code": 2,
+              "status": "IN_REVIEW",
+              "at_risk_nodes": ["node_alpha", "node_beta"]
+            }
+          ],
+          "wallets_after": {
+            "wallet_alpha": 0
+          },
+          "burned_after": 0,
+          "revoked_after": false
+        },
+        {
+          "height": 1541,
+          "slashed_in_phase2": false,
+          "slashed_amount": 0,
+          "bond_after_phase2": {
+            "node_id": "node_alpha",
+            "reward_wallet": "wallet_alpha",
+            "bond_lemma": 100000000000,
+            "unlock_block": 1540
+          },
+          "blocked_at_phase5": true,
+          "refund_amount": 0,
+          "refund_recipient": null,
+          "bond_after_phase5": {
+            "node_id": "node_alpha",
+            "reward_wallet": "wallet_alpha",
+            "bond_lemma": 100000000000,
+            "unlock_block": 1540
+          },
+          "cases_after_block": [
+            {
+              "case_id": "case_1",
+              "status_code": 5,
+              "status": "DISMISSED",
+              "at_risk_nodes": ["node_alpha"]
+            },
+            {
+              "case_id": "case_2",
+              "status_code": 2,
+              "status": "IN_REVIEW",
+              "at_risk_nodes": ["node_alpha", "node_beta"]
+            }
+          ],
+          "wallets_after": {
+            "wallet_alpha": 0
+          },
+          "burned_after": 0,
+          "revoked_after": false
+        },
+        {
+          "height": 1542,
+          "slashed_in_phase2": false,
+          "slashed_amount": 0,
+          "bond_after_phase2": {
+            "node_id": "node_alpha",
+            "reward_wallet": "wallet_alpha",
+            "bond_lemma": 100000000000,
+            "unlock_block": 1540
+          },
+          "blocked_at_phase5": true,
+          "refund_amount": 0,
+          "refund_recipient": null,
+          "bond_after_phase5": {
+            "node_id": "node_alpha",
+            "reward_wallet": "wallet_alpha",
+            "bond_lemma": 100000000000,
+            "unlock_block": 1540
+          },
+          "cases_after_block": [
+            {
+              "case_id": "case_1",
+              "status_code": 5,
+              "status": "DISMISSED",
+              "at_risk_nodes": ["node_alpha"]
+            },
+            {
+              "case_id": "case_2",
+              "status_code": 2,
+              "status": "IN_REVIEW",
+              "at_risk_nodes": ["node_alpha", "node_beta"]
+            }
+          ],
+          "wallets_after": {
+            "wallet_alpha": 0
+          },
+          "burned_after": 0,
+          "revoked_after": false
+        },
+        {
+          "height": 1543,
+          "slashed_in_phase2": false,
+          "slashed_amount": 0,
+          "bond_after_phase2": {
+            "node_id": "node_alpha",
+            "reward_wallet": "wallet_alpha",
+            "bond_lemma": 100000000000,
+            "unlock_block": 1540
+          },
+          "blocked_at_phase5": false,
+          "refund_amount": 100000000000,
+          "refund_recipient": "wallet_alpha",
+          "bond_after_phase5": null,
+          "cases_after_block": [
+            {
+              "case_id": "case_1",
+              "status_code": 5,
+              "status": "DISMISSED",
+              "at_risk_nodes": ["node_alpha"]
+            },
+            {
+              "case_id": "case_2",
+              "status_code": 4,
+              "status": "UPHELD_BUG",
+              "at_risk_nodes": ["node_alpha", "node_beta"]
+            }
+          ],
+          "wallets_after": {
+            "wallet_alpha": 100000000000
+          },
+          "burned_after": 0,
+          "revoked_after": false
+        },
+        {
+          "height": 1544,
+          "slashed_in_phase2": false,
+          "slashed_amount": 0,
+          "bond_after_phase2": null,
+          "blocked_at_phase5": false,
+          "refund_amount": 0,
+          "refund_recipient": null,
+          "bond_after_phase5": null,
+          "cases_after_block": [
+            {
+              "case_id": "case_1",
+              "status_code": 5,
+              "status": "DISMISSED",
+              "at_risk_nodes": ["node_alpha"]
+            },
+            {
+              "case_id": "case_2",
+              "status_code": 4,
+              "status": "UPHELD_BUG",
+              "at_risk_nodes": ["node_alpha", "node_beta"]
+            }
+          ],
+          "wallets_after": {
+            "wallet_alpha": 100000000000
+          },
+          "burned_after": 0,
+          "revoked_after": false
+        }
+      ],
+      "expected_final_state": {
+        "tracked_node_id": "node_alpha",
+        "bond_0x02": null,
+        "revoked_0x03": false,
+        "cases_0x24": [
+          {
+            "case_id": "case_1",
+            "status_code": 5,
+            "status": "DISMISSED",
+            "at_risk_nodes": ["node_alpha"]
+          },
+          {
+            "case_id": "case_2",
+            "status_code": 4,
+            "status": "UPHELD_BUG",
+            "at_risk_nodes": ["node_alpha", "node_beta"]
+          }
+        ],
+        "wallets_0x31": {
+          "wallet_alpha": 100000000000
+        },
+        "burned_total": 0
+      },
+      "eq_control": {
+        "rule": "unlock_block == h",
+        "first_divergence_height": 1543,
+        "final_bond_present": true,
+        "refund_sequence": [0, 0, 0, 0, 0]
+      }
+    },
+    {
+      "id": "unrelated_node_case_does_not_block",
+      "description": "无关节点立案：u 块立案仅涉及 node_other，不阻断 node_alpha 在 u 块正常全额退款 B。",
+      "spec_ref": "SPEC-01 §6.1 / formalize_proposal.md §3",
+      "initial_state": {
+        "tracked_node_id": "node_alpha",
+        "bond_0x02": {
+          "node_id": "node_alpha",
+          "reward_wallet": "wallet_alpha",
+          "bond_lemma": 100000000000,
+          "unlock_block": 1540
+        },
+        "revoked_0x03": false,
+        "cases_0x24": [],
+        "wallets_0x31": {
+          "wallet_alpha": 0
+        },
+        "burned_total": 0
+      },
+      "blocks": [
+        {
+          "height": 1539,
+          "phase2_events": [],
+          "phase65_events": []
+        },
+        {
+          "height": 1540,
+          "phase2_events": [
+            {
+              "type": "file_dispute",
+              "case_id": "case_other",
+              "at_risk_nodes": ["node_other"]
+            }
+          ],
+          "phase65_events": []
+        },
+        {
+          "height": 1541,
+          "phase2_events": [],
+          "phase65_events": []
+        }
+      ],
+      "expected_steps": [
+        {
+          "height": 1539,
+          "slashed_in_phase2": false,
+          "slashed_amount": 0,
+          "bond_after_phase2": {
+            "node_id": "node_alpha",
+            "reward_wallet": "wallet_alpha",
+            "bond_lemma": 100000000000,
+            "unlock_block": 1540
+          },
+          "blocked_at_phase5": false,
+          "refund_amount": 0,
+          "refund_recipient": null,
+          "bond_after_phase5": {
+            "node_id": "node_alpha",
+            "reward_wallet": "wallet_alpha",
+            "bond_lemma": 100000000000,
+            "unlock_block": 1540
+          },
+          "cases_after_block": [],
+          "wallets_after": {
+            "wallet_alpha": 0
+          },
+          "burned_after": 0,
+          "revoked_after": false
+        },
+        {
+          "height": 1540,
+          "slashed_in_phase2": false,
+          "slashed_amount": 0,
+          "bond_after_phase2": {
+            "node_id": "node_alpha",
+            "reward_wallet": "wallet_alpha",
+            "bond_lemma": 100000000000,
+            "unlock_block": 1540
+          },
+          "blocked_at_phase5": false,
+          "refund_amount": 100000000000,
+          "refund_recipient": "wallet_alpha",
+          "bond_after_phase5": null,
+          "cases_after_block": [
+            {
+              "case_id": "case_other",
+              "status_code": 1,
+              "status": "PENDING_PANEL",
+              "at_risk_nodes": ["node_other"]
+            }
+          ],
+          "wallets_after": {
+            "wallet_alpha": 100000000000
+          },
+          "burned_after": 0,
+          "revoked_after": false
+        },
+        {
+          "height": 1541,
+          "slashed_in_phase2": false,
+          "slashed_amount": 0,
+          "bond_after_phase2": null,
+          "blocked_at_phase5": false,
+          "refund_amount": 0,
+          "refund_recipient": null,
+          "bond_after_phase5": null,
+          "cases_after_block": [
+            {
+              "case_id": "case_other",
+              "status_code": 1,
+              "status": "PENDING_PANEL",
+              "at_risk_nodes": ["node_other"]
+            }
+          ],
+          "wallets_after": {
+            "wallet_alpha": 100000000000
+          },
+          "burned_after": 0,
+          "revoked_after": false
+        }
+      ],
+      "expected_final_state": {
+        "tracked_node_id": "node_alpha",
+        "bond_0x02": null,
+        "revoked_0x03": false,
+        "cases_0x24": [
+          {
+            "case_id": "case_other",
+            "status_code": 1,
+            "status": "PENDING_PANEL",
+            "at_risk_nodes": ["node_other"]
+          }
+        ],
+        "wallets_0x31": {
+          "wallet_alpha": 100000000000
+        },
+        "burned_total": 0
+      }
+    },
+    {
+      "id": "dispute_0x54_honest_checker_unblocked",
+      "description": "0x54 冲突案双人涉险：at_risk=[node_alpha, node_liar] 阻断 u 块；u+1 裁定 UPHELD_COMMITTEE_LIE 仅罚没 node_liar，未罚没的 node_alpha 于 u+1 立即退还 B。",
+      "spec_ref": "SPEC-01 §6.1 (0x54 trigger_kind=2 at_risk vs offending_nodes)",
+      "initial_state": {
+        "tracked_node_id": "node_alpha",
+        "bond_0x02": {
+          "node_id": "node_alpha",
+          "reward_wallet": "wallet_alpha",
+          "bond_lemma": 100000000000,
+          "unlock_block": 1540
+        },
+        "revoked_0x03": false,
+        "cases_0x24": [
+          {
+            "case_id": "case_conflict",
+            "status_code": 2,
+            "status": "IN_REVIEW",
+            "at_risk_nodes": ["node_alpha", "node_liar"]
+          }
+        ],
+        "wallets_0x31": {
+          "wallet_alpha": 0
+        },
+        "burned_total": 0
+      },
+      "blocks": [
+        {
+          "height": 1540,
+          "phase2_events": [],
+          "phase65_events": []
+        },
+        {
+          "height": 1541,
+          "phase2_events": [
+            {
+              "type": "resolve_dispute",
+              "case_id": "case_conflict",
+              "ruling": {"kind": "UPHELD_COMMITTEE_LIE", "payout_wallet": "wallet_reporter"},
+              "offending_nodes": ["node_liar"]
+            }
+          ],
+          "phase65_events": []
+        },
+        {
+          "height": 1542,
+          "phase2_events": [],
+          "phase65_events": []
+        }
+      ],
+      "expected_steps": [
+        {
+          "height": 1540,
+          "slashed_in_phase2": false,
+          "slashed_amount": 0,
+          "bond_after_phase2": {
+            "node_id": "node_alpha",
+            "reward_wallet": "wallet_alpha",
+            "bond_lemma": 100000000000,
+            "unlock_block": 1540
+          },
+          "blocked_at_phase5": true,
+          "refund_amount": 0,
+          "refund_recipient": null,
+          "bond_after_phase5": {
+            "node_id": "node_alpha",
+            "reward_wallet": "wallet_alpha",
+            "bond_lemma": 100000000000,
+            "unlock_block": 1540
+          },
+          "cases_after_block": [
+            {
+              "case_id": "case_conflict",
+              "status_code": 2,
+              "status": "IN_REVIEW",
+              "at_risk_nodes": ["node_alpha", "node_liar"]
+            }
+          ],
+          "wallets_after": {
+            "wallet_alpha": 0
+          },
+          "burned_after": 0,
+          "revoked_after": false
+        },
+        {
+          "height": 1541,
+          "slashed_in_phase2": false,
+          "slashed_amount": 0,
+          "bond_after_phase2": {
+            "node_id": "node_alpha",
+            "reward_wallet": "wallet_alpha",
+            "bond_lemma": 100000000000,
+            "unlock_block": 1540
+          },
+          "blocked_at_phase5": false,
+          "refund_amount": 100000000000,
+          "refund_recipient": "wallet_alpha",
+          "bond_after_phase5": null,
+          "cases_after_block": [
+            {
+              "case_id": "case_conflict",
+              "status_code": 3,
+              "status": "UPHELD_LIE",
+              "at_risk_nodes": ["node_alpha", "node_liar"]
+            }
+          ],
+          "wallets_after": {
+            "wallet_alpha": 100000000000
+          },
+          "burned_after": 0,
+          "revoked_after": false
+        },
+        {
+          "height": 1542,
+          "slashed_in_phase2": false,
+          "slashed_amount": 0,
+          "bond_after_phase2": null,
+          "blocked_at_phase5": false,
+          "refund_amount": 0,
+          "refund_recipient": null,
+          "bond_after_phase5": null,
+          "cases_after_block": [
+            {
+              "case_id": "case_conflict",
+              "status_code": 3,
+              "status": "UPHELD_LIE",
+              "at_risk_nodes": ["node_alpha", "node_liar"]
+            }
+          ],
+          "wallets_after": {
+            "wallet_alpha": 100000000000
+          },
+          "burned_after": 0,
+          "revoked_after": false
+        }
+      ],
+      "expected_final_state": {
+        "tracked_node_id": "node_alpha",
+        "bond_0x02": null,
+        "revoked_0x03": false,
+        "cases_0x24": [
+          {
+            "case_id": "case_conflict",
+            "status_code": 3,
+            "status": "UPHELD_LIE",
+            "at_risk_nodes": ["node_alpha", "node_liar"]
+          }
+        ],
+        "wallets_0x31": {
+          "wallet_alpha": 100000000000
+        },
+        "burned_total": 0
+      },
+      "eq_control": {
+        "rule": "unlock_block == h",
+        "first_divergence_height": 1541,
+        "final_bond_present": true,
+        "refund_sequence": [0, 0, 0]
+      }
+    },
+    {
+      "id": "same_block_close_old_and_file_new_case",
+      "description": "同块结旧立新：u+1 块阶段 2 先结案 case_1 再立案 case_2，阶段 5 看到 case_2 未决保持锁仓，至 u+2 结案 case_2 后退还 B。",
+      "spec_ref": "SPEC-01 §6.1 (Phase 2 sub-order: resolved_disputes -> filed_disputes -> Phase 5)",
+      "initial_state": {
+        "tracked_node_id": "node_alpha",
+        "bond_0x02": {
+          "node_id": "node_alpha",
+          "reward_wallet": "wallet_alpha",
+          "bond_lemma": 100000000000,
+          "unlock_block": 1540
+        },
+        "revoked_0x03": false,
+        "cases_0x24": [
+          {
+            "case_id": "case_1",
+            "status_code": 2,
+            "status": "IN_REVIEW",
+            "at_risk_nodes": ["node_alpha"]
+          }
+        ],
+        "wallets_0x31": {
+          "wallet_alpha": 0
+        },
+        "burned_total": 0
+      },
+      "blocks": [
+        {
+          "height": 1540,
+          "phase2_events": [],
+          "phase65_events": []
+        },
+        {
+          "height": 1541,
+          "phase2_events": [
+            {
+              "type": "resolve_dispute",
+              "case_id": "case_1",
+              "ruling": {"kind": "DISMISSED"},
+              "offending_nodes": []
+            },
+            {
+              "type": "file_dispute",
+              "case_id": "case_2",
+              "at_risk_nodes": ["node_alpha"]
+            }
+          ],
+          "phase65_events": [
+            {
+              "type": "seat_panel",
+              "case_id": "case_2"
+            }
+          ]
+        },
+        {
+          "height": 1542,
+          "phase2_events": [
+            {
+              "type": "resolve_dispute",
+              "case_id": "case_2",
+              "ruling": {"kind": "DISMISSED"},
+              "offending_nodes": []
+            }
+          ],
+          "phase65_events": []
+        }
+      ],
+      "expected_steps": [
+        {
+          "height": 1540,
+          "slashed_in_phase2": false,
+          "slashed_amount": 0,
+          "bond_after_phase2": {
+            "node_id": "node_alpha",
+            "reward_wallet": "wallet_alpha",
+            "bond_lemma": 100000000000,
+            "unlock_block": 1540
+          },
+          "blocked_at_phase5": true,
+          "refund_amount": 0,
+          "refund_recipient": null,
+          "bond_after_phase5": {
+            "node_id": "node_alpha",
+            "reward_wallet": "wallet_alpha",
+            "bond_lemma": 100000000000,
+            "unlock_block": 1540
+          },
+          "cases_after_block": [
+            {
+              "case_id": "case_1",
+              "status_code": 2,
+              "status": "IN_REVIEW",
+              "at_risk_nodes": ["node_alpha"]
+            }
+          ],
+          "wallets_after": {
+            "wallet_alpha": 0
+          },
+          "burned_after": 0,
+          "revoked_after": false
+        },
+        {
+          "height": 1541,
+          "slashed_in_phase2": false,
+          "slashed_amount": 0,
+          "bond_after_phase2": {
+            "node_id": "node_alpha",
+            "reward_wallet": "wallet_alpha",
+            "bond_lemma": 100000000000,
+            "unlock_block": 1540
+          },
+          "blocked_at_phase5": true,
+          "refund_amount": 0,
+          "refund_recipient": null,
+          "bond_after_phase5": {
+            "node_id": "node_alpha",
+            "reward_wallet": "wallet_alpha",
+            "bond_lemma": 100000000000,
+            "unlock_block": 1540
+          },
+          "cases_after_block": [
+            {
+              "case_id": "case_1",
+              "status_code": 5,
+              "status": "DISMISSED",
+              "at_risk_nodes": ["node_alpha"]
+            },
+            {
+              "case_id": "case_2",
+              "status_code": 2,
+              "status": "IN_REVIEW",
+              "at_risk_nodes": ["node_alpha"]
+            }
+          ],
+          "wallets_after": {
+            "wallet_alpha": 0
+          },
+          "burned_after": 0,
+          "revoked_after": false
+        },
+        {
+          "height": 1542,
+          "slashed_in_phase2": false,
+          "slashed_amount": 0,
+          "bond_after_phase2": {
+            "node_id": "node_alpha",
+            "reward_wallet": "wallet_alpha",
+            "bond_lemma": 100000000000,
+            "unlock_block": 1540
+          },
+          "blocked_at_phase5": false,
+          "refund_amount": 100000000000,
+          "refund_recipient": "wallet_alpha",
+          "bond_after_phase5": null,
+          "cases_after_block": [
+            {
+              "case_id": "case_1",
+              "status_code": 5,
+              "status": "DISMISSED",
+              "at_risk_nodes": ["node_alpha"]
+            },
+            {
+              "case_id": "case_2",
+              "status_code": 5,
+              "status": "DISMISSED",
+              "at_risk_nodes": ["node_alpha"]
+            }
+          ],
+          "wallets_after": {
+            "wallet_alpha": 100000000000
+          },
+          "burned_after": 0,
+          "revoked_after": false
+        }
+      ],
+      "expected_final_state": {
+        "tracked_node_id": "node_alpha",
+        "bond_0x02": null,
+        "revoked_0x03": false,
+        "cases_0x24": [
+          {
+            "case_id": "case_1",
+            "status_code": 5,
+            "status": "DISMISSED",
+            "at_risk_nodes": ["node_alpha"]
+          },
+          {
+            "case_id": "case_2",
+            "status_code": 5,
+            "status": "DISMISSED",
+            "at_risk_nodes": ["node_alpha"]
+          }
+        ],
+        "wallets_0x31": {
+          "wallet_alpha": 100000000000
+        },
+        "burned_total": 0
+      },
+      "eq_control": {
+        "rule": "unlock_block == h",
+        "first_divergence_height": 1542,
+        "final_bond_present": true,
+        "refund_sequence": [0, 0, 0]
+      }
+    }
+  ],
+  "invalid_reject_cases": [
+    {
+      "id": "reject_resolve_pending_panel",
+      "description": "拒绝直接裁决尚未组庭（status=1 PENDING_PANEL）的案件。",
+      "initial_state": {
+        "tracked_node_id": "node_alpha",
+        "bond_0x02": {
+          "node_id": "node_alpha",
+          "reward_wallet": "wallet_alpha",
+          "bond_lemma": 100000000000,
+          "unlock_block": 1540
+        },
+        "revoked_0x03": false,
+        "cases_0x24": [
+          {
+            "case_id": "c1",
+            "status_code": 1,
+            "status": "PENDING_PANEL",
+            "at_risk_nodes": ["node_alpha"]
+          }
+        ],
+        "wallets_0x31": {
+          "wallet_alpha": 0
+        },
+        "burned_total": 0
+      },
+      "blocks": [
+        {
+          "height": 1540,
+          "phase2_events": [
+            {
+              "type": "resolve_dispute",
+              "case_id": "c1",
+              "ruling": {"kind": "DISMISSED"},
+              "offending_nodes": []
+            }
+          ],
+          "phase65_events": []
+        }
+      ],
+      "expected_error_code": "CASE_NOT_IN_REVIEW"
+    },
+    {
+      "id": "reject_offending_not_subset_at_risk",
+      "description": "拒绝 UPHELD_COMMITTEE_LIE 罚没不在 at_risk_nodes 中的节点。",
+      "initial_state": {
+        "tracked_node_id": "node_alpha",
+        "bond_0x02": {
+          "node_id": "node_alpha",
+          "reward_wallet": "wallet_alpha",
+          "bond_lemma": 100000000000,
+          "unlock_block": 1540
+        },
+        "revoked_0x03": false,
+        "cases_0x24": [
+          {
+            "case_id": "c1",
+            "status_code": 2,
+            "status": "IN_REVIEW",
+            "at_risk_nodes": ["node_other"]
+          }
+        ],
+        "wallets_0x31": {
+          "wallet_alpha": 0
+        },
+        "burned_total": 0
+      },
+      "blocks": [
+        {
+          "height": 1540,
+          "phase2_events": [
+            {
+              "type": "resolve_dispute",
+              "case_id": "c1",
+              "ruling": {"kind": "UPHELD_COMMITTEE_LIE", "payout_wallet": "wallet_c"},
+              "offending_nodes": ["node_alpha"]
+            }
+          ],
+          "phase65_events": []
+        }
+      ],
+      "expected_error_code": "OFFENDING_NOT_SUBSET_AT_RISK"
+    },
+    {
+      "id": "reject_empty_offending_nodes",
+      "description": "拒绝 UPHELD_COMMITTEE_LIE 提供空 offending_nodes。",
+      "initial_state": {
+        "tracked_node_id": "node_alpha",
+        "bond_0x02": {
+          "node_id": "node_alpha",
+          "reward_wallet": "wallet_alpha",
+          "bond_lemma": 100000000000,
+          "unlock_block": 1540
+        },
+        "revoked_0x03": false,
+        "cases_0x24": [
+          {
+            "case_id": "c1",
+            "status_code": 2,
+            "status": "IN_REVIEW",
+            "at_risk_nodes": ["node_alpha"]
+          }
+        ],
+        "wallets_0x31": {
+          "wallet_alpha": 0
+        },
+        "burned_total": 0
+      },
+      "blocks": [
+        {
+          "height": 1540,
+          "phase2_events": [
+            {
+              "type": "resolve_dispute",
+              "case_id": "c1",
+              "ruling": {"kind": "UPHELD_COMMITTEE_LIE", "payout_wallet": "wallet_c"},
+              "offending_nodes": []
+            }
+          ],
+          "phase65_events": []
+        }
+      ],
+      "expected_error_code": "EMPTY_OFFENDING_NODES"
+    },
+    {
+      "id": "reject_invalid_phase2_substage_order",
+      "description": "拒绝阶段 2 事件违背 double_sign -> resolved_disputes -> filed_disputes 顺序。",
+      "initial_state": {
+        "tracked_node_id": "node_alpha",
+        "bond_0x02": {
+          "node_id": "node_alpha",
+          "reward_wallet": "wallet_alpha",
+          "bond_lemma": 100000000000,
+          "unlock_block": 1540
+        },
+        "revoked_0x03": false,
+        "cases_0x24": [],
+        "wallets_0x31": {
+          "wallet_alpha": 0
+        },
+        "burned_total": 0
+      },
+      "blocks": [
+        {
+          "height": 1540,
+          "phase2_events": [
+            {
+              "type": "file_dispute",
+              "case_id": "c1",
+              "at_risk_nodes": ["node_alpha"]
+            },
+            {
+              "type": "double_sign_slash",
+              "target_node": "node_alpha",
+              "whistleblower_wallet": "wallet_wb"
+            }
+          ],
+          "phase65_events": []
+        }
+      ],
+      "expected_error_code": "INVALID_PHASE2_ORDER"
+    },
+    {
+      "id": "reject_non_monotonic_height",
+      "description": "拒绝非严格递增的块高序列。",
+      "initial_state": {
+        "tracked_node_id": "node_alpha",
+        "bond_0x02": {
+          "node_id": "node_alpha",
+          "reward_wallet": "wallet_alpha",
+          "bond_lemma": 100000000000,
+          "unlock_block": 1540
+        },
+        "revoked_0x03": false,
+        "cases_0x24": [],
+        "wallets_0x31": {
+          "wallet_alpha": 0
+        },
+        "burned_total": 0
+      },
+      "blocks": [
+        {
+          "height": 1540,
+          "phase2_events": [],
+          "phase65_events": []
+        },
+        {
+          "height": 1540,
+          "phase2_events": [],
+          "phase65_events": []
+        }
+      ],
+      "expected_error_code": "NON_MONOTONIC_HEIGHT"
+    }
+  ]
+}

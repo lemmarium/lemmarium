@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Pluggable `ProofVerifier` trait & deterministic `MockVerifier` (`dev-roadmap.md §2.1 #5`).
+//! Pluggable `ProofVerifier` trait & deterministic `MockVerifier`.
 //!
 //! Mirrors the frozen `harness-protocol-v1` schema (`lemmarium-harness/schema/harness-protocol-v1.schema.json`):
 //! - Layer 1 (`ProofVerifier`): decoupled interface consumed by `lemmarium-node` and `SimNet`.

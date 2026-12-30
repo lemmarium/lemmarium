@@ -1,0 +1,31 @@
+{
+  "schema_version": "lemmarium-formal-core-3-goal-settlement-v1",
+  "spec_version": "v1.0.0-rc7-delta",
+  "lean_toolchain": "leanprover/lean4:v4.36.0",
+  "d09_over_100pct_vector": {
+    "total_pool": 100000000003,
+    "eval_demand": 1000000000000,
+    "entries": [{"id": "Sub_A", "amount": 53846153848}, {"id": "Sub_B", "amount": 46153846155}],
+    "paid": 100000000003,
+    "remaining": 0
+  },
+  "mode2_nested_subtree_cap_vector": {
+    "total_pool": 100000000001,
+    "eval_demand": 500000000000,
+    "entries": [{"id": "GC_1", "amount": 25000000000}, {"id": "GC_2", "amount": 25000000000}],
+    "paid": 50000000000,
+    "remaining": 50000000001
+  },
+  "winning_route_odd_pool_vector": {
+    "total_pool": 100000000001,
+    "entries": [{"id": "bridge", "amount": 5000000001}, {"id": "Q1", "amount": 45000000000}, {"id": "Q2", "amount": 50000000000}]
+  },
+  "c02a_priority_vector": {
+    "unblocked_winner_tie_id": "tx_bob",
+    "blocked_by_earlier_commit": "BLOCKED"
+  },
+  "f2_zero_weight_no_dust_vector": {
+    "total_pool": 6000000001,
+    "entries": [{"id": "bridge", "amount": 0}, {"id": "X", "amount": 3000000001}, {"id": "Y", "amount": 3000000000}]
+  }
+}

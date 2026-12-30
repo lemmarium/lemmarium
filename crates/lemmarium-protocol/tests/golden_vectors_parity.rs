@@ -1,4 +1,4 @@
-//! 100% byte-for-byte conformance test against `lemmarium-specs/spec-vectors/golden_vectors.json`
+//! 100% byte-for-byte conformance test against `specs/spec-vectors/golden_vectors.json`
 //! locked to `spec-v1.0.0-rc17` (`LOCKED_GOLDEN_VECTORS_SHA256`).
 
 use std::collections::BTreeMap;
@@ -50,7 +50,7 @@ use serde_json::Value;
 
 fn load_golden() -> (Vec<u8>, Value) {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../lemmarium-specs/spec-vectors/golden_vectors.json");
+        .join("../../specs/spec-vectors/golden_vectors.json");
     let raw = std::fs::read(&path)
         .unwrap_or_else(|e| panic!("failed reading {}: {e}", path.display()));
     let json: Value = serde_json::from_slice(&raw).expect("valid golden_vectors.json");

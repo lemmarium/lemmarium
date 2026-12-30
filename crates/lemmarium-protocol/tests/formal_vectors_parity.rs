@@ -1,5 +1,5 @@
 //! Cross-language conformance suite verifying ALL 6 formal Lean 4.36.0 vector files
-//! under `lemmarium-specs/formal/vectors/*.json`.
+//! under `specs/formal/vectors/*.json`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -29,7 +29,7 @@ use serde_json::Value;
 
 fn formal_vectors_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../lemmarium-specs/formal/vectors")
+        .join("../../specs/formal/vectors")
 }
 
 fn load_json(name: &str) -> Value {
