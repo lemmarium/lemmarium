@@ -2133,6 +2133,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemmascan-sidecar"
+version = "0.1.0-rc17"
+dependencies = [
+ "axum",
+ "clap",
+ "futures-util",
+ "getrandom 0.3.4",
+ "hex",
+ "iroh",
+ "lemmarium-crypto",
+ "lemmarium-node",
+ "lemmarium-protocol",
+ "lemmarium-verifier",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite 0.28.0",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"

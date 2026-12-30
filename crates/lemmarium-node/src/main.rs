@@ -28,7 +28,9 @@ use lemmarium_node::bundles::{BundleKind, DEFAULT_BUNDLE_INTERVAL_BLOCKS};
 use lemmarium_node::dir_lock::DataDirLock;
 use lemmarium_node::p2p::node::{ByzantineMode, LiveNodeConfig, LiveP2pNode, P2pTransportMode};
 use lemmarium_node::p2p::rpc_bridge::{LiveNodeHandle, NodeEvent};
-use lemmarium_node::rpc::{RpcServerHandle, start_public_rpc_server};
+use lemmarium_node::rpc::{
+    MetricsServerHandle, RpcServerHandle, start_metrics_server, start_public_rpc_server,
+};
 use lemmarium_node::wal::atomic_write_file;
 use lemmarium_protocol::LEMMA_PER_QED;
 use lemmarium_protocol::cbor::CanonicalCbor;
@@ -56,6 +58,7 @@ use crate::node_cli::{Cli, NodeCommand, validate_early_cli};
 pub(crate) struct AttachedServices {
     rpc: Option<RpcServerHandle>,
     admin: Option<AdminServerHandle>,
+    metrics: Option<MetricsServerHandle>,
     export_task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -63,6 +66,9 @@ impl AttachedServices {
     pub(crate) async fn shutdown(self) {
         if let Some(t) = self.export_task {
             t.abort();
+        }
+        if let Some(metrics) = self.metrics {
+            metrics.shutdown().await;
         }
         if let Some(admin) = self.admin {
             admin.shutdown().await;
@@ -157,9 +163,26 @@ pub(crate) async fn attach_services(
         None
     };
 
+    let metrics = if let Some(addr) = cli.metrics_listen {
+        if !addr.ip().is_loopback() {
+            eprintln!(
+                "[lemmarium-node][WARN] --metrics-listen {addr} is non-loopback; prefer 127.0.0.1:9100 behind a private scrape tunnel or firewall"
+            );
+        }
+        let srv = start_metrics_server(addr, node.handle()).await?;
+        eprintln!(
+            "[lemmarium-node] Prometheus metrics listening on {}/metrics",
+            srv.base_url()
+        );
+        Some(srv)
+    } else {
+        None
+    };
+
     Ok(AttachedServices {
         rpc,
         admin,
+        metrics,
         export_task,
     })
 }

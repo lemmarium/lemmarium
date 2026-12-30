@@ -1,0 +1,42 @@
+groups:
+  - name: lemmarium_node_alerts
+    rules:
+      - alert: LemmariumChainHalted
+        expr: lemmarium_chain_halted == 1
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Lemmarium chain quorum or foundations halted on {{ $labels.instance }}"
+
+      - alert: LemmariumSafetyHalt
+        expr: lemmarium_safety_halted == 1
+        for: 10s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Local BFT engine triggered safety halt on {{ $labels.instance }}"
+
+      - alert: LemmariumHeightStalled
+        expr: increase(lemmarium_chain_height[5m]) == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Block height has not advanced for >5 minutes on {{ $labels.instance }}"
+
+      - alert: LemmariumLowPeers
+        expr: lemmarium_p2p_connected_peers < 2
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Connected QUIC P2P peers dropped below 2 on {{ $labels.instance }}"
+
+      - alert: LemmariumUnknownLipAlert
+        expr: lemmarium_unknown_lip_alerts > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Unknown LIP governance feature alert active on {{ $labels.instance }}"

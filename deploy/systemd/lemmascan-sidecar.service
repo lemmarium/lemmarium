@@ -1,0 +1,30 @@
+[Unit]
+Description=LemmaScan Headless Explorer Sidecar API
+Documentation=https://github.com/lemmarium/lemmarium
+After=network-online.target lemmarium-node.service
+Wants=network-online.target lemmarium-node.service
+
+[Service]
+Type=simple
+User=lemmarium
+Group=lemmarium
+EnvironmentFile=-/etc/lemmarium/sidecar.env
+ExecStart=/usr/local/bin/lemmascan-sidecar \
+  --rpc ${LEMMASCAN_UPSTREAM_RPC} \
+  --listen ${LEMMASCAN_LISTEN} \
+  --data-dir ${LEMMASCAN_DATA_DIR} \
+  --cors-allow-origin ${LEMMASCAN_CORS_ORIGIN} \
+  --source-cache-mb ${LEMMASCAN_SOURCE_CACHE_MB} \
+  --rate-limit-rps ${LEMMASCAN_RATE_LIMIT_RPS} \
+  ${LEMMASCAN_EXTRA_ARGS}
+Restart=on-failure
+RestartSec=5s
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/lemmascan
+
+[Install]
+WantedBy=multi-user.target

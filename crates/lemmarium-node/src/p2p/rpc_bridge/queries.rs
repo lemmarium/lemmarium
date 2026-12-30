@@ -1,6 +1,7 @@
 //! Read & admin query methods on `LiveNodeHandle` (`SPEC-05 §3.1, §3.3, §3.4, §6`).
 
 use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use lemmarium_crypto::{AuthSig, Hash32, NodeId, WalletId};
@@ -30,8 +31,9 @@ use crate::storage::StateLeafMutation;
 
 use super::{
     AccountInfoSnapshot, AdminNodeInfo, AdminPeerInfo, BlockDetailMode, BlockPageItem,
-    BlocksRangeSnapshot, GoalInfoSnapshot, LiveNodeHandle, NodeStatusSnapshot, SourceInfoOutcome,
-    StubInfoSnapshot, StubLookupKey, TxInfoSnapshot, UnknownLipAlert, prune_expired_rpc_tracked,
+    BlocksRangeSnapshot, GoalInfoSnapshot, LiveNodeHandle, NodeStatusSnapshot,
+    PrometheusMetricsSnapshot, SourceInfoOutcome, StubInfoSnapshot, StubLookupKey, TxInfoSnapshot,
+    UnknownLipAlert, prune_expired_rpc_tracked,
 };
 
 impl LiveNodeHandle {
@@ -100,6 +102,106 @@ impl LiveNodeHandle {
             ema_base_rate: meta.next_ema_base_rate,
             transfer_fee: meta.next_transfer_fee_lemma,
             unknown_lip_alerts,
+        }
+    }
+
+    /// Collect point-in-time node telemetry for the Prometheus `/metrics` exporter.
+    pub async fn prometheus_snapshot(&self) -> PrometheusMetricsSnapshot {
+        let connected_peers = self.inner.peers.read().await.len();
+        let in_flight_verifies = self.inner.in_flight_verifications.lock().unwrap().len();
+        let m = &self.inner.metrics;
+        let core = self.inner.core.lock().unwrap();
+        let h = core.store.latest_height();
+        let h_next = h + 1;
+        let params = core.store.params_at(h_next);
+        let current_epoch = h.checked_div(params.blocks_per_epoch).unwrap_or(0);
+        let meta = core.store.block_meta(h);
+        let roster = core.store.roster_at(h).unwrap_or_default();
+        let active_foundations = core.store.active_foundations_at(h_next);
+        let gas = core
+            .store
+            .get_leaf(StateTreeId::Gas, &key_gas_singleton())
+            .and_then(|raw| GasSingletonLeaf::decode_canonical(&raw).ok());
+        let active_archive_count = gas
+            .as_ref()
+            .map(|g| g.active_archives_sorted.len())
+            .unwrap_or_else(|| roster.values().filter(|l| l.is_archive).count());
+        let chain_halted = bft_quorum_for_roster(self.inner.network, &params, roster.len())
+            .is_none()
+            || active_foundations.is_empty();
+        let unknown_lip_alerts_count = compute_unknown_lip_alerts(&core, h, &roster, &params).len();
+        let safety_halted = core.bft.safety_halt_reason().is_some();
+        let bft_round = core.bft.round;
+        let peer_scores = core.peer_scores.summary(Instant::now());
+        let pending_ledger_txs = core.pending_ledger_txs.len();
+        let pending_records = core.pending_records.len();
+        let pending_disputes = core.pending_disputes.len();
+        let sealed_sectors = core.archive.sealed_sector_count();
+        let pack_files = core.archive.pack_file_count();
+        let tail_zst_bytes = core.archive.tail_zst_bytes();
+        let hot_cache_bytes = core.archive.hot_cache_bytes();
+        let staging_bytes = core.archive.staging_bytes();
+        let (base_rate_lemma, ema_base_rate_lemma, transfer_fee_lemma) = meta
+            .map(|bm| {
+                (
+                    bm.next_base_rate,
+                    bm.next_ema_base_rate,
+                    bm.next_transfer_fee_lemma,
+                )
+            })
+            .unwrap_or((
+                lemmarium_protocol::params::MIN_BASE_RATE_LEMMA,
+                lemmarium_protocol::params::MIN_BASE_RATE_LEMMA,
+                0,
+            ));
+
+        PrometheusMetricsSnapshot {
+            network: self.inner.network,
+            is_archive: self.inner.is_archive,
+            latest_height: h,
+            current_epoch,
+            chain_halted,
+            safety_halted,
+            bft_round,
+            active_roster_count: roster.len(),
+            active_archive_count,
+            unknown_lip_alerts_count,
+            base_rate_lemma,
+            ema_base_rate_lemma,
+            transfer_fee_lemma,
+            connected_peers,
+            peer_scores,
+            pending_ledger_txs,
+            pending_records,
+            pending_disputes,
+            in_flight_verifies,
+            sealed_sectors,
+            pack_files,
+            tail_zst_bytes,
+            hot_cache_bytes,
+            staging_bytes,
+            blocks_committed: m.blocks_committed.load(Ordering::Relaxed),
+            handshakes_ok: m.handshakes_ok.load(Ordering::Relaxed),
+            handshakes_rejected: m.handshakes_rejected.load(Ordering::Relaxed),
+            shards_pushed_ok: m.shards_pushed_ok.load(Ordering::Relaxed),
+            shards_rejected_invalid: m.shards_rejected_invalid.load(Ordering::Relaxed),
+            shard_pulls_sent: m.shard_pulls_sent.load(Ordering::Relaxed),
+            shard_pulls_timeout: m.shard_pulls_timeout.load(Ordering::Relaxed),
+            block_fallbacks_0x74: m.block_fallbacks_0x74.load(Ordering::Relaxed),
+            gossip_blk_received: m.gossip_blk_received.load(Ordering::Relaxed),
+            gossip_blk_lagged: m.gossip_blk_lagged.load(Ordering::Relaxed),
+            gossip_tx_received: m.gossip_tx_received.load(Ordering::Relaxed),
+            gossip_tx_lagged: m.gossip_tx_lagged.load(Ordering::Relaxed),
+            committee_proposes_handled: m.committee_proposes_handled.load(Ordering::Relaxed),
+            committee_records_sealed: m.committee_records_sealed.load(Ordering::Relaxed),
+            committee_attempt_escalations: m.committee_attempt_escalations.load(Ordering::Relaxed),
+            da_pushes_received: m.da_pushes_received.load(Ordering::Relaxed),
+            da_receipts_signed: m.da_receipts_signed.load(Ordering::Relaxed),
+            archive_audits_sent: m.archive_audits_sent.load(Ordering::Relaxed),
+            archive_audits_verified: m.archive_audits_verified.load(Ordering::Relaxed),
+            source_pulls_0x72: m.source_pulls_0x72.load(Ordering::Relaxed),
+            double_signs_detected: m.double_signs_detected.load(Ordering::Relaxed),
+            heartbeats_sent: m.heartbeats_sent.load(Ordering::Relaxed),
         }
     }
 

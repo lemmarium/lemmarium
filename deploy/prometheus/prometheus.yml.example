@@ -1,0 +1,16 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - alerts.yml
+
+scrape_configs:
+  - job_name: lemmarium-nodes
+    metrics_path: /metrics
+    static_configs:
+      - targets:
+          - "127.0.0.1:9100"
+        labels:
+          network: "devnet"
+          role: "archive"

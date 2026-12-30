@@ -22,6 +22,7 @@ use lemmarium_protocol::types::{
 use tokio::sync::broadcast;
 
 use crate::p2p::node::NodeInner;
+use crate::p2p::peer_score::PeerScoreSummary;
 use crate::storage::StateLeafMutation;
 
 /// Real-time push events broadcast to WebSocket subscribers (`SPEC-05 §3.5`).
@@ -271,6 +272,57 @@ pub struct AdminPeerInfo {
     pub endpoint_id_opt: Option<EndpointId>,
     pub rtt_ms: f64,
     pub is_archive: bool,
+}
+
+/// Complete point-in-time node telemetry snapshot exported via Prometheus `/metrics`.
+#[derive(Clone, Debug)]
+pub struct PrometheusMetricsSnapshot {
+    pub network: Network,
+    pub is_archive: bool,
+    pub latest_height: u64,
+    pub current_epoch: u64,
+    pub chain_halted: bool,
+    pub safety_halted: bool,
+    pub bft_round: u32,
+    pub active_roster_count: usize,
+    pub active_archive_count: usize,
+    pub unknown_lip_alerts_count: usize,
+    pub base_rate_lemma: Lemma,
+    pub ema_base_rate_lemma: Lemma,
+    pub transfer_fee_lemma: Lemma,
+    pub connected_peers: usize,
+    pub peer_scores: PeerScoreSummary,
+    pub pending_ledger_txs: usize,
+    pub pending_records: usize,
+    pub pending_disputes: usize,
+    pub in_flight_verifies: usize,
+    pub sealed_sectors: u64,
+    pub pack_files: usize,
+    pub tail_zst_bytes: u64,
+    pub hot_cache_bytes: usize,
+    pub staging_bytes: usize,
+    pub blocks_committed: u64,
+    pub handshakes_ok: u64,
+    pub handshakes_rejected: u64,
+    pub shards_pushed_ok: u64,
+    pub shards_rejected_invalid: u64,
+    pub shard_pulls_sent: u64,
+    pub shard_pulls_timeout: u64,
+    pub block_fallbacks_0x74: u64,
+    pub gossip_blk_received: u64,
+    pub gossip_blk_lagged: u64,
+    pub gossip_tx_received: u64,
+    pub gossip_tx_lagged: u64,
+    pub committee_proposes_handled: u64,
+    pub committee_records_sealed: u64,
+    pub committee_attempt_escalations: u64,
+    pub da_pushes_received: u64,
+    pub da_receipts_signed: u64,
+    pub archive_audits_sent: u64,
+    pub archive_audits_verified: u64,
+    pub source_pulls_0x72: u64,
+    pub double_signs_detected: u64,
+    pub heartbeats_sent: u64,
 }
 
 /// Cloneable handle connecting `LiveP2pNode` to the Public HTTP/WS RPC and Admin servers.

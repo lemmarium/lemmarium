@@ -1,0 +1,632 @@
+//! Headless versioned JSON REST API (`/api/v1/*`) for `lemmascan-sidecar`.
+//!
+//! Designed specifically for decoupled frontends (`lemmascan` static React SPA hosted on CDN/Pages,
+//! CLI scripts, and AI agents):
+//! - Configurable CORS (`--cors-allow-origin`, default `*`) with full `OPTIONS` preflight support
+//! - Per-IP token-bucket rate limiter protecting the sidecar and upstream Archive DA node
+//! - Strict pagination caps (`limit <= 100`) and immutable `lmr_getSource` LRU cache proxy
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use axum::Router;
+use axum::extract::{ConnectInfo, Path as AxumPath, Query, State};
+use axum::http::{HeaderValue, Method, Request, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use lemmarium_node::rpc::strict_json::parse_hash32_str;
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::db::ExplorerDb;
+use crate::faucet::DevnetFaucet;
+use crate::indexer::UpstreamStatusCache;
+use crate::rpc_upstream::UpstreamRpcClient;
+use crate::source_cache::SourceLruCache;
+
+const MAX_PAGE_LIMIT: usize = 100;
+const MAX_TRACKED_IPS: usize = 8192;
+
+#[derive(Clone)]
+pub(crate) struct ApiRateLimiter {
+    burst: f64,
+    refill_per_sec: f64,
+    buckets: Arc<Mutex<HashMap<IpAddr, (f64, Instant)>>>,
+}
+
+impl ApiRateLimiter {
+    pub(crate) fn new(rps: u32) -> Self {
+        let refill = f64::from(rps.max(1));
+        Self {
+            burst: (refill * 2.0).max(20.0),
+            refill_per_sec: refill,
+            buckets: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub(crate) fn allow(&self, ip: IpAddr, cost: f64) -> bool {
+        let now = Instant::now();
+        let mut g = self.buckets.lock().unwrap();
+        if g.len() > MAX_TRACKED_IPS {
+            g.retain(|_, (_, last)| now.duration_since(*last).as_secs() < 60);
+        }
+        let (tokens, last) = g.entry(ip).or_insert((self.burst, now));
+        let elapsed = now.duration_since(*last).as_secs_f64();
+        *tokens = (*tokens + elapsed * self.refill_per_sec).min(self.burst);
+        *last = now;
+        if *tokens >= cost {
+            *tokens -= cost;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ApiState {
+    pub db: Arc<Mutex<ExplorerDb>>,
+    pub status: Arc<Mutex<UpstreamStatusCache>>,
+    pub upstream: UpstreamRpcClient,
+    pub source_cache: SourceLruCache,
+    pub faucet: DevnetFaucet,
+    pub rate_limiter: ApiRateLimiter,
+    pub cors_allow_origin: String,
+}
+
+pub(crate) fn build_router(state: ApiState) -> Router {
+    let cors_origin = state.cors_allow_origin.clone();
+    Router::new()
+        .route("/api/v1/health", get(handle_health))
+        .route("/api/v1/status", get(handle_status))
+        .route("/api/v1/blocks", get(handle_list_blocks))
+        .route("/api/v1/blocks/{height}", get(handle_get_block))
+        .route("/api/v1/txs", get(handle_list_txs))
+        .route("/api/v1/tx/{tx_cid}", get(handle_get_tx))
+        .route("/api/v1/goals", get(handle_list_goals))
+        .route("/api/v1/goals/{*goal_id}", get(handle_get_goal))
+        .route("/api/v1/stubs", get(handle_list_stubs))
+        .route("/api/v1/stubs/{key}", get(handle_get_stub))
+        .route("/api/v1/roster", get(handle_list_roster))
+        .route("/api/v1/account/{wallet_id}", get(handle_get_account))
+        .route("/api/v1/source/{tx_cid}", get(handle_get_source_default))
+        .route(
+            "/api/v1/source/{tx_cid}/{blob_index}",
+            get(handle_get_source_idx),
+        )
+        .route("/api/v1/search", get(handle_search))
+        .route("/api/v1/metrics/fees", get(handle_fee_series))
+        .route("/api/v1/faucet", post(handle_faucet))
+        .with_state(state)
+        .layer(middleware::from_fn(move |req, next| {
+            cors_middleware(cors_origin.clone(), req, next)
+        }))
+}
+
+async fn cors_middleware(
+    allow_origin: String,
+    req: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    let is_preflight = req.method() == Method::OPTIONS;
+    let mut resp = if is_preflight {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        next.run(req).await
+    };
+    let headers = resp.headers_mut();
+    if let Ok(origin_val) = HeaderValue::from_str(&allow_origin) {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin_val);
+    }
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, OPTIONS"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("Content-Type, Accept"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_MAX_AGE,
+        HeaderValue::from_static("86400"),
+    );
+    resp
+}
+
+fn check_rate(state: &ApiState, peer: SocketAddr, cost: f64) -> Option<Response> {
+    if !state.rate_limiter.allow(peer.ip(), cost) {
+        return Some(err_json(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded"));
+    }
+    None
+}
+
+fn err_json(code: StatusCode, msg: impl Into<String>) -> Response {
+    (
+        code,
+        axum::Json(json!({ "ok": false, "error": msg.into() })),
+    )
+        .into_response()
+}
+
+async fn handle_health(State(state): State<ApiState>) -> Response {
+    let synced_height = state.db.lock().unwrap().synced_height().unwrap_or(0);
+    let st = state.status.lock().unwrap().clone();
+    let lag = st.upstream_height.saturating_sub(synced_height);
+    let ok = st.reachable && !st.chain_halted;
+    let code = if ok {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        code,
+        axum::Json(json!({
+            "ok": ok,
+            "service": "lemmascan-sidecar",
+            "version": env!("CARGO_PKG_VERSION"),
+            "upstream_reachable": st.reachable,
+            "chain_halted": st.chain_halted,
+            "network": st.network,
+            "synced_height": synced_height.to_string(),
+            "upstream_height": st.upstream_height.to_string(),
+            "lag_blocks": lag.to_string(),
+            "last_error": st.last_error,
+        })),
+    )
+        .into_response()
+}
+
+async fn handle_status(
+    State(state): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+) -> Response {
+    if let Some(r) = check_rate(&state, peer, 1.0) {
+        return r;
+    }
+    let (synced_height, latest_header_hash, counts) = {
+        let db = state.db.lock().unwrap();
+        let sh = db.synced_height().unwrap_or(0);
+        let lh = db.get_meta("latest_header_hash").ok().flatten();
+        let c = db.query_summary_counts().unwrap_or_else(|_| json!({}));
+        (sh, lh, c)
+    };
+    let st = state.status.lock().unwrap().clone();
+    let faucet_active = state.faucet.is_enabled() && st.network.as_deref() == Some("devnet");
+    axum::Json(json!({
+        "service": "lemmascan-sidecar",
+        "version": env!("CARGO_PKG_VERSION"),
+        "network": st.network,
+        "genesis_hash": st.genesis_hash,
+        "upstream_reachable": st.reachable,
+        "upstream_is_archive": st.is_archive,
+        "chain_halted": st.chain_halted,
+        "synced_height": synced_height.to_string(),
+        "upstream_height": st.upstream_height.to_string(),
+        "lag_blocks": st.upstream_height.saturating_sub(synced_height).to_string(),
+        "latest_header_hash": latest_header_hash,
+        "connected_peers": st.connected_peers,
+        "active_roster_count": st.active_roster_count,
+        "active_archive_count": st.active_archive_count,
+        "base_rate_lemma": st.base_rate_lemma,
+        "ema_base_rate_lemma": st.ema_base_rate_lemma,
+        "transfer_fee_lemma": st.transfer_fee_lemma,
+        "faucet_enabled": faucet_active,
+        "counts": counts,
+        "source_cache": state.source_cache.stats(),
+        "last_sync_ok_unix": st.last_sync_ok_unix.to_string(),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct BlocksQuery {
+    limit: Option<usize>,
+    before_height: Option<u64>,
+}
+
+async fn handle_list_blocks(
+    State(state): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Query(q): Query<BlocksQuery>,
+) -> Response {
+    if let Some(r) = check_rate(&state, peer, 1.0) {
+        return r;
+    }
+    let limit = q.limit.unwrap_or(20).clamp(1, MAX_PAGE_LIMIT);
+    let res = state.db.lock().unwrap().list_blocks(limit, q.before_height);
+    match res {
+        Ok(blocks) => axum::Json(json!({ "blocks": blocks, "limit": limit })).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn handle_get_block(
+    State(state): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    AxumPath(height): AxumPath<u64>,
+) -> Response {
+    if let Some(r) = check_rate(&state, peer, 1.0) {
+        return r;
+    }
+    match state.db.lock().unwrap().get_block(height) {
+        Ok(Some(b)) => axum::Json(b).into_response(),
+        Ok(None) => err_json(StatusCode::NOT_FOUND, format!("block {height} not found")),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct TxsQuery {
+    limit: Option<usize>,
+    offset: Option<usize>,
+    kind: Option<u8>,
+    sender: Option<String>,
+}
+
+async fn handle_list_txs(
+    State(state): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Query(q): Query<TxsQuery>,
+) -> Response {
+    if let Some(r) = check_rate(&state, peer, 1.0) {
+        return r;
+    }
+    let limit = q.limit.unwrap_or(20).clamp(1, MAX_PAGE_LIMIT);
+    let offset = q.offset.unwrap_or(0).min(100_000);
+    let res = state
+        .db
+        .lock()
+        .unwrap()
+        .list_txs(limit, offset, q.kind, q.sender.as_deref());
+    match res {
+        Ok(txs) => {
+            axum::Json(json!({ "txs": txs, "limit": limit, "offset": offset })).into_response()
+        }
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn handle_get_tx(
+    State(state): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    AxumPath(tx_cid): AxumPath<String>,
+) -> Response {
+    if let Some(r) = check_rate(&state, peer, 1.0) {
+        return r;
+    }
+    if let Err(e) = parse_hash32_str(&tx_cid, "tx_cid") {
+        return err_json(StatusCode::BAD_REQUEST, e);
+    }
+    let indexed = match state.db.lock().unwrap().get_tx(&tx_cid) {
+        Ok(v) => v,
+        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let live = state
+        .upstream
+        .call("lmr_getTx", json!({ "tx_cid": tx_cid.to_ascii_lowercase() }))
+        .await
+        .ok();
+    if indexed.is_none() && live.is_none() {
+        return err_json(StatusCode::NOT_FOUND, format!("tx {tx_cid} not found"));
+    }
+    axum::Json(json!({
+        "tx_cid": tx_cid.to_ascii_lowercase(),
+        "indexed": indexed,
+        "live": live,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct GoalsQuery {
+    status: Option<String>,
+    sort: Option<String>,
+    q: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+async fn handle_list_goals(
+    State(state): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Query(q): Query<GoalsQuery>,
+) -> Response {
+    if let Some(r) = check_rate(&state, peer, 1.0) {
+        return r;
+    }
+    let limit = q.limit.unwrap_or(25).clamp(1, MAX_PAGE_LIMIT);
+    let offset = q.offset.unwrap_or(0).min(100_000);
+    let status = q.status.as_deref().unwrap_or("open");
+    let sort = q.sort.as_deref().unwrap_or("bounty");
+    match state
+        .db
+        .lock()
+        .unwrap()
+        .list_goals(status, sort, q.q.as_deref(), limit, offset)
+    {
+        Ok(goals) => axum::Json(json!({
+            "goals": goals,
+            "status": status,
+            "sort": sort,
+            "limit": limit,
+            "offset": offset,
+        }))
+        .into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn handle_get_goal(
+    State(state): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    AxumPath(goal_id): AxumPath<String>,
+) -> Response {
+    if let Some(r) = check_rate(&state, peer, 1.0) {
+        return r;
+    }
+    let gid = goal_id.trim_start_matches('/');
+    let indexed = match state.db.lock().unwrap().get_goal(gid) {
+        Ok(v) => v,
+        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let live = state
+        .upstream
+        .call("lmr_getGoal", json!({ "goal_id": gid }))
+        .await
+        .ok();
+    if indexed.is_none() && live.is_none() {
+        return err_json(StatusCode::NOT_FOUND, format!("goal '{gid}' not found"));
+    }
+    axum::Json(json!({
+        "goal_id": gid,
+        "indexed": indexed,
+        "live": live,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct StubsQuery {
+    status: Option<String>,
+    q: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+async fn handle_list_stubs(
+    State(state): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Query(q): Query<StubsQuery>,
+) -> Response {
+    if let Some(r) = check_rate(&state, peer, 1.0) {
+        return r;
+    }
+    let limit = q.limit.unwrap_or(25).clamp(1, MAX_PAGE_LIMIT);
+    let offset = q.offset.unwrap_or(0).min(100_000);
+    let status = q.status.as_deref().unwrap_or("active");
+    match state
+        .db
+        .lock()
+        .unwrap()
+        .list_stubs(status, q.q.as_deref(), limit, offset)
+    {
+        Ok(stubs) => axum::Json(json!({
+            "stubs": stubs,
+            "status": status,
+            "limit": limit,
+            "offset": offset,
+        }))
+        .into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn handle_get_stub(
+    State(state): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    AxumPath(key): AxumPath<String>,
+) -> Response {
+    if let Some(r) = check_rate(&state, peer, 1.0) {
+        return r;
+    }
+    let indexed = match state.db.lock().unwrap().get_stub(&key) {
+        Ok(v) => v,
+        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let live_params = if parse_hash32_str(&key, "tx_cid").is_ok() {
+        json!({ "tx_cid": key.to_ascii_lowercase(), "include_proof": false })
+    } else {
+        json!({ "module_name": key, "include_proof": false })
+    };
+    let live = state.upstream.call("lmr_getStub", live_params).await.ok();
+    if indexed.is_none() && live.is_none() {
+        return err_json(StatusCode::NOT_FOUND, format!("stub '{key}' not found"));
+    }
+    axum::Json(json!({
+        "key": key,
+        "indexed": indexed,
+        "live": live,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct RosterQuery {
+    archive_only: Option<bool>,
+}
+
+async fn handle_list_roster(
+    State(state): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Query(q): Query<RosterQuery>,
+) -> Response {
+    if let Some(r) = check_rate(&state, peer, 1.0) {
+        return r;
+    }
+    match state
+        .db
+        .lock()
+        .unwrap()
+        .list_roster(q.archive_only.unwrap_or(false))
+    {
+        Ok(nodes) => axum::Json(json!({ "roster": nodes })).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn handle_get_account(
+    State(state): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    AxumPath(wallet_id): AxumPath<String>,
+) -> Response {
+    if let Some(r) = check_rate(&state, peer, 1.0) {
+        return r;
+    }
+    if let Err(e) = parse_hash32_str(&wallet_id, "wallet_id") {
+        return err_json(StatusCode::BAD_REQUEST, e);
+    }
+    let lower = wallet_id.to_ascii_lowercase();
+    let live = match state
+        .upstream
+        .call("lmr_getAccount", json!({ "wallet": lower }))
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return err_json(StatusCode::BAD_GATEWAY, e),
+    };
+    let recent_txs = state
+        .db
+        .lock()
+        .unwrap()
+        .list_txs(25, 0, None, Some(&lower))
+        .unwrap_or_default();
+    axum::Json(json!({
+        "wallet": lower,
+        "account": live,
+        "recent_txs": recent_txs,
+    }))
+    .into_response()
+}
+
+async fn handle_get_source_default(
+    State(state): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    AxumPath(tx_cid): AxumPath<String>,
+) -> Response {
+    serve_source(&state, peer, &tx_cid, 0).await
+}
+
+async fn handle_get_source_idx(
+    State(state): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    AxumPath((tx_cid, blob_index)): AxumPath<(String, u16)>,
+) -> Response {
+    serve_source(&state, peer, &tx_cid, blob_index).await
+}
+
+async fn serve_source(
+    state: &ApiState,
+    peer: SocketAddr,
+    tx_cid: &str,
+    blob_index: u16,
+) -> Response {
+    // Heavier rate-limit cost for source reads to protect Archive DA node
+    if let Some(r) = check_rate(state, peer, 3.0) {
+        return r;
+    }
+    if let Err(e) = parse_hash32_str(tx_cid, "tx_cid") {
+        return err_json(StatusCode::BAD_REQUEST, e);
+    }
+    match state
+        .source_cache
+        .fetch_verified(&state.upstream, tx_cid, blob_index)
+        .await
+    {
+        Ok((item, hit)) => {
+            let mut resp = axum::Json(item.to_json(hit)).into_response();
+            if !item.evicted {
+                resp.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("public, max-age=31536000, immutable"),
+                );
+            }
+            resp
+        }
+        Err(e) if e.contains("not found") || e.contains("-32004") => {
+            err_json(StatusCode::NOT_FOUND, e)
+        }
+        Err(e) => err_json(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    q: Option<String>,
+}
+
+async fn handle_search(
+    State(state): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Query(q): Query<SearchQuery>,
+) -> Response {
+    if let Some(r) = check_rate(&state, peer, 2.0) {
+        return r;
+    }
+    let term = q.q.unwrap_or_default();
+    if term.len() > 256 {
+        return err_json(StatusCode::BAD_REQUEST, "search query too long (max 256)");
+    }
+    match state.db.lock().unwrap().unified_search(&term) {
+        Ok(res) => axum::Json(res).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct FeesQuery {
+    limit: Option<usize>,
+}
+
+async fn handle_fee_series(
+    State(state): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Query(q): Query<FeesQuery>,
+) -> Response {
+    if let Some(r) = check_rate(&state, peer, 1.0) {
+        return r;
+    }
+    let limit = q.limit.unwrap_or(64).clamp(1, 256);
+    match state.db.lock().unwrap().fee_series(limit) {
+        Ok(series) => axum::Json(json!({ "series": series })).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct FaucetRequest {
+    wallet_id: String,
+}
+
+async fn handle_faucet(
+    State(state): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    axum::Json(req): axum::Json<FaucetRequest>,
+) -> Response {
+    if let Some(r) = check_rate(&state, peer, 5.0) {
+        return r;
+    }
+    match state
+        .faucet
+        .request_airdrop(&state.upstream, peer.ip(), &req.wallet_id)
+        .await
+    {
+        Ok(val) => (StatusCode::OK, axum::Json(val)).into_response(),
+        Err((code, msg)) => {
+            let status = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            err_json(status, msg)
+        }
+    }
+}

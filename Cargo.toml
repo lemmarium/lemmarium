@@ -6,6 +6,7 @@ members = [
     "crates/lemmarium-verifier",
     "crates/lemmarium-node",
     "crates/lemmarium-cli",
+    "crates/lemmascan-sidecar",
     "tests/simnet",
 ]
 

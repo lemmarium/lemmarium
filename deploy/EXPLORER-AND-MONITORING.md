@@ -1,0 +1,78 @@
+# LemmaScan Sidecar & Prometheus Monitoring Guide
+
+Lemmarium separates public explorer queries and operator telemetry from the consensus node so public web traffic never competes with BFT, P2P, or Lean 4 verification.
+
+## 1. Enable Prometheus `/metrics` on `lemmarium-node`
+
+Start any validator or Archive DA node with `--metrics-listen` bound to loopback (recommended):
+
+```bash
+lemmarium-node \
+  --network devnet \
+  --archive \
+  --serve-catalog \
+  --serve-snapshots \
+  --rpc-listen 127.0.0.1:8545 \
+  --admin-listen 127.0.0.1:8546 \
+  --metrics-listen 127.0.0.1:9100 \
+  --genesis /etc/lemmarium/genesis.cbor \
+  --genesis-goals /etc/lemmarium/genesis-goals.cbor.zst \
+  --bootstrap /etc/lemmarium/bootstrap.toml
+```
+
+Verify telemetry locally:
+
+```bash
+curl -s http://127.0.0.1:9100/metrics | grep -E '^lemmarium_(chain_height|active_roster_count|archive_sealed_sectors|p2p_connected_peers)'
+```
+
+Starter Prometheus scrape & alert rules are provided in `deploy/prometheus/prometheus.yml.example` and `deploy/prometheus/alerts.yml.example`.
+
+## 2. Run the Headless `lemmascan-sidecar` API
+
+`lemmascan-sidecar` connects to the local Archive DA node over loopback (`http://127.0.0.1:8545`), indexes structured chain state (blocks, txs, goals, active stubs, roster/archive status) into its own WAL SQLite database, and proxies immutable `lmr_getSource` reads through a bounded in-memory LRU cache (`--source-cache-mb`).
+
+```bash
+lemmascan-sidecar \
+  --rpc http://127.0.0.1:8545 \
+  --listen 127.0.0.1:8080 \
+  --data-dir /var/lib/lemmascan \
+  --cors-allow-origin '*' \
+  --source-cache-mb 128 \
+  --rate-limit-rps 60 \
+  --network devnet \
+  --enable-devnet-faucet \
+  --faucet-cooldown-secs 300
+```
+
+Put Caddy or Nginx in front of `127.0.0.1:8080` to terminate TLS (e.g. `https://api.devnet.lemmascan.org`).
+A hardened systemd unit and env file are provided in `deploy/systemd/lemmascan-sidecar.service` and `deploy/systemd/sidecar.env.example`.
+
+### Key Sidecar Endpoints (`/api/v1/*`)
+
+| Endpoint | Purpose |
+| :--- | :--- |
+| `GET /api/v1/health` | Liveness, upstream reachability, and sync lag |
+| `GET /api/v1/status` | Network, genesis pin, tip height, fee rates, summary counts, LRU stats, faucet flag |
+| `GET /api/v1/blocks` · `/blocks/{height}` | Paginated blocks list and block detail with txs |
+| `GET /api/v1/txs` · `/tx/{tx_cid}` | Filterable tx list and indexed + live tx detail |
+| `GET /api/v1/goals` · `/goals/{goal_id}` | Bounty board (filter/sort/search) and goal statement + subgoals |
+| `GET /api/v1/stubs` · `/stubs/{key}` | Active verified stubs, axioms, and `Stub.lean` interface |
+| `GET /api/v1/source/{tx_cid}/{blob_index}` | Content-verified immutable Lean source via LRU cache |
+| `GET /api/v1/roster` | Active validator and Archive DA roster with sealed sector counts |
+| `GET /api/v1/account/{wallet_id}` | Live account balance/seq/window + recent indexed txs |
+| `GET /api/v1/search?q=...` | Unified instant search across heights, txs, goals, stubs, and nodes |
+| `GET /api/v1/metrics/fees?limit=64` | Recent base-rate and tx-count series for charts |
+| `POST /api/v1/faucet` | Devnet-only `0xF0` airdrop (strictly gated & per-IP/wallet rate-limited) |
+
+## 3. Host the Decoupled `lemmascan` Static Web Frontend
+
+The React + TypeScript frontend lives in its own standalone repository (`lemmascan`):
+
+```bash
+cd ../lemmascan
+npm install
+VITE_DEFAULT_API_HOST=https://api.devnet.lemmascan.org npm run build
+```
+
+Deploy `dist/` to Cloudflare Pages, GitHub Pages, Vercel, or any static CDN. Users can switch Explorer API hosts live in the top bar or link directly via `?api=https://api.devnet.lemmascan.org`.

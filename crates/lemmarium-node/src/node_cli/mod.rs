@@ -184,6 +184,10 @@ pub(crate) struct Cli {
     #[arg(long)]
     pub(crate) admin_listen: Option<SocketAddr>,
 
+    /// Optional bind address for Prometheus `/metrics` exporter (recommended loopback e.g. `127.0.0.1:9100`)
+    #[arg(long)]
+    pub(crate) metrics_listen: Option<SocketAddr>,
+
     // -----------------------------------------------------------------------
     // Devnet & Runtime Tuning
     // -----------------------------------------------------------------------
