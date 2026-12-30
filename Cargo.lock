@@ -2133,7 +2133,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "lemmascan-sidecar"
+name = "lemmascan"
 version = "0.1.0-rc17"
 dependencies = [
  "axum",

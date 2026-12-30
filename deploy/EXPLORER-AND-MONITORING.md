@@ -1,4 +1,4 @@
-# LemmaScan Sidecar & Prometheus Monitoring Guide
+# LemmaScan Explorer API & Prometheus Monitoring Guide
 
 Lemmarium separates public explorer queries and operator telemetry from the consensus node so public web traffic never competes with BFT, P2P, or Lean 4 verification.
 
@@ -28,12 +28,12 @@ curl -s http://127.0.0.1:9100/metrics | grep -E '^lemmarium_(chain_height|active
 
 Starter Prometheus scrape & alert rules are provided in `deploy/prometheus/prometheus.yml.example` and `deploy/prometheus/alerts.yml.example`.
 
-## 2. Run the Headless `lemmascan-sidecar` API
+## 2. Run the Headless `lemmascan` API Server
 
-`lemmascan-sidecar` connects to the local Archive DA node over loopback (`http://127.0.0.1:8545`), indexes structured chain state (blocks, txs, goals, active stubs, roster/archive status) into its own WAL SQLite database, and proxies immutable `lmr_getSource` reads through a bounded in-memory LRU cache (`--source-cache-mb`).
+`lemmascan` connects to the local Archive DA node over loopback (`http://127.0.0.1:8545`), indexes structured chain state (blocks, txs, goals, active stubs, roster/archive status) into its own WAL SQLite database, and proxies immutable `lmr_getSource` reads through a bounded in-memory LRU cache (`--source-cache-mb`).
 
 ```bash
-lemmascan-sidecar \
+lemmascan \
   --rpc http://127.0.0.1:8545 \
   --listen 127.0.0.1:8080 \
   --data-dir /var/lib/lemmascan \
@@ -45,10 +45,10 @@ lemmascan-sidecar \
   --faucet-cooldown-secs 300
 ```
 
-Put Caddy or Nginx in front of `127.0.0.1:8080` to terminate TLS (e.g. `https://api.devnet.lemmascan.org`).
-A hardened systemd unit and env file are provided in `deploy/systemd/lemmascan-sidecar.service` and `deploy/systemd/sidecar.env.example`.
+Put Caddy or Nginx in front of `127.0.0.1:8080` to terminate TLS (e.g. `https://api.devnet.lemmascan.org`; see `deploy/caddy/Caddyfile.example`).
+A hardened systemd unit and env file are provided in `deploy/systemd/lemmascan.service` and `deploy/systemd/lemmascan.env.example`.
 
-### Key Sidecar Endpoints (`/api/v1/*`)
+### Key Explorer API Endpoints (`/api/v1/*`)
 
 | Endpoint | Purpose |
 | :--- | :--- |

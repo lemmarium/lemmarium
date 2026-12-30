@@ -1,5 +1,5 @@
 [Unit]
-Description=LemmaScan Headless Explorer Sidecar API
+Description=LemmaScan Headless Explorer API Server
 Documentation=https://github.com/lemmarium/lemmarium
 After=network-online.target lemmarium-node.service
 Wants=network-online.target lemmarium-node.service
@@ -8,8 +8,8 @@ Wants=network-online.target lemmarium-node.service
 Type=simple
 User=lemmarium
 Group=lemmarium
-EnvironmentFile=-/etc/lemmarium/sidecar.env
-ExecStart=/usr/local/bin/lemmascan-sidecar \
+EnvironmentFile=-/etc/lemmarium/lemmascan.env
+ExecStart=/usr/local/bin/lemmascan \
   --rpc ${LEMMASCAN_UPSTREAM_RPC} \
   --listen ${LEMMASCAN_LISTEN} \
   --data-dir ${LEMMASCAN_DATA_DIR} \

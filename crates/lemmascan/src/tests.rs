@@ -34,7 +34,7 @@ use crate::source_cache::SourceLruCache;
 #[tokio::test]
 async fn sidecar_e2e_indexes_live_archive_node_serves_cors_api_source_lru_and_devnet_faucet() {
     let tmp = std::env::temp_dir().join(format!(
-        "lemmascan_sidecar_e2e_{}",
+        "lemmascan_e2e_{}",
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -262,7 +262,7 @@ async fn sidecar_e2e_indexes_live_archive_node_serves_cors_api_source_lru_and_de
     );
     let h_after_prf = node.handle().latest_height();
 
-    // 2. Start lemmascan-sidecar indexer + API router
+    // 2. Start lemmascan indexer + API router
     let db = Arc::new(Mutex::new(ExplorerDb::open_in_memory().unwrap()));
     let status = Arc::new(Mutex::new(UpstreamStatusCache::default()));
     let source_cache = SourceLruCache::new(4 * 1024 * 1024);
@@ -317,12 +317,13 @@ async fn sidecar_e2e_indexes_live_archive_node_serves_cors_api_source_lru_and_de
         "*"
     );
     let st_json: Value = st_resp.json().await.unwrap();
+    assert_eq!(st_json["service"], "lemmascan");
     assert_eq!(st_json["network"], "devnet");
     assert_eq!(st_json["faucet_enabled"], true);
     assert_ne!(st_json["fees"]["base_rate_lemma"], "0");
     assert_ne!(st_json["fees"]["transfer_fee_lemma"], "0");
     assert!(st_json["counts"]["open_goals"].as_u64().unwrap() >= 1);
-    assert!(st_json["counts"]["active_stubs"].as_u64().unwrap() >= 1);
+    assert_eq!(st_json["counts"]["active_stubs"].as_u64().unwrap(), 1);
 
     let goals_json: Value = http
         .get(format!("{base}/api/v1/goals?status=open"))
@@ -346,11 +347,57 @@ async fn sidecar_e2e_indexes_live_archive_node_serves_cors_api_source_lru_and_de
         .json()
         .await
         .unwrap();
-    assert!(stubs_json["stubs"]
-        .as_array()
+    let stubs_arr = stubs_json["stubs"].as_array().unwrap();
+    assert!(stubs_arr.iter().any(|s| s["orig_tx_cid"] == prf_cid));
+    assert!(
+        stubs_arr
+            .iter()
+            .all(|s| matches!(s["tx_kind"].as_u64(), Some(1 | 3))),
+        "non-proof stubs leaked into /api/v1/stubs: {stubs_arr:?}"
+    );
+
+    // Ensure non-proof 0x20 GoalCreate rows in `stubs` are excluded from /api/v1/stubs and counts
+    {
+        let mut g = db.lock().unwrap();
+        g.upsert_genesis_seed_data(
+            &[],
+            &[],
+            &[crate::db::StubUpsertRow {
+                orig_tx_cid: hex::encode(sha256(b"goal-create-dummy")),
+                active_tx_cid: hex::encode(sha256(b"goal-create-dummy")),
+                tx_kind: 0x20,
+                status: 1,
+                foundation: "mathlib-v4.36.0".into(),
+                sender: hex::encode(user_kp.wallet_id()),
+                cu_declared: 2,
+                module_name_opt: None,
+                exported_decls_json: None,
+                transitive_axioms_json: None,
+                stub_lean_utf8_opt: None,
+                orig_revoked: false,
+                updated_height: h_after_prf,
+            }],
+        )
+        .unwrap();
+    }
+    let stubs_after_goal: Value = http
+        .get(format!("{base}/api/v1/stubs?status=active"))
+        .send()
+        .await
         .unwrap()
-        .iter()
-        .any(|s| s["orig_tx_cid"] == prf_cid));
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stubs_after_goal["stubs"].as_array().unwrap().len(), 1);
+    let st_after_goal: Value = http
+        .get(format!("{base}/api/v1/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st_after_goal["counts"]["active_stubs"].as_u64().unwrap(), 1);
 
     let search_json: Value = http
         .get(format!("{base}/api/v1/search?q=welcome"))

@@ -1,0 +1,22 @@
+# Example Caddyfile for LemmaScan API and optional same-origin static web hosting
+
+# Pattern A (Recommended for public networks):
+# Static React frontend hosted on Cloudflare Pages / CDN with VITE_DEFAULT_API_HOST=https://api.devnet.lemmascan.org,
+# and Caddy terminates TLS in front of the local `lemmascan` API server.
+api.devnet.lemmascan.org {
+    encode zstd gzip
+    reverse_proxy 127.0.0.1:8080
+}
+
+# Pattern B (Optional single-domain self-hosted deployment):
+# Caddy serves prebuilt `lemmascan` dist/ directly and proxies `/api/*` to local `lemmascan`.
+# devnet.lemmascan.org {
+#     encode zstd gzip
+#     handle /api/* {
+#         reverse_proxy 127.0.0.1:8080
+#     }
+#     handle {
+#         root * /var/www/lemmascan
+#         file_server
+#     }
+# }

@@ -1,4 +1,4 @@
-//! Background chain indexer for `lemmascan-sidecar`.
+//! Background chain indexer for `lemmascan`.
 //!
 //! Synchronizes structured chain state from an upstream `lemmarium-node` Archive DA RPC endpoint:
 //! 1. Validates optional chain pinning (`network` / `genesis_hash`) via `lmr_getStatus`.
@@ -93,7 +93,7 @@ impl IndexerRuntime {
             if !st.warned_non_archive {
                 st.warned_non_archive = true;
                 eprintln!(
-                    "[lemmascan-sidecar][WARN] Upstream RPC ({}) reports is_archive=false (hot node); \
+                    "[lemmascan][WARN] Upstream RPC ({}) reports is_archive=false (hot node); \
                      historical blocks and lmr_getSource queries may return evicted/incomplete data. \
                      Pair public explorers with an --archive DA node.",
                     self.upstream.base_url()
@@ -444,7 +444,7 @@ impl IndexerRuntime {
     pub(crate) async fn run_forever(self: Arc<Self>, mut shutdown_rx: watch::Receiver<bool>) {
         // Initial catch-up
         if let Err(e) = self.sync_once().await {
-            eprintln!("[lemmascan-sidecar][WARN] initial sync failed: {e}");
+            eprintln!("[lemmascan][WARN] initial sync failed: {e}");
             let mut st = self.status.lock().unwrap();
             st.reachable = false;
             st.last_error = Some(e);

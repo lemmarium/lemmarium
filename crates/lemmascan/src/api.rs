@@ -1,4 +1,4 @@
-//! Headless versioned JSON REST API (`/api/v1/*`) for `lemmascan-sidecar`.
+//! Headless versioned JSON REST API (`/api/v1/*`) for `lemmascan`.
 //!
 //! Designed specifically for decoupled frontends (`lemmascan` static React SPA hosted on CDN/Pages,
 //! CLI scripts, and AI agents):
@@ -165,7 +165,7 @@ async fn handle_health(State(state): State<ApiState>) -> Response {
         code,
         axum::Json(json!({
             "ok": ok,
-            "service": "lemmascan-sidecar",
+            "service": "lemmascan",
             "version": env!("CARGO_PKG_VERSION"),
             "upstream_reachable": st.reachable,
             "chain_halted": st.chain_halted,
@@ -196,7 +196,7 @@ async fn handle_status(
     let st = state.status.lock().unwrap().clone();
     let faucet_active = state.faucet.is_enabled() && st.network.as_deref() == Some("devnet");
     axum::Json(json!({
-        "service": "lemmascan-sidecar",
+        "service": "lemmascan",
         "version": env!("CARGO_PKG_VERSION"),
         "network": st.network,
         "genesis_hash": st.genesis_hash,

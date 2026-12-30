@@ -1,4 +1,4 @@
-//! Dedicated WAL SQLite read/write indexer store for `lemmascan-sidecar`.
+//! Dedicated WAL SQLite read/write indexer store for `lemmascan`.
 //!
 //! Stores structured chain metadata (blocks, txs, goals, active stubs, roster/archive status)
 //! for fast paginated queries, bounty leaderboards, and search — while leaving heavy full Lean
@@ -444,14 +444,18 @@ impl ExplorerDb {
         let active_stubs: i64 = self
             .conn
             .query_row(
-                "SELECT COUNT(*) FROM stubs WHERE status IN (1, 4)",
+                "SELECT COUNT(*) FROM stubs WHERE tx_kind IN (1, 3) AND status IN (1, 4)",
                 [],
                 |r| r.get(0),
             )
             .map_err(|e| e.to_string())?;
         let total_stubs: i64 = self
             .conn
-            .query_row("SELECT COUNT(*) FROM stubs", [], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM stubs WHERE tx_kind IN (1, 3)",
+                [],
+                |r| r.get(0),
+            )
             .map_err(|e| e.to_string())?;
         let active_roster: i64 = self
             .conn
@@ -757,7 +761,7 @@ impl ExplorerDb {
             "SELECT orig_tx_cid, active_tx_cid, tx_kind, status, foundation, sender, cu_declared,
                     module_name, exported_decls_json, transitive_axioms_json, stub_lean_utf8,
                     orig_revoked, updated_height
-             FROM stubs WHERE 1=1",
+             FROM stubs WHERE tx_kind IN (1, 3)",
         );
         let mut binds: Vec<rusqlite::types::Value> = Vec::new();
         match status_filter {

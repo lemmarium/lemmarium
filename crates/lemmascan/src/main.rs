@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! `lemmascan-sidecar`: Headless Archive DA Explorer Sidecar API Server.
+//! `lemmascan`: Headless Archive DA Explorer API Server.
 //!
 //! Runs alongside a `lemmarium-node` Archive DA instance (`--rpc http://127.0.0.1:8545`),
 //! indexes blocks, transactions, goals, active stubs, and validator/archive roster into a
@@ -54,9 +54,9 @@ impl From<NetworkArg> for Network {
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "lemmascan-sidecar",
+    name = "lemmascan",
     version,
-    about = "Headless Archive DA Explorer Sidecar API server for LemmaScan"
+    about = "Headless Archive DA Explorer API server for LemmaScan"
 )]
 struct Cli {
     /// Upstream `lemmarium-node` Public RPC URL (recommended local Archive DA loopback `http://127.0.0.1:8545`)
@@ -115,7 +115,7 @@ struct Cli {
 #[tokio::main]
 async fn main() {
     if let Err(e) = run().await {
-        eprintln!("[lemmascan-sidecar][ERROR] {e}");
+        eprintln!("[lemmascan][ERROR] {e}");
         std::process::exit(1);
     }
 }
@@ -163,13 +163,13 @@ async fn run() -> Result<(), String> {
 
     let listener = TcpListener::bind(cli.listen)
         .await
-        .map_err(|e| format!("bind lemmascan-sidecar on {}: {e}", cli.listen))?;
+        .map_err(|e| format!("bind lemmascan on {}: {e}", cli.listen))?;
     let local_addr = listener
         .local_addr()
         .map_err(|e| format!("local_addr: {e}"))?;
 
     eprintln!(
-        "[lemmascan-sidecar] Listening on http://{local_addr}/api/v1/status (upstream={}, db={}, cors={}, faucet={})",
+        "[lemmascan] Listening on http://{local_addr}/api/v1/status (upstream={}, db={}, cors={}, faucet={})",
         cli.rpc,
         db_path.display(),
         cli.cors_allow_origin,
@@ -182,7 +182,7 @@ async fn run() -> Result<(), String> {
     )
     .with_graceful_shutdown(async move {
         wait_for_shutdown_signal().await;
-        eprintln!("[lemmascan-sidecar] Shutdown signal received, stopping gracefully...");
+        eprintln!("[lemmascan] Shutdown signal received, stopping gracefully...");
         let _ = shutdown_tx.send(true);
     })
     .await
