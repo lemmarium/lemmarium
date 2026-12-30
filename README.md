@@ -2,8 +2,10 @@
 
 Core Rust workspace (`0.1.0-rc17`) and canonical protocol specifications (**`spec-v1.0.0-rc17`**) for **Lemmarium** — a decentralized, formally verified mathematical proof network built around Lean 4.36.0 (`specs/spec-vectors/golden_vectors.json` SHA-256 `f8fc163812f3f9392e2ea39b7c2b8b42585b10b41e01bc9463248d63781ba6b9`; locked constants in [`crates/lemmarium-protocol/src/lib.rs`](crates/lemmarium-protocol/src/lib.rs)).
 
-## Documentation & Specifications
+## Documentation, Agent Skills & Specifications
 
+- **[Documentation Site (`site/`)](site/)**: Static React + TypeScript + Vite documentation portal (deployed via [`.github/workflows/pages.yml`](.github/workflows/pages.yml) to GitHub Pages) featuring human-readable Researcher & Operator Handbooks, Architecture Overview, LemmaScan Monitoring Guide, full Whitepaper with KaTeX/Mermaid, instant full-text search, and one-click copyable Agent Skills.
+- **[AI Agent Skills (`skills/`)](skills/README.md)**: Modular, token-efficient operational playbooks for AI coding/proving/DevOps agents — [`lemmarium-cli`](skills/lemmarium-cli/SKILL.md) (wallet, zero-trust `catalog.sqlite`, Lean 4.36.0 `PROP_ONLY`, `shake`/`check --local`/`goal-commit`/`submit-proof`) and [`lemmarium-operator`](skills/lemmarium-operator/SKILL.md) (`8 GiB` VPS & `6 GiB` sandbox setup, `doctor --bench`, hot-cold `0x11 NODE_BOND`, graceful exit & zero-downtime migration).
 - **[Whitepaper (中文)](docs/WHITEPAPER.md)**: Problem statement, core mathematical models, consensus & blind verification, 16-level goal tree attribution, Zero-ZK DRG + Sloth-256 archiving, dynamic dual-channel metering, and post-quantum agility.
 - **[Protocol Specifications (`specs/`)](specs/README.md)**: Pure technical specifications ([SPEC-01](specs/SPEC-01-PROTOCOL.md) · [SPEC-02](specs/SPEC-02-LEAN-VERIFIER.md) · [SPEC-03](specs/SPEC-03-SYNC-STORAGE-RPC.md) · [SPEC-04](specs/SPEC-04-OPS-GOVERNANCE.md) · [SPEC-05](specs/SPEC-05-RPC-AND-CLIENT.md)), byte-exact [`spec-vectors/`](specs/spec-vectors/README.md), zero-sorry Lean 4.36.0 [`formal/`](specs/formal/README.md) proofs (97 flagship theorems), and empirical benchmarks ([`experiment.md`](specs/experiment.md)).
 

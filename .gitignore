@@ -16,3 +16,6 @@ harness/**/harness_arts_*.json
 *.pdb
 .DS_Store
 Thumbs.db
+site/node_modules/
+site/dist/
+site/*.tsbuildinfo
