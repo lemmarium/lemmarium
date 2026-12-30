@@ -45,11 +45,13 @@ use crate::node_cli::cluster::{
     ClusterConfig, build_cluster_genesis_and_peers, build_heavy_mldsa_airdrop_body,
     run_cluster_node,
 };
+use crate::node_cli::doctor::{run_doctor_cli, run_startup_preflight};
+use crate::node_cli::init_network::{run_init_network_cli, run_keygen_cli};
 use crate::node_cli::keys::{
     BootstrapConfig, load_bootstrap_config, load_genesis_file, load_genesis_goals_file,
     load_or_create_node_keys, load_recovery_bundle, load_recovery_toml,
 };
-use crate::node_cli::{Cli, validate_early_cli};
+use crate::node_cli::{Cli, NodeCommand, validate_early_cli};
 
 pub(crate) struct AttachedServices {
     rpc: Option<RpcServerHandle>,
@@ -356,7 +358,26 @@ pub(crate) async fn run_event_loop(
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+
+    // Operator utility subcommands (`doctor`, `keygen`, `init-network`) execute synchronously
+    // without touching daemon locks or spawning a Tokio runtime.
+    if let Some(cmd) = &cli.command {
+        match cmd {
+            NodeCommand::Doctor(args) => run_doctor_cli(args)?,
+            NodeCommand::Keygen(args) => {
+                let _ = run_keygen_cli(args)?;
+            }
+            NodeCommand::InitNetwork(args) => {
+                let _ = run_init_network_cli(args)?;
+            }
+        }
+        return Ok(());
+    }
+
     let validated = validate_early_cli(&cli)?;
+    if cli.preflight {
+        run_startup_preflight(&cli)?;
+    }
 
     // Fast pre-generation mode for `--cluster` 64+ process WAN stress suites
     if let Some(out_path) = &cli.gen_heavy_body {

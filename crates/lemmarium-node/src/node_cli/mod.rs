@@ -1,13 +1,15 @@
 //! Binary-private CLI argument definitions, validation, and verifier builder for `lemmarium-node`.
 
 pub(crate) mod cluster;
+pub(crate) mod doctor;
+pub(crate) mod init_network;
 pub(crate) mod keys;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use clap::{Parser, ValueEnum};
+use clap::{Parser, Subcommand, ValueEnum};
 use lemmarium_crypto::{Hash32, WalletId};
 use lemmarium_node::bundles::{
     BundleConfig, DEFAULT_BUNDLE_INTERVAL_BLOCKS, DEFAULT_RETAINED_CHECKPOINTS,
@@ -62,6 +64,16 @@ pub(crate) enum VerifierBackendArg {
     Shadow,
 }
 
+#[derive(Subcommand, Debug)]
+pub(crate) enum NodeCommand {
+    /// Verify host hardware, Linux bwrap+seccomp/cgroup v2 sandbox, Lean 4.36.0 & Stripped Mathlib readiness
+    Doctor(doctor::DoctorArgs),
+    /// Generate or inspect persistent 0600 node identity keys and export public-only ceremony descriptor
+    Keygen(init_network::KeygenArgs),
+    /// Generate verified SPEC-01 genesis.cbor, genesis.json, genesis-goals.cbor.zst, and bootstrap.toml
+    InitNetwork(init_network::InitNetworkArgs),
+}
+
 #[derive(Parser, Debug)]
 #[command(
     name = "lemmarium-node",
@@ -69,6 +81,10 @@ pub(crate) enum VerifierBackendArg {
     about = "Lemmarium consensus, Archive DA, Public JSON-RPC 2.0 / WS, and Local Admin node daemon"
 )]
 pub(crate) struct Cli {
+    /// Optional operator utility subcommand (`doctor`, `keygen`, `init-network`)
+    #[command(subcommand)]
+    pub(crate) command: Option<NodeCommand>,
+
     // -----------------------------------------------------------------------
     // Core Identity, Network & Storage (`SPEC-01 / SPEC-03 / SPEC-04`)
     // -----------------------------------------------------------------------
@@ -183,6 +199,14 @@ pub(crate) struct Cli {
     /// Path to `lemmarium-harness` repository (contains `verifier/cli.py`, used when `--verifier != mock`)
     #[arg(long)]
     pub(crate) harness_dir: Option<PathBuf>,
+
+    /// Path to packaged Stripped Mathlib + Harness foundation root (`LEMMARIUM_FOUNDATION_DIR`)
+    #[arg(long)]
+    pub(crate) foundation_dir: Option<PathBuf>,
+
+    /// Run `lemmarium-node doctor` preflight readiness checks before starting the daemon (fails closed)
+    #[arg(long)]
+    pub(crate) preflight: bool,
 
     /// Python interpreter used to launch `lemmarium-harness` IPC (`python3` by default)
     #[arg(long, default_value = "python3")]
@@ -312,7 +336,7 @@ fn parse_trusted_checkpoint(raw: &str) -> Result<(u64, Hash32), String> {
     Ok((height, digest))
 }
 
-fn resolve_harness_dir(cli_opt: Option<&Path>) -> PathBuf {
+pub(crate) fn resolve_harness_dir(cli_opt: Option<&Path>) -> PathBuf {
     if let Some(p) = cli_opt {
         return p.to_path_buf();
     }
@@ -322,6 +346,18 @@ fn resolve_harness_dir(cli_opt: Option<&Path>) -> PathBuf {
         return PathBuf::from(env_p);
     }
     PathBuf::from("../lemmarium-harness")
+}
+
+pub(crate) fn resolve_foundation_dir(cli_opt: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = cli_opt {
+        return Some(p.to_path_buf());
+    }
+    if let Ok(env_p) = std::env::var("LEMMARIUM_FOUNDATION_DIR")
+        && !env_p.trim().is_empty()
+    {
+        return Some(PathBuf::from(env_p));
+    }
+    None
 }
 
 pub(crate) fn build_verifier_from_cli(cli: &Cli) -> Result<Arc<dyn ProofVerifier>, String> {
@@ -343,6 +379,7 @@ pub(crate) fn build_verifier_from_cli(cli: &Cli) -> Result<Arc<dyn ProofVerifier
     cfg.python_bin = cli.python_bin.clone();
     cfg.use_bwrap = cli.effective_use_bwrap();
     cfg.use_cgroup = cli.effective_use_cgroup();
+    cfg.foundation_dir = resolve_foundation_dir(cli.foundation_dir.as_deref());
     // Enforce fail-closed production sandbox & cgroup isolation guard (`P3C-08`, `P3D-07`)
     cfg.validate_for_network(network)
         .map_err(|e| e.to_string())?;

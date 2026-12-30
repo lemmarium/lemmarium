@@ -238,7 +238,7 @@ pub(crate) fn load_or_create_node_keys(
     Ok((auth, bls, iroh_sk))
 }
 
-fn read_file_bounded(path: &Path, max_bytes: usize, label: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn read_file_bounded(path: &Path, max_bytes: usize, label: &str) -> Result<Vec<u8>, String> {
     let file =
         fs::File::open(path).map_err(|e| format!("failed to read {label} {}: {e}", path.display()))?;
     let mut buf = Vec::new();
@@ -254,7 +254,7 @@ fn read_file_bounded(path: &Path, max_bytes: usize, label: &str) -> Result<Vec<u
     Ok(buf)
 }
 
-fn parse_prefixed_hash32(raw: &str, field: &str) -> Result<Hash32, String> {
+pub(crate) fn parse_prefixed_hash32(raw: &str, field: &str) -> Result<Hash32, String> {
     let trimmed = raw.trim();
     let stripped = trimmed
         .strip_prefix("sha256:")
@@ -263,7 +263,7 @@ fn parse_prefixed_hash32(raw: &str, field: &str) -> Result<Hash32, String> {
     parse_hash32_str(stripped, field)
 }
 
-fn parse_hex_bytes(raw: &str, field: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn parse_hex_bytes(raw: &str, field: &str) -> Result<Vec<u8>, String> {
     let trimmed = raw.trim();
     let stripped = trimmed
         .strip_prefix("0x")
@@ -272,7 +272,7 @@ fn parse_hex_bytes(raw: &str, field: &str) -> Result<Vec<u8>, String> {
     hex::decode(stripped).map_err(|e| format!("invalid hex in {field}: {e}"))
 }
 
-fn parse_network_str(s: &str, field: &str) -> Result<Network, String> {
+pub(crate) fn parse_network_str(s: &str, field: &str) -> Result<Network, String> {
     match s.trim().to_ascii_lowercase().as_str() {
         "mainnet" => Ok(Network::Mainnet),
         "testnet" => Ok(Network::Testnet),
@@ -283,7 +283,7 @@ fn parse_network_str(s: &str, field: &str) -> Result<Network, String> {
     }
 }
 
-fn parse_network_u64(v: u64, field: &str) -> Result<Network, String> {
+pub(crate) fn parse_network_u64(v: u64, field: &str) -> Result<Network, String> {
     match v {
         1 => Ok(Network::Mainnet),
         2 => Ok(Network::Testnet),
@@ -949,7 +949,7 @@ fn validate_recovery_tuple_basic(rec: &RecoveryTuple) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum TomlValue {
+pub(crate) enum TomlValue {
     Str(String),
     Bool(bool),
     Int(u64),
@@ -958,35 +958,35 @@ enum TomlValue {
 }
 
 impl TomlValue {
-    fn as_str(&self, ctx: &str) -> Result<&str, String> {
+    pub(crate) fn as_str(&self, ctx: &str) -> Result<&str, String> {
         match self {
             Self::Str(s) => Ok(s.as_str()),
             _ => Err(format!("TOML field '{ctx}' must be a string")),
         }
     }
 
-    fn as_bool(&self, ctx: &str) -> Result<bool, String> {
+    pub(crate) fn as_bool(&self, ctx: &str) -> Result<bool, String> {
         match self {
             Self::Bool(b) => Ok(*b),
             _ => Err(format!("TOML field '{ctx}' must be a boolean")),
         }
     }
 
-    fn as_u64(&self, ctx: &str) -> Result<u64, String> {
+    pub(crate) fn as_u64(&self, ctx: &str) -> Result<u64, String> {
         match self {
             Self::Int(n) => Ok(*n),
             _ => Err(format!("TOML field '{ctx}' must be a non-negative integer")),
         }
     }
 
-    fn as_array(&self, ctx: &str) -> Result<&[TomlValue], String> {
+    pub(crate) fn as_array(&self, ctx: &str) -> Result<&[TomlValue], String> {
         match self {
             Self::Array(a) => Ok(a.as_slice()),
             _ => Err(format!("TOML field '{ctx}' must be an array")),
         }
     }
 
-    fn as_table(&self, ctx: &str) -> Result<&BTreeMap<String, TomlValue>, String> {
+    pub(crate) fn as_table(&self, ctx: &str) -> Result<&BTreeMap<String, TomlValue>, String> {
         match self {
             Self::Table(t) => Ok(t),
             _ => Err(format!("TOML field '{ctx}' must be a table")),
@@ -1270,16 +1270,27 @@ impl<'a> TomlParser<'a> {
     }
 }
 
-fn parse_toml_document(raw: &str) -> Result<BTreeMap<String, TomlValue>, String> {
+pub(crate) fn parse_toml_document(raw: &str) -> Result<BTreeMap<String, TomlValue>, String> {
+    enum ActiveSection {
+        Table(String, BTreeMap<String, TomlValue>),
+        ArrayTable(String, BTreeMap<String, TomlValue>),
+    }
+
     let mut parser = TomlParser::new(raw);
     let mut root: BTreeMap<String, TomlValue> = BTreeMap::new();
-    let mut active_array_table: Option<(String, BTreeMap<String, TomlValue>)> = None;
+    let mut active_section: Option<ActiveSection> = None;
 
     let flush_active = |root: &mut BTreeMap<String, TomlValue>,
-                        active: &mut Option<(String, BTreeMap<String, TomlValue>)>|
+                        active: &mut Option<ActiveSection>|
      -> Result<(), String> {
-        if let Some((arr_name, tbl)) = active.take() {
-            match root.entry(arr_name.clone()) {
+        match active.take() {
+            Some(ActiveSection::Table(tbl_name, tbl)) => {
+                if root.contains_key(&tbl_name) {
+                    return Err(format!("duplicate TOML table '[{tbl_name}]'"));
+                }
+                root.insert(tbl_name, TomlValue::Table(tbl));
+            }
+            Some(ActiveSection::ArrayTable(arr_name, tbl)) => match root.entry(arr_name.clone()) {
                 std::collections::btree_map::Entry::Vacant(v) => {
                     v.insert(TomlValue::Array(vec![TomlValue::Table(tbl)]));
                 }
@@ -1292,7 +1303,8 @@ fn parse_toml_document(raw: &str) -> Result<BTreeMap<String, TomlValue>, String>
                         ));
                     }
                 }
-            }
+            },
+            None => {}
         }
         Ok(())
     };
@@ -1304,22 +1316,27 @@ fn parse_toml_document(raw: &str) -> Result<BTreeMap<String, TomlValue>, String>
         };
         if b == b'[' {
             parser.pos += 1;
-            if parser.peek() != Some(b'[') {
-                return Err(format!(
-                    "unexpected TOML section header at byte {} (only [[array_table]] supported)",
-                    parser.pos
-                ));
+            let is_array = parser.peek() == Some(b'[');
+            if is_array {
+                parser.pos += 1;
             }
-            parser.pos += 1;
             parser.skip_inline_ws();
             let name = parser.parse_key()?;
             parser.skip_inline_ws();
-            if parser.bump() != Some(b']') || parser.bump() != Some(b']') {
-                return Err(format!("expected ']]' closing [[{name}]]"));
+            if is_array {
+                if parser.bump() != Some(b']') || parser.bump() != Some(b']') {
+                    return Err(format!("expected ']]' closing [[{name}]]"));
+                }
+            } else if parser.bump() != Some(b']') {
+                return Err(format!("expected ']' closing [{name}]"));
             }
             parser.expect_end_of_line_or_comment()?;
-            flush_active(&mut root, &mut active_array_table)?;
-            active_array_table = Some((name, BTreeMap::new()));
+            flush_active(&mut root, &mut active_section)?;
+            active_section = Some(if is_array {
+                ActiveSection::ArrayTable(name, BTreeMap::new())
+            } else {
+                ActiveSection::Table(name, BTreeMap::new())
+            });
             continue;
         }
         let key = parser.parse_key()?;
@@ -1332,16 +1349,22 @@ fn parse_toml_document(raw: &str) -> Result<BTreeMap<String, TomlValue>, String>
         }
         let val = parser.parse_value(0)?;
         parser.expect_end_of_line_or_comment()?;
-        if let Some((_, ref mut tbl)) = active_array_table {
-            if tbl.insert(key.clone(), val).is_some() {
-                return Err(format!("duplicate TOML key '{key}' in section"));
+        match active_section {
+            Some(ActiveSection::Table(_, ref mut tbl))
+            | Some(ActiveSection::ArrayTable(_, ref mut tbl)) => {
+                if tbl.insert(key.clone(), val).is_some() {
+                    return Err(format!("duplicate TOML key '{key}' in section"));
+                }
             }
-        } else if root.insert(key.clone(), val).is_some() {
-            return Err(format!("duplicate top-level TOML key '{key}'"));
+            None => {
+                if root.insert(key.clone(), val).is_some() {
+                    return Err(format!("duplicate top-level TOML key '{key}'"));
+                }
+            }
         }
     }
 
-    flush_active(&mut root, &mut active_array_table)?;
+    flush_active(&mut root, &mut active_section)?;
     Ok(root)
 }
 

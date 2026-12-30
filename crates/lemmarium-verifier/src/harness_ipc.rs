@@ -171,6 +171,8 @@ pub struct HarnessIpcConfig {
     pub use_bwrap: bool,
     pub use_cgroup: bool,
     pub enforce_prescreen: bool,
+    /// Optional explicit Stripped Mathlib + Harness foundation root (`LEMMARIUM_FOUNDATION_DIR`).
+    pub foundation_dir: Option<PathBuf>,
 }
 
 impl HarnessIpcConfig {
@@ -182,6 +184,7 @@ impl HarnessIpcConfig {
             use_bwrap: false,
             use_cgroup: false,
             enforce_prescreen: true,
+            foundation_dir: None,
         }
     }
 
@@ -1276,6 +1279,9 @@ impl ProofVerifier for HarnessIpcVerifier {
             "--backend",
             self.cfg.backend.as_cli_str(),
         ]);
+        if let Some(fdir) = &self.cfg.foundation_dir {
+            cmd.env("LEMMARIUM_FOUNDATION_DIR", fdir);
+        }
         if !self.cfg.enforce_prescreen {
             cmd.arg("--no-prescreen");
         }

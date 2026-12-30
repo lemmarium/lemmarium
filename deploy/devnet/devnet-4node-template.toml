@@ -1,0 +1,96 @@
+# Lemmarium Devnet 4-Node Ceremony Template (`SPEC-01 §5.1 / §5.3`)
+#
+# Quick local / LAN Devnet ignition (generates fresh CSPRNG 0600 keys under <out>/nodes/):
+#   lemmarium-node init-network \
+#     --spec deploy/devnet/devnet-4node-template.toml \
+#     --out ./devnet-bundle \
+#     --generate-keys
+#
+# Multi-party operator ceremony (zero centralized private keys):
+#   1. Each operator runs locally:
+#        lemmarium-node keygen --data-dir /var/lib/lemmarium/data --archive \
+#          --direct-addr <PUBLIC_IP>:9000 --out-pub val-0.pub.json
+#   2. Replace each `[[nodes]]` entry below with `pubkey_file = "operators/val-0.pub.json"`,
+#      replace `mathlib_manifest_sha256` with the pinned value from `foundation-manifest.json`,
+#      and run `lemmarium-node init-network --spec ... --out ./devnet-bundle` (WITHOUT `--generate-keys`).
+
+network = "devnet"
+initial_foundation = "mathlib-v4.36.0"
+
+# Replace with `mathlib_manifest_sha256` output by `tools/package_foundation.py` (or use `mathlib_manifest_file`)
+mathlib_manifest_sha256 = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+
+allow_public_iroh_relays = false
+iroh_relays = []
+default_rpc_urls = [
+  "http://127.0.0.1:18545",
+  "http://127.0.0.1:18546",
+]
+
+# Fast Devnet cadence overrides (`SPEC-01:706` — strictly forbidden on Testnet/Mainnet!)
+[devnet_overrides]
+block_duration_sec = 5
+blocks_per_epoch = 60
+lease_expiry_blocks = 30
+medium_goal_delay_blocks = 2
+flagship_delay_blocks = 4
+
+# 4 Genesis Seed Validators (2 Archive DA + 2 Hot; quorum Q=3, f=1)
+[[nodes]]
+name = "val-0"
+is_seed = true
+is_archive = true
+key_alg = "mldsa44"
+direct_addrs = ["127.0.0.1:19000"]
+
+[[nodes]]
+name = "val-1"
+is_seed = true
+is_archive = false
+key_alg = "mldsa44"
+direct_addrs = ["127.0.0.1:19001"]
+
+[[nodes]]
+name = "val-2"
+is_seed = true
+is_archive = true
+key_alg = "mldsa44"
+direct_addrs = ["127.0.0.1:19002"]
+
+[[nodes]]
+name = "val-3"
+is_seed = true
+is_archive = false
+key_alg = "mldsa44"
+direct_addrs = ["127.0.0.1:19003"]
+
+# Curated Lean 4.36.0 Starter Seed Goals (canonicalized & static-escape checked at ceremony time)
+[[goals]]
+goal_id = "devnet/01-binomial-cube"
+title = "Binomial Cube Identity on Int"
+escrow_qed = 10
+statement_file = "goals/01_binomial_cube.lean"
+
+[[goals]]
+goal_id = "devnet/02-divisibility-six"
+title = "Divisibility of n(n+1)(2n+1) by 6"
+escrow_qed = 15
+statement_file = "goals/02_divisibility_six.lean"
+
+[[goals]]
+goal_id = "devnet/03-am-gm-three"
+title = "Three-Variable Quadratic Inequality on Int"
+escrow_qed = 20
+statement_file = "goals/03_am_gm_three.lean"
+
+[[goals]]
+goal_id = "devnet/04-cauchy-schwarz-2d"
+title = "2D Integer Cauchy-Schwarz Inequality"
+escrow_qed = 25
+statement_file = "goals/04_cauchy_schwarz_2d.lean"
+
+[[goals]]
+goal_id = "devnet/05-sum-of-cubes"
+title = "Nicomachus Sum of Cubes Identity (Mathlib Finset)"
+escrow_qed = 40
+statement_file = "goals/05_sum_of_cubes.lean"
