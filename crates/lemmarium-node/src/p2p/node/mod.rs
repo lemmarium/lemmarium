@@ -11,6 +11,7 @@ mod wire_server;
 
 pub(super) use archive_da::{maybe_seal_new_sectors_and_heartbeat, seal_pending_sectors_inner};
 pub(super) use committee_disputes::submit_tx_envelope_inner;
+pub use committee_disputes::{LocalHeartbeatTarget, LocalLipSignal};
 pub use s2d_sync::SyncOutcome;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -25,9 +26,12 @@ use iroh::endpoint::{Connection, presets};
 use iroh::protocol::Router;
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey};
 use iroh_gossip::{Gossip, GossipSender, JoinOptions, TopicId};
-use lemmarium_crypto::{AuthKeypair, AuthSig, BlsSecretKey, Hash32, NodeId, WalletId};
+use lemmarium_crypto::{
+    AuthKeypair, AuthSig, BlsSecretKey, Hash32, NodeId, WalletId, validate_seed_pubkey,
+};
 use lemmarium_protocol::cbor::{CanonicalCbor, CborValue, encode_cbor};
 use lemmarium_protocol::executor::{BlockHistoryView, LipRegistry};
+use lemmarium_protocol::merkle::merkle_root;
 use lemmarium_protocol::params::{GenesisConfig, GenesisGoalEntry, ProtocolParams};
 use lemmarium_protocol::state_leaves::{
     CaseLeaf, PREFIX_CASE, PREFIX_REJECT, PREFIX_REVOKED, PREFIX_STUB, StubLeaf, key_hash32,
@@ -36,7 +40,7 @@ use lemmarium_protocol::state_view::{StateTreeId, StateView};
 use lemmarium_protocol::types::{
     ArchiveAuditProof, Block, BlockBody, DaReceipt, DoubleSignReport, GOSSIP_BLK_MAX_MESSAGE_BYTES,
     GOSSIP_MIN_SUBSCRIPTION_CAPACITY, GOSSIP_TX_MAX_MESSAGE_BYTES, GenesisReady, Network,
-    NodeControlEnvelope, NodeHeartbeatUpdate, ReviewCert, ReviewRuling, TxEnvelope,
+    NodeControlEnvelope, NodeHeartbeatUpdate, RecoveryTuple, ReviewCert, ReviewRuling, TxEnvelope,
     TxExecutionRecord, TxHeader, WIRE_ALPN, gossip_blk_topic_id, gossip_tx_topic_id,
 };
 use lemmarium_verifier::{MockVerifier, ProofVerifier};
@@ -77,10 +81,17 @@ pub enum ByzantineMode {
 
 /// Transport mode for `LiveP2pNode`.
 pub enum P2pTransportMode {
-    /// Real OS UDP socket (e.g. `127.0.0.1:0` or Linux `netns` `10.x.x.x:port`).
+    /// Real OS UDP socket (e.g. `127.0.0.1:0` or Linux `netns` `10.x.x.x:port`) with relays disabled.
     Udp {
         bind_addr: SocketAddr,
         static_lookup: MemoryLookup,
+    },
+    /// Real OS UDP socket with explicit `SPEC-01 §5.3` `iroh_relays` / `allow_public_iroh_relays`
+    /// hole-punching signaling fallback policy (`#10`).
+    UdpWithRelay {
+        bind_addr: SocketAddr,
+        static_lookup: MemoryLookup,
+        relay_mode: RelayMode,
     },
     /// Real `iroh 1.7.0` QUIC BBRv3 over programmable multi-continent WAN fault-injection transport.
     WanFault {
@@ -254,10 +265,16 @@ pub(super) struct NodeCore {
     pub(super) pending_node_leaves: BTreeMap<NodeId, NodeControlEnvelope>,
     /// Last executed `block_ref` per `node_id` for `0x31/0x32` anti-replay across `[h-2, h-1]` (`F-19`).
     pub(super) last_committed_control_ref: BTreeMap<NodeId, u64>,
-    pub(super) last_heartbeat_sent_height: u64,
+    /// Desired local capability & LIP signaling target for `0x32 NODE_HEARTBEAT` (`#30`).
+    pub(super) local_heartbeat_target: LocalHeartbeatTarget,
+    /// In-flight unconfirmed local `0x32 NODE_HEARTBEAT` attempt for 2-block confirmation retry (`#30`).
+    pub(super) pending_local_hb: Option<committee_disputes::PendingLocalHeartbeat>,
     /// Set to `true` when the local operator explicitly requested graceful `0x31 NODE_LEAVE`,
     /// preventing automatic `0x32 NODE_HEARTBEAT` from clearing `leave_deferred = true` (`#28`).
     pub(super) local_leave_intended: bool,
+    /// Validated future social-recovery tuples (`halt_block > latest_height`) loaded from
+    /// `--recovery` / `--recovery-bundle` that activate automatically once `halt_block` commits (`#09`).
+    pub(super) planned_recoveries: BTreeMap<u64, RecoveryTuple>,
     /// Optional explicit bodies queued for specific heights (used by stress tests to inject 4 MiB blocks!).
     pub(super) queued_bodies: BTreeMap<u64, BlockBody>,
     /// Historical double-sign reports detected/received (retained for metrics/diagnostics, bounded).
@@ -413,24 +430,33 @@ impl LiveP2pNode {
         bootstrap_gossip_peers: Vec<EndpointId>,
         verifier: Arc<dyn ProofVerifier>,
     ) -> Result<Self, String> {
+        Self::start_with_verifier_and_recoveries(cfg, bootstrap_gossip_peers, Vec::new(), verifier)
+            .await
+    }
+
+    /// Start a live QUIC P2P node with pluggable `ProofVerifier` and optional ordered social
+    /// recovery tuples (`--recovery` / `--recovery-bundle`, `#09`).
+    pub async fn start_with_verifier_and_recoveries(
+        cfg: LiveNodeConfig,
+        bootstrap_gossip_peers: Vec<EndpointId>,
+        initial_recoveries: Vec<RecoveryTuple>,
+        verifier: Arc<dyn ProofVerifier>,
+    ) -> Result<Self, String> {
         let genesis_hash = cfg.genesis.genesis_hash();
         let verify_lanes = cfg.params.nominal_lanes_per_node.max(2);
         let genesis_cbor = cfg.genesis.encode_canonical();
-        let genesis_goals_cbor = encode_cbor(&CborValue::Array(
-            cfg.genesis_goals.iter().map(CanonicalCbor::to_cbor).collect(),
-        ));
-        let genesis_goals_zstd = encode_genesis_goals_zstd(&genesis_goals_cbor)
-            .map_err(|e| format!("genesis goals zstd encode failed: {e}"))?;
         let node_id = cfg.auth_keypair.public_key().derive_node_id();
         let endpoint_id = cfg.iroh_secret.public();
 
-        let (dir_lock, store, wal, archive) = if let Some(dir) = &cfg.data_dir {
+        let (dir_lock, store, wal, archive, planned_recoveries) = if let Some(dir) =
+            &cfg.data_dir
+        {
             // #06: Acquire exclusive OS kernel lock on `<data_dir>/.lemmarium.lock` strictly BEFORE
             // opening `state.sqlite`, `consensus.wal`, or `ArchiveDaStore`!
             let dir_lock = DataDirLock::acquire(dir)?;
             let db_path = dir.join("state.sqlite");
             let wal_path = dir.join("consensus.wal");
-            let store = SqliteChainStore::open(
+            let mut store = SqliteChainStore::open(
                 &db_path,
                 &cfg.genesis,
                 &cfg.genesis_goals,
@@ -438,30 +464,48 @@ impl LiveP2pNode {
                 cfg.lips.clone(),
             )
             .map_err(|e| e.to_string())?;
+            // #25: Enforce hot-node SQLite retention budget (`DEFAULT_HOT_CACHE_MAX_BYTES`) right from startup!
+            store
+                .set_hot_storage_policy(cfg.is_archive, DEFAULT_HOT_CACHE_MAX_BYTES)
+                .map_err(|e| e.to_string())?;
             let h_db = store.latest_height();
             let h_next = h_db + 1;
+            let pre_ctx = store.active_chain_hash(h_next);
+            let planned = apply_initial_recoveries(&mut store, initial_recoveries)?;
             let active_ctx = store.active_chain_hash(h_next);
-            let wal_ctx = WalContext {
+            let new_wal_ctx = WalContext {
                 network: cfg.genesis.network,
                 genesis_hash,
                 chain_context_hash: active_ctx,
                 node_id,
             };
-            let wal = ConsensusWal::open_and_recover_bound(&wal_path, h_db, wal_ctx)
-                .map_err(|e| format!("consensus WAL open/recover failed: {e}"))?;
+            let wal = open_wal_with_recovery_rotation(
+                &wal_path,
+                h_db,
+                cfg.genesis.network,
+                genesis_hash,
+                node_id,
+                pre_ctx,
+                new_wal_ctx,
+                store.recovery_for_block(h_next).map(|r| r.prev_chain_hash),
+            )?;
             let archive = ArchiveDaStore::open(dir, cfg.is_archive, DEFAULT_HOT_CACHE_MAX_BYTES)
                 .map_err(|e| e.to_string())?;
-            (Some(dir_lock), store, wal, archive)
+            (Some(dir_lock), store, wal, archive, planned)
         } else {
-            let store = SqliteChainStore::open_in_memory(
+            let mut store = SqliteChainStore::open_in_memory(
                 &cfg.genesis,
                 &cfg.genesis_goals,
                 cfg.params.clone(),
                 cfg.lips.clone(),
             )
             .map_err(|e| e.to_string())?;
+            store
+                .set_hot_storage_policy(cfg.is_archive, DEFAULT_HOT_CACHE_MAX_BYTES)
+                .map_err(|e| e.to_string())?;
             let h_db = store.latest_height();
             let h_next = h_db + 1;
+            let planned = apply_initial_recoveries(&mut store, initial_recoveries)?;
             let active_ctx = store.active_chain_hash(h_next);
             let wal_ctx = WalContext {
                 network: cfg.genesis.network,
@@ -473,11 +517,29 @@ impl LiveP2pNode {
             let archive =
                 ArchiveDaStore::open_in_memory(cfg.is_archive, DEFAULT_HOT_CACHE_MAX_BYTES)
                     .map_err(|e| e.to_string())?;
-            (None, store, wal, archive)
+            (None, store, wal, archive, planned)
+        };
+
+        // #24: Derive `genesis_goals_zstd` strictly from the immutable validated copy persisted
+        // in SQLite `meta` so restarts omitting `--genesis-goals` never serve empty broken pages!
+        let genesis_goals_zstd = match store.genesis_goals_zstd() {
+            Some(z) => z,
+            None => {
+                if cfg.genesis.genesis_goals_merkle_root == merkle_root(&[]) {
+                    let empty_cbor = encode_cbor(&CborValue::Array(Vec::new()));
+                    encode_genesis_goals_zstd(&empty_cbor)
+                        .map_err(|e| format!("empty genesis goals zstd encode failed: {e}"))?
+                } else {
+                    return Err(
+                        "existing SQLite DB is missing persisted genesis_goals_zstd for non-empty \
+                         genesis_goals_merkle_root; pass --genesis-goals <path> once to verify and backfill"
+                            .into(),
+                    );
+                }
+            }
         };
 
         let next_h = store.latest_height() + 1;
-        let active_ctx = store.active_chain_hash(next_h);
         let bft_cfg = bft_driver::make_bft_config_for_height(&store, next_h);
         let bft = BftEngine::new(node_id, bft_cfg, &wal);
 
@@ -490,6 +552,25 @@ impl LiveP2pNode {
                 let ep = Endpoint::builder(presets::Minimal)
                     .secret_key(cfg.iroh_secret)
                     .relay_mode(RelayMode::Disabled)
+                    .transport_config(lemmarium_bbr3_quic_config())
+                    .clear_ip_transports()
+                    .bind_addr(bind_addr)
+                    .map_err(|e| e.to_string())?
+                    .address_lookup(static_lookup)
+                    .bind()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                (ep, Some(lookup_clone))
+            }
+            P2pTransportMode::UdpWithRelay {
+                bind_addr,
+                static_lookup,
+                relay_mode,
+            } => {
+                let lookup_clone = static_lookup.clone();
+                let ep = Endpoint::builder(presets::Minimal)
+                    .secret_key(cfg.iroh_secret)
+                    .relay_mode(relay_mode)
                     .transport_config(lemmarium_bbr3_quic_config())
                     .clear_ip_transports()
                     .bind_addr(bind_addr)
@@ -589,42 +670,42 @@ impl LiveP2pNode {
         );
         peer_dir.insert_verified(self_dir_rec);
 
-        // F-16: Populate `archive_peers` exclusively from authoritative on-chain `Roster[h]` `is_archive == true`.
-        let initial_archive_peers: BTreeSet<NodeId> = store
-            .roster_at(store.latest_height())
+        // F-16 & #09: Populate `archive_peers` from authoritative effective pre-roster for `next_h`.
+        let eff_pre_roster = bft_driver::resolve_effective_pre_roster(&store, next_h);
+        let initial_archive_peers: BTreeSet<NodeId> = eff_pre_roster
+            .as_ref()
             .map(|r| {
-                r.into_iter()
-                    .filter_map(|(nid, leaf)| leaf.is_archive.then_some(nid))
+                r.iter()
+                    .filter_map(|(&nid, leaf)| leaf.is_archive.then_some(nid))
                     .collect()
             })
             .unwrap_or_default();
+        let initial_foundations: Vec<String> = eff_pre_roster
+            .as_ref()
+            .and_then(|r| r.get(&node_id))
+            .map(|leaf| leaf.supported_foundations_sorted.clone())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| vec![cfg.genesis.initial_foundation.clone()]);
+        let initial_hb_target = LocalHeartbeatTarget {
+            is_archive: cfg.is_archive,
+            supported_foundations: initial_foundations,
+            lip_signals: Vec::new(),
+        };
 
-        // #08: On production networks (`Mainnet | Testnet`), if starting at an unpersisted
+        // #08 & #09: On production networks (`Mainnet | Testnet`), if starting at an unpersisted
         // ignition or social-recovery height and this node is an authorized seed, immediately
         // self-sign our own `0x60 GENESIS_READY` and insert it into `genesis_ready_sigs`.
         let mut initial_genesis_ready_sigs: BTreeMap<Hash32, BTreeMap<NodeId, GenesisReady>> =
             BTreeMap::new();
-        if cfg.genesis.network.is_production()
-            && bft_driver::is_ignition_height(&store, next_h)
-            && !store.is_ignition_persisted(&active_ctx)
-            && bft_driver::ignition_seed_pubkeys(&store, next_h)
-                .is_some_and(|seeds| seeds.contains_key(&node_id))
-        {
-            let mut gr = GenesisReady {
-                chain_context_hash: active_ctx,
-                seed_node_id: node_id,
-                sig: AuthSig {
-                    alg_id: cfg.auth_keypair.alg_id(),
-                    sig_bytes: Vec::new(),
-                },
-            };
-            let dig = gr.sign_digest(cfg.genesis.network);
-            gr.sig = cfg
-                .auth_keypair
-                .sign_deterministic(&dig)
-                .map_err(|e| format!("failed to self-sign startup GenesisReady: {e}"))?;
+        if let Some((ctx, gr)) = bft_driver::build_self_genesis_ready_if_seed(
+            cfg.genesis.network,
+            &cfg.auth_keypair,
+            node_id,
+            &store,
+            next_h,
+        )? {
             initial_genesis_ready_sigs
-                .entry(active_ctx)
+                .entry(ctx)
                 .or_default()
                 .insert(node_id, gr);
         }
@@ -686,8 +767,10 @@ impl LiveP2pNode {
                 pending_node_updates: BTreeMap::new(),
                 pending_node_leaves: BTreeMap::new(),
                 last_committed_control_ref: BTreeMap::new(),
-                last_heartbeat_sent_height: 0,
+                local_heartbeat_target: initial_hb_target,
+                pending_local_hb: None,
                 local_leave_intended: false,
+                planned_recoveries,
                 queued_bodies: BTreeMap::new(),
                 double_signs: Vec::new(),
                 broadcast_double_signs: BTreeSet::new(),
@@ -793,18 +876,25 @@ impl LiveP2pNode {
                         break;
                     }
 
-                    // #13 & PeerScoreTable roster sync: whenever committed tip height advances
+                    // #13, #30 & PeerScoreTable roster sync: whenever committed tip height advances
                     // (block commit or snapshot import), immediately project newly-bonded
                     // pre-discovered Roster peers into `MemoryLookup`, prune exited non-roster
-                    // endpoints, and refresh `PeerScoreTable` roster flags!
+                    // endpoints, refresh `PeerScoreTable` roster flags, and reconcile local
+                    // `0x32 NODE_HEARTBEAT` target / 2-block confirmation retry!
                     let cur_height = node.core.lock().unwrap().store.latest_height();
                     if cur_height != last_observed_height {
                         last_observed_height = cur_height;
                         committee_disputes::refresh_roster_lookup_from_directory(&node);
-                        let mut core = node.core.lock().unwrap();
-                        let roster_ids = core.active_roster_ids();
-                        core.peer_scores.prune_expired(Instant::now());
-                        core.peer_scores.sync_roster(&roster_ids);
+                        {
+                            let mut core = node.core.lock().unwrap();
+                            let roster_ids = core.active_roster_ids();
+                            core.peer_scores.prune_expired(Instant::now());
+                            core.peer_scores.sync_roster(&roster_ids);
+                        }
+                        let node_hb = node.clone();
+                        tokio::spawn(async move {
+                            committee_disputes::maybe_emit_auto_heartbeat(node_hb).await;
+                        });
                     }
 
                     // Periodic `PeerScoreTable` maintenance: prune expired endpoint hard bans and
@@ -859,7 +949,9 @@ impl LiveP2pNode {
 
                     // Auto-propose & BFT round timeout tick + Committee `attempt > 0` escalation
                     committee_disputes::maybe_escalate_committee_attempts(node.clone()).await;
-                    if node.is_archive {
+                    let local_archive_active = node.is_archive
+                        && node.core.lock().unwrap().local_heartbeat_target.is_archive;
+                    if local_archive_active {
                         archive_da::maybe_seal_new_sectors_and_heartbeat(node.clone()).await;
                         let next_h = node.core.lock().unwrap().store.latest_height() + 1;
                         archive_da::maybe_emit_archive_audit_for_height(node.clone(), next_h).await;
@@ -947,6 +1039,91 @@ impl LiveP2pNode {
             gossip_tx,
             tasks,
         })
+    }
+
+    /// Register a single validated `RecoveryTuple` at runtime (`#09`):
+    /// - If `recovery.halt_block == latest_height`: activates immediately, rotates WAL domain,
+    ///   clears old-domain mempool/BFT state, rebuilds `BftEngine` for `halt_block + 1` under
+    ///   `recovery_hash` & `recovery_view`, and self-signs `0x60 GENESIS_READY` if production seed.
+    /// - If `recovery.halt_block > latest_height`: validates chain linkage and queues into
+    ///   `planned_recoveries` to activate automatically once `halt_block` commits during sync.
+    pub fn register_recovery(&self, recovery: RecoveryTuple) -> Result<(), String> {
+        self.register_recovery_bundle(vec![recovery])
+    }
+
+    /// Register an ordered chain of `RecoveryTuple`s at runtime (`#09`, `SPEC-01:401`).
+    pub fn register_recovery_bundle(&self, bundle: Vec<RecoveryTuple>) -> Result<(), String> {
+        if bundle.is_empty() {
+            return Ok(());
+        }
+        let mut activated_at_tip = false;
+        {
+            let mut core = self.inner.core.lock().unwrap();
+            let h_db = core.store.latest_height();
+            let h_next = h_db + 1;
+            let pre_ctx = core.store.active_chain_hash(h_next);
+            let mut combined: Vec<RecoveryTuple> =
+                core.planned_recoveries.values().cloned().collect();
+            for rec in bundle {
+                if !combined.iter().any(|existing| existing == &rec) {
+                    combined.push(rec);
+                }
+            }
+            let new_planned = apply_initial_recoveries(&mut core.store, combined)?;
+            core.planned_recoveries = new_planned;
+            let post_ctx = core.store.active_chain_hash(h_next);
+            if post_ctx != pre_ctx {
+                activated_at_tip = true;
+                core.cached_roster_key = None;
+                core.pending_ledger_txs.clear();
+                core.pending_records.clear();
+                core.records_by_cert.clear();
+                core.pending_disputes.clear();
+                core.pending_node_updates.clear();
+                core.pending_node_leaves.clear();
+                core.committee_escalations.clear();
+                core.proposed_rounds.clear();
+                core.pending_local_hb = None;
+                if let Some(eff_roster) =
+                    bft_driver::resolve_effective_pre_roster(&core.store, h_next)
+                {
+                    core.archive_peers = eff_roster
+                        .iter()
+                        .filter_map(|(&nid, leaf)| leaf.is_archive.then_some(nid))
+                        .collect();
+                    let roster_ids: BTreeSet<NodeId> = eff_roster.keys().copied().collect();
+                    core.peer_scores.sync_roster(&roster_ids);
+                }
+                if let Some((ctx, gr)) = bft_driver::build_self_genesis_ready_if_seed(
+                    self.inner.network,
+                    &self.inner.auth_keypair,
+                    self.inner.node_id,
+                    &core.store,
+                    h_next,
+                )? {
+                    core.genesis_ready_sigs
+                        .entry(ctx)
+                        .or_default()
+                        .insert(self.inner.node_id, gr);
+                }
+                bft_driver::rebuild_bft_engine_for_height(&self.inner, &mut core, h_next);
+                core.last_block_committed_at = Instant::now();
+                core.round_started_at = Instant::now();
+            }
+        }
+        if activated_at_tip {
+            committee_disputes::refresh_roster_lookup_from_directory(&self.inner);
+        }
+        Ok(())
+    }
+
+    pub fn active_chain_hash(&self, height: u64) -> Hash32 {
+        self.inner
+            .core
+            .lock()
+            .unwrap()
+            .store
+            .active_chain_hash(height)
     }
 
     pub fn node_id(&self) -> NodeId {
@@ -1184,6 +1361,169 @@ impl LiveP2pNode {
     }
 }
 
+/// Validate and apply an ordered chain of social-recovery tuples (`--recovery` / `--recovery-bundle`)
+/// against `store` (`#09`, `#22`):
+/// - Rejects any retroactive insertion below `latest_height` unless identically already registered.
+/// - Enforces strict ascending `halt_block`, chained `prev_chain_hash` starting from `genesis_hash`,
+///   and per-seed cryptographic/shape invariants (`min_seeds >= 4` on production, `>= 1` on devnet).
+/// - Registers any recovery with `halt_block == latest_height` immediately into SQLite `recoveries`
+///   and returns validated future recoveries (`halt_block > latest_height`) for `planned_recoveries`.
+fn apply_initial_recoveries(
+    store: &mut SqliteChainStore,
+    recoveries: Vec<RecoveryTuple>,
+) -> Result<BTreeMap<u64, RecoveryTuple>, String> {
+    if recoveries.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let existing: BTreeMap<u64, RecoveryTuple> = store
+        .get_recoveries_sorted()
+        .into_iter()
+        .map(|r| (r.halt_block, r))
+        .collect();
+    let tip = store.latest_height();
+    let network = store.network();
+    let base_params = store.base_params().clone();
+    let min_seeds = 4usize;
+
+    let mut merged = existing.clone();
+    for rec in recoveries {
+        if let Some(prev) = merged.get(&rec.halt_block) {
+            if prev == &rec {
+                continue;
+            }
+            return Err(format!(
+                "conflicting social recovery tuple at halt_block={}",
+                rec.halt_block
+            ));
+        }
+        if rec.halt_block < tip {
+            return Err(format!(
+                "cannot register social recovery retroactively below latest_height: halt_block={} < latest_height={tip}",
+                rec.halt_block
+            ));
+        }
+        if rec.version != 1 {
+            return Err(format!(
+                "invalid recovery version: expected 1, got {}",
+                rec.version
+            ));
+        }
+        if rec.network != network {
+            return Err(format!(
+                "recovery network mismatch: expected {network:?}, got {:?}",
+                rec.network
+            ));
+        }
+        if rec.halt_block > i64::MAX as u64 {
+            return Err("recovery halt_block exceeds i64::MAX".into());
+        }
+        if rec.recovery_seeds.len() < min_seeds {
+            return Err(format!(
+                "recovery_seeds count {} below minimum {min_seeds} for {network:?}",
+                rec.recovery_seeds.len()
+            ));
+        }
+        let mut prev_nid: Option<NodeId> = None;
+        let mut seen_seed_pks = BTreeSet::new();
+        for s in &rec.recovery_seeds {
+            s.auth_pubkey
+                .validate_shape()
+                .map_err(|_| "recovery seed has invalid auth_pubkey shape".to_string())?;
+            if !base_params.enabled_sig_algs.contains(&s.auth_pubkey.alg_id) {
+                return Err("recovery seed uses disabled auth sig_alg".into());
+            }
+            validate_seed_pubkey(&s.seed_pubkey, &base_params.enabled_seed_algs)
+                .map_err(|_| "recovery seed has invalid seed_pubkey".to_string())?;
+            let nid = s.node_id();
+            if let Some(prev) = prev_nid
+                && prev >= nid
+            {
+                return Err("recovery_seeds must be strictly ascending with unique node_id".into());
+            }
+            prev_nid = Some(nid);
+            if !seen_seed_pks.insert(s.seed_pubkey.clone()) {
+                return Err("duplicate seed_pubkey in recovery_seeds".into());
+            }
+        }
+        merged.insert(rec.halt_block, rec);
+    }
+
+    // Verify strict end-to-end `prev_chain_hash` linkage from `genesis_hash` across all recoveries
+    let mut expected_prev = store.genesis_hash();
+    for (&hb, rec) in &merged {
+        if rec.prev_chain_hash != expected_prev {
+            return Err(format!(
+                "recovery at halt_block={hb} prev_chain_hash does not chain from prior context"
+            ));
+        }
+        expected_prev = rec.recovery_hash();
+    }
+
+    let mut planned = BTreeMap::new();
+    for (hb, rec) in merged {
+        if existing.contains_key(&hb) {
+            continue;
+        }
+        if hb == tip {
+            store.register_recovery(rec).map_err(|e| e.to_string())?;
+        } else {
+            planned.insert(hb, rec);
+        }
+    }
+    Ok(planned)
+}
+
+/// Open disk `ConsensusWal` at startup, atomically rotating away any unfinalized pre-recovery
+/// domain votes ONLY when transitioning across an authorized social recovery at `h_db` (`#09`, `#21`).
+#[allow(clippy::too_many_arguments)]
+fn open_wal_with_recovery_rotation(
+    wal_path: &std::path::Path,
+    h_db: u64,
+    network: Network,
+    genesis_hash: Hash32,
+    node_id: NodeId,
+    pre_ctx: Hash32,
+    new_wal_ctx: WalContext,
+    active_recovery_prev_ctx: Option<Hash32>,
+) -> Result<ConsensusWal, String> {
+    let rotate_from = |old_ctx_hash: Hash32| -> Result<ConsensusWal, String> {
+        let old_ctx = WalContext {
+            network,
+            genesis_hash,
+            chain_context_hash: old_ctx_hash,
+            node_id,
+        };
+        let mut wal = ConsensusWal::open_and_recover_bound(wal_path, h_db, old_ctx)
+            .map_err(|e| format!("pre-recovery consensus WAL open/recover failed: {e}"))?;
+        wal.rotate_domain_for_recovery(new_wal_ctx, h_db)
+            .map_err(|e| format!("recovery WAL domain rotation failed: {e}"))?;
+        Ok(wal)
+    };
+
+    if pre_ctx != new_wal_ctx.chain_context_hash && wal_path.exists() {
+        if let Ok(wal) = rotate_from(pre_ctx) {
+            return Ok(wal);
+        }
+    }
+
+    match ConsensusWal::open_and_recover_bound(wal_path, h_db, new_wal_ctx) {
+        Ok(wal) => Ok(wal),
+        Err(ref e @ crate::wal::WalError::ContextMismatch { ref found, .. }) => {
+            if let Some(prev_ctx) = active_recovery_prev_ctx
+                && found.network == network
+                && found.genesis_hash == genesis_hash
+                && found.node_id == node_id
+                && found.chain_context_hash == prev_ctx
+            {
+                rotate_from(prev_ctx)
+            } else {
+                Err(format!("consensus WAL open/recover failed: {e}"))
+            }
+        }
+        Err(e) => Err(format!("consensus WAL open/recover failed: {e}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -1292,6 +1632,7 @@ mod tests {
             mathlib_manifest_sha256: [0x22; 32],
             genesis_seeds,
             genesis_goals_merkle_root: merkle_root(&goal_refs),
+            devnet_overrides: None,
         }
     }
 
@@ -1507,7 +1848,7 @@ mod tests {
                 title: format!("Large Genesis Goal {i}"),
                 foundation: "mathlib-v4.36.0".into(),
                 deps_lock: BTreeMap::new(),
-                escrow_lemma: 1_000_000,
+                escrow_lemma: 1_000_000_000,
                 statement_raw_bytes: format!("-- goal {i}\n{stmt_body}").into_bytes(),
             });
         }
@@ -1878,7 +2219,7 @@ mod tests {
         {
             let mut core = node.inner.core.lock().unwrap();
             assert!(core.local_leave_intended);
-            core.last_heartbeat_sent_height = 0; // bypass height throttle to verify intent guard
+            core.pending_local_hb = None; // bypass retry wait to verify intent guard
         }
         committee_disputes::maybe_emit_auto_heartbeat(node.inner.clone()).await;
         assert_eq!(
@@ -2514,5 +2855,712 @@ mod tests {
         assert_eq!(node.metrics_snapshot().await.peer_scores, expected_summary);
 
         node.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn audit_24_node_restarted_without_genesis_goals_still_serves_valid_0x75_genesis_page() {
+        use lemmarium_protocol::LEMMA_PER_QED;
+
+        let dir = temp_node_dir("audit24_restart");
+        let keys: Vec<TestKeys> = (60..62).map(make_keys).collect();
+        let goals = vec![
+            GenesisGoalEntry {
+                goal_id: "seed/g1".into(),
+                title: "Seed Goal 1".into(),
+                foundation: "mathlib-v4.36.0".into(),
+                deps_lock: BTreeMap::new(),
+                escrow_lemma: 5 * LEMMA_PER_QED,
+                statement_raw_bytes: b"module\n@[expose] public def GoalStatement : Prop := True\n"
+                    .to_vec(),
+            },
+            GenesisGoalEntry {
+                goal_id: "seed/g2".into(),
+                title: "Seed Goal 2".into(),
+                foundation: "mathlib-v4.36.0".into(),
+                deps_lock: BTreeMap::new(),
+                escrow_lemma: 3 * LEMMA_PER_QED,
+                statement_raw_bytes: b"module\n@[expose] public def GoalStatement : Prop := 2 = 2\n"
+                    .to_vec(),
+            },
+        ];
+        let mut params = ProtocolParams::devnet_v1();
+        params.allow_single_node_bootstrap = true;
+        let genesis = make_genesis(Network::Devnet, &keys[..1], &goals, 0x24);
+
+        // 1. Initial boot with `--genesis-goals` persists immutable validated `genesis_goals_zstd`.
+        {
+            let lookup = MemoryLookup::new();
+            let cfg = make_cfg(
+                genesis.clone(),
+                goals.clone(),
+                params.clone(),
+                &keys[0],
+                Some(dir.clone()),
+                lookup,
+                None,
+            );
+            let node_a = LiveP2pNode::start(cfg, vec![]).await.unwrap();
+            node_a.shutdown().await;
+        }
+
+        // 2. Restart Node A on the SAME `data_dir` OMITTING `genesis_goals` (`Vec::new()`).
+        let lookup = MemoryLookup::new();
+        let cfg_a_restart = make_cfg(
+            genesis.clone(),
+            Vec::new(),
+            params.clone(),
+            &keys[0],
+            Some(dir.clone()),
+            lookup.clone(),
+            None,
+        );
+        let node_a = LiveP2pNode::start(cfg_a_restart, vec![]).await.unwrap();
+
+        let cfg_b = make_cfg(genesis, goals, params, &keys[1], None, lookup.clone(), None);
+        let node_b = LiveP2pNode::start(cfg_b, vec![]).await.unwrap();
+
+        lookup.add_endpoint_info(node_a.endpoint_addr());
+        lookup.add_endpoint_info(node_b.endpoint_addr());
+        node_b
+            .connect_peer(node_a.node_id(), node_a.endpoint_id())
+            .await
+            .unwrap();
+
+        let res = node_b.sync_from_genesis_full(&[node_a.node_id()]).await;
+        assert!(
+            res.is_ok(),
+            "restarted node omitting --genesis-goals must still serve valid 0x75 genesis page: {res:?}"
+        );
+
+        node_b.shutdown().await;
+        node_a.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn audit_29_same_block_ref_node_control_merge_is_order_independent() {
+        use lemmarium_protocol::types::{NodeControl, NodeControlEnvelope};
+
+        let keys: Vec<TestKeys> = (62..63).map(make_keys).collect();
+        let mut params = ProtocolParams::devnet_v1();
+        params.allow_single_node_bootstrap = true;
+        let genesis = make_genesis(Network::Devnet, &keys, &[], 0x29);
+        let gh = genesis.genesis_hash();
+        let nid = keys[0].auth.public_key().derive_node_id();
+
+        let sign_ctrl = |block_ref: u64, control: NodeControl| -> NodeControlEnvelope {
+            let mut env = NodeControlEnvelope {
+                version: 1,
+                node_id: nid,
+                block_ref,
+                control,
+                sig: lemmarium_crypto::AuthSig {
+                    alg_id: keys[0].auth.alg_id(),
+                    sig_bytes: Vec::new(),
+                },
+            };
+            let dig = env.sign_digest(Network::Devnet, &gh);
+            env.sig = keys[0].auth.sign_deterministic(&dig).unwrap();
+            env
+        };
+
+        let hb_a = sign_ctrl(
+            0,
+            NodeControl::Heartbeat {
+                is_archive: false,
+                supported_foundations: vec!["mathlib-v4.36.0".into()],
+                supported_features: vec![],
+                seal_commitment_opt: None,
+            },
+        );
+        let hb_b = sign_ctrl(
+            0,
+            NodeControl::Heartbeat {
+                is_archive: true,
+                supported_foundations: vec!["mathlib-v4.36.0".into()],
+                supported_features: vec![7],
+                seal_commitment_opt: None,
+            },
+        );
+        let leave_0 = sign_ctrl(0, NodeControl::Leave);
+        let hb_ref1 = sign_ctrl(
+            1,
+            NodeControl::Heartbeat {
+                is_archive: true,
+                supported_foundations: vec!["mathlib-v4.36.0".into()],
+                supported_features: vec![],
+                seal_commitment_opt: None,
+            },
+        );
+
+        let expected_hb_winner = if hb_a.encode_canonical() >= hb_b.encode_canonical() {
+            hb_a.clone()
+        } else {
+            hb_b.clone()
+        };
+
+        let node = LiveP2pNode::start(
+            make_cfg(
+                genesis,
+                Vec::new(),
+                params,
+                &keys[0],
+                None,
+                MemoryLookup::new(),
+                None,
+            ),
+            vec![],
+        )
+        .await
+        .unwrap();
+
+        // 1. Both arrival orders of `(hb_a, hb_b)` at equal `block_ref = 0` pick the exact same winner!
+        for seq in [[&hb_a, &hb_b], [&hb_b, &hb_a]] {
+            let mut core = node.inner.core.lock().unwrap();
+            core.pending_node_updates.clear();
+            core.pending_node_leaves.clear();
+            for env in seq {
+                committee_disputes::insert_pending_node_control(&mut core, env.clone());
+            }
+            let (chosen, _) = core
+                .pending_node_updates
+                .get(&nid)
+                .expect("heartbeat must be present");
+            assert_eq!(
+                chosen, &expected_hb_winner,
+                "same-ref heartbeat merge must be 100% order-independent"
+            );
+        }
+
+        // 2. All 6 arrival permutations of `(hb_a, hb_b, leave_0)` pick `leave_0` (`NODE_LEAVE > HEARTBEAT`)!
+        let perms = [
+            [&hb_a, &hb_b, &leave_0],
+            [&hb_a, &leave_0, &hb_b],
+            [&hb_b, &hb_a, &leave_0],
+            [&hb_b, &leave_0, &hb_a],
+            [&leave_0, &hb_a, &hb_b],
+            [&leave_0, &hb_b, &hb_a],
+        ];
+        for seq in perms {
+            let mut core = node.inner.core.lock().unwrap();
+            core.pending_node_updates.clear();
+            core.pending_node_leaves.clear();
+            for env in seq {
+                committee_disputes::insert_pending_node_control(&mut core, env.clone());
+            }
+            assert!(core.pending_node_updates.is_empty());
+            assert_eq!(core.pending_node_leaves.get(&nid), Some(&leave_0));
+        }
+
+        // 3. Strictly newer `block_ref = 1` heartbeat supersedes older `block_ref = 0` leave!
+        {
+            let mut core = node.inner.core.lock().unwrap();
+            committee_disputes::insert_pending_node_control(&mut core, hb_ref1.clone());
+            assert!(core.pending_node_leaves.is_empty());
+            assert_eq!(
+                core.pending_node_updates.get(&nid).map(|(e, _)| e),
+                Some(&hb_ref1)
+            );
+        }
+
+        node.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn audit_30_auto_heartbeat_tracks_archive_toggle_lip_window_withdrawal_and_2_block_retry() {
+        use super::{LocalLipSignal, bft_driver};
+
+        let keys: Vec<TestKeys> = (63..64).map(make_keys).collect();
+        let mut params = ProtocolParams::devnet_v1();
+        params.allow_single_node_bootstrap = true;
+        params.min_genesis_nodes = 1;
+        params.steady_witness_count = 1;
+        params.blocks_per_epoch = 4;
+        params.reward_bucket_blocks = 1;
+        params.lease_expiry_blocks = 100;
+        let genesis = make_genesis(Network::Devnet, &keys, &[], 0x30);
+        let nid = keys[0].auth.public_key().derive_node_id();
+
+        let mut cfg = make_cfg(
+            genesis,
+            Vec::new(),
+            params,
+            &keys[0],
+            None,
+            MemoryLookup::new(),
+            None,
+        );
+        cfg.is_archive = true;
+        let node = LiveP2pNode::start(cfg, vec![]).await.unwrap();
+
+        let commit_next = |node: &LiveP2pNode, include_node_updates: bool| {
+            let block = {
+                let core = node.inner.core.lock().unwrap();
+                let h = core.store.latest_height() + 1;
+                let prev_meta = core.store.block_meta(h - 1).unwrap();
+                let ctx = core.store.active_chain_hash(h);
+                let reveal = keys[0].bls.sign_pop(&bls_seed_reveal_digest(
+                    Network::Devnet,
+                    &ctx,
+                    h,
+                    &prev_meta.next_block_seed,
+                ));
+                let mut body = BlockBody::default();
+                if include_node_updates {
+                    for (_, upd) in core.pending_node_updates.values() {
+                        body.node_updates.push(upd.clone());
+                    }
+                }
+                let params_h = core.store.params_at(h);
+                if h.is_multiple_of(params_h.archive_audit_interval_blocks)
+                    && core.store.archivable_list_len(h - 1) == 0
+                {
+                    body.passed_archive_nodes = lemmarium_protocol::executor::compute_archive_audit_slice(
+                        &core.store,
+                        &core.store,
+                        h,
+                        &std::collections::BTreeSet::new(),
+                    );
+                }
+                let (hdr, built_body, _) = build_candidate_block(
+                    &core.store,
+                    &core.store,
+                    &core.lips,
+                    h,
+                    nid,
+                    0,
+                    1_700_000_000 + h * 10,
+                    reveal,
+                    body,
+                    &BTreeMap::new(),
+                    false,
+                )
+                .unwrap();
+                let hh = hdr.header_hash();
+                let vote = Vote {
+                    block_height: h,
+                    round: 0,
+                    header_hash_opt: Some(hh),
+                    witness_id: nid,
+                    sig: keys[0].auth.sign_deterministic(&[0u8; 32]).unwrap(),
+                };
+                let sig = keys[0]
+                    .auth
+                    .sign_deterministic(&vote.precommit_digest(Network::Devnet, &ctx))
+                    .unwrap();
+                Block {
+                    header: hdr,
+                    body: built_body,
+                    finality_cert: FinalityCert {
+                        round: 0,
+                        precommits: vec![(nid, sig)],
+                    },
+                }
+            };
+            assert!(
+                bft_driver::finalize_and_commit_block(&node.inner, &block),
+                "commit h={} must succeed",
+                block.header.block_height
+            );
+        };
+
+        // 1. Commit h=1: node is on-chain archive=true with plenty of lease left (101 >> 51).
+        commit_next(&node, false);
+        assert!(
+            node.inner
+                .core
+                .lock()
+                .unwrap()
+                .store
+                .roster_at(1)
+                .unwrap()[&nid]
+                .is_archive
+        );
+
+        // 2. Disable archive at runtime (`#30`): auto-heartbeat fires immediately despite fresh lease!
+        node.set_local_archive_intent(false);
+        committee_disputes::maybe_emit_auto_heartbeat(node.inner.clone()).await;
+        assert_eq!(node.metrics_snapshot().await.heartbeats_sent, 1);
+        assert!(
+            !node.inner.core.lock().unwrap().pending_node_updates[&nid]
+                .1
+                .is_archive
+        );
+
+        // 3. Drop the heartbeat across 2 consecutive blocks (`h=2`, `h=3`):
+        //    - At h=2 (`sent_at=1`, delta=1 < 2): waits cleanly without spamming.
+        //    - At h=3 (`sent_at=1`, delta=2 >= 2): re-anchors (`block_ref=3`) and retries!
+        commit_next(&node, false);
+        committee_disputes::maybe_emit_auto_heartbeat(node.inner.clone()).await;
+        assert_eq!(
+            node.metrics_snapshot().await.heartbeats_sent,
+            1,
+            "must wait 2 blocks before retrying unconfirmed heartbeat"
+        );
+
+        commit_next(&node, false);
+        committee_disputes::maybe_emit_auto_heartbeat(node.inner.clone()).await;
+        assert_eq!(
+            node.metrics_snapshot().await.heartbeats_sent,
+            2,
+            "must automatically re-anchor and retry after 2 unconfirmed blocks"
+        );
+        assert_eq!(
+            node.inner.core.lock().unwrap().pending_node_updates[&nid]
+                .0
+                .block_ref,
+            3
+        );
+
+        // 4. Finalize the heartbeat in h=4 -> on-chain `is_archive == false`, confirmation clears tracker!
+        commit_next(&node, true);
+        assert!(
+            !node.inner
+                .core
+                .lock()
+                .unwrap()
+                .store
+                .roster_at(4)
+                .unwrap()[&nid]
+                .is_archive
+        );
+        committee_disputes::maybe_emit_auto_heartbeat(node.inner.clone()).await;
+        assert_eq!(node.metrics_snapshot().await.heartbeats_sent, 2);
+        assert!(node.inner.core.lock().unwrap().pending_local_hb.is_none());
+
+        // 5. LIP signaling entry in epoch 1 (`heights 4..7`, `next_h = 5 -> epoch 1`) and automatic
+        //    withdrawal when entering epoch 2 (`h = 7`, `next_h = 8 -> epoch 2 > expire = 1`)!
+        node.set_local_lip_signals(vec![LocalLipSignal {
+            lip_id: 77,
+            signal_start_epoch: 1,
+            signal_expire_epoch: 1,
+        }]);
+        committee_disputes::maybe_emit_auto_heartbeat(node.inner.clone()).await;
+        assert_eq!(node.metrics_snapshot().await.heartbeats_sent, 3);
+        commit_next(&node, true);
+        assert_eq!(
+            node.inner
+                .core
+                .lock()
+                .unwrap()
+                .store
+                .roster_at(5)
+                .unwrap()[&nid]
+                .supported_features_sorted,
+            vec![77]
+        );
+
+        commit_next(&node, false); // h=6 (next=7 -> still epoch 1)
+        committee_disputes::maybe_emit_auto_heartbeat(node.inner.clone()).await;
+        assert_eq!(node.metrics_snapshot().await.heartbeats_sent, 3);
+
+        commit_next(&node, false); // h=7 (next=8 -> epoch 2 > signal_expire_epoch=1 -> withdraw!)
+        committee_disputes::maybe_emit_auto_heartbeat(node.inner.clone()).await;
+        assert_eq!(
+            node.metrics_snapshot().await.heartbeats_sent,
+            4,
+            "expired LIP voting window must automatically trigger withdrawal heartbeat"
+        );
+        commit_next(&node, true); // h=8
+        assert!(
+            node.inner
+                .core
+                .lock()
+                .unwrap()
+                .store
+                .roster_at(8)
+                .unwrap()[&nid]
+                .supported_features_sorted
+                .is_empty(),
+            "LIP 77 must be withdrawn on-chain after voting window expiry"
+        );
+
+        node.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn audit_09_social_recovery_halt_resume_fresh_replay_and_chained_second_recovery() {
+        use std::sync::Arc;
+
+        use lemmarium_crypto::NodeId;
+        use lemmarium_protocol::types::RecoveryTuple;
+        use lemmarium_verifier::MockVerifier;
+
+        use super::{SyncOutcome, bft_driver};
+
+        let dir = temp_node_dir("audit09_recovery");
+        // 3 disjoint 4-node seed sets: initial [0..4], recovery #1 [4..8], recovery #2 [8..12]
+        let keys: Vec<TestKeys> = (64..76).map(make_keys).collect();
+        let key_by_nid: BTreeMap<NodeId, usize> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (k.auth.public_key().derive_node_id(), i))
+            .collect();
+        let mut params = ProtocolParams::devnet_v1();
+        params.lease_expiry_blocks = 100;
+
+        let make_seeds = |slice: &[TestKeys], wallet_base: u8| -> Vec<GenesisSeed> {
+            let mut seeds: Vec<GenesisSeed> = slice
+                .iter()
+                .enumerate()
+                .map(|(i, k)| GenesisSeed {
+                    auth_pubkey: k.auth.public_key(),
+                    seed_pubkey: k.bls.public_key(),
+                    reward_wallet: [wallet_base + i as u8; 32],
+                    is_archive: true,
+                })
+                .collect();
+            seeds.sort_by_key(GenesisSeed::node_id);
+            seeds
+        };
+
+        let genesis = make_genesis(Network::Devnet, &keys[0..4], &[], 0x09);
+        let gh = genesis.genesis_hash();
+        let nid0 = keys[0].auth.public_key().derive_node_id();
+
+        let sign_and_commit = |node: &LiveP2pNode| -> Block {
+            let blk = {
+                let core = node.inner.core.lock().unwrap();
+                let h = core.store.latest_height() + 1;
+                let prev_meta = core.store.block_meta(h - 1).unwrap();
+                let ctx = core.store.active_chain_hash(h);
+                let witnesses = core.bft.cfg.witnesses.clone();
+                assert_eq!(witnesses.len(), 4, "expected 4-seed BFT witness set at h={h}");
+                let proposer_id = witnesses[0];
+                let proposer = &keys[key_by_nid[&proposer_id]];
+                let reveal = proposer.bls.sign_pop(&bls_seed_reveal_digest(
+                    Network::Devnet,
+                    &ctx,
+                    h,
+                    &prev_meta.next_block_seed,
+                ));
+                let mut body = BlockBody::default();
+                let params_h = core.store.params_at(h);
+                if h.is_multiple_of(params_h.archive_audit_interval_blocks)
+                    && core.store.archivable_list_len(h - 1) == 0
+                {
+                    body.passed_archive_nodes =
+                        lemmarium_protocol::executor::compute_archive_audit_slice(
+                            &core.store,
+                            &core.store,
+                            h,
+                            &std::collections::BTreeSet::new(),
+                        );
+                }
+                let (hdr, built_body, _) = build_candidate_block(
+                    &core.store,
+                    &core.store,
+                    &core.lips,
+                    h,
+                    proposer_id,
+                    0,
+                    1_700_000_000 + h * 10,
+                    reveal,
+                    body,
+                    &BTreeMap::new(),
+                    false,
+                )
+                .unwrap();
+                let hh = hdr.header_hash();
+                let mut precommits = Vec::new();
+                for &wid in &witnesses {
+                    let wkey = &keys[key_by_nid[&wid]];
+                    let vote = Vote {
+                        block_height: h,
+                        round: 0,
+                        header_hash_opt: Some(hh),
+                        witness_id: wid,
+                        sig: wkey.auth.sign_deterministic(&[0u8; 32]).unwrap(),
+                    };
+                    let sig = wkey
+                        .auth
+                        .sign_deterministic(&vote.precommit_digest(Network::Devnet, &ctx))
+                        .unwrap();
+                    precommits.push((wid, sig));
+                }
+                precommits.sort_by_key(|(id, _)| *id);
+                Block {
+                    header: hdr,
+                    body: built_body,
+                    finality_cert: FinalityCert {
+                        round: 0,
+                        precommits,
+                    },
+                }
+            };
+            assert!(
+                bft_driver::finalize_and_commit_block(&node.inner, &blk),
+                "commit h={} must succeed",
+                blk.header.block_height
+            );
+            blk
+        };
+
+        // 1. Produce h=1..=2 under `genesis_hash` with seeds [0..4], write an unfinalized old-domain
+        //    WAL vote at h=3, and halt cleanly at H1 = 2!
+        let blk2_hash = {
+            let mut cfg = make_cfg(
+                genesis.clone(),
+                Vec::new(),
+                params.clone(),
+                &keys[0],
+                Some(dir.clone()),
+                MemoryLookup::new(),
+                None,
+            );
+            cfg.is_archive = true;
+            let node = LiveP2pNode::start(cfg, vec![]).await.unwrap();
+            let _ = sign_and_commit(&node);
+            let blk2 = sign_and_commit(&node);
+            assert_eq!(node.latest_height(), 2);
+            // Simulate an unfinalized pre-halt old-domain vote at h=3 in WAL (`#21` + `#09`)
+            {
+                let mut core = node.inner.core.lock().unwrap();
+                let nil_vote = Vote {
+                    block_height: 3,
+                    round: 0,
+                    header_hash_opt: None,
+                    witness_id: nid0,
+                    sig: keys[0].auth.sign_deterministic(&[0xAB; 32]).unwrap(),
+                };
+                core.wal
+                    .record_vote_before_send(3, 0, WAL_STEP_PREVOTE, None, || nil_vote)
+                    .unwrap();
+            }
+            let h2 = blk2.header.header_hash();
+            node.shutdown().await;
+            h2
+        };
+
+        // 2. Social Recovery #1 at H1 = 2 (`SPEC-01:396` 4-seed replacement [4..8]): restart on
+        //    same `data_dir` with `rec1` to verify old-domain WAL rotation & BFT recovery_view switch!
+        let rec1_seeds = make_seeds(&keys[4..8], 0x40);
+        let rec1_nids: std::collections::BTreeSet<NodeId> =
+            rec1_seeds.iter().map(GenesisSeed::node_id).collect();
+        let rec1 = RecoveryTuple {
+            version: 1,
+            network: Network::Devnet,
+            prev_chain_hash: gh,
+            halt_block: 2,
+            halt_block_hash: blk2_hash,
+            recovery_seeds: rec1_seeds,
+        };
+
+        let lookup = MemoryLookup::new();
+        let mut cfg_rec1 = make_cfg(
+            genesis.clone(),
+            Vec::new(),
+            params.clone(),
+            &keys[0],
+            Some(dir.clone()),
+            lookup.clone(),
+            None,
+        );
+        cfg_rec1.is_archive = true;
+        let recovered = LiveP2pNode::start_with_verifier_and_recoveries(
+            cfg_rec1,
+            vec![],
+            vec![rec1.clone()],
+            Arc::new(MockVerifier::new()),
+        )
+        .await
+        .expect("restarting halted node with 4-seed recovery #1 must rotate old-domain WAL and activate recovery");
+        assert_eq!(recovered.active_chain_hash(2), gh);
+        assert_eq!(recovered.active_chain_hash(3), rec1.recovery_hash());
+        let w_after_rec1: std::collections::BTreeSet<NodeId> = recovered
+            .inner
+            .core
+            .lock()
+            .unwrap()
+            .bft
+            .cfg
+            .witnesses
+            .iter()
+            .copied()
+            .collect();
+        assert_eq!(
+            w_after_rec1, rec1_nids,
+            "BFT witnesses at H1+1 must switch to recovery #1 4-seed set"
+        );
+
+        // Produce h=3 (recovery #1 transition block) and h=4 under `rec1.recovery_hash()`!
+        let _blk3 = sign_and_commit(&recovered);
+        let blk4 = sign_and_commit(&recovered);
+        assert_eq!(recovered.latest_height(), 4);
+
+        // 3. Chained Social Recovery #2 at H2 = 4 (`prev_chain_hash = rec1.recovery_hash()`):
+        //    switch to 4-seed set [8..12] via runtime `register_recovery`, then produce h=5!
+        let rec2_seeds = make_seeds(&keys[8..12], 0x80);
+        let rec2_nids: std::collections::BTreeSet<NodeId> =
+            rec2_seeds.iter().map(GenesisSeed::node_id).collect();
+        let rec2 = RecoveryTuple {
+            version: 1,
+            network: Network::Devnet,
+            prev_chain_hash: rec1.recovery_hash(),
+            halt_block: 4,
+            halt_block_hash: blk4.header.header_hash(),
+            recovery_seeds: rec2_seeds,
+        };
+        recovered
+            .register_recovery(rec2.clone())
+            .expect("chained 2nd recovery at H2=4 must succeed");
+        assert_eq!(recovered.active_chain_hash(5), rec2.recovery_hash());
+        let w_after_rec2: std::collections::BTreeSet<NodeId> = recovered
+            .inner
+            .core
+            .lock()
+            .unwrap()
+            .bft
+            .cfg
+            .witnesses
+            .iter()
+            .copied()
+            .collect();
+        assert_eq!(w_after_rec2, rec2_nids);
+        let _blk5 = sign_and_commit(&recovered);
+        assert_eq!(recovered.latest_height(), 5);
+
+        // 4. Fresh empty node (`h = 0`) loads `[rec1, rec2]` (exact `--recovery-bundle` path)
+        //    and replays ALL 5 blocks across BOTH 4-seed recovery boundaries via `0x74/0x75`!
+        let fresh = LiveP2pNode::start_with_verifier_and_recoveries(
+            make_cfg(
+                genesis,
+                Vec::new(),
+                params,
+                &keys[8],
+                None,
+                lookup.clone(),
+                None,
+            ),
+            vec![],
+            vec![rec1.clone(), rec2.clone()],
+            Arc::new(MockVerifier::new()),
+        )
+        .await
+        .expect("fresh node must accept valid chained recovery_bundle");
+        lookup.add_endpoint_info(recovered.endpoint_addr());
+        lookup.add_endpoint_info(fresh.endpoint_addr());
+        fresh
+            .connect_peer(recovered.node_id(), recovered.endpoint_id())
+            .await
+            .unwrap();
+
+        let sync_out = fresh
+            .sync_from_genesis_full_detailed(&[recovered.node_id()])
+            .await
+            .expect("fresh node with recovery_bundle must replay across both recoveries cleanly");
+        assert!(
+            matches!(sync_out, SyncOutcome::Advanced { from: 0, to: 5, .. }),
+            "unexpected sync outcome: {sync_out:?}"
+        );
+        assert_eq!(fresh.latest_height(), 5);
+        assert_eq!(fresh.state_roots(), recovered.state_roots());
+        assert_eq!(fresh.active_chain_hash(2), gh);
+        assert_eq!(fresh.active_chain_hash(3), rec1.recovery_hash());
+        assert_eq!(fresh.active_chain_hash(5), rec2.recovery_hash());
+
+        fresh.shutdown().await;
+        recovered.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -22,7 +22,6 @@ use std::time::{Duration, Instant};
 
 use clap::Parser;
 use iroh::EndpointId;
-use iroh::address_lookup::memory::MemoryLookup;
 use lemmarium_crypto::{Hash32, NodeId, WalletId, sha256};
 use lemmarium_node::admin::{AdminServerHandle, start_admin_rpc_server};
 use lemmarium_node::bundles::{BundleKind, DEFAULT_BUNDLE_INTERVAL_BLOCKS};
@@ -35,9 +34,11 @@ use lemmarium_protocol::LEMMA_PER_QED;
 use lemmarium_protocol::cbor::CanonicalCbor;
 use lemmarium_protocol::executor::LipRegistry;
 use lemmarium_protocol::merkle::merkle_root;
-use lemmarium_protocol::params::{GenesisConfig, GenesisGoalEntry, GenesisSeed, ProtocolParams};
+use lemmarium_protocol::params::{
+    DevnetOverrides, GenesisConfig, GenesisGoalEntry, GenesisSeed,
+};
 use lemmarium_protocol::snapshot::MAX_SNAPSHOT_CHUNK_BYTES;
-use lemmarium_protocol::types::Network;
+use lemmarium_protocol::types::{Network, RecoveryTuple};
 use lemmarium_verifier::ProofVerifier;
 
 use crate::node_cli::cluster::{
@@ -45,7 +46,8 @@ use crate::node_cli::cluster::{
     run_cluster_node,
 };
 use crate::node_cli::keys::{
-    load_bootstrap_peers, load_genesis_goals_file, load_or_create_node_keys,
+    BootstrapConfig, load_bootstrap_config, load_genesis_file, load_genesis_goals_file,
+    load_or_create_node_keys, load_recovery_bundle, load_recovery_toml,
 };
 use crate::node_cli::{Cli, validate_early_cli};
 
@@ -457,21 +459,7 @@ async fn run_standalone_node(
     let reward_wallet = reward_wallet_opt
         .unwrap_or_else(|| sha256(&[b"lemmarium-reward-wallet-".as_slice(), &my_nid].concat()));
 
-    let (genesis, genesis_goals, params, bootstrap_peers, lookup) = if cli.devnet_single_node {
-        let mut params = ProtocolParams::devnet_v1();
-        params.allow_single_node_bootstrap = true;
-        params.min_genesis_nodes = 1;
-        params.steady_witness_count = 1;
-        params.committee_size_m = 1;
-        params.committee_quorum_k = 1;
-        params.da_required_copies = 1;
-        params.seal_sector_chunks = 2;
-        params.seal_sloth_rounds = 2;
-        params.seal_grace_blocks = 2;
-        if let Some(ep) = cli.export_profile {
-            params.export_profile = ep;
-        }
-
+    let (genesis, genesis_goals, params, bootstrap_cfg) = if cli.devnet_single_node {
         let goals = vec![GenesisGoalEntry {
             goal_id: "devnet/welcome".into(),
             title: "Devnet Welcome Seed Goal".into(),
@@ -490,6 +478,10 @@ async fn run_standalone_node(
             .map(|(k, v)| (k.as_slice(), v.as_slice()))
             .collect();
 
+        // #27: Embed canonical SPEC-01:706 8th-slot `DevnetOverrides { allow_single_node_bootstrap: Some(true) }`
+        // into the persisted `<data_dir>/genesis.cbor` and derive `params` via the exact same
+        // `GenesisConfig::derive_protocol_params()` path used by `--genesis`, so re-importing the
+        // exported `genesis.cbor` reproduces 100% identical consensus parameters & State[0]!
         let genesis = GenesisConfig {
             version: 1,
             network: Network::Devnet,
@@ -503,13 +495,20 @@ async fn run_standalone_node(
                 is_archive,
             }],
             genesis_goals_merkle_root: merkle_root(&goal_refs),
+            devnet_overrides: Some(DevnetOverrides {
+                allow_single_node_bootstrap: Some(true),
+                ..Default::default()
+            }),
         };
-        (genesis, goals, params, Vec::new(), MemoryLookup::new())
+        let mut params = genesis
+            .derive_protocol_params()
+            .map_err(|e| format!("devnet single-node genesis derivation failed: {e:?}"))?;
+        if let Some(ep) = cli.export_profile {
+            params.export_profile = ep;
+        }
+        (genesis, goals, params, BootstrapConfig::empty())
     } else if let Some(genesis_path) = &cli.genesis {
-        let raw = fs::read(genesis_path)
-            .map_err(|e| format!("failed to read genesis {}: {e}", genesis_path.display()))?;
-        let genesis = GenesisConfig::decode_canonical(&raw)
-            .map_err(|e| format!("invalid canonical CBOR genesis: {e:?}"))?;
+        let genesis = load_genesis_file(genesis_path)?;
         if genesis.network != network {
             return Err(format!(
                 "genesis network {:?} does not match --network {:?}",
@@ -521,18 +520,50 @@ async fn run_standalone_node(
             Some(p) => load_genesis_goals_file(p)?,
             None => Vec::new(),
         };
-        let params = match network {
-            Network::Devnet => ProtocolParams::devnet_v1(),
-            Network::Testnet | Network::Mainnet => ProtocolParams::mainnet_v1(),
+        // #27: Unified parameter derivation from `GenesisConfig` (applies Devnet 8th-slot
+        // `devnet_overrides` automatically while keeping Mainnet/Testnet locked to `mainnet_v1`).
+        let params = genesis
+            .derive_protocol_params()
+            .map_err(|e| format!("genesis parameter derivation failed: {e:?}"))?;
+        let bootstrap_cfg = match &cli.bootstrap {
+            Some(p) => load_bootstrap_config(p)?,
+            None => BootstrapConfig::empty(),
         };
-        let (peers, lookup) = match &cli.bootstrap {
-            Some(p) => load_bootstrap_peers(p)?,
-            None => (Vec::new(), MemoryLookup::new()),
-        };
-        (genesis, goals, params, peers, lookup)
+        if bootstrap_cfg.is_isolated() {
+            eprintln!(
+                "[WARN][lemmarium-node] Starting in isolated network mode: no --bootstrap peers or \
+                 iroh_relays configured; this node can only accept inbound connections until peers are added"
+            );
+        }
+        (genesis, goals, params, bootstrap_cfg)
     } else {
         unreachable!("validated above that either --devnet-single-node or --genesis is set");
     };
+
+    // #09: Load optional `--recovery-bundle` (`Vec<RecoveryTuple>`) and/or `--recovery` (`recovery.toml`).
+    let mut initial_recoveries: Vec<RecoveryTuple> = Vec::new();
+    if let Some(bundle_path) = &cli.recovery_bundle {
+        initial_recoveries.extend(load_recovery_bundle(bundle_path)?);
+    }
+    if let Some(rec_path) = &cli.recovery {
+        let rec = load_recovery_toml(rec_path)?;
+        if !initial_recoveries.iter().any(|existing| existing == &rec) {
+            initial_recoveries.push(rec);
+        }
+    }
+    for rec in &initial_recoveries {
+        if rec.network != network {
+            return Err(format!(
+                "recovery network {:?} does not match --network {:?}",
+                rec.network, network
+            )
+            .into());
+        }
+    }
+
+    let relay_mode = bootstrap_cfg.relay_mode();
+    let bootstrap_peers = bootstrap_cfg.peers;
+    let lookup = bootstrap_cfg.lookup;
 
     if let Some((cp_h, cp_sha)) = trusted_cp_opt {
         eprintln!(
@@ -558,7 +589,7 @@ async fn run_standalone_node(
     drop(preflight_lock);
 
     let node = Arc::new(
-        LiveP2pNode::start_with_verifier(
+        LiveP2pNode::start_with_verifier_and_recoveries(
             LiveNodeConfig {
                 genesis: genesis.clone(),
                 genesis_goals,
@@ -574,12 +605,14 @@ async fn run_standalone_node(
                 auto_produce_blocks: true,
                 max_auto_height,
                 byzantine: ByzantineMode::Honest,
-                transport: P2pTransportMode::Udp {
+                transport: P2pTransportMode::UdpWithRelay {
                     bind_addr: cli.bind,
                     static_lookup: lookup,
+                    relay_mode,
                 },
             },
             bootstrap_eps,
+            initial_recoveries,
             verifier,
         )
         .await?,
@@ -648,6 +681,9 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    use iroh::address_lookup::memory::MemoryLookup;
+    use lemmarium_protocol::params::ProtocolParams;
+
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     fn temp_main_dir(tag: &str) -> PathBuf {
@@ -673,6 +709,7 @@ mod tests {
             mathlib_manifest_sha256: sha256(b"test-manifest"),
             genesis_seeds: Vec::new(),
             genesis_goals_merkle_root: merkle_root(&[]),
+            devnet_overrides: None,
         };
         let gen_path = dir.join("genesis.cbor");
         assert!(!gen_path.exists());
@@ -705,6 +742,7 @@ mod tests {
             mathlib_manifest_sha256: sha256(b"test-manifest"),
             genesis_seeds: Vec::new(),
             genesis_goals_merkle_root: merkle_root(&[]),
+            devnet_overrides: None,
         };
         let err = persist_devnet_genesis(&dir, &genesis)
             .expect_err("symlink at genesis.cbor must fail closed");
@@ -838,6 +876,7 @@ mod tests {
                 is_archive: false,
             }],
             genesis_goals_merkle_root: merkle_root(&[]),
+            devnet_overrides: None,
         };
 
         let lookup = MemoryLookup::new();
@@ -972,5 +1011,229 @@ mod tests {
         if let Ok(owned) = Arc::try_unwrap(dialer) {
             owned.shutdown().await;
         }
+    }
+
+    #[tokio::test]
+    async fn audit_27_devnet_single_node_genesis_reimport_continues_producing_blocks() {
+        let dir = temp_main_dir("audit27_reimport");
+
+        // Phase 1: Start via `--devnet-single-node`, wait for block h >= 1, then shut down cleanly!
+        let cli1 = Cli::try_parse_from([
+            "lemmarium-node",
+            "--devnet-single-node",
+            "--data-dir",
+            dir.to_str().unwrap(),
+            "--bind",
+            "127.0.0.1:0",
+            "--block-interval-ms",
+            "200",
+            "--round-timeout-ms",
+            "1000",
+            "--max-height",
+            "1",
+            "--max-run-secs",
+            "3",
+        ])
+        .unwrap();
+        let val1 = validate_early_cli(&cli1).unwrap();
+        run_standalone_node(
+            cli1,
+            val1.reward_wallet,
+            val1.trusted_checkpoint,
+            val1.verifier,
+        )
+        .await
+        .expect("devnet-single-node phase 1 must run and persist genesis.cbor");
+
+        let gen_path = dir.join("genesis.cbor");
+        assert!(gen_path.exists(), "genesis.cbor must be persisted on disk");
+        let loaded_gen = load_genesis_file(&gen_path).expect("persisted genesis.cbor must validate");
+        assert!(
+            loaded_gen
+                .devnet_overrides
+                .as_ref()
+                .is_some_and(|ov| ov.allow_single_node_bootstrap == Some(true)),
+            "persisted genesis.cbor must embed SPEC-01:706 allow_single_node_bootstrap override"
+        );
+        let derived_params = loaded_gen.derive_protocol_params().unwrap();
+        assert!(derived_params.allow_single_node_bootstrap);
+        assert_eq!(derived_params.min_genesis_nodes, 1);
+
+        // Phase 2: Restart on the SAME data_dir using ONLY `--network devnet --genesis <genesis.cbor>`
+        // (NO `--devnet-single-node` and NO `--genesis-goals`!), verify it advances past h=1 to h >= 2!
+        let status_path = dir.join("status_phase2.json");
+        let cli2 = Cli::try_parse_from([
+            "lemmarium-node",
+            "--network",
+            "devnet",
+            "--genesis",
+            gen_path.to_str().unwrap(),
+            "--data-dir",
+            dir.to_str().unwrap(),
+            "--bind",
+            "127.0.0.1:0",
+            "--block-interval-ms",
+            "200",
+            "--round-timeout-ms",
+            "1000",
+            "--max-height",
+            "3",
+            "--max-run-secs",
+            "4",
+            "--status-out",
+            status_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        let val2 = validate_early_cli(&cli2).unwrap();
+        run_standalone_node(
+            cli2,
+            val2.reward_wallet,
+            val2.trusted_checkpoint,
+            val2.verifier,
+        )
+        .await
+        .expect("re-imported --genesis node must continue producing blocks cleanly");
+
+        let status_json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&status_path).unwrap()).unwrap();
+        let h_final = status_json["latest_height"].as_u64().unwrap_or(0);
+        assert!(
+            h_final >= 2,
+            "re-imported --genesis node must advance past h=1 to h >= 2, got h={h_final}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn audit_10_bootstrap_toml_multi_addr_failover_connects_second_reachable_addr() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+
+        use iroh::SecretKey;
+        use lemmarium_crypto::{AuthKeypair, BlsSecretKey, SIG_ALG_ED25519};
+
+        let dir = temp_main_dir("audit10_multiaddr");
+        let (a_auth, a_bls, a_iroh) = (
+            AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x61; 32]).unwrap(),
+            BlsSecretKey::keygen_ietf(&[0x62; 32], b"a10-a").unwrap(),
+            SecretKey::from_bytes(&[0x63; 32]),
+        );
+        let (b_auth, b_bls, b_iroh) = (
+            AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x64; 32]).unwrap(),
+            BlsSecretKey::keygen_ietf(&[0x65; 32], b"a10-b").unwrap(),
+            SecretKey::from_bytes(&[0x66; 32]),
+        );
+        let genesis = GenesisConfig {
+            version: 1,
+            network: Network::Devnet,
+            genesis_seed: sha256(b"audit-10-failover"),
+            initial_foundation: "mathlib-v4.36.0".into(),
+            mathlib_manifest_sha256: sha256(b"audit-10-manifest"),
+            genesis_seeds: vec![GenesisSeed {
+                auth_pubkey: a_auth.public_key(),
+                seed_pubkey: a_bls.public_key(),
+                reward_wallet: [0x11; 32],
+                is_archive: false,
+            }],
+            genesis_goals_merkle_root: merkle_root(&[]),
+            devnet_overrides: Some(DevnetOverrides {
+                allow_single_node_bootstrap: Some(true),
+                ..Default::default()
+            }),
+        };
+        let params = genesis.derive_protocol_params().unwrap();
+
+        let seed_node = LiveP2pNode::start(
+            LiveNodeConfig {
+                genesis: genesis.clone(),
+                genesis_goals: Vec::new(),
+                params: params.clone(),
+                lips: LipRegistry::new(),
+                auth_keypair: a_auth,
+                bls_secret: a_bls,
+                iroh_secret: a_iroh,
+                is_archive: false,
+                data_dir: None,
+                round_timeout: Duration::from_secs(5),
+                block_interval: Duration::from_secs(60),
+                auto_produce_blocks: false,
+                max_auto_height: 0,
+                byzantine: ByzantineMode::Honest,
+                transport: P2pTransportMode::Udp {
+                    bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                    static_lookup: MemoryLookup::new(),
+                },
+            },
+            vec![],
+        )
+        .await
+        .unwrap();
+
+        // Bind a dead blackhole UDP port as the FIRST direct_addr, and seed_node's live addr as SECOND!
+        let dead_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let dead_addr = dead_sock.local_addr().unwrap();
+        let live_addr = seed_node
+            .endpoint_addr()
+            .ip_addrs()
+            .next()
+            .copied()
+            .expect("seed_node bound IP addr");
+
+        let boot_toml = format!(
+            "allow_public_iroh_relays = false\nbootstrap_peers = [\n  {{ endpoint_id = \"{}\", node_id = \"{}\", direct_addrs = [\"{}\", \"{}\"] }},\n]\n",
+            seed_node.endpoint_id(),
+            hex::encode(seed_node.node_id()),
+            dead_addr,
+            live_addr,
+        );
+        let boot_path = dir.join("bootstrap.toml");
+        fs::write(&boot_path, boot_toml).unwrap();
+        let boot_cfg = load_bootstrap_config(&boot_path).unwrap();
+        let boot_eps: Vec<EndpointId> = boot_cfg.peers.iter().map(|&(_, ep)| ep).collect();
+        let relay_mode = boot_cfg.relay_mode();
+
+        let dialer = Arc::new(
+            LiveP2pNode::start(
+                LiveNodeConfig {
+                    genesis,
+                    genesis_goals: Vec::new(),
+                    params,
+                    lips: LipRegistry::new(),
+                    auth_keypair: b_auth,
+                    bls_secret: b_bls,
+                    iroh_secret: b_iroh,
+                    is_archive: false,
+                    data_dir: None,
+                    round_timeout: Duration::from_secs(5),
+                    block_interval: Duration::from_secs(60),
+                    auto_produce_blocks: false,
+                    max_auto_height: 0,
+                    byzantine: ByzantineMode::Honest,
+                    transport: P2pTransportMode::UdpWithRelay {
+                        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                        static_lookup: boot_cfg.lookup,
+                        relay_mode,
+                    },
+                },
+                boot_eps,
+            )
+            .await
+            .unwrap(),
+        );
+        for &(nid, ep) in &boot_cfg.peers {
+            dialer.register_known_endpoint(nid, ep).await;
+        }
+        dialer
+            .connect_peer(seed_node.node_id(), seed_node.endpoint_id())
+            .await
+            .expect("multi-addr bootstrap.toml must connect via 2nd reachable direct_addr");
+        assert!(dialer.connected_peers().await.contains(&seed_node.node_id()));
+
+        drop(dead_sock);
+        seed_node.shutdown().await;
+        if let Ok(owned) = Arc::try_unwrap(dialer) {
+            owned.shutdown().await;
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

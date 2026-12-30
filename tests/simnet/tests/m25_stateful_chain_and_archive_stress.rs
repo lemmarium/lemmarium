@@ -490,11 +490,49 @@ fn test_1537_archives_audit_cursor_wraparound_da_cap_and_4seat_guard() {
         genesis_seed: sha256(b"arch1537-seed"),
         initial_foundation: "mathlib-v4.36.0".into(),
         mathlib_manifest_sha256: [0x33; 32],
-        genesis_seeds: seeds,
+        genesis_seeds: seeds[..4].to_vec(),
         genesis_goals_merkle_root: merkle_root(&[]),
+        devnet_overrides: None,
     };
     let (mut store, roots0) = MemStateStore::from_genesis(&genesis, &[], &params).unwrap();
     let gh = genesis.genesis_hash();
+    // Insert the remaining 1,533 synthetic bonded archives directly into `MemStateStore` so
+    // `GenesisConfig` stays within the `SPEC-01:706` `<= 128 KiB` hard ceiling while testing 1,537 archives!
+    for s in &seeds[4..] {
+        let nid = s.node_id();
+        let leaf = RosterNodeLeaf {
+            auth_pubkey: s.auth_pubkey.clone(),
+            seed_pubkey: s.seed_pubkey.clone(),
+            reward_wallet: s.reward_wallet,
+            is_archive: true,
+            joined_block: 0,
+            lease_until_block: params.lease_expiry_blocks,
+            kernel_stack: "lean-cpp-4.36.0".to_string(),
+            supported_foundations_sorted: vec![genesis.initial_foundation.clone()],
+            supported_features_sorted: Vec::new(),
+            leave_deferred: false,
+        };
+        store.put(
+            StateTreeId::Roster,
+            lemmarium_protocol::state_leaves::key_hash32(PREFIX_ROSTER_NODE, &nid),
+            leaf.encode_canonical(),
+        );
+    }
+    let mut gas_leaf = GasSingletonLeaf::decode_canonical(
+        &store
+            .get_leaf(
+                StateTreeId::Gas,
+                &lemmarium_protocol::state_leaves::key_gas_singleton(),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    gas_leaf.active_archives_sorted = seeds.iter().map(GenesisSeed::node_id).collect();
+    store.put(
+        StateTreeId::Gas,
+        lemmarium_protocol::state_leaves::key_gas_singleton(),
+        gas_leaf.encode_canonical(),
+    );
 
     let mut r0 = BTreeMap::new();
     for (k, raw) in store.scan_prefix(StateTreeId::Roster, &[PREFIX_ROSTER_NODE]) {

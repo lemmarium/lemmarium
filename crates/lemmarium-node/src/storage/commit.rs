@@ -21,10 +21,15 @@ use lemmarium_protocol::types::{
 };
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
-use crate::archive::{archivable_chunk_count, decode_wire_zstd, encode_wire_zstd};
+use crate::archive::{
+    STUB_ZSTD_LEVEL, archivable_chunk_count, decode_wire_zstd, encode_wire_zstd_with_level,
+};
 use crate::wal::{ConsensusWal, WalError};
 
-use super::{SqliteChainStore, StorageError, encode_roster_snapshot};
+use super::{
+    SqliteChainStore, StorageError, store_roster_checkpoint_tx,
+    store_roster_delta_or_checkpoint_tx,
+};
 
 /// Outcome of a two-step `SPEC-03 §3.2` block commit: SQLite commit has ALREADY succeeded
 /// whenever `Ok(CommitBlockOutcome)` is returned, while any post-commit WAL truncation failure
@@ -56,7 +61,7 @@ impl SqliteChainStore {
             ));
         }
 
-        let min_seeds = if self.network.is_production() { 4 } else { 1 };
+        let min_seeds = 4usize;
         if recovery.recovery_seeds.len() < min_seeds {
             return Err(StorageError::Protocol(format!(
                 "recovery_seeds count {} below minimum {min_seeds} for {:?}",
@@ -314,7 +319,15 @@ impl SqliteChainStore {
             ],
         )?;
 
-        // 3. Snapshot full post-block Tree 0 (`0x01..0x04, 0x06, 0x07`) & active LIPs[h] for historical lookups & checkpoint snapshots
+        // 3. Snapshot post-block Tree 0 (`0x01..0x04, 0x06, 0x07`) via deduplicated checkpoints &
+        //    compact per-height deltas (`#25`) + active LIPs[h] for historical lookups & snapshots!
+        let tree0_mutations: Vec<(Vec<u8>, Option<Vec<u8>>)> = apply_res
+            .delta
+            .mutations
+            .iter()
+            .filter(|((tree, _), _)| *tree == StateTreeId::Roster)
+            .map(|((_, key), val_opt)| (key.clone(), val_opt.clone()))
+            .collect();
         let roster_entries: Vec<(Vec<u8>, Vec<u8>)> = {
             let mut stmt = tx.prepare(
                 "SELECT key_bytes, val_cbor FROM state_leaves WHERE tree_id = 0 ORDER BY key_bytes ASC",
@@ -324,11 +337,7 @@ impl SqliteChainStore {
             })?;
             rows.collect::<Result<Vec<_>, _>>()?
         };
-        let roster_cbor = encode_roster_snapshot(&roster_entries);
-        tx.execute(
-            "INSERT INTO historical_rosters (height, roster_cbor) VALUES (?1, ?2)",
-            params![h as i64, roster_cbor.as_slice()],
-        )?;
+        store_roster_delta_or_checkpoint_tx(&tx, h, &tree0_mutations, &roster_entries)?;
 
         let active_lips: Vec<u32> = {
             let mut stmt = tx.prepare(
@@ -495,6 +504,10 @@ impl SqliteChainStore {
             }
         }
         debug_assert_eq!(self.current_roots(), apply_res.delta.new_roots);
+        // #25: Enforce hot-node evictable SQLite disk budget & lookback-only roster retention!
+        if !self.is_archive {
+            self.prune_hot_storage_if_needed()?;
+        }
         Ok(())
     }
 
@@ -661,14 +674,11 @@ impl SqliteChainStore {
             )?;
         }
 
-        // 3. Replace `historical_rosters` with verified `rosters_sorted`
+        // 3. Replace `historical_rosters` & `roster_blobs` with verified `rosters_sorted` (`#25`)
         tx.execute("DELETE FROM historical_rosters", [])?;
+        tx.execute("DELETE FROM roster_blobs", [])?;
         for (rh, leaves) in &payload.certified_lookback_window.rosters_sorted {
-            let cbor = encode_roster_snapshot(leaves);
-            tx.execute(
-                "INSERT OR REPLACE INTO historical_rosters (height, roster_cbor) VALUES (?1, ?2)",
-                params![*rh as i64, cbor.as_slice()],
-            )?;
+            store_roster_checkpoint_tx(&tx, *rh, leaves)?;
         }
 
         // 4. Rebuild `active_lips_history` from Tree 0 `0x04` leaves for every lookback roster height
@@ -769,7 +779,7 @@ impl SqliteChainStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut count = 0usize;
         for (cid, stub_utf8) in &payload.active_stubs_sorted {
-            let stub_zstd = encode_wire_zstd(stub_utf8)
+            let stub_zstd = encode_wire_zstd_with_level(stub_utf8, STUB_ZSTD_LEVEL)
                 .map_err(|e| StorageError::Protocol(format!("stub bundle zstd encode: {e}")))?;
             let axioms_json = axioms_by_cid
                 .get(cid)

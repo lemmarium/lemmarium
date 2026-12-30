@@ -1,6 +1,7 @@
 //! Async HTTP JSON-RPC 2.0, Binary Bundle Chunk, Admin RPC, and WebSocket Subscription Client
 //! hardened against OOM / redirect / timeout / protocol-violation attacks (`P3C-07`, `R2C-09`, `R3C-05`).
 
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -164,14 +165,66 @@ pub(crate) async fn read_next_ws_json(
     }
 }
 
-/// Build a hardened `reqwest::Client` with redirects disabled and strict connect/request timeouts.
-pub(crate) fn build_hardened_http_client() -> reqwest::Client {
+/// Return `true` iff `url` is a valid `http://` or `https://` URL whose parsed host is strictly
+/// local loopback (`127.0.0.0/8`, `[::1]`, IPv4-mapped `[::ffff:127.0.0.0/8]`, or case-insensitive
+/// `localhost` with optional single trailing root dot).
+///
+/// Uses `reqwest::Url::parse` (the exact WHATWG URL parser used by `reqwest`) so userinfo tricks
+/// (`http://127.0.0.1@evil.com`), lookalike domains (`http://localhost.evil.com`,
+/// `http://127.0.0.1.evil.com`), unspecified addresses (`0.0.0.0`, `[::]`), and non-HTTP schemes
+/// are never misclassified as loopback (`Audit #33`).
+pub(crate) fn is_loopback_http_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if let Ok(v4) = host.parse::<Ipv4Addr>() {
+        return v4.is_loopback();
+    }
+    if let Some(v6_str) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return v6_str.parse::<Ipv6Addr>().is_ok_and(|v6| {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        });
+    }
+    let trimmed_root_dot = host.strip_suffix('.').unwrap_or(host);
+    trimmed_root_dot.eq_ignore_ascii_case("localhost")
+}
+
+fn build_hardened_http_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS))
         .timeout(Duration::from_secs(HTTP_REQUEST_TIMEOUT_SECS))
+}
+
+/// Build a hardened `reqwest::Client` with redirects disabled and strict connect/request timeouts,
+/// preserving default environment proxy discovery for remote endpoints.
+pub(crate) fn build_hardened_http_client() -> reqwest::Client {
+    build_hardened_http_client_builder()
         .build()
         .expect("hardened reqwest client builder")
+}
+
+/// Build a hardened `reqwest::Client` tailored to `url` (`Audit #33`):
+/// - Keeps redirect refusal and strict connect/request timeouts.
+/// - Explicitly calls `.no_proxy()` for loopback endpoints (`127.0.0.0/8`, `[::1]`, `localhost`) so
+///   environment `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` never break local RPC, Admin RPC,
+///   health probes, or bundle downloads.
+/// - Preserves default environment proxy discovery for non-loopback remote endpoints.
+pub(crate) fn build_hardened_http_client_for_url(url: &str) -> reqwest::Client {
+    if is_loopback_http_url(url) {
+        build_hardened_http_client_builder()
+            .no_proxy()
+            .build()
+            .expect("hardened loopback reqwest client builder")
+    } else {
+        build_hardened_http_client()
+    }
 }
 
 /// Stream-read an HTTP response body enforcing a hard byte ceiling BEFORE buffering (`P3C-07`).
@@ -213,9 +266,10 @@ pub struct RpcClient {
 
 impl RpcClient {
     pub fn new(base_url: &str) -> Self {
+        let base_url = base_url.trim_end_matches('/').to_string();
         Self {
-            http: build_hardened_http_client(),
-            base_url: base_url.trim_end_matches('/').to_string(),
+            http: build_hardened_http_client_for_url(&base_url),
+            base_url,
         }
     }
 
@@ -684,6 +738,185 @@ mod tests {
         assert!(
             elapsed <= Duration::from_millis(400),
             "Ping keepalive loop MUST terminate within overall deadline (<= 400ms), took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn audit33_is_loopback_http_url_classifies_hosts_strictly() {
+        for url in [
+            "http://127.0.0.1",
+            "http://127.0.0.1:8545",
+            "https://127.0.0.1:8545/health",
+            "http://127.0.0.2:8545",
+            "http://127.255.255.254:8546/",
+            "http://localhost",
+            "http://localhost:8545",
+            "https://LOCALHOST.",
+            "http://LocalHost.:8545/health",
+            "http://[::1]:8545",
+            "https://[::1]/",
+            "http://[0:0:0:0:0:0:0:1]:8545",
+            "http://[::ffff:127.0.0.1]:8545",
+            "  HTTP://127.0.0.1:8545  ",
+        ] {
+            assert!(
+                is_loopback_http_url(url),
+                "expected loopback classification for '{url}'"
+            );
+        }
+
+        for url in [
+            "http://localhost.attacker.com",
+            "http://localhost.evil.com:8545",
+            "http://127.0.0.1.evil.com:8545",
+            "http://sub.localhost:8545",
+            "http://localhost..:8545",
+            "http://127.0.0.1@evil.com:8545",
+            "http://localhost@evil.com:8545",
+            "https://rpc1.lemmarium.org",
+            "http://192.168.1.10:8545",
+            "http://10.0.0.1:8545",
+            "http://0.0.0.0:8545",
+            "http://[::]:8545",
+            "ftp://127.0.0.1:8545",
+            "ws://127.0.0.1:8545",
+            "127.0.0.1:8545",
+            "localhost:8545",
+            "",
+        ] {
+            assert!(
+                !is_loopback_http_url(url),
+                "expected NON-loopback classification for '{url}'"
+            );
+        }
+    }
+
+    async fn spawn_tagged_http_server(
+        bind_addr: &str,
+        tag: &'static str,
+    ) -> std::io::Result<String> {
+        let listener = TcpListener::bind(bind_addr).await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 4096];
+                    let _ = stream.read(&mut req_buf).await;
+                    let body = json!({ "status": "ok", "via": tag }).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        let host_port = match addr {
+            std::net::SocketAddr::V4(v4) => format!("{}:{}", v4.ip(), v4.port()),
+            std::net::SocketAddr::V6(v6) => format!("[{}]:{}", v6.ip(), v6.port()),
+        };
+        Ok(format!("http://{host_port}"))
+    }
+
+    #[tokio::test]
+    async fn audit33_loopback_bypasses_env_proxy_and_remote_honors_env_proxy() {
+        const ENV_V4: &str = "LMR_AUDIT33_CHILD_V4_URL";
+        const ENV_V6: &str = "LMR_AUDIT33_CHILD_V6_URL";
+
+        // Child process mode: inherits HTTP_PROXY / HTTPS_PROXY / ALL_PROXY pointing to the local
+        // mock proxy server (and NO_PROXY removed), without any `unsafe` env mutation.
+        if let Ok(v4_url) = std::env::var(ENV_V4) {
+            // Control check: default proxy-aware client (`build_hardened_http_client`) IS
+            // intercepted by `HTTP_PROXY` (reproducing Audit #33 when `.no_proxy()` is omitted).
+            let control_resp = build_hardened_http_client()
+                .get(format!("{v4_url}/health"))
+                .send()
+                .await
+                .expect("control request through mock HTTP_PROXY must succeed");
+            let control_body: Value = control_resp.json().await.unwrap();
+            assert_eq!(
+                control_body["via"], "mock-proxy",
+                "expected env HTTP_PROXY to intercept unguarded client, got: {control_body}"
+            );
+
+            // 1. IPv4 loopback (`127.0.0.1`) MUST bypass env proxy via `.no_proxy()`.
+            let (code_v4, body_v4) = RpcClient::new(&v4_url).get_health().await.unwrap();
+            assert_eq!(code_v4, 200);
+            assert_eq!(
+                body_v4["via"], "direct-v4",
+                "IPv4 loopback RPC must bypass HTTP_PROXY, got: {body_v4}"
+            );
+
+            // 2. IPv6 loopback (`[::1]`) MUST bypass env proxy via `.no_proxy()`.
+            if let Ok(v6_url) = std::env::var(ENV_V6) {
+                let (code_v6, body_v6) = RpcClient::new(&v6_url).get_health().await.unwrap();
+                assert_eq!(code_v6, 200);
+                assert_eq!(
+                    body_v6["via"], "direct-v6",
+                    "IPv6 loopback RPC must bypass HTTP_PROXY, got: {body_v6}"
+                );
+            }
+
+            // 3. Remote non-loopback endpoint MUST continue honoring `HTTP_PROXY`.
+            let (code_remote, body_remote) =
+                RpcClient::new("http://remote-audit33.invalid:8545")
+                    .get_health()
+                    .await
+                    .unwrap();
+            assert_eq!(code_remote, 200);
+            assert_eq!(
+                body_remote["via"], "mock-proxy",
+                "remote RPC must still honor env HTTP_PROXY, got: {body_remote}"
+            );
+            return;
+        }
+
+        // Parent process mode: spin up live direct loopback servers + local mock proxy, then run
+        // this exact test in an isolated child process with proxy env vars explicitly configured.
+        let v4_url = spawn_tagged_http_server("127.0.0.1:0", "direct-v4")
+            .await
+            .unwrap();
+        let v6_url_opt = spawn_tagged_http_server("[::1]:0", "direct-v6").await.ok();
+        let proxy_url = spawn_tagged_http_server("127.0.0.1:0", "mock-proxy")
+            .await
+            .unwrap();
+
+        let exe = std::env::current_exe().expect("locate test binary");
+        let mut cmd = tokio::process::Command::new(exe);
+        cmd.arg("--exact")
+            .arg("rpc_client::tests::audit33_loopback_bypasses_env_proxy_and_remote_honors_env_proxy")
+            .arg("--nocapture")
+            .env("HTTP_PROXY", &proxy_url)
+            .env("http_proxy", &proxy_url)
+            .env("HTTPS_PROXY", &proxy_url)
+            .env("https_proxy", &proxy_url)
+            .env("ALL_PROXY", &proxy_url)
+            .env("all_proxy", &proxy_url)
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .env(ENV_V4, &v4_url);
+        if let Some(v6_url) = v6_url_opt {
+            cmd.env(ENV_V6, v6_url);
+        } else {
+            cmd.env_remove(ENV_V6);
+        }
+
+        let output = cmd.output().await.expect("spawn proxy isolation child test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "proxy isolation child test failed (status={}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "expected child test harness to execute exactly 1 test:\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
     }
 }

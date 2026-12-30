@@ -41,6 +41,14 @@ pub use pack_seal::{
 };
 
 pub const WIRE_ZSTD_LEVEL: i32 = 3;
+/// Default compression level for `lemmarium-cli` proof submissions (`TODO §6`, `SPEC-01 §0.2 #5`).
+pub const CLI_SUBMIT_ZSTD_DEFAULT_LEVEL: i32 = 6;
+/// Escalation levels tried when a CLI submission exceeds the `64 KiB` wire entry budget (`TODO §6`).
+pub const CLI_SUBMIT_ZSTD_ESCALATION_LEVELS: [i32; 2] = [15, 19];
+/// Compression level for network-resident `0x80` `stub_lean_zstd` outputs (`TODO §6`).
+pub const STUB_ZSTD_LEVEL: i32 = 9;
+/// Compression level for offline Epoch bundles & `genesis-goals.cbor.zst` (`TODO §6`).
+pub const OFFLINE_BUNDLE_ZSTD_LEVEL: i32 = 12;
 pub const WIRE_ZSTD_WINDOW_LOG: u32 = 19; // 512 KiB (`SPEC-03 §3.1`)
 pub const MAX_WIRE_ZSTD_BYTES: usize = 262_656; // 256 KiB + 512 B
 pub const MAX_RAW_BLOB_BYTES: usize = 262_144; // 256 KiB
@@ -109,12 +117,21 @@ pub(crate) fn archivable_chunk_count(raw_bytes: u32) -> u64 {
     (raw_bytes as u64).div_ceil(CHUNK_SIZE_BYTES as u64).max(1)
 }
 
-/// Internal bounded streaming Zstd compressor (`level = 3`, `window_log = 19`).
-pub(crate) fn zstd_compress_bounded(raw: &[u8]) -> Result<Vec<u8>, std::io::Error> {
-    let mut enc = zstd::stream::write::Encoder::new(Vec::new(), WIRE_ZSTD_LEVEL)?;
+/// Internal bounded streaming Zstd compressor with explicit level (`window_log = 19`, single frame, no dict).
+pub(crate) fn zstd_compress_bounded_with_level(
+    raw: &[u8],
+    level: i32,
+) -> Result<Vec<u8>, std::io::Error> {
+    let mut enc = zstd::stream::write::Encoder::new(Vec::new(), level)?;
     enc.window_log(WIRE_ZSTD_WINDOW_LOG)?;
     enc.write_all(raw)?;
     enc.finish()
+}
+
+/// Internal bounded streaming Zstd compressor (`level = 3`, `window_log = 19`).
+#[cfg(test)]
+pub(crate) fn zstd_compress_bounded(raw: &[u8]) -> Result<Vec<u8>, std::io::Error> {
+    zstd_compress_bounded_with_level(raw, WIRE_ZSTD_LEVEL)
 }
 
 /// Internal bounded streaming single-frame Zstd decompressor (`window_log <= 19`,
@@ -143,9 +160,9 @@ pub(crate) fn zstd_decompress_bounded(
     Ok(Some(out))
 }
 
-/// Encode raw source/statement/evidence bytes into standard wire Zstd (`SPEC-03 §3.1`):
-/// single frame, no dictionary, `level = 3`, `window_log <= 19` (`512 KiB`), `<= 262,656 B`.
-pub fn encode_wire_zstd(raw: &[u8]) -> Result<Vec<u8>, ArchiveError> {
+/// Encode raw source/statement/evidence bytes into standard wire Zstd (`SPEC-01 §0.2 #5`, `SPEC-03 §3.1`)
+/// at an explicit compression `level`: single frame, no dictionary, `window_log <= 19` (`512 KiB`), `<= 262,656 B`.
+pub fn encode_wire_zstd_with_level(raw: &[u8], level: i32) -> Result<Vec<u8>, ArchiveError> {
     if raw.is_empty() {
         return Err(ArchiveError::IntegrityMismatch("empty blob forbidden"));
     }
@@ -155,7 +172,8 @@ pub fn encode_wire_zstd(raw: &[u8]) -> Result<Vec<u8>, ArchiveError> {
             max: MAX_RAW_BLOB_BYTES,
         });
     }
-    let out = zstd_compress_bounded(raw).map_err(|e| ArchiveError::Zstd(e.to_string()))?;
+    let out =
+        zstd_compress_bounded_with_level(raw, level).map_err(|e| ArchiveError::Zstd(e.to_string()))?;
     if out.len() > MAX_WIRE_ZSTD_BYTES {
         return Err(ArchiveError::PayloadTooLarge {
             actual: out.len(),
@@ -163,6 +181,12 @@ pub fn encode_wire_zstd(raw: &[u8]) -> Result<Vec<u8>, ArchiveError> {
         });
     }
     Ok(out)
+}
+
+/// Encode raw source/statement/evidence bytes into standard wire Zstd (`SPEC-03 §3.1`):
+/// single frame, no dictionary, `level = 3`, `window_log <= 19` (`512 KiB`), `<= 262,656 B`.
+pub fn encode_wire_zstd(raw: &[u8]) -> Result<Vec<u8>, ArchiveError> {
+    encode_wire_zstd_with_level(raw, WIRE_ZSTD_LEVEL)
 }
 
 /// Streaming bounded single-frame wire Zstd decoder enforcing `window_log <= 19` (`512 KiB`),
@@ -191,8 +215,8 @@ pub fn decode_wire_zstd(zstd_bytes: &[u8], max_raw_bytes: usize) -> Result<Vec<u
 
 /// Encode canonical CBOR `genesis-goals` bytes into a single-frame Zstd archive (`SPEC-01:707`):
 /// `1 ..= 16 MiB` raw (`MAX_GENESIS_GOALS_RAW_BYTES`, allowing empty canonical CBOR array `0x80`),
-/// single frame, no dictionary, `level = 3`, `window_log <= 19` (`512 KiB`), and
-/// `<= 1 MiB` compressed (`MAX_GENESIS_GOALS_ZSTD_BYTES`).
+/// single frame, no dictionary, `level = 12` (`OFFLINE_BUNDLE_ZSTD_LEVEL`), `window_log <= 19` (`512 KiB`),
+/// and `<= 1 MiB` compressed (`MAX_GENESIS_GOALS_ZSTD_BYTES`).
 pub fn encode_genesis_goals_zstd(raw: &[u8]) -> Result<Vec<u8>, ArchiveError> {
     if raw.is_empty() {
         return Err(ArchiveError::IntegrityMismatch(
@@ -205,7 +229,8 @@ pub fn encode_genesis_goals_zstd(raw: &[u8]) -> Result<Vec<u8>, ArchiveError> {
             max: MAX_GENESIS_GOALS_RAW_BYTES,
         });
     }
-    let out = zstd_compress_bounded(raw).map_err(|e| ArchiveError::Zstd(e.to_string()))?;
+    let out = zstd_compress_bounded_with_level(raw, OFFLINE_BUNDLE_ZSTD_LEVEL)
+        .map_err(|e| ArchiveError::Zstd(e.to_string()))?;
     if out.len() > MAX_GENESIS_GOALS_ZSTD_BYTES {
         return Err(ArchiveError::PayloadTooLarge {
             actual: out.len(),
@@ -994,5 +1019,53 @@ mod tests {
             decode_genesis_goals_zstd(&two_frames),
             Err(ArchiveError::Zstd(_))
         ));
+    }
+
+    #[test]
+    fn tiered_zstd_levels_3_6_9_12_15_19_roundtrip_and_shrink_repetitive_lean_payloads() {
+        let mut lean_bundle = Vec::with_capacity(96 * 1024);
+        for i in 0..300u32 {
+            lean_bundle.extend_from_slice(
+                format!(
+                    "theorem lemmarium_stub_{i:04} (n : Nat) : n + {m} = {m} + n := by omega\n\
+                     -- dependency_anchor: Mathlib.Data.Nat.Prime.Defs section_{s}\n",
+                    m = i % 17,
+                    s = i % 23
+                )
+                .as_bytes(),
+            );
+        }
+        let z3 = encode_wire_zstd_with_level(&lean_bundle, WIRE_ZSTD_LEVEL).unwrap();
+        let z6 = encode_wire_zstd_with_level(&lean_bundle, CLI_SUBMIT_ZSTD_DEFAULT_LEVEL).unwrap();
+        let z9 = encode_wire_zstd_with_level(&lean_bundle, STUB_ZSTD_LEVEL).unwrap();
+        let z12 = encode_wire_zstd_with_level(&lean_bundle, OFFLINE_BUNDLE_ZSTD_LEVEL).unwrap();
+        let z15 = encode_wire_zstd_with_level(&lean_bundle, CLI_SUBMIT_ZSTD_ESCALATION_LEVELS[0])
+            .unwrap();
+        let z19 = encode_wire_zstd_with_level(&lean_bundle, CLI_SUBMIT_ZSTD_ESCALATION_LEVELS[1])
+            .unwrap();
+
+        for (lvl, z) in [
+            (WIRE_ZSTD_LEVEL, &z3),
+            (CLI_SUBMIT_ZSTD_DEFAULT_LEVEL, &z6),
+            (STUB_ZSTD_LEVEL, &z9),
+            (OFFLINE_BUNDLE_ZSTD_LEVEL, &z12),
+            (CLI_SUBMIT_ZSTD_ESCALATION_LEVELS[0], &z15),
+            (CLI_SUBMIT_ZSTD_ESCALATION_LEVELS[1], &z19),
+        ] {
+            let decoded = decode_wire_zstd(z, lean_bundle.len()).unwrap();
+            assert_eq!(decoded, lean_bundle, "roundtrip failed at zstd level {lvl}");
+        }
+        assert!(
+            z12.len() <= z3.len(),
+            "level 12 ({} B) should be <= level 3 ({} B)",
+            z12.len(),
+            z3.len()
+        );
+        assert!(
+            z19.len() <= z6.len(),
+            "level 19 ({} B) should be <= level 6 ({} B)",
+            z19.len(),
+            z6.len()
+        );
     }
 }

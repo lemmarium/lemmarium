@@ -1,5 +1,6 @@
 //! Deterministic multi-process WAN cluster runner (`--cluster <path> --index <N>`).
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -23,6 +24,10 @@ use serde::{Deserialize, Serialize};
 use crate::{attach_services, run_event_loop};
 
 use super::Cli;
+
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct ClusterNodeSpec {
@@ -52,6 +57,10 @@ pub(crate) struct ClusterConfig {
     pub(crate) heavy_block_height: u64,
     #[serde(default)]
     pub(crate) heavy_block_tx_count: usize,
+    /// When `false` (or `--cold-discovery` is passed), `MemoryLookup` and `known_endpoints` are
+    /// seeded ONLY with each node's sparse `gossip_bootstrap ∪ peers` instead of all cluster nodes (`#32`).
+    #[serde(default = "default_true")]
+    pub(crate) preseed_directory: bool,
     pub(crate) nodes: Vec<ClusterNodeSpec>,
 }
 
@@ -121,6 +130,30 @@ pub(crate) fn build_heavy_mldsa_airdrop_body(
 pub(crate) fn build_cluster_genesis_and_peers(
     cluster: &ClusterConfig,
 ) -> (GenesisConfig, Vec<PeerInfo>, MemoryLookup) {
+    build_cluster_genesis_and_peers_scoped(cluster, None, true)
+}
+
+/// Build cluster `GenesisConfig`, peer IDs, and `MemoryLookup`, optionally restricting `lookup`
+/// to ONLY `for_node_idx`'s sparse initial bootstrap + wire neighbors when `preseed_directory == false` (`#32`).
+pub(crate) fn build_cluster_genesis_and_peers_scoped(
+    cluster: &ClusterConfig,
+    for_node_idx: Option<usize>,
+    preseed_directory: bool,
+) -> (GenesisConfig, Vec<PeerInfo>, MemoryLookup) {
+    let allowed_seed_indices: Option<BTreeSet<usize>> = if preseed_directory {
+        None
+    } else if let Some(my_idx) = for_node_idx
+        && let Some(spec) = cluster.nodes.iter().find(|n| n.idx == my_idx)
+    {
+        let mut set = BTreeSet::new();
+        set.insert(my_idx);
+        set.extend(spec.gossip_bootstrap.iter().copied());
+        set.extend(spec.peers.iter().copied());
+        Some(set)
+    } else {
+        None
+    };
+
     let mut seeds = Vec::with_capacity(cluster.nodes.len());
     let mut peer_infos = Vec::with_capacity(cluster.nodes.len());
     let lookup = MemoryLookup::new();
@@ -135,8 +168,13 @@ pub(crate) fn build_cluster_genesis_and_peers(
             reward_wallet: sha256(&[(spec.idx as u8), (spec.idx >> 8) as u8]),
             is_archive: spec.is_archive,
         });
-        let ep_addr = EndpointAddr::from_parts(ep_id, [TransportAddr::Ip(spec.addr)]);
-        lookup.add_endpoint_info(ep_addr);
+        if allowed_seed_indices
+            .as_ref()
+            .is_none_or(|allowed| allowed.contains(&spec.idx))
+        {
+            let ep_addr = EndpointAddr::from_parts(ep_id, [TransportAddr::Ip(spec.addr)]);
+            lookup.add_endpoint_info(ep_addr);
+        }
         peer_infos.push((spec.idx, nid, ep_id));
     }
     seeds.sort_by_key(GenesisSeed::node_id);
@@ -149,6 +187,7 @@ pub(crate) fn build_cluster_genesis_and_peers(
         mathlib_manifest_sha256: [0x33; 32],
         genesis_seeds: seeds,
         genesis_goals_merkle_root: merkle_root(&[]),
+        devnet_overrides: None,
     };
     (genesis, peer_infos, lookup)
 }
@@ -161,6 +200,7 @@ pub(crate) async fn run_cluster_node(
     let cluster: ClusterConfig = serde_json::from_slice(&fs::read(&cluster_path)?)?;
     let my_idx = cli.index.ok_or("missing --index for --cluster mode")?;
     let max_run_secs = cli.max_run_secs.unwrap_or(120);
+    let preseed_dir = cluster.preseed_directory && !cli.cold_discovery;
 
     let my_spec = cluster
         .nodes
@@ -172,7 +212,8 @@ pub(crate) async fn run_cluster_node(
     let mut params = ProtocolParams::devnet_v1();
     params.steady_witness_count = cluster.witness_count;
 
-    let (genesis, peer_infos, lookup) = build_cluster_genesis_and_peers(&cluster);
+    let (genesis, peer_infos, lookup) =
+        build_cluster_genesis_and_peers_scoped(&cluster, Some(my_idx), preseed_dir);
     let gh = genesis.genesis_hash();
     let (my_auth, my_bls, my_iroh_sk) = derive_cluster_node_keys(my_idx);
 
@@ -226,10 +267,22 @@ pub(crate) async fn run_cluster_node(
 
     let services = attach_services(&node, &cli, &cli.data_dir).await?;
 
-    // Register ALL cluster peers in `known_endpoints` directory (without dialing!) so dynamically
-    // VRF-elected witnesses for any height can open on-demand BFT streams even on a sparse overlay!
+    // Register known endpoints: full cluster when `preseed_dir == true` (pre-seeded propagation
+    // benchmark), or ONLY sparse `gossip_bootstrap ∪ peers` when `preseed_dir == false` (`#32` cold discovery)!
+    let cold_seed_set: Option<BTreeSet<usize>> = if preseed_dir {
+        None
+    } else {
+        let mut s = BTreeSet::new();
+        s.extend(my_spec.gossip_bootstrap.iter().copied());
+        s.extend(my_spec.peers.iter().copied());
+        Some(s)
+    };
     for &(idx, nid, ep_id) in &peer_infos {
-        if idx != my_idx {
+        if idx != my_idx
+            && cold_seed_set
+                .as_ref()
+                .is_none_or(|allowed| allowed.contains(&idx))
+        {
             node.register_known_endpoint(nid, ep_id).await;
         }
     }
@@ -314,4 +367,52 @@ pub(crate) async fn run_cluster_node(
         owned.shutdown().await;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audit_32_cold_discovery_restricts_memory_lookup_to_sparse_neighbors_only() {
+        let mut nodes = Vec::new();
+        for idx in 0..8usize {
+            nodes.push(ClusterNodeSpec {
+                idx,
+                addr: format!("127.0.0.1:{}", 19000 + idx).parse().unwrap(),
+                is_archive: idx < 2,
+                byzantine: String::new(),
+                peers: vec![(idx + 1) % 8],
+                gossip_bootstrap: vec![(idx + 2) % 8],
+            });
+        }
+        let cfg = ClusterConfig {
+            witness_count: 5,
+            target_height: 3,
+            round_timeout_ms: 4_000,
+            block_interval_ms: 1_000,
+            heavy_block_height: 0,
+            heavy_block_tx_count: 0,
+            preseed_directory: false,
+            nodes,
+        };
+
+        let (_, peer_infos, cold_lookup) = build_cluster_genesis_and_peers_scoped(&cfg, Some(0), false);
+        for &(idx, _, ep) in &peer_infos {
+            let expected_present = matches!(idx, 0..=2);
+            assert_eq!(
+                cold_lookup.get_endpoint_info(ep).is_some(),
+                expected_present,
+                "cold lookup mismatch for peer idx={idx}"
+            );
+        }
+
+        let (_, _, full_lookup) = build_cluster_genesis_and_peers_scoped(&cfg, Some(0), true);
+        for &(idx, _, ep) in &peer_infos {
+            assert!(
+                full_lookup.get_endpoint_info(ep).is_some(),
+                "preseeded lookup must contain peer idx={idx}"
+            );
+        }
+    }
 }

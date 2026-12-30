@@ -275,6 +275,7 @@ impl SimNet {
             mathlib_manifest_sha256: sha256(b"mathlib-v4.36.0-manifest"),
             genesis_seeds: seeds,
             genesis_goals_merkle_root: goals_root,
+            devnet_overrides: None,
         };
 
         let mut nodes = BTreeMap::new();

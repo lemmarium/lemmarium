@@ -80,7 +80,7 @@ pub(crate) struct Cli {
     #[arg(long, value_enum, default_value_t = NetworkArg::Devnet)]
     pub(crate) network: NetworkArg,
 
-    /// Path to canonical CBOR `GenesisConfig` file (required for multi-node join without `--cluster`)
+    /// Path to `genesis.json` (`SPEC-01 §5.1`) or canonical CBOR `genesis.cbor` (required for multi-node join without `--cluster`)
     #[arg(long)]
     pub(crate) genesis: Option<PathBuf>,
 
@@ -88,9 +88,17 @@ pub(crate) struct Cli {
     #[arg(long)]
     pub(crate) genesis_goals: Option<PathBuf>,
 
-    /// Optional path to JSON bootstrap peer list (`[{ node_id, endpoint_id, addr }, ...]`)
+    /// Optional path to `bootstrap.toml` (`SPEC-01 §5.3`, multi-address + relay signaling) or legacy JSON peer array
     #[arg(long)]
     pub(crate) bootstrap: Option<PathBuf>,
+
+    /// Optional path to `SPEC-04 §4.2` 6-field social-recovery `recovery.toml` (activates at `halt_block`)
+    #[arg(long)]
+    pub(crate) recovery: Option<PathBuf>,
+
+    /// Optional path to `SPEC-01 §3.3` ordered canonical CBOR `recovery_bundle.cbor` (`Vec<RecoveryTuple>`)
+    #[arg(long)]
+    pub(crate) recovery_bundle: Option<PathBuf>,
 
     /// Local UDP bind address for QUIC BBRv3 P2P transport (use `:0` for ephemeral port)
     #[arg(long, default_value = "127.0.0.1:9000")]
@@ -236,6 +244,11 @@ pub(crate) struct Cli {
     /// Pre-generate shared heavy ML-DSA-44 `BlockBody` CBOR once from `--cluster` and exit
     #[arg(long)]
     pub(crate) gen_heavy_body: Option<PathBuf>,
+
+    /// Disable full-cluster directory pre-seeding in `--cluster` mode (only seed each node's
+    /// sparse `gossip_bootstrap` + `peers` so the remaining peers are discovered cold via PeerDir, `#32`)
+    #[arg(long)]
+    pub(crate) cold_discovery: bool,
 }
 
 impl Cli {

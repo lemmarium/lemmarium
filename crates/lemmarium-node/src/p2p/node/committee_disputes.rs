@@ -23,9 +23,9 @@ use lemmarium_protocol::executor::{
 use lemmarium_protocol::merkle::chunk_root;
 use lemmarium_protocol::params::ProtocolParams;
 use lemmarium_protocol::state_leaves::{
-    CaseLeaf, GasSingletonLeaf, GoalLeaf, Hash32Leaf, PREFIX_CASE, PREFIX_GOAL,
+    CaseLeaf, GasSingletonLeaf, GoalLeaf, Hash32Leaf, LipStateLeaf, PREFIX_CASE, PREFIX_GOAL,
     PREFIX_MODULE_LOCK, PREFIX_REJECT, PREFIX_STUB, PREFIX_WALLET, StubLeaf, WalletLeaf,
-    key_gas_singleton, key_hash32, key_str,
+    key_gas_singleton, key_hash32, key_lip, key_str,
 };
 use lemmarium_protocol::state_view::{StateTreeId, StateView};
 use lemmarium_protocol::types::{
@@ -74,7 +74,124 @@ const MAX_AGGREGATE_ENVELOPE_RAW_BYTES: u64 = 384 * 1024;
 const MAX_STUB_LEAN_RAW_BYTES: usize = 65_536;
 const MAX_TRANSITIVE_DEPS: usize = 512;
 
+/// Local operator LIP Epoch Feature Gate signaling policy (`#30`, `SPEC-01:291`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalLipSignal {
+    pub lip_id: u32,
+    /// Inclusive starting epoch when local node begins signaling `lip_id`.
+    pub signal_start_epoch: u64,
+    /// Inclusive final epoch for signaling `lip_id` (withdrawn automatically once `cur_epoch > signal_expire_epoch`).
+    pub signal_expire_epoch: u64,
+}
+
+/// Authoritative local desired capability & LIP signaling target for `0x32 NODE_HEARTBEAT`
+/// (`#30`, `SPEC-01:289-291`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalHeartbeatTarget {
+    pub is_archive: bool,
+    pub supported_foundations: Vec<String>,
+    pub lip_signals: Vec<LocalLipSignal>,
+}
+
+impl LocalHeartbeatTarget {
+    pub fn normalized_foundations(&self, fallback: &[String]) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .supported_foundations
+            .iter()
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+        out.dedup();
+        out.truncate(4);
+        if out.is_empty() {
+            out = fallback.to_vec();
+            out.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+            out.dedup();
+            out.truncate(4);
+        }
+        out
+    }
+
+    /// Compute the canonical ascending unique `supported_features` list for `next_h`,
+    /// keeping ONLY LIPs whose `[signal_start_epoch, signal_expire_epoch]` voting window covers
+    /// `cur_epoch` and that have NOT yet reached on-chain `0x04` `LOCKED_IN`/`ACTIVE` (`SPEC-01:291`).
+    pub fn effective_features_at(&self, store: &SqliteChainStore, next_h: u64) -> Vec<u32> {
+        let bpe = store.base_params().blocks_per_epoch.max(1);
+        let cur_epoch = next_h / bpe;
+        let mut feats = Vec::new();
+        for sig in &self.lip_signals {
+            if sig.lip_id == 0 {
+                continue;
+            }
+            if cur_epoch < sig.signal_start_epoch || cur_epoch > sig.signal_expire_epoch {
+                continue;
+            }
+            let already_locked_or_active = store
+                .get_leaf(StateTreeId::Roster, &key_lip(sig.lip_id))
+                .and_then(|raw| LipStateLeaf::decode_canonical(&raw).ok())
+                .is_some_and(|leaf| {
+                    leaf.status == LipStateLeaf::STATUS_LOCKED_IN
+                        || leaf.status == LipStateLeaf::STATUS_ACTIVE
+                });
+            if !already_locked_or_active {
+                feats.push(sig.lip_id);
+            }
+        }
+        feats.sort_unstable();
+        feats.dedup();
+        feats.truncate(32);
+        feats
+    }
+}
+
+/// Confirmation & 2-block re-anchor tracker for in-flight local `0x32 NODE_HEARTBEAT` (`#30`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::p2p) struct PendingLocalHeartbeat {
+    pub(super) sent_at_height: u64,
+    pub(super) is_archive: bool,
+    pub(super) supported_foundations: Vec<String>,
+    pub(super) supported_features: Vec<u32>,
+    pub(super) sealed_sectors: u64,
+    pub(super) clear_deferred: bool,
+}
+
 impl LiveP2pNode {
+    /// Inspect the local operator's desired `0x32 NODE_HEARTBEAT` capability & LIP signal target (`#30`).
+    pub fn local_heartbeat_target(&self) -> LocalHeartbeatTarget {
+        self.inner
+            .core
+            .lock()
+            .unwrap()
+            .local_heartbeat_target
+            .clone()
+    }
+
+    /// Update the local desired `0x32 NODE_HEARTBEAT` capability & LIP signal target (`#30`).
+    pub fn set_local_heartbeat_target(&self, target: LocalHeartbeatTarget) {
+        let mut core = self.inner.core.lock().unwrap();
+        core.local_heartbeat_target = target;
+    }
+
+    /// Toggle local archive capability intent at runtime (`#30`: auto-heartbeat will promptly
+    /// emit `0x32(is_archive = false, seal_commitment_opt = None)` even under steady block production!).
+    pub fn set_local_archive_intent(&self, is_archive: bool) {
+        let mut core = self.inner.core.lock().unwrap();
+        core.local_heartbeat_target.is_archive = is_archive;
+    }
+
+    /// Update local verified foundations advertised in `0x32 NODE_HEARTBEAT` (`#30`).
+    pub fn set_local_supported_foundations(&self, foundations: Vec<String>) {
+        let mut core = self.inner.core.lock().unwrap();
+        core.local_heartbeat_target.supported_foundations = foundations;
+    }
+
+    /// Update local LIP voting-window signaling policies (`#30`, `SPEC-01:291`).
+    pub fn set_local_lip_signals(&self, signals: Vec<LocalLipSignal>) {
+        let mut core = self.inner.core.lock().unwrap();
+        core.local_heartbeat_target.lip_signals = signals;
+    }
+
     /// Submit a complete wallet-signed `TxEnvelope` through the full live P2P network:
     /// - `0x02 PROOF_CHALLENGE`: verifies header + `role = 5` evidence blobs, pushes `0x77` to
     ///   archives & witnesses, queues into `pending_disputes`, and forwards `0x64` to all witnesses!
@@ -363,40 +480,49 @@ pub(super) async fn handle_ledger_tx_forward(
     let _ = send.finish();
 }
 
-/// F-19: Monotonic `block_ref` node control admission (`NODE_LEAVE > NODE_HEARTBEAT` ONLY at
-/// equal `block_ref`; never allow `block_ref = h - 2` to overwrite `block_ref = h - 1`, and
-/// reject replays of already-executed `block_ref <= last_committed_control_ref[node_id]`).
-fn insert_pending_node_control(
-    core: &mut NodeCore,
-    env: NodeControlEnvelope,
-    allow_same_ref_hb_replace: bool,
-) -> bool {
-    if !allow_same_ref_hb_replace
-        && core
-            .last_committed_control_ref
-            .get(&env.node_id)
-            .is_some_and(|&last_ref| env.block_ref <= last_ref)
+/// Unified deterministic precedence comparator for `NodeControlEnvelope` (`#29`, `SPEC-01:291`):
+/// 1. Higher `block_ref` always wins (prevents stale `h-2` from overwriting `h-1`).
+/// 2. At equal `block_ref`: `NodeControl::Leave > NodeControl::Heartbeat`.
+/// 3. At equal `block_ref` and same control kind: strictly greater canonical CBOR bytes win.
+pub(super) fn compare_node_control_precedence(
+    a: &NodeControlEnvelope,
+    b: &NodeControlEnvelope,
+) -> std::cmp::Ordering {
+    let kind_rank = |c: &NodeControl| match c {
+        NodeControl::Leave => 1u8,
+        NodeControl::Heartbeat { .. } => 0u8,
+    };
+    a.block_ref
+        .cmp(&b.block_ref)
+        .then_with(|| kind_rank(&a.control).cmp(&kind_rank(&b.control)))
+        .then_with(|| a.encode_canonical().cmp(&b.encode_canonical()))
+}
+
+/// F-19 & #29: Order-independent monotonic `block_ref` + `NODE_LEAVE >` canonical CBOR byte-order
+/// node control admission shared identically by BOTH network (`handle_node_control`) and local
+/// (`emit_node_control_*`) entrypoints (`SPEC-01:291`).
+pub(super) fn insert_pending_node_control(core: &mut NodeCore, env: NodeControlEnvelope) -> bool {
+    if core
+        .last_committed_control_ref
+        .get(&env.node_id)
+        .is_some_and(|&last_ref| env.block_ref <= last_ref)
     {
         return false;
     }
-    let existing_leave_ref = core
+    let existing = core
         .pending_node_leaves
         .get(&env.node_id)
-        .map(|e| e.block_ref);
-    let existing_upd_ref = core
-        .pending_node_updates
-        .get(&env.node_id)
-        .map(|(e, _)| e.block_ref);
+        .or_else(|| core.pending_node_updates.get(&env.node_id).map(|(e, _)| e));
+
+    if let Some(prev) = existing {
+        match compare_node_control_precedence(&env, prev) {
+            std::cmp::Ordering::Less | std::cmp::Ordering::Equal => return false,
+            std::cmp::Ordering::Greater => {}
+        }
+    }
 
     match &env.control {
         NodeControl::Leave => {
-            if existing_leave_ref.is_some_and(|r| env.block_ref <= r) {
-                return false;
-            }
-            if existing_upd_ref.is_some_and(|r| env.block_ref < r) {
-                return false;
-            }
-            // Equal or newer `block_ref`: `NODE_LEAVE > NODE_HEARTBEAT`
             core.pending_node_updates.remove(&env.node_id);
             core.pending_node_leaves.insert(env.node_id, env);
             true
@@ -407,19 +533,7 @@ fn insert_pending_node_control(
             supported_features,
             seal_commitment_opt,
         } => {
-            if existing_leave_ref.is_some_and(|r| env.block_ref <= r) {
-                return false;
-            }
-            if !allow_same_ref_hb_replace && existing_upd_ref.is_some_and(|r| env.block_ref <= r) {
-                return false;
-            }
-            if allow_same_ref_hb_replace && existing_upd_ref.is_some_and(|r| env.block_ref < r) {
-                return false;
-            }
-            // Strictly newer `block_ref` supersedes any stale older leave
-            if existing_leave_ref.is_some_and(|r| env.block_ref > r) {
-                core.pending_node_leaves.remove(&env.node_id);
-            }
+            core.pending_node_leaves.remove(&env.node_id);
             let upd = NodeHeartbeatUpdate {
                 node_id: env.node_id,
                 is_archive: *is_archive,
@@ -446,7 +560,7 @@ pub(super) async fn handle_node_control(
             let mut core = node.core.lock().unwrap();
             let h_next = core.store.latest_height() + 1;
             if verify_node_control_envelope(&core.store, &core.store, &env, h_next).is_ok() {
-                insert_pending_node_control(&mut core, env, false)
+                insert_pending_node_control(&mut core, env)
             } else {
                 false
             }
@@ -2584,29 +2698,88 @@ pub(super) async fn sync_peer_directory_with_peers(node: Arc<NodeInner>, max_pee
 // Channel 2 Auto `0x32 NODE_HEARTBEAT` & `0x31 NODE_LEAVE` (`SPEC-01 §2`)
 // ---------------------------------------------------------------------------
 
+/// Closed-loop `0x32 NODE_HEARTBEAT` target reconciliation & 2-block re-anchor driver (`#28`, `#30`, `SPEC-01:289-291`):
+/// Compares on-chain `Roster[h]` against `core.local_heartbeat_target` on every finalized height:
+/// - Lease renewal (`<= h + lease_window / 2`)
+/// - Archive capability toggle (`is_archive` on/off) & new sector seal commitment advancement
+/// - Verified foundation list updates (`supported_foundations`)
+/// - LIP voting window entry, expiry withdrawal, and post-`LOCKED_IN`/`ACTIVE` cleanup (`supported_features`)
+/// - `#28` four-seat guard recovery (`leave_deferred && !local_leave_intended`)
+///
+/// Tracks unfinalized attempts in `core.pending_local_hb`: clears once on-chain `0x01` matches
+/// target, and re-anchors + retries after `>= 2` blocks if still unconfirmed (or immediately on a
+/// newer height when high-priority lease/withdrawal/archive/clear-deferred intent changed!).
 pub(super) async fn maybe_emit_auto_heartbeat(node: Arc<NodeInner>) {
     let should_send = {
-        let core = node.core.lock().unwrap();
+        let mut core = node.core.lock().unwrap();
         let h = core.store.latest_height();
-        if h <= core.last_heartbeat_sent_height {
+        if core.local_leave_intended {
             false
         } else if let Some(roster) = core.store.roster_at(h)
             && let Some(me) = roster.get(&node.node_id)
         {
+            let desired_archive = core.local_heartbeat_target.is_archive;
+            let desired_foundations = core
+                .local_heartbeat_target
+                .normalized_foundations(&me.supported_foundations_sorted);
+            let desired_features = core
+                .local_heartbeat_target
+                .effective_features_at(&core.store, h + 1);
+            let local_sealed = if desired_archive {
+                core.archive
+                    .seal_commitment()
+                    .map_or(0, |c| c.sealed_sectors)
+            } else {
+                0
+            };
+            let onchain_sealed = on_chain_sealed_sectors(&core.store, &node.node_id);
+
             let lease_window = core.store.params_at(h + 1).lease_expiry_blocks;
+            let need_clear_deferred = me.leave_deferred;
             let need_lease =
                 !me.leave_deferred && me.lease_until_block <= h.saturating_add(lease_window / 2);
-            let need_seal = node.is_archive
-                && !me.leave_deferred
-                && core.archive.seal_commitment().is_some_and(|c| {
-                    c.sealed_sectors > on_chain_sealed_sectors(&core.store, &node.node_id)
-                });
-            // #28: Four-seat guard recovery — if this node is on-chain `leave_deferred = true`
-            // without an intentional local graceful leave, emit `0x32 NODE_HEARTBEAT` to clear
-            // `leave_deferred` and restore normal lease/archive/voting eligibility!
-            let need_clear_deferred = me.leave_deferred && !core.local_leave_intended;
-            need_lease || need_seal || need_clear_deferred
+            let need_archive_change = me.is_archive != desired_archive;
+            let need_foundations_change = me.supported_foundations_sorted != desired_foundations;
+            let need_features_change = me.supported_features_sorted != desired_features;
+            let need_seal = desired_archive && !me.leave_deferred && local_sealed > onchain_sealed;
+
+            let any_needed = need_clear_deferred
+                || need_lease
+                || need_archive_change
+                || need_foundations_change
+                || need_features_change
+                || need_seal;
+
+            if !any_needed {
+                core.pending_local_hb = None;
+                false
+            } else {
+                match core.pending_local_hb.as_ref() {
+                    None => true,
+                    Some(prev) => {
+                        let target_changed = prev.is_archive != desired_archive
+                            || prev.supported_foundations != desired_foundations
+                            || prev.supported_features != desired_features
+                            || prev.sealed_sectors != local_sealed
+                            || prev.clear_deferred != need_clear_deferred;
+                        if h >= prev.sent_at_height.saturating_add(2) {
+                            // Unconfirmed after 2 finalized blocks -> re-anchor at `block_ref = h` and retry!
+                            true
+                        } else if target_changed
+                            && (h > prev.sent_at_height || local_sealed > prev.sealed_sectors)
+                        {
+                            // Desired heartbeat payload changed (e.g. new sealed sector, archive toggle,
+                            // LIP window enter/withdrawal, foundation update) on a strictly newer height ->
+                            // emit freshly anchored update immediately!
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                }
+            }
         } else {
+            core.pending_local_hb = None;
             false
         }
     };
@@ -2636,24 +2809,33 @@ async fn emit_node_control_with_seal_override(
             .ok_or_else(|| "missing Roster[h]".to_string())?;
         let me = roster
             .get(&node.node_id)
-            .ok_or_else(|| "local node not in Roster[h]".to_string())?;
+            .ok_or_else(|| "local node not in Roster[h]".to_string())?
+            .clone();
+        let desired_archive = core.local_heartbeat_target.is_archive;
+        let desired_foundations = core
+            .local_heartbeat_target
+            .normalized_foundations(&me.supported_foundations_sorted);
+        let desired_features = core
+            .local_heartbeat_target
+            .effective_features_at(&core.store, h + 1);
         let seal_commitment_opt = match seal_override {
             Some(ov) => ov,
             None => {
-                if node.is_archive {
+                if desired_archive {
                     core.archive.seal_commitment()
                 } else {
                     None
                 }
             }
         };
+        let sealed_sectors_sent = seal_commitment_opt.map_or(0, |c| c.sealed_sectors);
         let control = if is_leave {
             NodeControl::Leave
         } else {
             NodeControl::Heartbeat {
-                is_archive: node.is_archive,
-                supported_foundations: me.supported_foundations_sorted.clone(),
-                supported_features: me.supported_features_sorted.clone(),
+                is_archive: desired_archive,
+                supported_foundations: desired_foundations.clone(),
+                supported_features: desired_features.clone(),
                 seal_commitment_opt,
             }
         };
@@ -2675,16 +2857,24 @@ async fn emit_node_control_with_seal_override(
             .sign_deterministic(&dig)
             .map_err(|e| e.to_string())?;
 
-        // Also store locally so if we are the proposer we pack our own control immediately.
+        // Also store locally via the unified `#29` comparator so local & network paths agree 100%.
         // #28: Track local graceful leave intent so auto-heartbeat does not undo an explicit
         // operator `0x31 NODE_LEAVE`, while an explicit `0x32 NODE_HEARTBEAT` clears leave intent.
         if is_leave {
             core.local_leave_intended = true;
+            core.pending_local_hb = None;
         } else {
             core.local_leave_intended = false;
-            core.last_heartbeat_sent_height = h;
+            core.pending_local_hb = Some(PendingLocalHeartbeat {
+                sent_at_height: h,
+                is_archive: desired_archive,
+                supported_foundations: desired_foundations,
+                supported_features: desired_features,
+                sealed_sectors: sealed_sectors_sent,
+                clear_deferred: me.leave_deferred,
+            });
         }
-        insert_pending_node_control(&mut core, env.clone(), seal_override.is_some());
+        insert_pending_node_control(&mut core, env.clone());
         (env, msg_tag, core.bft.cfg.witnesses.clone())
     };
 

@@ -381,6 +381,7 @@ fn compile_fee_tip_u128_overflow_never_wraps_to_tiny_fee() {
             is_archive: true,
         }],
         genesis_goals_merkle_root: merkle_root(&[]),
+        devnet_overrides: None,
     };
     let (mut store, roots0) = MemStateStore::from_genesis(&genesis, &[], &params).unwrap();
     let gh = genesis.genesis_hash();

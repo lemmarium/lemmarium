@@ -2425,7 +2425,9 @@ pub async fn run_catalog_sync(
 
             let (genesis_seed, expected_genesis_roster_root, base_params) =
                 if let Some(ref g) = genesis_opt {
-                    let bp = params_for_network_and_roster(network, g.genesis_seeds.len());
+                    let bp = g
+                        .derive_protocol_params()
+                        .unwrap_or_else(|_| params_for_network_and_roster(network, g.genesis_seeds.len()));
                     let (_, r0_root) = build_genesis_roster_leaves_and_root(g, &bp)?;
                     (g.genesis_seed, r0_root, bp)
                 } else {
@@ -3035,6 +3037,7 @@ mod tests {
             mathlib_manifest_sha256: sha256(b"mathlib-manifest"),
             genesis_seeds: seeds,
             genesis_goals_merkle_root: merkle_root(&g_refs),
+            devnet_overrides: None,
         };
         (genesis, kps)
     }

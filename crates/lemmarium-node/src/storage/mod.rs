@@ -19,16 +19,32 @@ use std::path::Path;
 use lemmarium_crypto::{Hash32, NodeId, sha256};
 use lemmarium_protocol::cbor::{CanonicalCbor, CborValue, decode_strict_cbor, encode_cbor};
 use lemmarium_protocol::executor::{BlockHistoryView, HistoricalBlockMeta, LipRegistry};
-use lemmarium_protocol::merkle::{JmtTree, SmtProof};
-use lemmarium_protocol::params::{GenesisConfig, GenesisGoalEntry, MIN_BASE_RATE_LEMMA, ProtocolParams};
+use lemmarium_protocol::merkle::{JmtTree, SmtProof, merkle_root};
+use lemmarium_protocol::params::{
+    GenesisConfig, GenesisGoalEntry, MIN_BASE_RATE_LEMMA, ProtocolParams, validate_genesis_goals,
+};
 use lemmarium_protocol::state_leaves::{
-    LipStateLeaf, PREFIX_LIP_STATE, PREFIX_ROSTER_NODE, RosterNodeLeaf, key_hash32,
+    CaseLeaf, LipStateLeaf, PREFIX_CASE, PREFIX_LIP_STATE, PREFIX_ROSTER_NODE, RosterNodeLeaf,
+    key_hash32,
 };
 use lemmarium_protocol::state_view::{StateTreeId, StateView};
 use lemmarium_protocol::types::{ArchivableItem, BlockHeader, Network, RecoveryTuple};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
+use crate::archive::{
+    DEFAULT_HOT_CACHE_MAX_BYTES, decode_genesis_goals_zstd, encode_genesis_goals_zstd,
+};
 use crate::wal::WalError;
+
+/// Prefix byte marking a 33-byte content-addressed pointer `[0xFF || sha256(roster_cbor)]`
+/// stored in `historical_rosters.roster_cbor` pointing into `roster_blobs` (`#25`).
+/// Canonical CBOR arrays start with `0x80..=0x9B`, so `0xFF`/`0xFE` never collide with raw CBOR.
+pub(super) const ROSTER_PTR_MAGIC: u8 = 0xFF;
+/// Prefix byte marking a Tree 0 delta record `[0xFE || base_height_u64_be || delta_cbor]` (`#25`).
+pub(super) const ROSTER_DELTA_MAGIC: u8 = 0xFE;
+/// Periodic full-checkpoint cadence for `historical_rosters` delta chains (`#25`).
+pub(super) const ROSTER_CHECKPOINT_INTERVAL: u64 = 16;
+const MAX_ROSTER_DELTA_DEPTH: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StorageError {
@@ -71,6 +87,8 @@ pub struct SqliteChainStore {
     lips: LipRegistry,
     recoveries: BTreeMap<u64, RecoveryTuple>,
     jmt_trees: [JmtTree; 4],
+    is_archive: bool,
+    hot_cache_max_bytes: usize,
 }
 
 impl SqliteChainStore {
@@ -138,6 +156,10 @@ impl SqliteChainStore {
                 height INTEGER PRIMARY KEY,
                 roster_cbor BLOB NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS roster_blobs (
+                blob_hash BLOB PRIMARY KEY,
+                roster_cbor BLOB NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS tx_records (
                 tx_cid BLOB PRIMARY KEY,
                 cert_hash BLOB NOT NULL,
@@ -202,6 +224,44 @@ impl SqliteChainStore {
             if gh.as_slice() != genesis_hash.as_slice() {
                 return Err(StorageError::Protocol("SQLite DB genesis_hash mismatch".into()));
             }
+            // #24: Validate/backfill immutable persisted `genesis_goals_zstd` on DB reopen!
+            // If `--genesis-goals` is passed on reopen, always verify its Merkle root matches
+            // `genesis.genesis_goals_merkle_root`; if omitted on reopen, verify the persisted copy
+            // from `meta['genesis_goals_zstd']` so the node never degrades to serving empty goals!
+            let existing_gg_zstd: Option<Vec<u8>> = conn
+                .query_row(
+                    "SELECT v FROM meta WHERE k = 'genesis_goals_zstd'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if !goals.is_empty() {
+                validate_genesis_goals(goals, &genesis.genesis_goals_merkle_root)
+                    .map_err(|e| StorageError::Protocol(format!("genesis goals mismatch on reopen: {e}")))?;
+                if existing_gg_zstd.is_none() {
+                    let goals_cbor = encode_cbor(&CborValue::Array(
+                        goals.iter().map(CanonicalCbor::to_cbor).collect(),
+                    ));
+                    let goals_zstd = encode_genesis_goals_zstd(&goals_cbor).map_err(|e| {
+                        StorageError::Protocol(format!("genesis goals zstd encode failed: {e}"))
+                    })?;
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta (k, v) VALUES ('genesis_goals_zstd', ?1)",
+                        params![goals_zstd.as_slice()],
+                    )?;
+                }
+            } else if let Some(ref stored_zstd) = existing_gg_zstd {
+                verify_persisted_genesis_goals_zstd(stored_zstd, &genesis.genesis_goals_merkle_root)?;
+            } else if genesis.genesis_goals_merkle_root == merkle_root(&[]) {
+                let empty_cbor = encode_cbor(&CborValue::Array(Vec::new()));
+                let empty_zstd = encode_genesis_goals_zstd(&empty_cbor).map_err(|e| {
+                    StorageError::Protocol(format!("empty genesis goals zstd encode failed: {e}"))
+                })?;
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta (k, v) VALUES ('genesis_goals_zstd', ?1)",
+                    params![empty_zstd.as_slice()],
+                )?;
+            }
             let existing_grr: Option<Vec<u8>> = conn
                 .query_row(
                     "SELECT v FROM meta WHERE k = 'genesis_roster_root'",
@@ -218,14 +278,7 @@ impl SqliteChainStore {
             } else {
                 // Legacy DB without persisted `genesis_roster_root`: derive from height-0 roster
                 // snapshot if present, else recompute deterministically from genesis seeds!
-                let derived = conn
-                    .query_row(
-                        "SELECT roster_cbor FROM historical_rosters WHERE height = 0",
-                        [],
-                        |r| r.get::<_, Vec<u8>>(0),
-                    )
-                    .optional()?
-                    .and_then(|raw| compute_roster_root_from_cbor(&raw))
+                let derived = compute_roster_root_at(&conn, 0)
                     .unwrap_or_else(|| compute_genesis_roster_root(genesis, &base_params));
                 conn.execute(
                     "INSERT OR REPLACE INTO meta (k, v) VALUES ('genesis_roster_root', ?1)",
@@ -238,6 +291,12 @@ impl SqliteChainStore {
             let (mem0, roots0) =
                 lemmarium_protocol::state_leaves::MemStateStore::from_genesis(genesis, goals, &base_params)
                     .map_err(|e| StorageError::Protocol(e.to_string()))?;
+            let genesis_goals_cbor = encode_cbor(&CborValue::Array(
+                goals.iter().map(CanonicalCbor::to_cbor).collect(),
+            ));
+            let genesis_goals_zstd = encode_genesis_goals_zstd(&genesis_goals_cbor).map_err(|e| {
+                StorageError::Protocol(format!("genesis goals zstd encode failed: {e}"))
+            })?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute(
                 "INSERT INTO meta (k, v) VALUES ('genesis_hash', ?1)",
@@ -246,6 +305,12 @@ impl SqliteChainStore {
             tx.execute(
                 "INSERT INTO meta (k, v) VALUES ('genesis_roster_root', ?1)",
                 params![roots0.roster_merkle_root_0.as_slice()],
+            )?;
+            // #24: Persist immutable validated `genesis_goals_zstd` on DB creation so restarts
+            // omitting `--genesis-goals` still serve exact valid `0x75` genesis pages!
+            tx.execute(
+                "INSERT INTO meta (k, v) VALUES ('genesis_goals_zstd', ?1)",
+                params![genesis_goals_zstd.as_slice()],
             )?;
             tx.execute(
                 "INSERT INTO meta (k, v) VALUES ('latest_height', ?1)",
@@ -278,13 +343,9 @@ impl SqliteChainStore {
                     genesis_hash.as_slice(),
                 ],
             )?;
-            // Persist full Tree 0 leaves at height 0 (for Roster[0] lookups & exact `roster_merkle_root` snapshots!)
+            // Persist full Tree 0 leaves at height 0 via content-addressed `roster_blobs` (`#25`)
             let roster0_entries: Vec<(Vec<u8>, Vec<u8>)> = mem0.scan_prefix(StateTreeId::Roster, &[]);
-            let roster0_cbor = encode_roster_snapshot(&roster0_entries);
-            tx.execute(
-                "INSERT INTO historical_rosters (height, roster_cbor) VALUES (0, ?1)",
-                params![roster0_cbor.as_slice()],
-            )?;
+            store_roster_checkpoint_tx(&tx, 0, &roster0_entries)?;
             // Seed initial open goal statements (`SPEC-05 §4.1`)
             for g in goals {
                 tx.execute(
@@ -393,7 +454,282 @@ impl SqliteChainStore {
             lips,
             recoveries,
             jmt_trees,
+            is_archive: false,
+            hot_cache_max_bytes: DEFAULT_HOT_CACHE_MAX_BYTES,
         })
+    }
+
+    /// Return the immutable validated `genesis_goals_zstd` persisted in SQLite `meta` (`#24`).
+    pub fn genesis_goals_zstd(&self) -> Option<Vec<u8>> {
+        self.conn
+            .query_row(
+                "SELECT v FROM meta WHERE k = 'genesis_goals_zstd'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    /// Configure hot-node vs archive-node SQLite retention policy (`#25`, `SPEC-03 §3.1:100`).
+    ///
+    /// Hot nodes (`!is_archive`) enforce `hot_cache_max_bytes` over evictable SQLite history
+    /// (`blocks.body_cbor`, `tx_records`, `block_state_deltas`) and prune non-lookback
+    /// `historical_rosters` / orphan `roster_blobs`, while ALWAYS preserving headers, 4 JMT trees,
+    /// `active_stubs`, `open_goal_statements`, `archivable_items`, and protocol lookback windows.
+    pub fn set_hot_storage_policy(
+        &mut self,
+        is_archive: bool,
+        hot_cache_max_bytes: usize,
+    ) -> Result<(), StorageError> {
+        self.is_archive = is_archive;
+        self.hot_cache_max_bytes = hot_cache_max_bytes;
+        if !self.is_archive {
+            self.prune_hot_storage_if_needed()?;
+        }
+        Ok(())
+    }
+
+    /// Total bytes currently occupied by evictable hot-node SQLite history
+    /// (`blocks.body_cbor` where `has_body = 1`, `tx_records.record_cbor`, and `block_state_deltas`).
+    pub fn evictable_hot_bytes(&self) -> Result<u64, StorageError> {
+        let body_bytes: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(LENGTH(body_cbor)), 0) FROM blocks WHERE has_body = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        let tx_rec_bytes: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(LENGTH(record_cbor)), 0) FROM tx_records",
+            [],
+            |r| r.get(0),
+        )?;
+        let delta_bytes: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(LENGTH(key_bytes) + COALESCE(LENGTH(val_cbor), 0)), 0) FROM block_state_deltas",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok((body_bytes.max(0) as u64)
+            .saturating_add(tx_rec_bytes.max(0) as u64)
+            .saturating_add(delta_bytes.max(0) as u64))
+    }
+
+    /// Return `(historical_rosters_rows, unique_roster_blobs_rows, total_roster_storage_bytes)` (`#25`).
+    pub fn historical_roster_storage_stats(&self) -> Result<(usize, usize, u64), StorageError> {
+        let (ref_rows, ref_bytes): (i64, i64) = self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(LENGTH(roster_cbor)), 0) FROM historical_rosters",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let (blob_rows, blob_bytes): (i64, i64) = self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(LENGTH(roster_cbor)), 0) FROM roster_blobs",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok((
+            ref_rows.max(0) as usize,
+            blob_rows.max(0) as usize,
+            (ref_bytes.max(0) as u64).saturating_add(blob_bytes.max(0) as u64),
+        ))
+    }
+
+    /// Earliest positive block height whose full `body_cbor` is still retained locally (`has_body = 1`).
+    pub fn earliest_block_body_height(&self) -> Option<u64> {
+        self.conn
+            .query_row(
+                "SELECT MIN(height) FROM blocks WHERE height > 0 AND has_body = 1",
+                [],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .ok()
+            .flatten()
+            .and_then(|h| u64::try_from(h).ok())
+    }
+
+    /// Enforce hot-node SQLite disk budget & prune non-lookback `historical_rosters` (`#25`).
+    pub(super) fn prune_hot_storage_if_needed(&mut self) -> Result<(), StorageError> {
+        if self.is_archive {
+            return Ok(());
+        }
+        let tip = self.latest_height();
+        if tip == 0 {
+            return Ok(());
+        }
+
+        // 1. Collect all heights whose Tree 0 roster snapshots MUST remain intact:
+        //    height 0, recent lookback window (covering `tx_inclusion_window_blocks` & 30-block
+        //    `StateSnapshot` lookback), active dispute `panel_height`s, and social-recovery `halt_block`s.
+        let roster_lookback = self.base_params.tx_inclusion_window_blocks.max(30).saturating_add(2);
+        let roster_min_keep = tip.saturating_sub(roster_lookback);
+        let mut protected_rosters: BTreeSet<u64> = BTreeSet::new();
+        protected_rosters.insert(0);
+        for h in roster_min_keep..=tip {
+            protected_rosters.insert(h);
+        }
+        for &hb in self.recoveries.keys() {
+            protected_rosters.insert(hb);
+        }
+        for (_, raw_case) in self.scan_prefix(StateTreeId::Goals, &[PREFIX_CASE]) {
+            if let Ok(cv) = decode_strict_cbor(&raw_case)
+                && let Ok(case_leaf) = CaseLeaf::from_cbor(&cv)
+                && matches!(
+                    case_leaf.status,
+                    CaseLeaf::STATUS_PENDING_PANEL | CaseLeaf::STATUS_IN_REVIEW
+                )
+                && case_leaf.panel_height > 0
+            {
+                protected_rosters.insert(case_leaf.panel_height);
+            }
+        }
+
+        let existing_roster_rows: Vec<(u64, Vec<u8>)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT height, roster_cbor FROM historical_rosters ORDER BY height ASC",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, Vec<u8>>(1)?)))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let to_delete_rosters: Vec<u64> = existing_roster_rows
+            .iter()
+            .filter_map(|(h, _)| (!protected_rosters.contains(h)).then_some(*h))
+            .collect();
+
+        // Materialize ONLY the minimal protected delta boundary rows whose base chain touches an
+        // unprotected height being deleted (ascending order: once height `b` is scheduled to be
+        // materialized into a full `[0xFF]` checkpoint in the same transaction, descendants `> b`
+        // chaining through `b` stay compact deltas!).
+        type RosterEntries = Vec<(Vec<u8>, Vec<u8>)>;
+        let mut materialize: Vec<(u64, RosterEntries)> = Vec::new();
+        let mut materialized_heights: BTreeSet<u64> = BTreeSet::new();
+        if !to_delete_rosters.is_empty() {
+            for (h, raw) in &existing_roster_rows {
+                if protected_rosters.contains(h)
+                    && raw.first() == Some(&ROSTER_DELTA_MAGIC)
+                    && roster_chain_touches_unprotected(
+                        &self.conn,
+                        *h,
+                        &protected_rosters,
+                        &materialized_heights,
+                    )
+                    && let Some(entries) = resolve_roster_entries(&self.conn, *h)
+                {
+                    materialize.push((*h, entries));
+                    materialized_heights.insert(*h);
+                }
+            }
+        }
+
+        let mut evictable = self.evictable_hot_bytes()?;
+        let cap = self.hot_cache_max_bytes as u64;
+        if to_delete_rosters.is_empty() && evictable <= cap {
+            return Ok(());
+        }
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        if !to_delete_rosters.is_empty() {
+            for (h, entries) in &materialize {
+                store_roster_checkpoint_tx(&tx, *h, entries)?;
+            }
+            for h in &to_delete_rosters {
+                tx.execute(
+                    "DELETE FROM historical_rosters WHERE height = ?1",
+                    params![*h as i64],
+                )?;
+            }
+            // Garbage-collect `roster_blobs` no longer referenced by any surviving `[0xFF || hash]` row
+            let mut live_hashes: BTreeSet<Hash32> = BTreeSet::new();
+            {
+                let mut stmt = tx.prepare("SELECT roster_cbor FROM historical_rosters")?;
+                let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+                for row in rows {
+                    let raw = row?;
+                    if raw.len() == 33 && raw[0] == ROSTER_PTR_MAGIC {
+                        let mut bh = [0u8; 32];
+                        bh.copy_from_slice(&raw[1..33]);
+                        live_hashes.insert(bh);
+                    }
+                }
+            }
+            let existing_blobs: Vec<Vec<u8>> = {
+                let mut stmt = tx.prepare("SELECT blob_hash FROM roster_blobs")?;
+                let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            for bh_raw in existing_blobs {
+                let keep = bh_raw
+                    .as_slice()
+                    .try_into()
+                    .ok()
+                    .is_some_and(|h: Hash32| live_hashes.contains(&h));
+                if !keep {
+                    tx.execute(
+                        "DELETE FROM roster_blobs WHERE blob_hash = ?1",
+                        params![bh_raw.as_slice()],
+                    )?;
+                }
+            }
+        }
+
+        // 2. Evict oldest positive block bodies, `tx_records`, and `block_state_deltas` (< tip)
+        //    until evictable hot bytes <= `hot_cache_max_bytes` (preserving all headers, 4 JMT trees,
+        //    `active_stubs`, `open_goal_statements`, `archivable_items`, and at least tip block!).
+        if evictable > cap {
+            let candidate_heights: Vec<u64> = {
+                let mut stmt = tx.prepare(
+                    "SELECT height FROM (
+                        SELECT height FROM blocks WHERE height > 0 AND height < ?1 AND has_body = 1
+                        UNION
+                        SELECT DISTINCT included_height AS height FROM tx_records WHERE included_height > 0 AND included_height < ?1
+                        UNION
+                        SELECT DISTINCT height FROM block_state_deltas WHERE height > 0 AND height < ?1
+                     ) ORDER BY height ASC",
+                )?;
+                let rows = stmt.query_map(params![tip as i64], |r| Ok(r.get::<_, i64>(0)? as u64))?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            for h in candidate_heights {
+                if evictable <= cap {
+                    break;
+                }
+                let freed_body: i64 = tx.query_row(
+                    "SELECT COALESCE(LENGTH(body_cbor), 0) FROM blocks WHERE height = ?1 AND has_body = 1",
+                    params![h as i64],
+                    |r| r.get(0),
+                ).optional()?.unwrap_or(0);
+                let freed_tx: i64 = tx.query_row(
+                    "SELECT COALESCE(SUM(LENGTH(record_cbor)), 0) FROM tx_records WHERE included_height = ?1",
+                    params![h as i64],
+                    |r| r.get(0),
+                )?;
+                let freed_delta: i64 = tx.query_row(
+                    "SELECT COALESCE(SUM(LENGTH(key_bytes) + COALESCE(LENGTH(val_cbor), 0)), 0) FROM block_state_deltas WHERE height = ?1",
+                    params![h as i64],
+                    |r| r.get(0),
+                )?;
+                tx.execute(
+                    "UPDATE blocks SET body_cbor = X'', has_body = 0 WHERE height = ?1",
+                    params![h as i64],
+                )?;
+                tx.execute(
+                    "DELETE FROM tx_records WHERE included_height = ?1",
+                    params![h as i64],
+                )?;
+                tx.execute(
+                    "DELETE FROM block_state_deltas WHERE height = ?1",
+                    params![h as i64],
+                )?;
+                let freed = (freed_body.max(0) as u64)
+                    .saturating_add(freed_tx.max(0) as u64)
+                    .saturating_add(freed_delta.max(0) as u64);
+                evictable = evictable.saturating_sub(freed);
+            }
+        }
+
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn current_roots(&self) -> [Hash32; 4] {
@@ -672,20 +1008,10 @@ fn verify_startup_db_integrity(
                 "CORRUPT_DB_INTEGRITY: blocks[0].active_chain_hash mismatch".into(),
             ));
         }
-        let roster0_cbor: Option<Vec<u8>> = conn
-            .query_row(
-                "SELECT roster_cbor FROM historical_rosters WHERE height = 0",
-                [],
-                |r| r.get(0),
+        let roster0_root = compute_roster_root_at(conn, 0).ok_or_else(|| {
+            StorageError::Protocol(
+                "CORRUPT_DB_INTEGRITY: missing or corrupt historical_rosters[0]".into(),
             )
-            .optional()?;
-        let Some(roster0_cbor) = roster0_cbor else {
-            return Err(StorageError::Protocol(
-                "CORRUPT_DB_INTEGRITY: missing historical_rosters row at height 0".into(),
-            ));
-        };
-        let roster0_root = compute_roster_root_from_cbor(&roster0_cbor).ok_or_else(|| {
-            StorageError::Protocol("CORRUPT_DB_INTEGRITY: corrupt historical_rosters[0] CBOR".into())
         })?;
         if roster0_root != *genesis_roster_root {
             return Err(StorageError::Protocol(
@@ -749,21 +1075,9 @@ fn verify_startup_db_integrity(
                 "CORRUPT_DB_INTEGRITY: blocks[{latest_height}].active_chain_hash mismatch"
             )));
         }
-        let roster_tip_cbor: Option<Vec<u8>> = conn
-            .query_row(
-                "SELECT roster_cbor FROM historical_rosters WHERE height = ?1",
-                params![latest_height as i64],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(roster_tip_cbor) = roster_tip_cbor else {
-            return Err(StorageError::Protocol(format!(
-                "CORRUPT_DB_INTEGRITY: missing historical_rosters row at latest_height {latest_height}"
-            )));
-        };
-        let roster_tip_root = compute_roster_root_from_cbor(&roster_tip_cbor).ok_or_else(|| {
+        let roster_tip_root = compute_roster_root_at(conn, latest_height).ok_or_else(|| {
             StorageError::Protocol(format!(
-                "CORRUPT_DB_INTEGRITY: corrupt historical_rosters[{latest_height}] CBOR"
+                "CORRUPT_DB_INTEGRITY: missing or corrupt historical_rosters[{latest_height}]"
             ))
         })?;
         if roster_tip_root != header.roster_merkle_root {
@@ -776,10 +1090,167 @@ fn verify_startup_db_integrity(
     Ok(())
 }
 
-fn compute_roster_root_from_cbor(raw: &[u8]) -> Option<Hash32> {
+fn verify_persisted_genesis_goals_zstd(
+    zstd_bytes: &[u8],
+    expected_root: &Hash32,
+) -> Result<(), StorageError> {
+    let raw = decode_genesis_goals_zstd(zstd_bytes).map_err(|e| {
+        StorageError::Protocol(format!(
+            "CORRUPT_DB_INTEGRITY: persisted genesis_goals_zstd decode failed: {e}"
+        ))
+    })?;
+    let cv = decode_strict_cbor(&raw).map_err(|e| {
+        StorageError::Protocol(format!(
+            "CORRUPT_DB_INTEGRITY: persisted genesis_goals CBOR invalid: {e}"
+        ))
+    })?;
+    let arr = cv.as_array().map_err(|e| {
+        StorageError::Protocol(format!(
+            "CORRUPT_DB_INTEGRITY: persisted genesis_goals not CBOR array: {e}"
+        ))
+    })?;
+    let mut parsed = Vec::with_capacity(arr.len());
+    for item in arr {
+        parsed.push(GenesisGoalEntry::from_cbor(item).map_err(|e| {
+            StorageError::Protocol(format!(
+                "CORRUPT_DB_INTEGRITY: invalid persisted GenesisGoalEntry: {e}"
+            ))
+        })?);
+    }
+    validate_genesis_goals(&parsed, expected_root).map_err(|e| {
+        StorageError::Protocol(format!(
+            "CORRUPT_DB_INTEGRITY: persisted genesis_goals validation failed: {e}"
+        ))
+    })?;
+    Ok(())
+}
+
+/// Store a content-addressed full Tree 0 checkpoint into `roster_blobs` + a 33-byte `[0xFF || hash]`
+/// pointer row in `historical_rosters` (`#25`).
+pub(super) fn store_roster_checkpoint_tx(
+    tx: &Transaction<'_>,
+    height: u64,
+    entries: &[(Vec<u8>, Vec<u8>)],
+) -> Result<(), StorageError> {
+    let full_cbor = encode_roster_snapshot(entries);
+    let blob_hash = sha256(&full_cbor);
+    tx.execute(
+        "INSERT OR IGNORE INTO roster_blobs (blob_hash, roster_cbor) VALUES (?1, ?2)",
+        params![blob_hash.as_slice(), full_cbor.as_slice()],
+    )?;
+    let mut ptr = [0u8; 33];
+    ptr[0] = ROSTER_PTR_MAGIC;
+    ptr[1..33].copy_from_slice(&blob_hash);
+    tx.execute(
+        "INSERT OR REPLACE INTO historical_rosters (height, roster_cbor) VALUES (?1, ?2)",
+        params![height as i64, ptr.as_slice()],
+    )?;
+    Ok(())
+}
+
+/// Store Tree 0 snapshot at `height` using either:
+/// - a full content-addressed checkpoint (`[0xFF || hash]` in `roster_blobs`) at height 0 / every
+///   `ROSTER_CHECKPOINT_INTERVAL` blocks / when delta is not smaller;
+/// - identical 33-byte pointer reuse when Tree 0 had zero mutations; or
+/// - compact delta encoding (`[0xFE || (height-1)_be || delta_cbor]`) when only a subset of Tree 0
+///   leaves changed (`#25`).
+pub(super) fn store_roster_delta_or_checkpoint_tx(
+    tx: &Transaction<'_>,
+    height: u64,
+    tree0_mutations: &[(Vec<u8>, Option<Vec<u8>>)],
+    full_entries: &[(Vec<u8>, Vec<u8>)],
+) -> Result<(), StorageError> {
+    if height == 0 || height.is_multiple_of(ROSTER_CHECKPOINT_INTERVAL) {
+        return store_roster_checkpoint_tx(tx, height, full_entries);
+    }
+    let prev_h = height - 1;
+    let prev_raw: Option<Vec<u8>> = tx
+        .query_row(
+            "SELECT roster_cbor FROM historical_rosters WHERE height = ?1",
+            params![prev_h as i64],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(prev_bytes) = prev_raw else {
+        return store_roster_checkpoint_tx(tx, height, full_entries);
+    };
+    if tree0_mutations.is_empty() && prev_bytes.len() == 33 && prev_bytes[0] == ROSTER_PTR_MAGIC {
+        tx.execute(
+            "INSERT OR REPLACE INTO historical_rosters (height, roster_cbor) VALUES (?1, ?2)",
+            params![height as i64, prev_bytes.as_slice()],
+        )?;
+        return Ok(());
+    }
+    let delta_cbor = encode_cbor(&CborValue::Array(
+        tree0_mutations
+            .iter()
+            .map(|(k, v_opt)| {
+                CborValue::Array(vec![
+                    CborValue::bytes(k.clone()),
+                    CborValue::opt(v_opt.as_deref(), |b| CborValue::bytes(b.to_vec())),
+                ])
+            })
+            .collect(),
+    ));
+    let mut delta_blob = Vec::with_capacity(9 + delta_cbor.len());
+    delta_blob.push(ROSTER_DELTA_MAGIC);
+    delta_blob.extend_from_slice(&prev_h.to_be_bytes());
+    delta_blob.extend_from_slice(&delta_cbor);
+    let est_full_len: usize = full_entries.iter().map(|(k, v)| k.len() + v.len() + 6).sum();
+    if delta_blob.len().saturating_mul(2) < est_full_len {
+        tx.execute(
+            "INSERT OR REPLACE INTO historical_rosters (height, roster_cbor) VALUES (?1, ?2)",
+            params![height as i64, delta_blob.as_slice()],
+        )?;
+        Ok(())
+    } else {
+        store_roster_checkpoint_tx(tx, height, full_entries)
+    }
+}
+
+fn roster_chain_touches_unprotected(
+    conn: &Connection,
+    mut h: u64,
+    protected: &BTreeSet<u64>,
+    already_materialized: &BTreeSet<u64>,
+) -> bool {
+    for _ in 0..MAX_ROSTER_DELTA_DEPTH {
+        if already_materialized.contains(&h) {
+            return false;
+        }
+        let Ok(Some(raw)) = conn
+            .query_row(
+                "SELECT roster_cbor FROM historical_rosters WHERE height = ?1",
+                params![h as i64],
+                |r| r.get::<_, Vec<u8>>(0),
+            )
+            .optional()
+        else {
+            return true;
+        };
+        if raw.len() >= 9 && raw[0] == ROSTER_DELTA_MAGIC {
+            let base_h = u64::from_be_bytes(raw[1..9].try_into().unwrap());
+            if already_materialized.contains(&base_h) {
+                return false;
+            }
+            if !protected.contains(&base_h) {
+                return true;
+            }
+            if base_h >= h {
+                return true;
+            }
+            h = base_h;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn decode_raw_roster_entries(raw: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
     let val = decode_strict_cbor(raw).ok()?;
     let arr = val.as_array().ok()?;
-    let mut jmt = JmtTree::new();
+    let mut out = Vec::with_capacity(arr.len());
     let mut seen_keys: BTreeSet<&[u8]> = BTreeSet::new();
     for item in arr {
         let pair = item.as_array_exact(2).ok()?;
@@ -788,6 +1259,91 @@ fn compute_roster_root_from_cbor(raw: &[u8]) -> Option<Hash32> {
         if !seen_keys.insert(k) {
             return None;
         }
+        out.push((k.to_vec(), v.to_vec()));
+    }
+    Some(out)
+}
+
+/// Resolve the full sorted Tree 0 `(key_bytes, val_cbor)` entries at `height`, transparently
+/// supporting `[0xFF || blob_hash]` content-addressed checkpoints, `[0xFE || base_h || delta]`
+/// chains, and legacy raw CBOR rows (`#25`).
+pub(super) fn resolve_roster_entries(
+    conn: &Connection,
+    height: u64,
+) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+    type RosterDelta = Vec<(Vec<u8>, Option<Vec<u8>>)>;
+    let mut cur_h = height;
+    let mut deltas: Vec<RosterDelta> = Vec::new();
+    let base_entries = loop {
+        if deltas.len() >= MAX_ROSTER_DELTA_DEPTH {
+            return None;
+        }
+        let raw: Vec<u8> = conn
+            .query_row(
+                "SELECT roster_cbor FROM historical_rosters WHERE height = ?1",
+                params![cur_h as i64],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()?;
+        if raw.len() == 33 && raw[0] == ROSTER_PTR_MAGIC {
+            let blob_raw: Vec<u8> = conn
+                .query_row(
+                    "SELECT roster_cbor FROM roster_blobs WHERE blob_hash = ?1",
+                    params![&raw[1..33]],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten()?;
+            break decode_raw_roster_entries(&blob_raw)?;
+        } else if raw.len() >= 9 && raw[0] == ROSTER_DELTA_MAGIC {
+            let base_h = u64::from_be_bytes(raw[1..9].try_into().ok()?);
+            if base_h >= cur_h {
+                return None;
+            }
+            let val = decode_strict_cbor(&raw[9..]).ok()?;
+            let arr = val.as_array().ok()?;
+            let mut muts = Vec::with_capacity(arr.len());
+            for item in arr {
+                let pair = item.as_array_exact(2).ok()?;
+                let k = pair[0].as_bytes().ok()?.to_vec();
+                let v_opt = pair[1]
+                    .as_opt(|x| Ok(x.as_bytes()?.to_vec()))
+                    .ok()?;
+                muts.push((k, v_opt));
+            }
+            deltas.push(muts);
+            cur_h = base_h;
+        } else {
+            break decode_raw_roster_entries(&raw)?;
+        }
+    };
+
+    if deltas.is_empty() {
+        return Some(base_entries);
+    }
+    let mut map: BTreeMap<Vec<u8>, Vec<u8>> = base_entries.into_iter().collect();
+    for muts in deltas.into_iter().rev() {
+        for (k, v_opt) in muts {
+            match v_opt {
+                Some(v) => {
+                    map.insert(k, v);
+                }
+                None => {
+                    map.remove(&k);
+                }
+            }
+        }
+    }
+    Some(map.into_iter().collect())
+}
+
+fn compute_roster_root_at(conn: &Connection, height: u64) -> Option<Hash32> {
+    let entries = resolve_roster_entries(conn, height)?;
+    let mut jmt = JmtTree::new();
+    for (k, v) in &entries {
         jmt.insert_raw(k, v);
     }
     Some(jmt.root())
@@ -821,25 +1377,6 @@ fn encode_roster_snapshot(entries: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
             .map(|(k, v)| CborValue::Array(vec![CborValue::bytes(k.clone()), CborValue::bytes(v.clone())]))
             .collect(),
     ))
-}
-
-fn decode_roster_snapshot(raw: &[u8]) -> Option<BTreeMap<NodeId, RosterNodeLeaf>> {
-    let val = decode_strict_cbor(raw).ok()?;
-    let arr = val.as_array().ok()?;
-    let mut map = BTreeMap::new();
-    for item in arr {
-        let pair = item.as_array_exact(2).ok()?;
-        let k = pair[0].as_bytes().ok()?;
-        let v = pair[1].as_bytes().ok()?;
-        if k.len() == 33 && k[0] == PREFIX_ROSTER_NODE {
-            let mut nid = [0u8; 32];
-            nid.copy_from_slice(&k[1..33]);
-            let leaf_val = decode_strict_cbor(v).ok()?;
-            let leaf = RosterNodeLeaf::from_cbor(&leaf_val).ok()?;
-            map.insert(nid, leaf);
-        }
-    }
-    Some(map)
 }
 
 impl StateView for SqliteChainStore {
@@ -940,17 +1477,18 @@ impl BlockHistoryView for SqliteChainStore {
     }
 
     fn roster_at(&self, height: u64) -> Option<BTreeMap<NodeId, RosterNodeLeaf>> {
-        let raw: Vec<u8> = self
-            .conn
-            .query_row(
-                "SELECT roster_cbor FROM historical_rosters WHERE height = ?1",
-                params![height as i64],
-                |r| r.get(0),
-            )
-            .optional()
-            .ok()
-            .flatten()?;
-        decode_roster_snapshot(&raw)
+        let entries = resolve_roster_entries(&self.conn, height)?;
+        let mut map = BTreeMap::new();
+        for (k, v) in entries {
+            if k.len() == 33 && k[0] == PREFIX_ROSTER_NODE {
+                let mut nid = [0u8; 32];
+                nid.copy_from_slice(&k[1..33]);
+                let leaf_val = decode_strict_cbor(&v).ok()?;
+                let leaf = RosterNodeLeaf::from_cbor(&leaf_val).ok()?;
+                map.insert(nid, leaf);
+            }
+        }
+        Some(map)
     }
 
     fn archivable_list_len(&self, height: u64) -> u64 {
@@ -1135,6 +1673,7 @@ mod tests {
                 is_archive: true,
             }],
             genesis_goals_merkle_root: groot,
+            devnet_overrides: None,
         };
 
         let mut store =
@@ -1274,6 +1813,7 @@ mod tests {
                 is_archive: true,
             }],
             genesis_goals_merkle_root: groot,
+            devnet_overrides: None,
         };
 
         let mut src = SqliteChainStore::open_in_memory(
@@ -1388,6 +1928,7 @@ mod tests {
                 is_archive: true,
             }],
             genesis_goals_merkle_root: groot,
+            devnet_overrides: None,
         };
 
         let ctx_a = genesis.genesis_hash();
@@ -1649,6 +2190,7 @@ mod tests {
                 is_archive: true,
             }],
             genesis_goals_merkle_root: merkle_root(&[]),
+            devnet_overrides: None,
         };
 
         let mut store =
@@ -1777,6 +2319,7 @@ mod tests {
             mathlib_manifest_sha256: [0x52; 32],
             genesis_seeds: genesis_seeds.clone(),
             genesis_goals_merkle_root: merkle_root(&[]),
+            devnet_overrides: None,
         };
 
         let mut store = SqliteChainStore::open(
@@ -1997,6 +2540,7 @@ mod tests {
             mathlib_manifest_sha256: [0x62; 32],
             genesis_seeds: genesis_seeds.clone(),
             genesis_goals_merkle_root: merkle_root(&[]),
+            devnet_overrides: None,
         };
         let mut mainnet_store =
             SqliteChainStore::open_in_memory(&mainnet_genesis, &[], mainnet_params, lips.clone())
@@ -2059,6 +2603,7 @@ mod tests {
                 })
                 .collect(),
             genesis_goals_merkle_root: groot,
+            devnet_overrides: None,
         };
 
         let assert_corrupt = |path: &std::path::Path, label: &str| {
@@ -2315,6 +2860,7 @@ mod tests {
                 is_archive: true,
             }],
             genesis_goals_merkle_root: merkle_root(&[]),
+            devnet_overrides: None,
         };
         let key = "dir_seq_test_node";
         let val = 0x0123_4567_89AB_CDEF_u64;
@@ -2357,5 +2903,320 @@ mod tests {
 
         drop(reopened);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn audit_24_persisted_genesis_goals_survive_reopen_without_flag_and_reject_mismatch() {
+        use lemmarium_protocol::LEMMA_PER_QED;
+        use lemmarium_protocol::cbor::decode_strict_cbor;
+        use lemmarium_protocol::params::validate_genesis_goals;
+
+        use crate::archive::decode_genesis_goals_zstd;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "lemmarium_storage_audit24_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("state.sqlite");
+
+        let kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x81; 32]).unwrap();
+        let bls = BlsSecretKey::keygen_ietf(&[0x82; 32], b"audit24-test").unwrap();
+        let mut params_cfg = ProtocolParams::devnet_v1();
+        params_cfg.allow_single_node_bootstrap = true;
+
+        let goals = vec![
+            GenesisGoalEntry {
+                goal_id: "seed/alpha".into(),
+                title: "Alpha".into(),
+                foundation: "mathlib-v4.36.0".into(),
+                deps_lock: BTreeMap::new(),
+                escrow_lemma: 5 * LEMMA_PER_QED,
+                statement_raw_bytes: b"module\n@[expose] public def GoalStatement : Prop := True\n"
+                    .to_vec(),
+            },
+            GenesisGoalEntry {
+                goal_id: "seed/beta".into(),
+                title: "Beta".into(),
+                foundation: "mathlib-v4.36.0".into(),
+                deps_lock: BTreeMap::new(),
+                escrow_lemma: 2 * LEMMA_PER_QED,
+                statement_raw_bytes: b"module\n@[expose] public def GoalStatement : Prop := 1 = 1\n"
+                    .to_vec(),
+            },
+        ];
+        let encoded_goals: Vec<(Vec<u8>, Vec<u8>)> = goals
+            .iter()
+            .map(|g| (g.goal_id.as_bytes().to_vec(), g.encode_canonical()))
+            .collect();
+        let goal_refs: Vec<(&[u8], &[u8])> = encoded_goals
+            .iter()
+            .map(|(k, v)| (k.as_slice(), v.as_slice()))
+            .collect();
+        let goals_root = merkle_root(&goal_refs);
+
+        let genesis = GenesisConfig {
+            version: 1,
+            network: Network::Devnet,
+            genesis_seed: [0x83; 32],
+            initial_foundation: "mathlib-v4.36.0".into(),
+            mathlib_manifest_sha256: [0x84; 32],
+            genesis_seeds: vec![GenesisSeed {
+                auth_pubkey: kp.public_key(),
+                seed_pubkey: bls.public_key(),
+                reward_wallet: [0x85; 32],
+                is_archive: true,
+            }],
+            genesis_goals_merkle_root: goals_root,
+            devnet_overrides: None,
+        };
+
+        let initial_zstd = {
+            let store = SqliteChainStore::open(
+                &db_path,
+                &genesis,
+                &goals,
+                params_cfg.clone(),
+                LipRegistry::new(),
+            )
+            .unwrap();
+            store
+                .genesis_goals_zstd()
+                .expect("genesis_goals_zstd must be persisted on creation")
+        };
+
+        // Reopen omitting `goals` (`&[]`): persisted immutable copy is verified and retained!
+        {
+            let reopened = SqliteChainStore::open(
+                &db_path,
+                &genesis,
+                &[],
+                params_cfg.clone(),
+                LipRegistry::new(),
+            )
+            .unwrap();
+            let persisted = reopened
+                .genesis_goals_zstd()
+                .expect("persisted genesis_goals_zstd must remain intact");
+            assert_eq!(persisted, initial_zstd);
+            let raw = decode_genesis_goals_zstd(&persisted).unwrap();
+            let cv = decode_strict_cbor(&raw).unwrap();
+            let decoded: Vec<GenesisGoalEntry> = cv
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| GenesisGoalEntry::from_cbor(x).unwrap())
+                .collect();
+            validate_genesis_goals(&decoded, &goals_root).unwrap();
+            assert_eq!(decoded, goals);
+        }
+
+        // Reopen passing mismatched `goals` MUST fail closed!
+        let bad_goals = vec![GenesisGoalEntry {
+            goal_id: "seed/wrong".into(),
+            title: "Wrong".into(),
+            foundation: "mathlib-v4.36.0".into(),
+            deps_lock: BTreeMap::new(),
+            escrow_lemma: LEMMA_PER_QED,
+            statement_raw_bytes: b"module\n@[expose] public def GoalStatement : Prop := True\n"
+                .to_vec(),
+        }];
+        let err = SqliteChainStore::open(
+            &db_path,
+            &genesis,
+            &bad_goals,
+            params_cfg,
+            LipRegistry::new(),
+        )
+        .err()
+        .expect("mismatched goals on reopen must fail closed");
+        assert!(err.to_string().contains("genesis goals mismatch"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn audit_25_hot_node_prunes_block_bodies_and_deduplicates_historical_rosters_while_staying_valid() {
+        use lemmarium_crypto::{NodeId, sha256};
+        use lemmarium_protocol::executor::{
+            apply_block, bls_seed_reveal_digest, build_candidate_block, select_witnesses,
+        };
+        use lemmarium_protocol::snapshot::verify_snapshot_payload;
+        use lemmarium_protocol::types::{Block, BlockBody, FinalityCert, Vote};
+
+        use crate::snapshot::export_checkpoint_snapshot;
+        use crate::wal::ConsensusWal;
+
+        // Build a realistic 16-node roster so 1 proposer lease renewal per block exercises
+        // compact `[0xFE || base_h || delta]` encoding + periodic `[0xFF || hash]` checkpoints!
+        let mut key_table: BTreeMap<NodeId, (AuthKeypair, BlsSecretKey)> = BTreeMap::new();
+        let mut seeds = Vec::with_capacity(16);
+        for i in 0u8..16 {
+            let kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x90 + i; 32]).unwrap();
+            let bls = BlsSecretKey::keygen_ietf(&[0xB0 + i; 32], b"audit25-test").unwrap();
+            let nid = kp.public_key().derive_node_id();
+            seeds.push(GenesisSeed {
+                auth_pubkey: kp.public_key(),
+                seed_pubkey: bls.public_key(),
+                reward_wallet: [i + 1; 32],
+                is_archive: false,
+            });
+            key_table.insert(nid, (kp, bls));
+        }
+        seeds.sort_by_key(GenesisSeed::node_id);
+
+        let mut params_cfg = ProtocolParams::devnet_v1();
+        params_cfg.lease_expiry_blocks = 200;
+
+        let genesis = GenesisConfig {
+            version: 1,
+            network: Network::Devnet,
+            genesis_seed: [0x93; 32],
+            initial_foundation: "mathlib-v4.36.0".into(),
+            mathlib_manifest_sha256: [0x94; 32],
+            genesis_seeds: seeds,
+            genesis_goals_merkle_root: merkle_root(&[]),
+            devnet_overrides: None,
+        };
+
+        let mut store = SqliteChainStore::open_in_memory(
+            &genesis,
+            &[],
+            params_cfg.clone(),
+            LipRegistry::new(),
+        )
+        .unwrap();
+        // Enforce a tight 1,024-byte hot-node budget across 42 blocks!
+        store.set_hot_storage_policy(false, 1_024).unwrap();
+        let mut wal = ConsensusWal::in_memory();
+
+        let commit_one = |store: &mut SqliteChainStore, wal: &mut ConsensusWal, h: u64| {
+            let prev_meta = store.block_meta(h - 1).unwrap();
+            let prev_roster = store.roster_at(h - 1).unwrap();
+            let params_h = store.params_at(h);
+            let witnesses = select_witnesses(&prev_roster, &prev_meta.next_block_seed, h, &params_h);
+            let proposer_id = witnesses[0];
+            let (_, ref bls) = key_table[&proposer_id];
+            let ctx = store.active_chain_hash(h);
+            let dig = bls_seed_reveal_digest(Network::Devnet, &ctx, h, &prev_meta.next_block_seed);
+            let reveal = bls.sign_pop(&dig);
+            let body = BlockBody::default();
+            let (header, built_body, apply_res) = build_candidate_block(
+                store,
+                store,
+                &LipRegistry::new(),
+                h,
+                proposer_id,
+                0,
+                1_700_000_000 + h * 10,
+                reveal,
+                body,
+                &BTreeMap::new(),
+                false,
+            )
+            .unwrap();
+            let hh = header.header_hash();
+            let mut precommits = Vec::with_capacity(witnesses.len());
+            for &wid in &witnesses {
+                let (ref wkp, _) = key_table[&wid];
+                let vote = Vote {
+                    block_height: h,
+                    round: 0,
+                    header_hash_opt: Some(hh),
+                    witness_id: wid,
+                    sig: wkp.sign_deterministic(&[0u8; 32]).unwrap(),
+                };
+                let sig = wkp
+                    .sign_deterministic(&vote.precommit_digest(Network::Devnet, &ctx))
+                    .unwrap();
+                precommits.push((wid, sig));
+            }
+            precommits.sort_by_key(|(id, _)| *id);
+            let blk = Block {
+                header: header.clone(),
+                body: built_body,
+                finality_cert: FinalityCert {
+                    round: 0,
+                    precommits,
+                },
+            };
+            // Verify apply_block succeeds against the pruned store before commit!
+            let _ = apply_block(
+                store,
+                store,
+                &LipRegistry::new(),
+                &header,
+                &blk.body,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+            store
+                .commit_block_and_clean_wal(wal, &blk, &BTreeMap::new(), &apply_res)
+                .unwrap();
+        };
+
+        for h in 1..=40 {
+            commit_one(&mut store, &mut wal, h);
+        }
+
+        // 1. Evictable hot bytes MUST plateau near the 1,024 B budget (only tip block remains full)!
+        let evictable_40 = store.evictable_hot_bytes().unwrap();
+        assert!(
+            evictable_40 <= 2_048,
+            "hot node evictable SQLite bytes must stay bounded near 1 KiB cap, got {evictable_40}"
+        );
+        // Oldest block bodies were evicted while headers remain intact!
+        assert!(store.get_block(1).unwrap().is_none(), "h=1 body should be evicted");
+        assert!(
+            store.get_header_and_cert(1).unwrap().is_some(),
+            "h=1 header + FinalityCert must remain preserved"
+        );
+        assert!(
+            store.get_block(40).unwrap().is_some(),
+            "tip block body h=40 must always remain preserved"
+        );
+        assert!(
+            store.earliest_block_body_height().unwrap() > 1,
+            "earliest_block_body_height must advance past evicted blocks"
+        );
+
+        // 2. Historical rosters outside `{0} U [tip - 32 ..= tip]` are pruned AND delta-compacted!
+        assert!(store.roster_at(0).is_some(), "height-0 roster must remain preserved");
+        assert!(store.roster_at(3).is_none(), "non-lookback height-3 roster should be pruned");
+        for h in 8..=40 {
+            assert!(
+                store.roster_at(h).is_some(),
+                "lookback roster at h={h} must remain resolvable"
+            );
+        }
+        let (ref_rows, unique_blobs, _total_bytes) =
+            store.historical_roster_storage_stats().unwrap();
+        assert!(
+            ref_rows <= 35,
+            "expected lookback + h=0 roster refs <= 35, got {ref_rows}"
+        );
+        assert!(
+            unique_blobs <= 4,
+            "delta-compacted roster_blobs should stay tiny (<= 4 checkpoints), got {unique_blobs}"
+        );
+
+        // 3. Committing block 41 AND exporting a full valid StateSnapshot MUST succeed after pruning!
+        commit_one(&mut store, &mut wal, 41);
+        assert_eq!(store.latest_height(), 41);
+        let (manifest, chunks) = export_checkpoint_snapshot(&store, None, 256 * 1024).unwrap();
+        let manifest_sha = sha256(&manifest.encode_canonical());
+        verify_snapshot_payload(
+            &manifest,
+            &manifest_sha,
+            Network::Devnet,
+            &genesis.genesis_hash(),
+            &store.genesis_seed(),
+            &store.genesis_roster_root(),
+            &chunks,
+            &params_cfg,
+            &LipRegistry::new(),
+        )
+        .expect("checkpoint snapshot exported from pruned hot node must verify cleanly");
     }
 }

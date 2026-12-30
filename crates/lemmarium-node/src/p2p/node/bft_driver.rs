@@ -185,6 +185,43 @@ pub(super) fn ignition_barrier_satisfied(core: &NodeCore, height: u64) -> bool {
     }
 }
 
+/// Sign and return our local `0x60 GENESIS_READY` when on a production network at an unpersisted
+/// ignition or social-recovery height where our node is an authorized seed (`#08`, `#09`).
+pub(super) fn build_self_genesis_ready_if_seed(
+    network: Network,
+    auth_keypair: &lemmarium_crypto::AuthKeypair,
+    node_id: NodeId,
+    store: &SqliteChainStore,
+    next_h: u64,
+) -> Result<Option<(Hash32, GenesisReady)>, String> {
+    let active_ctx = store.active_chain_hash(next_h);
+    if !network.is_production()
+        || !is_ignition_height(store, next_h)
+        || store.is_ignition_persisted(&active_ctx)
+    {
+        return Ok(None);
+    }
+    let Some(seeds) = ignition_seed_pubkeys(store, next_h) else {
+        return Ok(None);
+    };
+    if !seeds.contains_key(&node_id) {
+        return Ok(None);
+    }
+    let mut gr = GenesisReady {
+        chain_context_hash: active_ctx,
+        seed_node_id: node_id,
+        sig: AuthSig {
+            alg_id: auth_keypair.alg_id(),
+            sig_bytes: Vec::new(),
+        },
+    };
+    let dig = gr.sign_digest(network);
+    gr.sig = auth_keypair
+        .sign_deterministic(&dig)
+        .map_err(|e| format!("failed to self-sign GenesisReady: {e}"))?;
+    Ok(Some((active_ctx, gr)))
+}
+
 /// Check `ignition_barrier_satisfied` and reset `core.round_started_at = Instant::now()`
 /// whenever ignition transitions from not-yet-persisted to newly satisfied (`#03`).
 fn check_ignition_barrier_and_reset_clock(core: &mut NodeCore, height: u64) -> bool {
@@ -2587,16 +2624,56 @@ fn commit_precomputed_block(
     let s2d_have_notify = core.s2d.mark_completed_before_prune(h, hh, block);
     // F-10 / #18: Prune incomplete S2d entries while preserving recent completed servable blocks.
     core.s2d.prune_committed_through(h);
-    // F-16: Refresh `archive_peers` exclusively from authoritative on-chain `Roster[h]`!
-    if let Some(roster_h) = core.store.roster_at(h) {
+    // #09: Activate any planned social recovery (`--recovery` / `--recovery-bundle`) anchored at
+    // this newly committed `halt_block == h`, clearing old-domain mempool state so `Block #(h + 1)`
+    // cleanly transitions under `recovery_hash` & `recovery_view(h)` (`SPEC-01:396-402`).
+    let mut planned_recovery_err: Option<String> = None;
+    if let Some(planned_rec) = core.planned_recoveries.remove(&h) {
+        match core.store.register_recovery(planned_rec) {
+            Ok(()) => {
+                core.cached_roster_key = None;
+                core.pending_ledger_txs.clear();
+                core.pending_records.clear();
+                core.records_by_cert.clear();
+                core.pending_disputes.clear();
+                core.pending_node_updates.clear();
+                core.pending_node_leaves.clear();
+                core.committee_escalations.clear();
+                core.pending_local_hb = None;
+                if let Ok(Some((ctx, gr))) = build_self_genesis_ready_if_seed(
+                    node.network,
+                    &node.auth_keypair,
+                    node.node_id,
+                    &core.store,
+                    h + 1,
+                ) {
+                    core.genesis_ready_sigs
+                        .entry(ctx)
+                        .or_default()
+                        .insert(node.node_id, gr);
+                }
+            }
+            Err(e) => {
+                let msg = format!("planned recovery at halt_block={h} failed validation: {e}");
+                eprintln!("[CRITICAL][RECOVERY] {msg}");
+                planned_recovery_err = Some(msg);
+            }
+        }
+    }
+
+    // F-16 & #09: Refresh `archive_peers` & `PeerScoreTable` from authoritative effective pre-roster for `h + 1`!
+    if let Some(eff_roster) = resolve_effective_pre_roster(&core.store, h + 1) {
+        core.archive_peers = eff_roster
+            .iter()
+            .filter_map(|(&nid, leaf)| leaf.is_archive.then_some(nid))
+            .collect();
+        let roster_ids: BTreeSet<NodeId> = eff_roster.keys().copied().collect();
+        core.peer_scores.sync_roster(&roster_ids);
+    } else if let Some(roster_h) = core.store.roster_at(h) {
         core.archive_peers = roster_h
             .into_iter()
             .filter_map(|(nid, leaf)| leaf.is_archive.then_some(nid))
             .collect();
-    }
-    if let Some(eff_roster) = resolve_effective_pre_roster(&core.store, h + 1) {
-        let roster_ids: BTreeSet<NodeId> = eff_roster.keys().copied().collect();
-        core.peer_scores.sync_roster(&roster_ids);
     }
     core.peer_scores.prune_expired(Instant::now());
     // F-24: Bound/prune auxiliary maps so long-running nodes have strictly bounded RAM.
@@ -2765,6 +2842,9 @@ fn commit_precomputed_block(
 
     // Advance BftEngine to height `h + 1` (with `#21` authorized recovery WAL rotation if needed)
     rebuild_bft_engine_for_height(node, core, h + 1);
+    if let Some(rec_err) = planned_recovery_err {
+        core.bft.set_safety_halt(rec_err);
+    }
     if let Some(wal_err) = outcome.wal_cleanup_err {
         eprintln!(
             "[CRITICAL][WAL_CLEANUP] SQLite committed h={} but WAL truncate failed: {wal_err}",
@@ -3014,6 +3094,7 @@ mod tests {
                 is_archive: true,
             }],
             genesis_goals_merkle_root: groot,
+            devnet_overrides: None,
         };
         let genesis_hash = genesis.genesis_hash();
         let mut store =
@@ -3035,20 +3116,32 @@ mod tests {
         );
         assert_eq!(wal.context().unwrap().chain_context_hash, genesis_hash);
 
-        // Register a valid recovery at halt_block = 0 -> height 1 is a recovery transition!
+        // Register a valid 4-seed recovery (`SPEC-01:396`) at halt_block = 0 -> height 1 is a recovery transition!
         let halt_meta = store.block_meta(0).unwrap();
+        let mut recovery_seeds = vec![GenesisSeed {
+            auth_pubkey: kp.public_key(),
+            seed_pubkey: bls.public_key(),
+            reward_wallet: [0x44; 32],
+            is_archive: true,
+        }];
+        for extra in 1u8..4 {
+            let ekp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x70 + extra; 32]).unwrap();
+            let ebls = BlsSecretKey::keygen_ietf(&[0x80 + extra; 32], b"wal-rot-extra").unwrap();
+            recovery_seeds.push(GenesisSeed {
+                auth_pubkey: ekp.public_key(),
+                seed_pubkey: ebls.public_key(),
+                reward_wallet: [0x44 + extra; 32],
+                is_archive: true,
+            });
+        }
+        recovery_seeds.sort_by_key(GenesisSeed::node_id);
         let rec = RecoveryTuple {
             version: 1,
             network: Network::Devnet,
             prev_chain_hash: genesis_hash,
             halt_block: 0,
             halt_block_hash: halt_meta.header_hash,
-            recovery_seeds: vec![GenesisSeed {
-                auth_pubkey: kp.public_key(),
-                seed_pubkey: bls.public_key(),
-                reward_wallet: [0x44; 32],
-                is_archive: true,
-            }],
+            recovery_seeds,
         };
         let expected_new_ctx = rec.recovery_hash();
         store.register_recovery(rec).unwrap();
@@ -3139,6 +3232,7 @@ mod tests {
                 is_archive: true,
             }],
             genesis_goals_merkle_root: merkle_root(&[]),
+            devnet_overrides: None,
         };
         let gh = genesis.genesis_hash();
 

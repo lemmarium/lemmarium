@@ -1142,11 +1142,13 @@ async fn admit_peer_connection(
         }
         // Duplicate-connection churn cooldown hit (same-direction reconnect within `< 3s`).
         drop(peers);
-        node.core
-            .lock()
-            .unwrap()
-            .peer_scores
-            .record_churn(peer_nid, is_roster, Instant::now());
+        if is_inbound {
+            node.core
+                .lock()
+                .unwrap()
+                .peer_scores
+                .record_churn(peer_nid, is_roster, Instant::now());
+        }
         conn.close(2u32.into(), b"duplicate_peer_conn");
         return None;
     }
@@ -1393,12 +1395,17 @@ pub(super) async fn get_or_connect_peer(
     }
     let Some(limits) = admit_peer_connection(&node, peer_node_id, conn.clone(), false).await
     else {
-        // R2A-02: If a simultaneous dial lost tie-break to an already-live inbound connection,
-        // seamlessly reuse the winning live connection!
-        if let Some(sess) = node.peers.read().await.get(&peer_node_id)
-            && sess.conn.close_reason().is_none()
-        {
-            return Ok(sess.conn.clone());
+        // R2A-02: If a simultaneous dial lost tie-break to an inbound connection (or an inbound
+        // winner is finishing its 0x40 handshake milliseconds later), seamlessly reuse it!
+        for attempt in 0..5u8 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            if let Some(sess) = node.peers.read().await.get(&peer_node_id)
+                && sess.conn.close_reason().is_none()
+            {
+                return Ok(sess.conn.clone());
+            }
         }
         return Err("peer connection table full".into());
     };
@@ -1938,6 +1945,7 @@ mod tests {
             mathlib_manifest_sha256: [0x77; 32],
             genesis_seeds,
             genesis_goals_merkle_root: merkle_root(&[]),
+            devnet_overrides: None,
         };
         let params = ProtocolParams::devnet_v1();
         let lookup = MemoryLookup::new();

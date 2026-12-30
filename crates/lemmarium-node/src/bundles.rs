@@ -24,7 +24,10 @@ use lemmarium_protocol::snapshot::{
 use lemmarium_protocol::state_leaves::{GoalLeaf, PREFIX_GOAL};
 use lemmarium_protocol::state_view::StateTreeId;
 
-use crate::archive::{ArchiveDaStore, zstd_compress_bounded, zstd_decompress_bounded};
+use crate::archive::{
+    ArchiveDaStore, OFFLINE_BUNDLE_ZSTD_LEVEL, zstd_compress_bounded_with_level,
+    zstd_decompress_bounded,
+};
 use crate::snapshot::export_checkpoint_snapshot;
 use crate::storage::{SqliteChainStore, StorageError};
 
@@ -304,9 +307,10 @@ impl BundleStore {
     }
 }
 
-/// Compress a bundle CBOR payload with streaming Zstd (`level = 3`, `window_log = 19`).
+/// Compress an offline Epoch bundle CBOR payload with streaming Zstd (`level = 12`,
+/// `OFFLINE_BUNDLE_ZSTD_LEVEL`, single-frame, no-dict, `window_log = 19`, `TODO §6`).
 pub fn compress_bundle_zstd(raw_cbor: &[u8]) -> Result<Vec<u8>, StorageError> {
-    zstd_compress_bounded(raw_cbor)
+    zstd_compress_bounded_with_level(raw_cbor, OFFLINE_BUNDLE_ZSTD_LEVEL)
         .map_err(|e| StorageError::Protocol(format!("bundle zstd compress: {e}")))
 }
 
@@ -503,6 +507,7 @@ mod tests {
                 is_archive: true,
             }],
             genesis_goals_merkle_root: groot,
+            devnet_overrides: None,
         };
         let store = SqliteChainStore::open_in_memory(
             &genesis,

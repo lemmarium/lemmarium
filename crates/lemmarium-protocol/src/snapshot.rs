@@ -1324,6 +1324,7 @@ mod tests {
                 is_archive: true,
             }],
             genesis_goals_merkle_root: groot,
+            devnet_overrides: None,
         };
         let (store, roots0) = MemStateStore::from_genesis(&genesis, &[g_entry], &params).unwrap();
         (kp, bls, params, genesis, store, roots0)

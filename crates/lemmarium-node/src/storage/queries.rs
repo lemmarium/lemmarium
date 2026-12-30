@@ -20,7 +20,7 @@ use rusqlite::{OptionalExtension, params};
 
 use crate::archive::decode_wire_zstd;
 
-use super::{SqliteChainStore, StateLeafMutation, StorageError};
+use super::{SqliteChainStore, StateLeafMutation, StorageError, resolve_roster_entries};
 
 impl SqliteChainStore {
     pub fn get_block(&self, height: u64) -> Result<Option<Block>, StorageError> {
@@ -541,37 +541,7 @@ impl SqliteChainStore {
         &self,
         height: u64,
     ) -> Result<Option<Vec<RawKvLeaf>>, StorageError> {
-        let raw: Option<Vec<u8>> = self
-            .conn
-            .query_row(
-                "SELECT roster_cbor FROM historical_rosters WHERE height = ?1",
-                params![height as i64],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(bytes) = raw else {
-            return Ok(None);
-        };
-        let val = decode_strict_cbor(&bytes).map_err(|e| StorageError::Protocol(e.to_string()))?;
-        let arr = val
-            .as_array()
-            .map_err(|e| StorageError::Protocol(e.to_string()))?;
-        let mut out = Vec::with_capacity(arr.len());
-        for item in arr {
-            let pair = item
-                .as_array_exact(2)
-                .map_err(|e| StorageError::Protocol(e.to_string()))?;
-            let k = pair[0]
-                .as_bytes()
-                .map_err(|e| StorageError::Protocol(e.to_string()))?
-                .to_vec();
-            let v = pair[1]
-                .as_bytes()
-                .map_err(|e| StorageError::Protocol(e.to_string()))?
-                .to_vec();
-            out.push((k, v));
-        }
-        Ok(Some(out))
+        Ok(resolve_roster_entries(&self.conn, height))
     }
 
     pub fn get_all_tree_leaves(&self, tree: StateTreeId) -> Result<Vec<RawKvLeaf>, StorageError> {

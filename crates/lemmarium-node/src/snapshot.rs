@@ -508,6 +508,7 @@ mod tests {
                 is_archive: true,
             }],
             genesis_goals_merkle_root: groot,
+            devnet_overrides: None,
         };
 
         let mut src = SqliteChainStore::open_in_memory(
@@ -640,6 +641,7 @@ mod tests {
                 is_archive: true,
             }],
             genesis_goals_merkle_root: groot,
+            devnet_overrides: None,
         };
 
         let mut src = SqliteChainStore::open_in_memory(
@@ -820,6 +822,7 @@ mod tests {
                 is_archive: true,
             }],
             genesis_goals_merkle_root: groot,
+            devnet_overrides: None,
         };
 
         let mut store = SqliteChainStore::open_in_memory(
@@ -1012,6 +1015,7 @@ mod tests {
                 is_archive: true,
             }],
             genesis_goals_merkle_root: groot,
+            devnet_overrides: None,
         };
 
         let mut src = SqliteChainStore::open_in_memory(

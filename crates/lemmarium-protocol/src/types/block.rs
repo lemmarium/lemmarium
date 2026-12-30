@@ -827,14 +827,14 @@ impl CanonicalCbor for BlockResponse {
         let a = v.as_array_exact(4)?;
         let genesis_cbor = a[0].as_opt(|x| {
             let b = x.as_bytes()?;
-            if b.len() > 128 * 1024 {
+            if b.len() > crate::params::MAX_GENESIS_CBOR_BYTES {
                 return Err(CborError::ConstraintViolation("0x75 genesis_cbor > 128 KiB"));
             }
             Ok(b.to_vec())
         })?;
         let genesis_goals_zstd = a[1].as_opt(|x| {
             let b = x.as_bytes()?;
-            if b.len() > 1024 * 1024 {
+            if b.len() > crate::params::MAX_GENESIS_GOALS_ZSTD_BYTES {
                 return Err(CborError::ConstraintViolation("0x75 genesis_goals_zstd > 1 MiB"));
             }
             Ok(b.to_vec())

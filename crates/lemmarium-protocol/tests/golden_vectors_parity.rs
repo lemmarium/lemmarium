@@ -252,6 +252,7 @@ fn golden_02_merkle_jmt_and_genesis_state0() {
         mathlib_manifest_sha256: [0x77u8; 32],
         genesis_seeds: seeds,
         genesis_goals_merkle_root: g0_root,
+        devnet_overrides: None,
     };
     let state0 =
         compute_genesis_state_roots_unchecked_keys(&genesis, &[g0_entry], &ProtocolParams::mainnet_v1())

@@ -16,7 +16,6 @@ use lemmarium_protocol::cbor::{CanonicalCbor, CborValue, decode_strict_cbor};
 use lemmarium_protocol::executor::{
     BlockHistoryView, apply_block, bft_quorum_for_roster, select_witnesses,
 };
-use lemmarium_protocol::merkle::merkle_root;
 use lemmarium_protocol::params::{GenesisConfig, GenesisGoalEntry};
 use lemmarium_protocol::types::{
     Block, BlockFinalizedAnnounce, BlockHeader, BlockResponse, BlockShardPush, BlockShardSync,
@@ -191,13 +190,15 @@ fn validate_genesis_page_response(
     let Some(gen_cbor) = resp.genesis_cbor.as_deref() else {
         return Err("0x75 genesis page missing genesis_cbor".into());
     };
-    let parsed_gen = GenesisConfig::decode_canonical(gen_cbor).map_err(|e| e.to_string())?;
+    let parsed_gen =
+        GenesisConfig::decode_canonical_checked(gen_cbor).map_err(|e| e.to_string())?;
     if parsed_gen.genesis_hash() != *expected_genesis_hash {
         return Err("0x75 genesis_cbor hash mismatch".into());
     }
-    // F-24 + #39: Strictly verify `genesis_goals_zstd` decodes via the dedicated
-    // SPEC-01:707 codec (`<= 1 MiB` compressed, `<= 16 MiB` raw) to a sorted
-    // `GenesisGoalEntry` list whose Merkle root matches `parsed_gen.genesis_goals_merkle_root`!
+    // F-24 + #39 + #40: Strictly verify `genesis_goals_zstd` decodes via the dedicated
+    // SPEC-01:707 codec (`<= 1 MiB` compressed, `<= 16 MiB` raw) and passes the unified
+    // `GenesisConfig::validate_with_goals` check (`<= 128 KiB` genesis, `>= 1 QED` escrow,
+    // `1..=32 KiB` statement, sorted unique `goal_id`, checked supply, Merkle root match)!
     let goals_vec: Vec<GenesisGoalEntry> = if let Some(goals_zstd) =
         resp.genesis_goals_zstd.as_deref()
         && !goals_zstd.is_empty()
@@ -220,22 +221,9 @@ fn validate_genesis_page_response(
     } else {
         Vec::new()
     };
-    for w in goals_vec.windows(2) {
-        if w[0].goal_id.as_bytes() >= w[1].goal_id.as_bytes() {
-            return Err("0x75 genesis_goals not strictly sorted ascending by goal_id".into());
-        }
-    }
-    let encoded_goals: Vec<(Vec<u8>, Vec<u8>)> = goals_vec
-        .iter()
-        .map(|g| (g.goal_id.as_bytes().to_vec(), g.encode_canonical()))
-        .collect();
-    let goal_refs: Vec<(&[u8], &[u8])> = encoded_goals
-        .iter()
-        .map(|(k, v)| (k.as_slice(), v.as_slice()))
-        .collect();
-    if merkle_root(&goal_refs) != parsed_gen.genesis_goals_merkle_root {
-        return Err("0x75 genesis_goals_merkle_root mismatch".into());
-    }
+    parsed_gen
+        .validate_with_goals(&goals_vec)
+        .map_err(|e| format!("0x75 genesis validation failed: {e}"))?;
     Ok(())
 }
 
@@ -2390,6 +2378,7 @@ mod tests {
             mathlib_manifest_sha256: [0x22; 32],
             genesis_seeds,
             genesis_goals_merkle_root: merkle_root(&goal_refs),
+            devnet_overrides: None,
         }
     }
 

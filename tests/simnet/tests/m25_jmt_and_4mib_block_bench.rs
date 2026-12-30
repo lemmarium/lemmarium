@@ -193,6 +193,7 @@ fn bench_full_4mib_block_2048_txs_and_mldsa44_channel_b_option_a_surge() {
             is_archive: true,
         }],
         genesis_goals_merkle_root: merkle_root(&[]),
+        devnet_overrides: None,
     };
     let (mut store_b, roots0_b) = MemStateStore::from_genesis(&genesis_b, &[], &p_single).unwrap();
     let gh_b = genesis_b.genesis_hash();

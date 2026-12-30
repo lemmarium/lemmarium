@@ -50,7 +50,7 @@ use crate::storage::SqliteChainStore;
 use crate::wal::WalContext;
 
 use super::bft_driver::make_bft_config_for_height;
-use super::committee_disputes::{emit_node_control_now, verify_tx_header_signature_only};
+use super::committee_disputes::verify_tx_header_signature_only;
 use super::wire_server::{
     get_or_connect_peer, is_on_chain_roster_peer, send_one_way_typed_timeout,
 };
@@ -271,7 +271,9 @@ impl LiveP2pNode {
             core.rpc_seq_locks.clear();
             core.proposed_rounds.clear();
             core.queued_bodies.retain(|&h, _| h > h_cp);
-            core.last_heartbeat_sent_height = 0;
+            core.planned_recoveries.retain(|&hb, _| hb > h_cp);
+            core.cached_roster_key = None;
+            core.pending_local_hb = None;
             core.max_seen_peer_height = core.max_seen_peer_height.max(h_cp);
 
             // R2D-08: Refresh `archive_peers` exclusively from the newly imported on-chain state
@@ -368,12 +370,40 @@ impl LiveP2pNode {
     }
 
     pub fn set_hot_cache_max_bytes(&self, max_bytes: usize) {
+        let mut core = self.inner.core.lock().unwrap();
+        core.archive.set_hot_cache_max_bytes(max_bytes);
+        let _ = core
+            .store
+            .set_hot_storage_policy(self.inner.is_archive, max_bytes);
+    }
+
+    pub fn evictable_hot_storage_bytes(&self) -> u64 {
         self.inner
             .core
             .lock()
             .unwrap()
-            .archive
-            .set_hot_cache_max_bytes(max_bytes);
+            .store
+            .evictable_hot_bytes()
+            .unwrap_or(0)
+    }
+
+    pub fn earliest_block_body_height(&self) -> Option<u64> {
+        self.inner
+            .core
+            .lock()
+            .unwrap()
+            .store
+            .earliest_block_body_height()
+    }
+
+    pub fn historical_roster_storage_stats(&self) -> (usize, usize, u64) {
+        self.inner
+            .core
+            .lock()
+            .unwrap()
+            .store
+            .historical_roster_storage_stats()
+            .unwrap_or((0, 0, 0))
     }
 
     pub fn sealed_sector_count(&self) -> u64 {
@@ -2209,24 +2239,7 @@ async fn seal_pending_sectors_off_mutex(
 }
 
 async fn maybe_send_seal_heartbeat(node: Arc<NodeInner>) {
-    let should_send_seal_hb = {
-        let core = node.core.lock().unwrap();
-        let h = core.store.latest_height();
-        if h <= core.last_heartbeat_sent_height {
-            false
-        } else if let Some(comm) = core.archive.seal_commitment()
-            && let Some(roster) = core.store.roster_at(h)
-            && let Some(me) = roster.get(&node.node_id)
-            && (!me.leave_deferred || !core.local_leave_intended)
-        {
-            comm.sealed_sectors > on_chain_sealed_sectors(&core.store, &node.node_id)
-        } else {
-            false
-        }
-    };
-    if should_send_seal_hb {
-        let _ = emit_node_control_now(node, false).await;
-    }
+    super::committee_disputes::maybe_emit_auto_heartbeat(node).await;
 }
 
 /// Classify the trailing `0x78 DA_RECEIPT` read after an `0x00 OK` status on `0x77 DA_PUSH_SOURCE`:

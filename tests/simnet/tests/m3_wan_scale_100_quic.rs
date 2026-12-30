@@ -102,6 +102,7 @@ fn make_cluster(n: usize, salt: u8) -> (GenesisConfig, ProtocolParams, Vec<NodeK
         mathlib_manifest_sha256: [0x15; 32],
         genesis_seeds: seeds,
         genesis_goals_merkle_root: merkle_root(&[]),
+        devnet_overrides: None,
     };
     (genesis, params, keys)
 }

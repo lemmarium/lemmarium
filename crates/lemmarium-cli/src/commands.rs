@@ -8,7 +8,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use lemmarium_crypto::{Hash32, sha256};
 use lemmarium_node::admin::verify_restricted_file_permissions;
-use lemmarium_node::archive::encode_wire_zstd;
+use lemmarium_node::archive::{
+    CLI_SUBMIT_ZSTD_DEFAULT_LEVEL, CLI_SUBMIT_ZSTD_ESCALATION_LEVELS, encode_wire_zstd_with_level,
+};
 use lemmarium_node::rpc::codec::{
     network_to_str, parse_block_header, parse_network, parse_smt_proof, parse_stub_leaf,
     parse_tx_header,
@@ -66,6 +68,32 @@ struct SubmitContext {
     base_rate: u64,
     ema_base_rate: u64,
     foundations: Vec<String>,
+}
+
+const CLI_SUBMIT_ESCALATION_THRESHOLD_BYTES: usize = 65_536; // 64 KiB (`SPEC-01 §0.2 #5`, `TODO §6`)
+
+/// Compress a CLI proof submission blob using tiered Zstd (`SPEC-01 §0.2 #5`, `TODO §6`):
+/// - Starts at `CLI_SUBMIT_ZSTD_DEFAULT_LEVEL` (`level = 6`, single-frame, no-dict, `window_log = 19`).
+/// - If the compressed frame exceeds `64 KiB` (`65_536 B`), automatically retries at `level = 15`
+///   and `level = 19`, returning the smallest valid single-frame output and the level that produced it.
+fn compress_cli_wire_zstd(raw: &[u8]) -> Result<(Vec<u8>, i32), String> {
+    let mut best = encode_wire_zstd_with_level(raw, CLI_SUBMIT_ZSTD_DEFAULT_LEVEL)
+        .map_err(|e| e.to_string())?;
+    let mut best_level = CLI_SUBMIT_ZSTD_DEFAULT_LEVEL;
+    if best.len() <= CLI_SUBMIT_ESCALATION_THRESHOLD_BYTES {
+        return Ok((best, best_level));
+    }
+    for level in CLI_SUBMIT_ZSTD_ESCALATION_LEVELS {
+        let cand = encode_wire_zstd_with_level(raw, level).map_err(|e| e.to_string())?;
+        if cand.len() < best.len() {
+            best = cand;
+            best_level = level;
+        }
+        if best.len() <= CLI_SUBMIT_ESCALATION_THRESHOLD_BYTES {
+            break;
+        }
+    }
+    Ok((best, best_level))
 }
 
 fn parse_optional_chain_pins(
@@ -334,7 +362,7 @@ pub(crate) async fn execute(command: Commands) -> Result<Value, String> {
             let canon = canonicalize_lean_source(&raw_src)
                 .map_err(|e| format!("SPEC-02 §1 canonicalization failed: {e}"))?;
             let canon_bytes = canon.as_bytes();
-            let blob_zstd = encode_wire_zstd(canon_bytes).map_err(|e| e.to_string())?;
+            let (blob_zstd, _zstd_level) = compress_cli_wire_zstd(canon_bytes)?;
             let croot = chunk_root(canon_bytes).map_err(|e| e.to_string())?;
             let bref = ContentBlobRef {
                 role: 1,
@@ -2224,7 +2252,7 @@ mod tests {
                 outcome,
                 attestations: atts,
             },
-            stub_lean_zstd: Some(encode_wire_zstd(stub_body.as_bytes()).unwrap()),
+            stub_lean_zstd: Some(lemmarium_node::archive::encode_wire_zstd(stub_body.as_bytes()).unwrap()),
             goal_statements_zstd: vec![],
         };
 
@@ -3080,5 +3108,66 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn cli_submit_zstd_uses_level6_default_and_escalates_past_64kib_preserving_window_log() {
+        use lemmarium_node::archive::{
+            CLI_SUBMIT_ZSTD_DEFAULT_LEVEL, decode_wire_zstd, encode_wire_zstd_with_level,
+        };
+
+        // 1. Small proof compresses at default level = 6 and roundtrips via bounded single-frame decoder.
+        let small = b"theorem demo : True := trivial\n";
+        let (z_small, lvl_small) = super::compress_cli_wire_zstd(small).unwrap();
+        assert_eq!(lvl_small, CLI_SUBMIT_ZSTD_DEFAULT_LEVEL);
+        assert_eq!(decode_wire_zstd(&z_small, 65_536).unwrap(), small);
+
+        // 2. Construct a deterministic ~180 KiB payload whose level-6 compressed frame exceeds
+        //    64 KiB (65,536 B), so `compress_cli_wire_zstd` MUST auto-escalate (15 -> 19) and
+        //    still produce a valid single-frame `window_log <= 19` stream.
+        let mut raw = Vec::with_capacity(180 * 1024);
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut block = [0u8; 4096];
+        for b in &mut block {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *b = (state >> 24) as u8;
+        }
+        for chunk_idx in 0..44usize {
+            let mut seg = block;
+            for (j, byte) in seg.iter_mut().enumerate() {
+                if (chunk_idx % 2 == 0) || j < 2200 {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    *byte = ((state >> 24) as u8) & 0x7F;
+                }
+            }
+            raw.extend_from_slice(&seg);
+        }
+        assert!(raw.len() <= lemmarium_node::archive::MAX_RAW_BLOB_BYTES);
+
+        let l6 = encode_wire_zstd_with_level(&raw, CLI_SUBMIT_ZSTD_DEFAULT_LEVEL).unwrap();
+        assert!(
+            l6.len() > super::CLI_SUBMIT_ESCALATION_THRESHOLD_BYTES,
+            "test fixture must exceed 64 KiB at level 6 (got {} B)",
+            l6.len()
+        );
+        let (escalated, used_level) = super::compress_cli_wire_zstd(&raw).unwrap();
+        assert!(
+            used_level > CLI_SUBMIT_ZSTD_DEFAULT_LEVEL,
+            "expected escalation past level 6 when l6={} B > 64 KiB, got level={used_level}",
+            l6.len()
+        );
+        assert!(
+            escalated.len() <= l6.len(),
+            "escalated frame ({}) must be <= level-6 frame ({})",
+            escalated.len(),
+            l6.len()
+        );
+        assert_eq!(
+            decode_wire_zstd(&escalated, raw.len()).unwrap(),
+            raw,
+            "escalated single-frame window_log=19 Zstd must roundtrip losslessly"
+        );
     }
 }

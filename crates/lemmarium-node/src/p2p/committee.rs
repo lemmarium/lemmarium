@@ -16,7 +16,7 @@ use lemmarium_protocol::types::{
 };
 use lemmarium_verifier::VerifyResult;
 
-use crate::archive::encode_wire_zstd;
+use crate::archive::{STUB_ZSTD_LEVEL, encode_wire_zstd_with_level};
 
 /// Maximum concurrent in-flight committee sessions held in memory.
 pub const MAX_ACTIVE_COMMITTEE_SESSIONS: usize = 1024;
@@ -129,7 +129,9 @@ impl CommitteeSession {
                 if sha256(raw) != expected_stub_cid {
                     return None;
                 }
-                Some(encode_wire_zstd(raw).ok()?)
+                // TODO §6: Network-resident `0x80` stub compresses once at `level = 9`
+                // (single-frame, no-dict, `window_log = 19`) for permanent full-node SQLite savings.
+                Some(encode_wire_zstd_with_level(raw, STUB_ZSTD_LEVEL).ok()?)
             } else {
                 None
             }

@@ -87,6 +87,7 @@ fn build_chaos_fixture(w_count: usize) -> ChaosFixture {
         mathlib_manifest_sha256: [0x22; 32],
         genesis_seeds: seeds_vec,
         genesis_goals_merkle_root: merkle_root(&[]),
+        devnet_overrides: None,
     };
     let (store, roots0) = MemStateStore::from_genesis(&genesis, &[], &params).unwrap();
     let gh = genesis.genesis_hash();

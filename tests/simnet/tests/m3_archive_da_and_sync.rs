@@ -114,6 +114,7 @@ fn make_da_genesis(
         mathlib_manifest_sha256: [0x55; 32],
         genesis_seeds: seeds,
         genesis_goals_merkle_root: merkle_root(&goal_refs),
+        devnet_overrides: None,
     };
     (genesis, goals, params, nodes)
 }

@@ -5,7 +5,9 @@ use std::fs;
 use std::path::Path;
 
 use lemmarium_crypto::{Hash32, NodeId, validate_seed_pubkey, verify_auth_sig};
-use lemmarium_node::archive::{MAX_DECODE_ZSTD_RAW_BYTES, decode_wire_zstd};
+use lemmarium_node::archive::{
+    MAX_GENESIS_GOALS_ZSTD_BYTES, decode_genesis_goals_zstd,
+};
 use lemmarium_node::rpc::codec::{network_to_str, parse_auth_sig, parse_tx_header};
 use lemmarium_node::rpc::strict_json::{
     deny_unknown_keys, parse_hash32_hex, parse_hash32_str, parse_u8_int, parse_u32_int,
@@ -42,7 +44,7 @@ pub(crate) fn parse_trusted_checkpoint(raw: &str) -> Result<(u64, Hash32), Strin
     Ok((height, digest))
 }
 
-/// Load and strictly Canonical-CBOR decode a `GenesisConfig` file (`--genesis <path>`, `R2C-01`).
+/// Load and validate a `GenesisConfig` file (`--genesis <path>`, canonical CBOR `<= 128 KiB`, `#40`).
 pub(crate) fn load_genesis_file(path: &Path) -> Result<GenesisConfig, String> {
     let raw = fs::read(path)
         .map_err(|e| format!("failed to read --genesis '{}': {e}", path.display()))?;
@@ -53,15 +55,22 @@ pub(crate) fn load_genesis_file(path: &Path) -> Result<GenesisConfig, String> {
             MAX_GENESIS_FILE_BYTES
         ));
     }
-    GenesisConfig::decode_canonical(&raw)
+    GenesisConfig::decode_canonical_checked(&raw)
         .map_err(|e| format!("invalid Canonical CBOR in --genesis '{}': {e}", path.display()))
 }
 
-/// Load and decode a Zstd-compressed Canonical-CBOR `genesis-goals.cbor.zst` file (`R2C-01`, `R2C-02`).
+/// Load and decode a Zstd-compressed Canonical-CBOR `genesis-goals.cbor.zst` file (`#39`, `#40`, `SPEC-01:707`).
 pub(crate) fn load_genesis_goals_file(path: &Path) -> Result<Vec<GenesisGoalEntry>, String> {
     let compressed = fs::read(path)
         .map_err(|e| format!("failed to read --genesis-goals '{}': {e}", path.display()))?;
-    let raw = decode_wire_zstd(&compressed, MAX_DECODE_ZSTD_RAW_BYTES)
+    if compressed.len() > MAX_GENESIS_GOALS_ZSTD_BYTES {
+        return Err(format!(
+            "--genesis-goals '{}' exceeds {} B compressed cap",
+            path.display(),
+            MAX_GENESIS_GOALS_ZSTD_BYTES
+        ));
+    }
+    let raw = decode_genesis_goals_zstd(&compressed)
         .map_err(|e| format!("failed to decompress --genesis-goals '{}': {e}", path.display()))?;
     let cv = decode_strict_cbor(&raw)
         .map_err(|e| format!("invalid CBOR in --genesis-goals '{}': {e}", path.display()))?;
@@ -745,6 +754,7 @@ mod tests {
             mathlib_manifest_sha256: sha256(b"mathlib"),
             genesis_seeds: seeds,
             genesis_goals_merkle_root: lemmarium_protocol::merkle::merkle_root(&[]),
+            devnet_overrides: None,
         };
         let params = ProtocolParams::devnet_v1();
         let (leaves, root) = build_genesis_roster_leaves_and_root(&genesis, &params).unwrap();

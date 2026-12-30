@@ -80,6 +80,7 @@ fn make_cluster_keys(count: usize, salt: u8) -> (GenesisConfig, ProtocolParams, 
         mathlib_manifest_sha256: [0x44; 32],
         genesis_seeds: seeds,
         genesis_goals_merkle_root: merkle_root(&[]),
+        devnet_overrides: None,
     };
     (genesis, params, keys)
 }

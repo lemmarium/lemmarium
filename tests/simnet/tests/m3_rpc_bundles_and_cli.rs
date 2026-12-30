@@ -121,6 +121,7 @@ fn make_rpc_genesis(
         mathlib_manifest_sha256: sha256(b"mathlib-v4.36.0-manifest"),
         genesis_seeds: seeds,
         genesis_goals_merkle_root: merkle_root(&goal_refs),
+        devnet_overrides: None,
     };
     (genesis, goals, params, nodes)
 }
