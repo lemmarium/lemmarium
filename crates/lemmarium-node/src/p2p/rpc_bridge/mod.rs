@@ -256,6 +256,12 @@ pub struct AdminNodeInfo {
     pub hot_cache_bytes: usize,
     pub staging_bytes: usize,
     pub retained_bundles: BTreeMap<&'static str, Vec<u64>>,
+    pub in_roster: bool,
+    pub leave_deferred: bool,
+    pub lease_until_block: Option<u64>,
+    pub earned_bond_lemma: Lemma,
+    pub unbond_unlock_block: Option<u64>,
+    pub unbond_amount_lemma: Option<Lemma>,
 }
 
 /// Per-peer summary returned by `admin_getPeers` (`SPEC-05 §6`).

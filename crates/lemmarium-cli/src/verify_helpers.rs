@@ -216,16 +216,27 @@ pub(crate) fn validate_loopback_admin_url(raw_url: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Derive baseline `ProtocolParams` for `network` (allowing single-node bootstrap ONLY on Devnet when `roster_len < 4`).
-pub(crate) fn params_for_network_and_roster(network: Network, roster_len: usize) -> ProtocolParams {
-    let mut p = match network {
-        Network::Mainnet | Network::Testnet => ProtocolParams::mainnet_v1(),
-        Network::Devnet => ProtocolParams::devnet_v1(),
-    };
+/// Apply single-node Devnet bootstrap allowance on top of explicit base `ProtocolParams`
+/// (preserving `genesis.devnet_overrides` such as `blocks_per_epoch` across witness selection).
+pub(crate) fn effective_params_for_roster(
+    network: Network,
+    base_params: &ProtocolParams,
+    roster_len: usize,
+) -> ProtocolParams {
+    let mut p = base_params.clone();
     if network == Network::Devnet && roster_len < 4 {
         p.allow_single_node_bootstrap = true;
     }
     p
+}
+
+/// Derive baseline `ProtocolParams` for `network` (allowing single-node bootstrap ONLY on Devnet when `roster_len < 4`).
+pub(crate) fn params_for_network_and_roster(network: Network, roster_len: usize) -> ProtocolParams {
+    let base = match network {
+        Network::Mainnet | Network::Testnet => ProtocolParams::mainnet_v1(),
+        Network::Devnet => ProtocolParams::devnet_v1(),
+    };
+    effective_params_for_roster(network, &base, roster_len)
 }
 
 /// Strictly parse `FinalityCert` JSON produced by `finality_cert_to_json`.

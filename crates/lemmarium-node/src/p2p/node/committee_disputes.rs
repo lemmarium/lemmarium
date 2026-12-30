@@ -2785,7 +2785,7 @@ pub(super) async fn maybe_emit_auto_heartbeat(node: Arc<NodeInner>) {
     }
 }
 
-pub(super) async fn emit_node_control_now(
+pub(in crate::p2p) async fn emit_node_control_now(
     node: Arc<NodeInner>,
     is_leave: bool,
 ) -> Result<(), String> {

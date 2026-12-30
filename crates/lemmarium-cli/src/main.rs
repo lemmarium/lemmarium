@@ -91,6 +91,140 @@ pub(crate) enum Commands {
         #[arg(long)]
         genesis_hash: Option<String>,
     },
+    /// Sign offline & submit `0x11 NODE_BOND` (atomic validator onboarding via `--reg-spec` / `--node-key`, or in-seat bond top-up via `--node-id`)
+    NodeBond {
+        #[arg(long, default_value = "http://127.0.0.1:8545")]
+        rpc: String,
+        #[arg(long)]
+        key: PathBuf,
+        /// Pre-signed JSON output from `admin sign-register` (recommended hot-cold L04 onboarding)
+        #[arg(long)]
+        reg_spec: Option<PathBuf>,
+        /// Local `node.key.json` for direct single-host onboarding (requires `--reward-wallet`)
+        #[arg(long)]
+        node_key: Option<PathBuf>,
+        /// Target 64-hex `node_id` for in-seat bond top-up (`register_opt = null`)
+        #[arg(long)]
+        node_id: Option<String>,
+        /// 64-hex `reward_wallet` for `--node-key` onboarding
+        #[arg(long)]
+        reward_wallet: Option<String>,
+        /// Advertise `is_archive = true` during `--node-key` onboarding
+        #[arg(long)]
+        archive: bool,
+        /// Supported foundations for `--node-key` onboarding (repeatable; defaults to active chain foundation)
+        #[arg(long = "foundation")]
+        foundations: Vec<String>,
+        /// Kernel stack string for `--node-key` onboarding
+        #[arg(long, default_value = "lean-cpp-4.36.0")]
+        kernel_stack: String,
+        /// Bond amount in lemma (defaults to required `earned_bond_floor_lemma` for onboarding; required for top-up)
+        #[arg(long)]
+        amount: Option<u64>,
+        #[arg(long)]
+        max_fee: Option<u64>,
+        /// Safety ceiling on signed transfer fee in whole QED (default: 5 QED)
+        #[arg(long)]
+        max_fee_qed: Option<u64>,
+        #[arg(long)]
+        wait: bool,
+        #[arg(long)]
+        network: Option<String>,
+        #[arg(long)]
+        genesis_hash: Option<String>,
+    },
+    /// Canonicalize Lean GoalStatement, sign offline, and submit `0x20 GOAL_CREATE`
+    GoalCreate {
+        #[arg(long, default_value = "http://127.0.0.1:8545")]
+        rpc: String,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        goal_id: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        file: PathBuf,
+        /// Initial bounty escrow in lemma (minimum 1 QED = 1_000_000_000)
+        #[arg(long)]
+        escrow: u64,
+        #[arg(long)]
+        foundation: Option<String>,
+        #[arg(long, default_value_t = 2)]
+        cu: u16,
+        #[arg(long, default_value_t = 0)]
+        tip: u64,
+        #[arg(long)]
+        max_fee_qed: Option<u64>,
+        #[arg(long = "dep")]
+        deps: Vec<String>,
+        #[arg(long)]
+        preflight_only: bool,
+        #[arg(long)]
+        wait: bool,
+        #[arg(long)]
+        network: Option<String>,
+        #[arg(long)]
+        genesis_hash: Option<String>,
+        #[arg(long)]
+        catalog: Option<PathBuf>,
+        #[arg(long)]
+        peer_rpc: Option<String>,
+        #[arg(long)]
+        allow_unanchored_devnet: bool,
+    },
+    /// Sign offline & submit `0x21 GOAL_SPONSOR` (top up an open goal's bounty escrow)
+    GoalSponsor {
+        #[arg(long, default_value = "http://127.0.0.1:8545")]
+        rpc: String,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        goal_id: String,
+        /// Additional bounty in lemma (minimum 1 QED = 1_000_000_000)
+        #[arg(long)]
+        amount: u64,
+        #[arg(long)]
+        max_fee: Option<u64>,
+        #[arg(long)]
+        max_fee_qed: Option<u64>,
+        #[arg(long)]
+        wait: bool,
+        #[arg(long)]
+        network: Option<String>,
+        #[arg(long)]
+        genesis_hash: Option<String>,
+    },
+    /// Canonicalize final proof file, generate/use salt, and submit anti-MEV `0x23 GOAL_COMMIT`
+    GoalCommit {
+        #[arg(long, default_value = "http://127.0.0.1:8545")]
+        rpc: String,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        goal_id: String,
+        #[arg(long)]
+        file: PathBuf,
+        /// Exclusive reveal priority window in blocks (V1 range: 10..=360)
+        #[arg(long, default_value_t = 10)]
+        window_blocks: u64,
+        /// Optional 64-hex salt (CSPRNG generated if omitted)
+        #[arg(long)]
+        salt: Option<String>,
+        /// Optional max deposit ceiling in lemma (defaults to exact required deposit)
+        #[arg(long)]
+        max_deposit: Option<u64>,
+        #[arg(long)]
+        max_fee: Option<u64>,
+        #[arg(long)]
+        max_fee_qed: Option<u64>,
+        #[arg(long)]
+        wait: bool,
+        #[arg(long)]
+        network: Option<String>,
+        #[arg(long)]
+        genesis_hash: Option<String>,
+    },
     /// Canonicalize Lean source, sign offline, and preflight or submit `0x01 PROOF_SUBMIT`
     SubmitProof {
         #[arg(long, default_value = "http://127.0.0.1:8545")]
@@ -119,6 +253,9 @@ pub(crate) enum Commands {
         /// Target declaration name proving or refuting `--goal-id`
         #[arg(long)]
         target_decl: Option<String>,
+        /// Optional 64-hex `commit_salt` revealing a prior `0x23 GOAL_COMMIT`
+        #[arg(long)]
+        commit_salt: Option<String>,
         #[arg(long)]
         preflight_only: bool,
         #[arg(long)]
@@ -251,6 +388,28 @@ pub(crate) enum AdminAction {
     Peers,
     ExportBundle { kind: String },
     SealSectors,
+    /// Produce a hot-cold `0x11 NODE_BOND` `NodeRegisterSpec` signed by the running local node
+    SignRegister {
+        #[arg(long)]
+        funder: String,
+        #[arg(long)]
+        reward_wallet: String,
+        #[arg(long)]
+        archive: Option<bool>,
+        #[arg(long)]
+        kernel_stack: Option<String>,
+        #[arg(long = "foundation")]
+        foundations: Vec<String>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Broadcast a node-signed `0x31 NODE_LEAVE` graceful exit request
+    Leave,
+    /// Broadcast a node-signed `0x32 NODE_HEARTBEAT` (optionally toggling archive intent or clearing deferred leave)
+    Heartbeat {
+        #[arg(long)]
+        archive: Option<bool>,
+    },
 }
 
 #[tokio::main]

@@ -22,6 +22,7 @@ use lemmarium_protocol::bundles::verify_stub_bundle;
 use lemmarium_protocol::cbor::{CanonicalCbor, decode_strict_cbor};
 use lemmarium_protocol::executor::LipRegistry;
 use lemmarium_protocol::merkle::{JmtTree, merkle_root};
+use lemmarium_protocol::params::{GenesisConfig, ProtocolParams};
 use lemmarium_protocol::snapshot::{
     MAX_SNAPSHOT_CHUNK_BYTES, SnapshotAnchorHeader, verify_snapshot_payload,
 };
@@ -40,9 +41,10 @@ use crate::rpc_client::{
     connect_hardened_ws, read_next_ws_json, send_ws_text_timeout,
 };
 use crate::verify_helpers::{
-    build_genesis_roster_leaves_and_root, load_genesis_file, load_genesis_goals_file,
-    params_for_network_and_roster, parse_finality_cert, parse_roster_map_from_leaves,
-    validate_chain_pin, verify_finality_cert_quorum, verify_finality_cert_structure,
+    build_genesis_roster_leaves_and_root, effective_params_for_roster, load_genesis_file,
+    load_genesis_goals_file, params_for_network_and_roster, parse_finality_cert,
+    parse_roster_map_from_leaves, validate_chain_pin, verify_finality_cert_quorum,
+    verify_finality_cert_structure,
 };
 
 const MAX_DECOMPRESSED_BUNDLE_BYTES: usize = 64 * 1024 * 1024;
@@ -79,6 +81,7 @@ pub struct CatalogSyncReport {
 pub(crate) struct CatalogTrustContext {
     pub network: Network,
     pub genesis_hash: Hash32,
+    pub base_params: Option<ProtocolParams>,
     pub header_hash_at_target: Option<Hash32>,
     pub header_at_target: Option<BlockHeader>,
     pub prev_seed_at_target: Option<Hash32>,
@@ -86,17 +89,36 @@ pub(crate) struct CatalogTrustContext {
     pub roster_and_seed_at_ref: Option<(BTreeMap<NodeId, RosterNodeLeaf>, Hash32)>,
 }
 
+impl CatalogTrustContext {
+    pub(crate) fn effective_params(&self, roster_len: usize) -> ProtocolParams {
+        match &self.base_params {
+            Some(bp) => effective_params_for_roster(self.network, bp, roster_len),
+            None => params_for_network_and_roster(self.network, roster_len),
+        }
+    }
+}
+
 /// Live verified tip state maintained across Step 1/2/3 of `sync-catalog`.
 struct CatalogTipState {
     network: Network,
     genesis_hash: Hash32,
     chain_context_hash: Hash32,
+    base_params: Option<ProtocolParams>,
     height: u64,
     header_hash: Hash32,
     next_block_seed: Hash32,
     tree1_jmt: Option<JmtTree>,
     tree2_jmt: Option<JmtTree>,
     roster_leaves: Option<BTreeMap<Vec<u8>, Vec<u8>>>,
+}
+
+impl CatalogTipState {
+    fn effective_params(&self, roster_len: usize) -> ProtocolParams {
+        match &self.base_params {
+            Some(bp) => effective_params_for_roster(self.network, bp, roster_len),
+            None => params_for_network_and_roster(self.network, roster_len),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -238,6 +260,30 @@ fn get_meta_str(conn: &Connection, key: &str) -> Result<Option<String>, String> 
     })
     .optional()
     .map_err(|e| format!("failed to read meta['{key}']: {e}"))
+}
+
+fn load_persisted_base_params(
+    conn: &Connection,
+    expected_network: Network,
+    expected_genesis_hash: &Hash32,
+) -> Result<Option<ProtocolParams>, String> {
+    let Some(hex_str) = get_meta_str(conn, "genesis_cbor_hex")? else {
+        return Ok(None);
+    };
+    let raw = hex::decode(hex_str.trim())
+        .map_err(|e| format!("corrupt meta['genesis_cbor_hex']: {e}"))?;
+    let genesis = GenesisConfig::decode_canonical_checked(&raw)
+        .map_err(|e| format!("corrupt GenesisConfig in meta['genesis_cbor_hex']: {e}"))?;
+    validate_chain_pin(
+        genesis.network,
+        &genesis.genesis_hash(),
+        Some(expected_network),
+        Some(expected_genesis_hash),
+    )?;
+    let bp = genesis
+        .derive_protocol_params()
+        .map_err(|e| format!("invalid protocol params in meta['genesis_cbor_hex']: {e}"))?;
+    Ok(Some(bp))
 }
 
 fn table_exists(conn: &Connection, table_name: &str) -> Result<bool, String> {
@@ -472,9 +518,11 @@ pub(crate) fn load_catalog_trust_context(
         None
     };
 
+    let base_params = load_persisted_base_params(&conn, network, &genesis_hash)?;
     Ok(CatalogTrustContext {
         network,
         genesis_hash,
+        base_params,
         header_hash_at_target,
         header_at_target,
         prev_seed_at_target,
@@ -532,6 +580,7 @@ fn load_and_verify_tip_state(
         ));
     }
 
+    let persisted_base_params = load_persisted_base_params(conn, rpc_network, &rpc_genesis_hash)?;
     let roster_leaves = match get_meta_str(conn, "synced_roster_leaves_json")? {
         Some(raw) if !raw.is_empty() => Some(decode_roster_leaves_json(&raw)?),
         _ => None,
@@ -596,6 +645,7 @@ fn load_and_verify_tip_state(
             network: rpc_network,
             genesis_hash: rpc_genesis_hash,
             chain_context_hash: rpc_chain_context_hash,
+            base_params: persisted_base_params,
             height: stored_height,
             header_hash,
             next_block_seed,
@@ -608,6 +658,7 @@ fn load_and_verify_tip_state(
             network: rpc_network,
             genesis_hash: rpc_genesis_hash,
             chain_context_hash: rpc_chain_context_hash,
+            base_params: persisted_base_params,
             height: 0,
             header_hash: [0u8; 32],
             next_block_seed: [0u8; 32],
@@ -1431,7 +1482,7 @@ fn apply_result_block_to_db(
     verify_finality_cert_structure(&hdr, &fc)?;
 
     let prev_roster = parse_roster_map_from_leaves(prev_leaves)?;
-    let params = params_for_network_and_roster(state.network, prev_roster.len());
+    let params = state.effective_params(prev_roster.len());
     verify_finality_cert_quorum(
         state.network,
         &state.chain_context_hash,
@@ -1901,6 +1952,7 @@ async fn bridge_lagging_bundle_tree(
     network: Network,
     genesis_hash: &Hash32,
     chain_context_hash: &Hash32,
+    base_params_opt: Option<&ProtocolParams>,
     from_h: u64,
     from_hh: Hash32,
     from_seed: Hash32,
@@ -1991,7 +2043,10 @@ async fn bridge_lagging_bundle_tree(
 
             // R2C-01: Verify full cryptographic FinalityCert Q(W) quorum & Tree 0 roster root!
             let prev_roster = parse_roster_map_from_leaves(&cur_roster_leaves)?;
-            let params = params_for_network_and_roster(network, prev_roster.len());
+            let params = match base_params_opt {
+                Some(bp) => effective_params_for_roster(network, bp, prev_roster.len()),
+                None => params_for_network_and_roster(network, prev_roster.len()),
+            };
             verify_finality_cert_quorum(
                 network,
                 chain_context_hash,
@@ -2356,6 +2411,19 @@ pub async fn run_catalog_sync(
         opts.expected_network,
         opts.expected_genesis_hash.as_ref(),
     )?;
+    if let Some(ref g) = genesis_opt {
+        let derived_bp = g
+            .derive_protocol_params()
+            .map_err(|e| format!("invalid protocol params in --genesis: {e}"))?;
+        if state.base_params.is_none() {
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (k, v) VALUES ('genesis_cbor_hex', ?1)",
+                params![hex::encode(g.encode_canonical())],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        state.base_params = Some(derived_bp);
+    }
     if rpc_latest_height < state.height {
         return Err(format!(
             "SECURITY VIOLATION: RPC latest_height {rpc_latest_height} lags pinned local catalog synced_height {}",
@@ -2638,6 +2706,7 @@ pub async fn run_catalog_sync(
                         network,
                         &genesis_hash,
                         &cp_chain_ctx,
+                        Some(&base_params),
                         s_man.height,
                         s_hh,
                         s_hdr.next_block_seed,
@@ -2797,7 +2866,9 @@ pub async fn run_catalog_sync(
                 None => None,
             };
             if let Some(goals) = goals_opt {
-                let params0 = params_for_network_and_roster(network, genesis.genesis_seeds.len());
+                let params0 = genesis
+                    .derive_protocol_params()
+                    .unwrap_or_else(|_| params_for_network_and_roster(network, genesis.genesis_seeds.len()));
                 let (mem0, roots0) = MemStateStore::from_genesis(&genesis, &goals, &params0)
                     .map_err(|e| {
                         format!(
@@ -3201,6 +3272,7 @@ mod tests {
             network: Network::Devnet,
             genesis_hash: gh,
             chain_context_hash: gh,
+            base_params: None,
             height: 1,
             header_hash: prev_hh,
             next_block_seed: prev_seed,
@@ -3422,6 +3494,7 @@ mod tests {
             network: Network::Devnet,
             genesis_hash: gh,
             chain_context_hash: gh,
+            base_params: None,
             height: 1,
             header_hash: sha256(b"hh1"),
             next_block_seed: sha256(b"s1"),
@@ -3440,6 +3513,7 @@ mod tests {
             network: Network::Devnet,
             genesis_hash: gh,
             chain_context_hash: gh,
+            base_params: None,
             height: 1,
             header_hash: sha256(b"hh1"),
             next_block_seed: sha256(b"s1"),
@@ -3495,6 +3569,7 @@ mod tests {
             network: Network::Devnet,
             genesis_hash: gh,
             chain_context_hash: gh,
+            base_params: None,
             height: 1,
             header_hash: prev_hh,
             next_block_seed: prev_seed,
@@ -4188,6 +4263,7 @@ mod tests {
             network: Network::Devnet,
             genesis_hash: sha256(b"w-gen"),
             chain_context_hash: sha256(b"w-gen"),
+            base_params: None,
             height: 1,
             header_hash: sha256(b"w-hh"),
             next_block_seed: sha256(b"w-seed"),
@@ -4532,6 +4608,7 @@ mod tests {
             Network::Devnet,
             &gh,
             &gh,
+            None,
             0,
             roots0.genesis_state_hash,
             genesis.genesis_seed,
@@ -4655,6 +4732,7 @@ mod tests {
             network: Network::Devnet,
             genesis_hash: gh,
             chain_context_hash: gh,
+            base_params: None,
             height: 1,
             header_hash: prev_hh,
             next_block_seed: prev_seed,
@@ -4828,6 +4906,7 @@ mod tests {
             network: Network::Devnet,
             genesis_hash: gh,
             chain_context_hash: gh,
+            base_params: None,
             height: 1,
             header_hash: prev_hh,
             next_block_seed: prev_seed,
@@ -5219,6 +5298,7 @@ mod tests {
             network: Network::Devnet,
             genesis_hash: gh,
             chain_context_hash: gh,
+            base_params: None,
             height: 1,
             header_hash: prev_hh,
             next_block_seed: prev_seed,
@@ -5573,6 +5653,7 @@ mod tests {
             Network::Devnet,
             &gh,
             &gh,
+            None,
             0,
             h0_hh,
             s0,
@@ -5596,5 +5677,60 @@ mod tests {
         assert_eq!(s_map.get(&tx_cid_hex).map(String::as_str), Some(stub_text));
         assert_eq!(ax_map.get(&tx_cid_hex), Some(&axioms));
         assert!(arch_s_map.contains_key(&tx_cid_hex));
+    }
+
+    #[test]
+    fn devnet_overrides_blocks_per_epoch_persisted_and_applied_to_witness_quorum() {
+        use lemmarium_crypto::BlsSecretKey;
+        use lemmarium_protocol::params::{DevnetOverrides, GenesisSeed};
+
+        let conn = Connection::open_in_memory().unwrap();
+        init_catalog_schema(&conn).unwrap();
+
+        let mut seeds = Vec::new();
+        for i in 0u8..4 {
+            let auth = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0xA0 + i; 32]).unwrap();
+            let bls = BlsSecretKey::keygen_ietf(&[0xB0 + i; 32], b"dev-ovr-test").unwrap();
+            seeds.push(GenesisSeed {
+                auth_pubkey: auth.public_key(),
+                seed_pubkey: bls.public_key(),
+                reward_wallet: [0xC0 + i; 32],
+                is_archive: i == 0,
+            });
+        }
+        seeds.sort_by_key(GenesisSeed::node_id);
+        let genesis = GenesisConfig {
+            version: 1,
+            network: Network::Devnet,
+            genesis_seed: sha256(b"dev-ovr-seed"),
+            initial_foundation: "mathlib-v4.36.0".into(),
+            mathlib_manifest_sha256: sha256(b"dev-ovr-manifest"),
+            genesis_seeds: seeds,
+            genesis_goals_merkle_root: merkle_root(&[]),
+            devnet_overrides: Some(DevnetOverrides {
+                block_duration_sec: Some(3),
+                blocks_per_epoch: Some(12),
+                lease_expiry_blocks: Some(30),
+                ..Default::default()
+            }),
+        };
+        let gh = genesis.genesis_hash();
+        let params0 = genesis.derive_protocol_params().unwrap();
+        assert_eq!(params0.blocks_per_epoch, 12);
+
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (k, v) VALUES ('genesis_cbor_hex', ?1)",
+            params![hex::encode(genesis.encode_canonical())],
+        )
+        .unwrap();
+
+        // Reloading tip state MUST restore `blocks_per_epoch = 12` from persisted genesis!
+        let state = load_and_verify_tip_state(&conn, Network::Devnet, gh, gh, None, None).unwrap();
+        let eff = state.effective_params(8);
+        assert_eq!(
+            eff.blocks_per_epoch, 12,
+            "persisted devnet_overrides.blocks_per_epoch must survive catalog reopen"
+        );
+        assert_eq!(eff.lease_expiry_blocks, 30);
     }
 }

@@ -10,11 +10,14 @@
 //!    (`webui.token`), hashed in RAM with fixed-32-byte constant-time `sha256` comparison, zeroized after
 //!    write, unlinked on clean shutdown / drop, and NEVER printed to stdout/stderr/logs (`P3C-03`)!
 //!
-//! Exposes 4 local admin JSON-RPC 2.0 methods:
+//! Exposes 7 local admin JSON-RPC 2.0 methods:
 //! - `admin_getNodeInfo`
 //! - `admin_getPeers`
 //! - `admin_exportBundle({ kind: "state" | "goals" | "stubs" })`
 //! - `admin_sealSectors({})` (`rc17` DRG+Sloth-256 Pack Sector sealing; `admin_compactArchive` accepted as alias)
+//! - `admin_signNodeRegister({ funder_wallet, reward_wallet, ... })` (hot-cold `0x11 NODE_BOND` registration proof)
+//! - `admin_nodeLeave({})` (broadcast local node-signed `0x31 NODE_LEAVE` graceful exit)
+//! - `admin_nodeHeartbeat({ is_archive? })` (broadcast local node-signed `0x32 NODE_HEARTBEAT`)
 
 use std::fs;
 use std::io::Write;
@@ -35,10 +38,13 @@ use tokio::sync::oneshot;
 use crate::bundles::BundleKind;
 use crate::p2p::rpc_bridge::LiveNodeHandle;
 use crate::rpc::codec::{
-    bundle_manifest_to_json, hex32, network_to_str, seal_commitment_to_json, u64_str,
+    bundle_manifest_to_json, hex32, network_to_str, node_register_spec_to_json,
+    seal_commitment_to_json, u64_str,
 };
 use crate::rpc::error::RpcError;
-use crate::rpc::strict_json::{deny_unknown_keys, parse_strict_json, req_str};
+use crate::rpc::strict_json::{
+    deny_unknown_keys, parse_hash32_hex, parse_strict_json, parse_u32_int, req_field, req_str,
+};
 use crate::rpc::{
     MAX_JSON_DEPTH, MAX_JSON_NODES, json_ok_response, parse_rpc_envelope, prescreen_json_limits,
 };
@@ -635,6 +641,9 @@ async fn handle_admin_rpc(
         "admin_sealSectors" | "admin_compactArchive" => {
             admin_seal_sectors(&state.node, &params).await
         }
+        "admin_signNodeRegister" => admin_sign_node_register(&state.node, &params),
+        "admin_nodeLeave" => admin_node_leave(&state.node, &params).await,
+        "admin_nodeHeartbeat" => admin_node_heartbeat(&state.node, &params).await,
         other => Err(RpcError::method_not_found(other)),
     };
 
@@ -676,6 +685,14 @@ async fn admin_get_node_info(
             "tail_zst_bytes": u64_str(info.tail_zst_bytes),
             "hot_cache_bytes": u64_str(info.hot_cache_bytes as u64),
             "staging_bytes": u64_str(info.staging_bytes as u64),
+        },
+        "roster": {
+            "in_roster": info.in_roster,
+            "leave_deferred": info.leave_deferred,
+            "lease_until_block": info.lease_until_block.map(u64_str),
+            "earned_bond_lemma": u64_str(info.earned_bond_lemma),
+            "unbond_unlock_block": info.unbond_unlock_block.map(u64_str),
+            "unbond_amount_lemma": info.unbond_amount_lemma.map(u64_str),
         },
         "retained_bundles": Value::Object(retained_json),
     }))
@@ -724,6 +741,132 @@ async fn admin_seal_sectors(
     Ok(json!({
         "newly_sealed_sectors": u64_str(newly_sealed),
         "seal_commitment_opt": comm_opt.as_ref().map(seal_commitment_to_json),
+    }))
+}
+
+fn admin_sign_node_register(
+    node: &LiveNodeHandle,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcError> {
+    deny_unknown_keys(
+        params,
+        &[
+            "funder_wallet",
+            "reward_wallet",
+            "is_archive",
+            "kernel_stack",
+            "supported_foundations",
+            "supported_features",
+        ],
+    )?;
+    let funder_wallet = parse_hash32_hex(req_field(params, "funder_wallet")?, "funder_wallet")?;
+    let reward_wallet = parse_hash32_hex(req_field(params, "reward_wallet")?, "reward_wallet")?;
+    let is_archive_opt = match params.get("is_archive") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return Err(RpcError::invalid_params("'is_archive' must be bool|null")),
+    };
+    let kernel_stack_opt = match params.get("kernel_stack") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => return Err(RpcError::invalid_params("'kernel_stack' must be string|null")),
+    };
+    let foundations_opt = match params.get("supported_foundations") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(arr)) => {
+            if arr.len() > 4 {
+                return Err(RpcError::invalid_params(
+                    "'supported_foundations' exceeds max 4 entries",
+                ));
+            }
+            let mut out = Vec::with_capacity(arr.len());
+            for v in arr {
+                let s = v.as_str().ok_or_else(|| {
+                    RpcError::invalid_params("'supported_foundations' entries must be strings")
+                })?;
+                out.push(s.to_string());
+            }
+            Some(out)
+        }
+        Some(_) => {
+            return Err(RpcError::invalid_params(
+                "'supported_foundations' must be array|null",
+            ));
+        }
+    };
+    let features_opt = match params.get("supported_features") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(arr)) => {
+            if arr.len() > 32 {
+                return Err(RpcError::invalid_params(
+                    "'supported_features' exceeds max 32 entries",
+                ));
+            }
+            let mut out = Vec::with_capacity(arr.len());
+            for v in arr {
+                out.push(parse_u32_int(v, "supported_features")?);
+            }
+            Some(out)
+        }
+        Some(_) => {
+            return Err(RpcError::invalid_params(
+                "'supported_features' must be array|null",
+            ));
+        }
+    };
+    let (node_id, spec, required_bond) = node
+        .admin_sign_node_register(
+            funder_wallet,
+            reward_wallet,
+            is_archive_opt,
+            kernel_stack_opt,
+            foundations_opt,
+            features_opt,
+        )
+        .map_err(RpcError::bad_tx_or_source)?;
+    Ok(json!({
+        "node_id": hex32(&node_id),
+        "funder_wallet": hex32(&funder_wallet),
+        "required_bond_lemma": u64_str(required_bond),
+        "register_spec": node_register_spec_to_json(&spec),
+    }))
+}
+
+async fn admin_node_leave(
+    node: &LiveNodeHandle,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcError> {
+    deny_unknown_keys(params, &[])?;
+    let (node_id, block_ref) = node
+        .admin_node_leave()
+        .await
+        .map_err(RpcError::bad_tx_or_source)?;
+    Ok(json!({
+        "node_id": hex32(&node_id),
+        "status": "LEAVE_BROADCAST",
+        "block_ref": u64_str(block_ref),
+    }))
+}
+
+async fn admin_node_heartbeat(
+    node: &LiveNodeHandle,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcError> {
+    deny_unknown_keys(params, &["is_archive"])?;
+    let is_archive_opt = match params.get("is_archive") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return Err(RpcError::invalid_params("'is_archive' must be bool|null")),
+    };
+    let (node_id, block_ref, is_archive) = node
+        .admin_node_heartbeat(is_archive_opt)
+        .await
+        .map_err(RpcError::bad_tx_or_source)?;
+    Ok(json!({
+        "node_id": hex32(&node_id),
+        "status": "HEARTBEAT_BROADCAST",
+        "block_ref": u64_str(block_ref),
+        "is_archive": is_archive,
     }))
 }
 

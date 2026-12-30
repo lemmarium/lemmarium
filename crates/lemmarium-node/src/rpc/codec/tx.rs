@@ -118,6 +118,59 @@ fn parse_content_manifest(val: &Value) -> Result<Vec<ContentBlobRef>, RpcError> 
     arr.iter().map(parse_content_blob_ref).collect()
 }
 
+pub fn node_register_spec_to_json(r: &NodeRegisterSpec) -> Value {
+    json!({
+        "auth_pubkey": auth_pubkey_to_json(&r.auth_pubkey),
+        "seed_pubkey": seed_pubkey_to_json(&r.seed_pubkey),
+        "seed_pop_sig": seed_reveal_to_json(&r.seed_pop_sig),
+        "reward_wallet": hex32(&r.reward_wallet),
+        "is_archive": r.is_archive,
+        "kernel_stack": r.kernel_stack,
+        "supported_foundations_sorted": r.supported_foundations_sorted,
+        "supported_features_sorted": r.supported_features_sorted,
+        "node_sig": auth_sig_to_json(&r.node_sig),
+    })
+}
+
+pub fn parse_node_register_spec(val: &Value) -> Result<NodeRegisterSpec, RpcError> {
+    let r = val
+        .as_object()
+        .ok_or_else(|| RpcError::invalid_params("NodeRegisterSpec must be an object"))?;
+    deny_unknown_keys(
+        r,
+        &[
+            "auth_pubkey",
+            "seed_pubkey",
+            "seed_pop_sig",
+            "reward_wallet",
+            "is_archive",
+            "kernel_stack",
+            "supported_foundations_sorted",
+            "supported_features_sorted",
+            "node_sig",
+        ],
+    )?;
+    Ok(NodeRegisterSpec {
+        auth_pubkey: parse_auth_pubkey(req_field(r, "auth_pubkey")?, "auth_pubkey")?,
+        seed_pubkey: parse_seed_pubkey(req_field(r, "seed_pubkey")?, "seed_pubkey")?,
+        seed_pop_sig: parse_seed_reveal(req_field(r, "seed_pop_sig")?, "seed_pop_sig")?,
+        reward_wallet: parse_hash32_hex(req_field(r, "reward_wallet")?, "reward_wallet")?,
+        is_archive: req_bool(r, "is_archive")?,
+        kernel_stack: req_str(r, "kernel_stack")?.to_string(),
+        supported_foundations_sorted: parse_string_array(
+            req_field(r, "supported_foundations_sorted")?,
+            "supported_foundations_sorted",
+            4,
+        )?,
+        supported_features_sorted: parse_u32_array(
+            req_field(r, "supported_features_sorted")?,
+            "supported_features_sorted",
+            32,
+        )?,
+        node_sig: parse_auth_sig(req_field(r, "node_sig")?, "node_sig")?,
+    })
+}
+
 pub fn tx_payload_head_to_json(p: &TxPayloadHead) -> Value {
     match p {
         TxPayloadHead::ProofSubmit {
@@ -199,17 +252,7 @@ pub fn tx_payload_head_to_json(p: &TxPayloadHead) -> Value {
             "node_id": hex32(node_id),
             "amount_lemma": u64_str(*amount_lemma),
             "max_fee_lemma": u64_str(*max_fee_lemma),
-            "register_opt": register_opt.as_ref().map(|r| json!({
-                "auth_pubkey": auth_pubkey_to_json(&r.auth_pubkey),
-                "seed_pubkey": seed_pubkey_to_json(&r.seed_pubkey),
-                "seed_pop_sig": seed_reveal_to_json(&r.seed_pop_sig),
-                "reward_wallet": hex32(&r.reward_wallet),
-                "is_archive": r.is_archive,
-                "kernel_stack": r.kernel_stack,
-                "supported_foundations_sorted": r.supported_foundations_sorted,
-                "supported_features_sorted": r.supported_features_sorted,
-                "node_sig": auth_sig_to_json(&r.node_sig),
-            })),
+            "register_opt": register_opt.as_ref().map(node_register_spec_to_json),
         }),
         TxPayloadHead::GoalCreate {
             goal_id,
@@ -425,50 +468,7 @@ pub fn parse_tx_payload_head(val: &Value) -> Result<TxPayloadHead, RpcError> {
             )?;
             let register_opt = match req_field(obj, "register_opt")? {
                 Value::Null => None,
-                v => {
-                    let r = v.as_object().ok_or_else(|| {
-                        RpcError::invalid_params("register_opt must be object|null")
-                    })?;
-                    deny_unknown_keys(
-                        r,
-                        &[
-                            "auth_pubkey",
-                            "seed_pubkey",
-                            "seed_pop_sig",
-                            "reward_wallet",
-                            "is_archive",
-                            "kernel_stack",
-                            "supported_foundations_sorted",
-                            "supported_features_sorted",
-                            "node_sig",
-                        ],
-                    )?;
-                    Some(NodeRegisterSpec {
-                        auth_pubkey: parse_auth_pubkey(req_field(r, "auth_pubkey")?, "auth_pubkey")?,
-                        seed_pubkey: parse_seed_pubkey(req_field(r, "seed_pubkey")?, "seed_pubkey")?,
-                        seed_pop_sig: parse_seed_reveal(
-                            req_field(r, "seed_pop_sig")?,
-                            "seed_pop_sig",
-                        )?,
-                        reward_wallet: parse_hash32_hex(
-                            req_field(r, "reward_wallet")?,
-                            "reward_wallet",
-                        )?,
-                        is_archive: req_bool(r, "is_archive")?,
-                        kernel_stack: req_str(r, "kernel_stack")?.to_string(),
-                        supported_foundations_sorted: parse_string_array(
-                            req_field(r, "supported_foundations_sorted")?,
-                            "supported_foundations_sorted",
-                            4,
-                        )?,
-                        supported_features_sorted: parse_u32_array(
-                            req_field(r, "supported_features_sorted")?,
-                            "supported_features_sorted",
-                            32,
-                        )?,
-                        node_sig: parse_auth_sig(req_field(r, "node_sig")?, "node_sig")?,
-                    })
-                }
+                v => Some(parse_node_register_spec(v)?),
             };
             Ok(TxPayloadHead::NodeBond {
                 node_id: parse_hash32_hex(req_field(obj, "node_id")?, "node_id")?,

@@ -6,14 +6,16 @@ use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use lemmarium_crypto::{Hash32, sha256};
-use lemmarium_node::admin::verify_restricted_file_permissions;
+use lemmarium_crypto::{
+    AuthKeypair, AuthSig, BlsSecretKey, Hash32, SIG_ALG_ED25519, SIG_ALG_ML_DSA_44, sha256,
+};
+use lemmarium_node::admin::{verify_restricted_file_permissions, zeroize_bytes};
 use lemmarium_node::archive::{
     CLI_SUBMIT_ZSTD_DEFAULT_LEVEL, CLI_SUBMIT_ZSTD_ESCALATION_LEVELS, encode_wire_zstd_with_level,
 };
 use lemmarium_node::rpc::codec::{
-    network_to_str, parse_block_header, parse_network, parse_smt_proof, parse_stub_leaf,
-    parse_tx_header,
+    network_to_str, parse_block_header, parse_network, parse_node_register_spec, parse_smt_proof,
+    parse_stub_leaf, parse_tx_header,
 };
 use lemmarium_node::rpc::strict_json::{
     encode_base64_standard, parse_hash32_hex, parse_hash32_str, parse_u64_dec_str,
@@ -24,25 +26,28 @@ use lemmarium_protocol::bundles::{
     verify_light_stub_response,
 };
 use lemmarium_protocol::cbor::CanonicalCbor;
-use lemmarium_protocol::economics::calc_storage_rate_per_kib;
+use lemmarium_protocol::economics::{calc_required_commit_deposit, calc_storage_rate_per_kib};
 use lemmarium_protocol::lean_canon::canonicalize_lean_source;
 use lemmarium_protocol::merkle::{chunk_root, jmt_verify_inclusion, jmt_verify_non_existence};
-use lemmarium_protocol::params::{MIN_BASE_RATE_LEMMA, ProtocolParams};
+use lemmarium_protocol::params::{
+    MIN_BASE_RATE_LEMMA, MIN_EARNED_BOND_FLOOR_LEMMA, ProtocolParams,
+};
 use lemmarium_protocol::state_leaves::{
     Hash32Leaf, PREFIX_DECL_LOCK, PREFIX_MODULE_LOCK, key_str,
 };
 use lemmarium_protocol::types::{
-    BlockHeader, ContentBlobRef, GoalCloseSpec, Network, TxEnvelope, TxExecutionRecord, TxHeader,
-    TxPayloadHead,
+    BlockHeader, ContentBlobRef, DOMAIN_BLS_POP_V1, DOMAIN_NODE_REG_V1, GoalCloseSpec, Network,
+    NodeRegisterSpec, TxEnvelope, TxExecutionRecord, TxHeader, TxPayloadHead, calc_goal_commit_hash,
+    sign_digest,
 };
 use serde_json::{Value, json};
 
 use crate::catalog::{CatalogSyncOptions, load_catalog_trust_context, run_catalog_sync};
 use crate::rpc_client::RpcClient;
 use crate::verify_helpers::{
-    params_for_network_and_roster, parse_finality_cert, parse_network_flag,
-    parse_trusted_checkpoint, parse_tx_execution_record, validate_chain_pin,
-    validate_loopback_admin_url, verify_finality_cert_quorum, verify_finality_cert_structure,
+    parse_finality_cert, parse_network_flag, parse_trusted_checkpoint, parse_tx_execution_record,
+    validate_chain_pin, validate_loopback_admin_url, verify_finality_cert_quorum,
+    verify_finality_cert_structure,
 };
 use crate::wallet::{WalletKeystore, allocate_next_seq, build_signed_tx_header, zeroize_string};
 use crate::{AdminAction, Commands, WalletAction};
@@ -316,6 +321,422 @@ pub(crate) async fn execute(command: Commands) -> Result<Value, String> {
             };
             send_tx_and_optionally_wait(&client, &env, wait).await
         }
+        Commands::NodeBond {
+            rpc,
+            key,
+            reg_spec,
+            node_key,
+            node_id,
+            reward_wallet,
+            archive,
+            foundations,
+            kernel_stack,
+            amount,
+            max_fee,
+            max_fee_qed,
+            wait,
+            network,
+            genesis_hash,
+        } => {
+            let (exp_net, exp_gh) =
+                parse_optional_chain_pins(network.as_deref(), genesis_hash.as_deref())?;
+            let (_, kp) = WalletKeystore::load(&key)?;
+            let client = RpcClient::new(&rpc);
+            let ctx =
+                fetch_submit_context(&client, &kp.wallet_id(), exp_net, exp_gh.as_ref()).await?;
+            let bounded_max_fee =
+                compute_bounded_transfer_max_fee(ctx.transfer_fee, max_fee, max_fee_qed)?;
+
+            let (target_node_id, bond_amount, register_opt) = match (reg_spec, node_key, node_id) {
+                (Some(reg_path), None, None) => {
+                    let raw = fs::read_to_string(&reg_path).map_err(|e| {
+                        format!("failed to read --reg-spec '{}': {e}", reg_path.display())
+                    })?;
+                    let doc: Value = serde_json::from_str(&raw)
+                        .map_err(|e| format!("invalid --reg-spec JSON: {e}"))?;
+                    let spec_val = doc.get("register_spec").unwrap_or(&doc);
+                    let spec = parse_node_register_spec(spec_val).map_err(|e| e.message)?;
+                    let derived_nid = spec.auth_pubkey.derive_node_id();
+                    if let Some(nid_v) = doc.get("node_id") {
+                        let declared_nid =
+                            parse_hash32_hex(nid_v, "node_id").map_err(|e| e.message)?;
+                        if declared_nid != derived_nid {
+                            return Err("SECURITY VIOLATION: --reg-spec node_id mismatches auth_pubkey".into());
+                        }
+                    }
+                    if let Some(fw_v) = doc.get("funder_wallet") {
+                        let declared_fw =
+                            parse_hash32_hex(fw_v, "funder_wallet").map_err(|e| e.message)?;
+                        if declared_fw != kp.wallet_id() {
+                            return Err(format!(
+                                "SECURITY VIOLATION: --reg-spec funder_wallet {} != signing wallet {}",
+                                hex::encode(declared_fw),
+                                hex::encode(kp.wallet_id())
+                            ));
+                        }
+                    }
+                    let default_amt = doc
+                        .get("required_bond_lemma")
+                        .map(|v| parse_u64_dec_str(v, "required_bond_lemma").map_err(|e| e.message))
+                        .transpose()?
+                        .unwrap_or(MIN_EARNED_BOND_FLOOR_LEMMA);
+                    (derived_nid, amount.unwrap_or(default_amt), Some(spec))
+                }
+                (None, Some(nk_path), None) => {
+                    let rw_hex = reward_wallet.ok_or(
+                        "--node-key onboarding requires --reward-wallet <64-hex>",
+                    )?;
+                    let rw = parse_hash32_str(&rw_hex, "reward_wallet")?;
+                    let (node_auth, node_bls) = load_node_key_pair_restricted(&nk_path)?;
+                    let nid = node_auth.public_key().derive_node_id();
+                    let mut fnds = if foundations.is_empty() {
+                        ctx.foundations.clone()
+                    } else {
+                        foundations
+                    };
+                    fnds.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+                    fnds.dedup();
+                    if fnds.is_empty() || fnds.len() > 4 {
+                        return Err("supported_foundations must contain 1..=4 entries".into());
+                    }
+                    let mut spec = NodeRegisterSpec {
+                        auth_pubkey: node_auth.public_key(),
+                        seed_pubkey: node_bls.public_key(),
+                        seed_pop_sig: node_bls.sign_pop(&[0u8; 32]),
+                        reward_wallet: rw,
+                        is_archive: archive,
+                        kernel_stack,
+                        supported_foundations_sorted: fnds,
+                        supported_features_sorted: Vec::new(),
+                        node_sig: AuthSig {
+                            alg_id: node_auth.alg_id(),
+                            sig_bytes: Vec::new(),
+                        },
+                    };
+                    let pop_dig = sign_digest(
+                        DOMAIN_BLS_POP_V1,
+                        ctx.network,
+                        &ctx.chain_context_hash,
+                        spec.bls_pop_unsigned_body(&nid),
+                    );
+                    spec.seed_pop_sig = node_bls.sign_pop(&pop_dig);
+                    let reg_dig = sign_digest(
+                        DOMAIN_NODE_REG_V1,
+                        ctx.network,
+                        &ctx.chain_context_hash,
+                        spec.node_reg_unsigned_body(&kp.wallet_id(), &nid),
+                    );
+                    spec.node_sig = node_auth
+                        .sign_deterministic(&reg_dig)
+                        .map_err(|e| e.to_string())?;
+                    (nid, amount.unwrap_or(MIN_EARNED_BOND_FLOOR_LEMMA), Some(spec))
+                }
+                (None, None, Some(nid_hex)) => {
+                    let nid = parse_hash32_str(&nid_hex, "node_id")?;
+                    let amt = amount.ok_or("in-seat --node-id top-up requires --amount <lemma>")?;
+                    if amt == 0 {
+                        return Err("in-seat bond top-up --amount must be > 0".into());
+                    }
+                    (nid, amt, None)
+                }
+                _ => {
+                    return Err(
+                        "node-bond requires exactly ONE of --reg-spec <FILE>, --node-key <FILE>, or --node-id <HEX>"
+                            .into(),
+                    );
+                }
+            };
+
+            let hdr = build_signed_tx_header(
+                &kp,
+                ctx.network,
+                ctx.chain_context_hash,
+                ctx.seq,
+                ctx.block_ref,
+                ctx.pubkey_cached,
+                TxPayloadHead::NodeBond {
+                    node_id: target_node_id,
+                    amount_lemma: bond_amount,
+                    max_fee_lemma: bounded_max_fee,
+                    register_opt,
+                },
+            )?;
+            let env = TxEnvelope {
+                header: hdr,
+                blobs: Vec::new(),
+            };
+            let mut out = send_tx_and_optionally_wait(&client, &env, wait).await?;
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("node_id".into(), Value::String(hex::encode(target_node_id)));
+                obj.insert("bond_amount_lemma".into(), Value::String(bond_amount.to_string()));
+            }
+            Ok(out)
+        }
+        Commands::GoalCreate {
+            rpc,
+            key,
+            goal_id,
+            title,
+            file,
+            escrow,
+            foundation,
+            cu,
+            tip,
+            max_fee_qed,
+            deps,
+            preflight_only,
+            wait,
+            network,
+            genesis_hash,
+            catalog,
+            peer_rpc,
+            allow_unanchored_devnet,
+        } => {
+            let (exp_net, exp_gh) =
+                parse_optional_chain_pins(network.as_deref(), genesis_hash.as_deref())?;
+            let (_, kp) = WalletKeystore::load(&key)?;
+            let mut deps_lock = BTreeMap::new();
+            for entry in deps {
+                let (m, cid_hex) = entry
+                    .split_once('=')
+                    .ok_or_else(|| format!("--dep must be '<MOD_NAME>=<TX_CID_HEX>', got '{entry}'"))?;
+                let cid = parse_hash32_str(cid_hex, "--dep tx_cid")?;
+                deps_lock.insert(m.to_string(), cid);
+            }
+            let raw_src = fs::read_to_string(&file)
+                .map_err(|e| format!("failed to read '{}': {e}", file.display()))?;
+            let canon = canonicalize_lean_source(&raw_src)
+                .map_err(|e| format!("SPEC-02 §1 canonicalization failed: {e}"))?;
+            let canon_bytes = canon.as_bytes();
+            let (blob_zstd, _zstd_level) = compress_cli_wire_zstd(canon_bytes)?;
+            let croot = chunk_root(canon_bytes).map_err(|e| e.to_string())?;
+            let bref = ContentBlobRef {
+                role: 2,
+                cid: sha256(canon_bytes),
+                raw_bytes: canon_bytes.len() as u32,
+                chunk_root: croot,
+            };
+
+            let client = RpcClient::new(&rpc);
+            let ctx =
+                fetch_submit_context(&client, &kp.wallet_id(), exp_net, exp_gh.as_ref()).await?;
+            verify_block_ref_fee_rates(
+                &client,
+                ctx.block_ref,
+                ctx.network,
+                &ctx.genesis_hash,
+                &ctx.chain_context_hash,
+                ctx.base_rate,
+                ctx.ema_base_rate,
+                catalog.as_deref(),
+                peer_rpc.as_deref(),
+                allow_unanchored_devnet,
+            )
+            .await?;
+            let params = match ctx.network {
+                Network::Mainnet | Network::Testnet => ProtocolParams::mainnet_v1(),
+                Network::Devnet => ProtocolParams::devnet_v1(),
+            };
+            enforce_compile_fee_cap(
+                cu,
+                ctx.base_rate,
+                ctx.ema_base_rate,
+                tip,
+                canon_bytes.len() as u64,
+                &params,
+                max_fee_qed,
+            )?;
+            let chosen_foundation = foundation
+                .or_else(|| ctx.foundations.into_iter().next())
+                .ok_or("no active foundation reported by node")?;
+
+            let hdr = build_signed_tx_header(
+                &kp,
+                ctx.network,
+                ctx.chain_context_hash,
+                ctx.seq,
+                ctx.block_ref,
+                ctx.pubkey_cached,
+                TxPayloadHead::GoalCreate {
+                    goal_id: goal_id.clone(),
+                    title,
+                    foundation: chosen_foundation,
+                    deps_lock,
+                    compute_units: cu,
+                    priority_tip_lemma: tip,
+                    initial_escrow_lemma: escrow,
+                    content_manifest: vec![bref],
+                },
+            )?;
+            let env = TxEnvelope {
+                header: hdr,
+                blobs: vec![blob_zstd],
+            };
+            if preflight_only {
+                let env_b64 = encode_base64_standard(&env.encode_canonical());
+                return client
+                    .call("lmr_preflightTx", json!({ "envelope_b64": env_b64 }))
+                    .await;
+            }
+            let mut out = send_tx_and_optionally_wait(&client, &env, wait).await?;
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("goal_id".into(), Value::String(goal_id));
+            }
+            Ok(out)
+        }
+        Commands::GoalSponsor {
+            rpc,
+            key,
+            goal_id,
+            amount,
+            max_fee,
+            max_fee_qed,
+            wait,
+            network,
+            genesis_hash,
+        } => {
+            let (exp_net, exp_gh) =
+                parse_optional_chain_pins(network.as_deref(), genesis_hash.as_deref())?;
+            let (_, kp) = WalletKeystore::load(&key)?;
+            let client = RpcClient::new(&rpc);
+            let ctx =
+                fetch_submit_context(&client, &kp.wallet_id(), exp_net, exp_gh.as_ref()).await?;
+            let bounded_max_fee =
+                compute_bounded_transfer_max_fee(ctx.transfer_fee, max_fee, max_fee_qed)?;
+            let hdr = build_signed_tx_header(
+                &kp,
+                ctx.network,
+                ctx.chain_context_hash,
+                ctx.seq,
+                ctx.block_ref,
+                ctx.pubkey_cached,
+                TxPayloadHead::GoalSponsor {
+                    goal_id: goal_id.clone(),
+                    amount_lemma: amount,
+                    max_fee_lemma: bounded_max_fee,
+                },
+            )?;
+            let env = TxEnvelope {
+                header: hdr,
+                blobs: Vec::new(),
+            };
+            let mut out = send_tx_and_optionally_wait(&client, &env, wait).await?;
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("goal_id".into(), Value::String(goal_id));
+            }
+            Ok(out)
+        }
+        Commands::GoalCommit {
+            rpc,
+            key,
+            goal_id,
+            file,
+            window_blocks,
+            salt,
+            max_deposit,
+            max_fee,
+            max_fee_qed,
+            wait,
+            network,
+            genesis_hash,
+        } => {
+            let (exp_net, exp_gh) =
+                parse_optional_chain_pins(network.as_deref(), genesis_hash.as_deref())?;
+            let (_, kp) = WalletKeystore::load(&key)?;
+            let raw_src = fs::read_to_string(&file)
+                .map_err(|e| format!("failed to read '{}': {e}", file.display()))?;
+            let canon = canonicalize_lean_source(&raw_src)
+                .map_err(|e| format!("SPEC-02 §1 canonicalization failed: {e}"))?;
+            let source_cid = sha256(canon.as_bytes());
+            let commit_salt: Hash32 = match salt {
+                Some(s) => parse_hash32_str(s.trim(), "salt")?,
+                None => {
+                    let mut buf = [0u8; 32];
+                    getrandom::fill(&mut buf).map_err(|e| format!("OS CSPRNG failed: {e}"))?;
+                    buf
+                }
+            };
+            let client = RpcClient::new(&rpc);
+            let ctx =
+                fetch_submit_context(&client, &kp.wallet_id(), exp_net, exp_gh.as_ref()).await?;
+            let bounded_max_fee =
+                compute_bounded_transfer_max_fee(ctx.transfer_fee, max_fee, max_fee_qed)?;
+            let ginfo = client
+                .call("lmr_getGoal", json!({ "goal_id": goal_id }))
+                .await?;
+            let gleaf = ginfo
+                .get("goal_leaf")
+                .and_then(Value::as_object)
+                .ok_or("lmr_getGoal missing goal_leaf")?;
+            let reopen_epoch = gleaf
+                .get("reopen_epoch")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as u32;
+            let escrow_lemma = parse_u64_dec_str(
+                gleaf.get("escrow_lemma").ok_or("missing escrow_lemma")?,
+                "escrow_lemma",
+            )
+            .map_err(|e| e.message)?;
+            let params = match ctx.network {
+                Network::Mainnet | Network::Testnet => ProtocolParams::mainnet_v1(),
+                Network::Devnet => ProtocolParams::devnet_v1(),
+            };
+            let (_, _, required_deposit) = calc_required_commit_deposit(
+                escrow_lemma,
+                ctx.ema_base_rate,
+                window_blocks,
+                &params,
+            )
+            .map_err(|e| format!("invalid commit window/escrow: {e}"))?;
+            let max_deposit_lemma = max_deposit.unwrap_or(required_deposit);
+            if max_deposit_lemma < required_deposit {
+                return Err(format!(
+                    "--max-deposit {max_deposit_lemma} < required commit deposit {required_deposit}"
+                ));
+            }
+            let commit_hash = calc_goal_commit_hash(
+                ctx.network,
+                &ctx.genesis_hash,
+                &kp.wallet_id(),
+                &goal_id,
+                reopen_epoch,
+                &source_cid,
+                &commit_salt,
+            );
+            let hdr = build_signed_tx_header(
+                &kp,
+                ctx.network,
+                ctx.chain_context_hash,
+                ctx.seq,
+                ctx.block_ref,
+                ctx.pubkey_cached,
+                TxPayloadHead::GoalCommit {
+                    goal_id: goal_id.clone(),
+                    reopen_epoch,
+                    commit_hash,
+                    window_blocks,
+                    max_deposit_lemma,
+                    max_fee_lemma: bounded_max_fee,
+                },
+            )?;
+            let env = TxEnvelope {
+                header: hdr,
+                blobs: Vec::new(),
+            };
+            let mut out = send_tx_and_optionally_wait(&client, &env, wait).await?;
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("goal_id".into(), Value::String(goal_id));
+                obj.insert("reopen_epoch".into(), Value::from(reopen_epoch));
+                obj.insert("source_cid".into(), Value::String(hex::encode(source_cid)));
+                obj.insert("commit_salt_hex".into(), Value::String(hex::encode(commit_salt)));
+                obj.insert("commit_hash".into(), Value::String(hex::encode(commit_hash)));
+                obj.insert(
+                    "required_deposit_lemma".into(),
+                    Value::String(required_deposit.to_string()),
+                );
+            }
+            Ok(out)
+        }
         Commands::SubmitProof {
             rpc,
             key,
@@ -328,6 +749,7 @@ pub(crate) async fn execute(command: Commands) -> Result<Value, String> {
             deps,
             goal_id,
             target_decl,
+            commit_salt,
             preflight_only,
             wait,
             network,
@@ -401,6 +823,13 @@ pub(crate) async fn execute(command: Commands) -> Result<Value, String> {
                 max_fee_qed,
             )?;
 
+            let commit_salt_opt = commit_salt
+                .as_deref()
+                .map(|s| parse_hash32_str(s.trim(), "commit_salt"))
+                .transpose()?;
+            if commit_salt_opt.is_some() && goal_close_pair.is_none() {
+                return Err("--commit-salt requires --goal-id and --target-decl".into());
+            }
             let goal_close = match goal_close_pair {
                 Some((gid, decl)) => {
                     let ginfo = client.call("lmr_getGoal", json!({ "goal_id": gid })).await?;
@@ -411,7 +840,7 @@ pub(crate) async fn execute(command: Commands) -> Result<Value, String> {
                         goal_id: gid,
                         reopen_epoch,
                         target_decl: decl,
-                        commit_salt_opt: None,
+                        commit_salt_opt,
                     })
                 }
                 None => None,
@@ -636,11 +1065,127 @@ pub(crate) async fn execute(command: Commands) -> Result<Value, String> {
                         .admin_call(&token, "admin_sealSectors", json!({}))
                         .await
                 }
+                AdminAction::SignRegister {
+                    funder,
+                    reward_wallet,
+                    archive,
+                    kernel_stack,
+                    foundations,
+                    out,
+                } => {
+                    let mut p = serde_json::Map::new();
+                    p.insert("funder_wallet".into(), Value::String(funder));
+                    p.insert("reward_wallet".into(), Value::String(reward_wallet));
+                    if let Some(a) = archive {
+                        p.insert("is_archive".into(), Value::Bool(a));
+                    }
+                    if let Some(ks) = kernel_stack {
+                        p.insert("kernel_stack".into(), Value::String(ks));
+                    }
+                    if !foundations.is_empty() {
+                        p.insert(
+                            "supported_foundations".into(),
+                            Value::Array(foundations.into_iter().map(Value::String).collect()),
+                        );
+                    }
+                    let resp = client
+                        .admin_call(&token, "admin_signNodeRegister", Value::Object(p))
+                        .await?;
+                    if let Some(out_path) = out {
+                        let pretty = serde_json::to_vec_pretty(&resp).map_err(|e| e.to_string())?;
+                        fs::write(&out_path, pretty).map_err(|e| {
+                            format!("failed to write reg-spec '{}': {e}", out_path.display())
+                        })?;
+                    }
+                    Ok(resp)
+                }
+                AdminAction::Leave => {
+                    client
+                        .admin_call(&token, "admin_nodeLeave", json!({}))
+                        .await
+                }
+                AdminAction::Heartbeat { archive } => {
+                    let params = match archive {
+                        Some(a) => json!({ "is_archive": a }),
+                        None => json!({}),
+                    };
+                    client
+                        .admin_call(&token, "admin_nodeHeartbeat", params)
+                        .await
+                }
             };
             zeroize_string(&mut token);
             res
         }
     }
+}
+
+/// Load a restricted `node.key.json` (`0600`, non-symlink) for local `node-bond --node-key`,
+/// zeroizing all secret seed buffers immediately after deriving `(AuthKeypair, BlsSecretKey)`.
+fn load_node_key_pair_restricted(path: &Path) -> Result<(AuthKeypair, BlsSecretKey), String> {
+    #[derive(serde::Deserialize)]
+    struct NodeKeyJson {
+        version: u8,
+        alg: String,
+        alg_id: u8,
+        auth_seed_hex: String,
+        bls_seed_hex: String,
+        node_id: String,
+    }
+    verify_restricted_file_permissions(path)?;
+    let mut raw = fs::read(path)
+        .map_err(|e| format!("failed to read node key '{}': {e}", path.display()))?;
+    let parsed_res: Result<NodeKeyJson, String> = serde_json::from_slice(&raw)
+        .map_err(|e| format!("invalid node key JSON '{}': {e}", path.display()));
+    zeroize_bytes(&mut raw);
+    let mut nk = parsed_res?;
+    if nk.version != 1 {
+        zeroize_string(&mut nk.auth_seed_hex);
+        zeroize_string(&mut nk.bls_seed_hex);
+        return Err(format!("unsupported node key version {}", nk.version));
+    }
+    let expected_alg = match nk.alg_id {
+        SIG_ALG_ML_DSA_44 => "mldsa44",
+        SIG_ALG_ED25519 => "ed25519",
+        other => {
+            zeroize_string(&mut nk.auth_seed_hex);
+            zeroize_string(&mut nk.bls_seed_hex);
+            return Err(format!("unsupported node key alg_id {other}"));
+        }
+    };
+    if nk.alg != expected_alg {
+        zeroize_string(&mut nk.auth_seed_hex);
+        zeroize_string(&mut nk.bls_seed_hex);
+        return Err(format!(
+            "corrupted node key '{}': alg '{}' does not match alg_id {}",
+            path.display(),
+            nk.alg,
+            nk.alg_id
+        ));
+    }
+    let auth_seed_res = parse_hash32_str(nk.auth_seed_hex.trim(), "auth_seed_hex");
+    let bls_seed_res = parse_hash32_str(nk.bls_seed_hex.trim(), "bls_seed_hex");
+    zeroize_string(&mut nk.auth_seed_hex);
+    zeroize_string(&mut nk.bls_seed_hex);
+    let mut auth_seed = auth_seed_res?;
+    let mut bls_seed = match bls_seed_res {
+        Ok(s) => s,
+        Err(e) => {
+            zeroize_bytes(&mut auth_seed);
+            return Err(e);
+        }
+    };
+    let auth_res = AuthKeypair::from_seed(nk.alg_id, &auth_seed).map_err(|e| e.to_string());
+    let bls_res =
+        BlsSecretKey::keygen_ietf(&bls_seed, b"lemmarium-node-bls").map_err(|e| e.to_string());
+    zeroize_bytes(&mut auth_seed);
+    zeroize_bytes(&mut bls_seed);
+    let auth = auth_res?;
+    let bls = bls_res?;
+    if hex::encode(auth.public_key().derive_node_id()) != nk.node_id {
+        return Err(format!("corrupted node key '{}': node_id mismatch", path.display()));
+    }
+    Ok((auth, bls))
 }
 
 fn parse_stub_query_key(
@@ -1166,7 +1711,7 @@ async fn verify_block_ref_fee_rates(
         if let (Some(prev_roster), Some(prev_seed)) =
             (&cat.prev_roster_for_target, cat.prev_seed_at_target)
         {
-            let params = params_for_network_and_roster(network, prev_roster.len());
+            let params = cat.effective_params(prev_roster.len());
             verify_finality_cert_quorum(
                 network,
                 chain_context_hash,
@@ -1656,7 +2201,7 @@ async fn run_light_stub_verification(
             && let (Some(prev_roster), Some(prev_seed)) =
                 (&cat.prev_roster_for_target, cat.prev_seed_at_target)
         {
-            let params = params_for_network_and_roster(reported_net, prev_roster.len());
+            let params = cat.effective_params(prev_roster.len());
             verify_finality_cert_quorum(
                 reported_net,
                 &chain_context_hash,
@@ -1783,7 +2328,7 @@ async fn run_light_stub_verification(
         (preconfirm_block_ref_opt, catalog_ctx_opt.as_ref())
         && let Some((roster_at_ref, seed_at_ref)) = cat.roster_and_seed_at_ref.as_ref()
     {
-        let params_at_ref = params_for_network_and_roster(reported_net, roster_at_ref.len());
+        let params_at_ref = cat.effective_params(roster_at_ref.len());
         Some((ref_h, roster_at_ref.clone(), *seed_at_ref, params_at_ref))
     } else {
         None

@@ -26,9 +26,9 @@ pub use state::{
 };
 pub use tx::{
     committee_attestation_to_json, committee_outcome_cert_to_json, committee_outcome_to_json,
-    content_blob_ref_to_json, exported_decl_to_json, parse_content_blob_ref, parse_tx_header,
-    parse_tx_payload_head, tx_execution_record_to_json, tx_header_to_json,
-    tx_payload_head_to_json,
+    content_blob_ref_to_json, exported_decl_to_json, node_register_spec_to_json,
+    parse_content_blob_ref, parse_node_register_spec, parse_tx_header, parse_tx_payload_head,
+    tx_execution_record_to_json, tx_header_to_json, tx_payload_head_to_json,
 };
 
 use std::collections::BTreeMap;

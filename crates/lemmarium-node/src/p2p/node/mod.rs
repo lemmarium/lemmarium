@@ -10,7 +10,7 @@ mod s2d_sync;
 mod wire_server;
 
 pub(super) use archive_da::{maybe_seal_new_sectors_and_heartbeat, seal_pending_sectors_inner};
-pub(super) use committee_disputes::submit_tx_envelope_inner;
+pub(super) use committee_disputes::{emit_node_control_now, submit_tx_envelope_inner};
 pub use committee_disputes::{LocalHeartbeatTarget, LocalLipSignal};
 pub use s2d_sync::SyncOutcome;
 
