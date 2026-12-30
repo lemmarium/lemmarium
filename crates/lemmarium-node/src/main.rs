@@ -633,7 +633,7 @@ async fn run_standalone_node(
     drop(preflight_lock);
 
     let node = Arc::new(
-        LiveP2pNode::start_with_verifier_and_recoveries(
+        LiveP2pNode::start_with_verifier_recoveries_and_lanes(
             LiveNodeConfig {
                 genesis: genesis.clone(),
                 genesis_goals,
@@ -658,6 +658,7 @@ async fn run_standalone_node(
             bootstrap_eps,
             initial_recoveries,
             verifier,
+            cli.verify_lanes,
         )
         .await?,
     );
@@ -680,9 +681,10 @@ async fn run_standalone_node(
     let services = attach_services(&node, &cli, &cli.data_dir).await?;
 
     eprintln!(
-        "[lemmarium-node] Started | network={:?} verifier={:?} node_id={} endpoint_id={} archive={} serve_catalog={} serve_snapshots={} genesis_hash={}",
+        "[lemmarium-node] Started | network={:?} verifier={:?} verify_lanes={} node_id={} endpoint_id={} archive={} serve_catalog={} serve_snapshots={} genesis_hash={}",
         network,
         cli.verifier,
+        cli.verify_lanes,
         hex::encode(node.node_id()),
         node.endpoint_id(),
         is_archive,

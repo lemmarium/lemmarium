@@ -143,13 +143,13 @@ impl IndexerRuntime {
             db.set_meta("genesis_hash", &gh_hex)?;
         }
 
-        // Cold-start seeding for height-0 genesis roster & goals (best-effort from optional files + upstream bundles)
+        // Cold-start seeding for height-0 genesis roster & goals (retries until upstream exports
+        // initial checkpoint bundles or local --genesis / --genesis-goals files provide seed rows)
         let already_seeded = {
             let db = self.db.lock().unwrap();
             db.get_meta("genesis_seeded")?.as_deref() == Some("1")
         };
-        if !already_seeded {
-            self.seed_initial_state().await;
+        if !already_seeded && self.seed_initial_state().await {
             let db = self.db.lock().unwrap();
             let _ = db.set_meta("genesis_seeded", "1");
         }
@@ -218,15 +218,17 @@ impl IndexerRuntime {
         Ok(cursor)
     }
 
-    async fn seed_initial_state(&self) {
+    async fn seed_initial_state(&self) -> bool {
         let mut roster_rows = Vec::new();
         let mut goal_rows = Vec::new();
         let mut stub_rows = Vec::new();
+        let mut bundle_or_file_loaded = false;
 
         // 1. Optional local --genesis / --genesis-goals files
         if let Some(ref gpath) = self.cfg.genesis_file
             && let Ok(cfg) = load_genesis_config(gpath)
         {
+            bundle_or_file_loaded = true;
             let init_params = match cfg.network {
                 Network::Devnet => ProtocolParams::devnet_v1(),
                 Network::Testnet | Network::Mainnet => ProtocolParams::mainnet_v1(),
@@ -255,6 +257,7 @@ impl IndexerRuntime {
             && let Ok(cval) = decode_strict_cbor(&cbor_bytes)
             && let Ok(arr) = cval.as_array()
         {
+            bundle_or_file_loaded = true;
             for item in arr {
                 if let Ok(e) = GenesisGoalEntry::from_cbor(item) {
                     let stmt = String::from_utf8(e.statement_raw_bytes.clone()).ok();
@@ -296,6 +299,7 @@ impl IndexerRuntime {
             .await
             && let Ok(snap) = StateSnapshotPayload::decode_canonical(&payload_bytes)
         {
+            bundle_or_file_loaded = true;
             let stmt_map: BTreeMap<&str, String> = snap
                 .active_auxiliary_payloads
                 .open_goal_statements
@@ -355,6 +359,7 @@ impl IndexerRuntime {
                 .await
                 && let Ok(gb) = GoalBundlePayload::decode_canonical(&bytes)
             {
+                bundle_or_file_loaded = true;
                 let stmt_map: BTreeMap<&str, String> = gb
                     .open_goal_statements_sorted
                     .iter()
@@ -388,6 +393,7 @@ impl IndexerRuntime {
                 .await
                 && let Ok(sb) = StubBundlePayload::decode_canonical(&bytes)
             {
+                bundle_or_file_loaded = true;
                 let stub_map: BTreeMap<Hash32, String> = sb
                     .active_stubs_sorted
                     .iter()
@@ -430,7 +436,9 @@ impl IndexerRuntime {
         if !roster_rows.is_empty() || !goal_rows.is_empty() || !stub_rows.is_empty() {
             let mut db = self.db.lock().unwrap();
             let _ = db.upsert_genesis_seed_data(&roster_rows, &goal_rows, &stub_rows);
+            return true;
         }
+        bundle_or_file_loaded
     }
 
     pub(crate) async fn run_forever(self: Arc<Self>, mut shutdown_rx: watch::Receiver<bool>) {

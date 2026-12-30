@@ -65,6 +65,12 @@ use crate::wal::{ConsensusWal, WalContext};
 
 pub(super) const MAX_PENDING_LEDGER_TXS: usize = 4096;
 pub(in crate::p2p) const MAX_COMMITTEE_STDERR_PREVIEWS: usize = 256;
+/// Safe default concurrent Lean 4 proof verification lanes (`1` = serial, safe for 16 GiB RAM
+/// validators where each `cgroup v2` lane permits up to `8 GiB` RSS). Operators with 32+ GiB
+/// hosts may explicitly opt into multi-lane concurrency via `--verify-lanes <N>`.
+pub const DEFAULT_VERIFY_LANES: usize = 1;
+/// Hard ceiling for operator-configured `--verify-lanes`.
+pub const MAX_VERIFY_LANES: usize = 16;
 
 /// Singleflight receiver table for in-flight `ProofVerifier::verify` executions keyed by `tx_cid`.
 pub(super) type InFlightVerifyRx = watch::Receiver<Option<Result<VerifyResult, String>>>;
@@ -487,15 +493,34 @@ impl LiveP2pNode {
     }
 
     /// Start a live QUIC P2P node with pluggable `ProofVerifier` and optional ordered social
-    /// recovery tuples (`--recovery` / `--recovery-bundle`, `#09`).
+    /// recovery tuples (`--recovery` / `--recovery-bundle`, `#09`), defaulting to
+    /// `DEFAULT_VERIFY_LANES` (`1` serial lane, safe for 16 GiB RAM hosts).
     pub async fn start_with_verifier_and_recoveries(
         cfg: LiveNodeConfig,
         bootstrap_gossip_peers: Vec<EndpointId>,
         initial_recoveries: Vec<RecoveryTuple>,
         verifier: Arc<dyn ProofVerifier>,
     ) -> Result<Self, String> {
+        Self::start_with_verifier_recoveries_and_lanes(
+            cfg,
+            bootstrap_gossip_peers,
+            initial_recoveries,
+            verifier,
+            DEFAULT_VERIFY_LANES,
+        )
+        .await
+    }
+
+    /// Start a live QUIC P2P node with explicit local Lean verification concurrency (`verify_lanes`).
+    pub async fn start_with_verifier_recoveries_and_lanes(
+        cfg: LiveNodeConfig,
+        bootstrap_gossip_peers: Vec<EndpointId>,
+        initial_recoveries: Vec<RecoveryTuple>,
+        verifier: Arc<dyn ProofVerifier>,
+        verify_lanes: usize,
+    ) -> Result<Self, String> {
         let genesis_hash = cfg.genesis.genesis_hash();
-        let verify_lanes = cfg.params.nominal_lanes_per_node.max(2);
+        let verify_lanes = verify_lanes.clamp(1, MAX_VERIFY_LANES);
         let genesis_cbor = cfg.genesis.encode_canonical();
         let node_id = cfg.auth_keypair.public_key().derive_node_id();
         let endpoint_id = cfg.iroh_secret.public();
@@ -846,7 +871,7 @@ impl LiveP2pNode {
             header_event_tx,
             verify_sem: Arc::new(Semaphore::new(verify_lanes)),
             in_flight_verifications: StdMutex::new(HashMap::new()),
-            committee_queue_sem: Arc::new(Semaphore::new(verify_lanes.saturating_mul(4))),
+            committee_queue_sem: Arc::new(Semaphore::new(verify_lanes.saturating_mul(4).max(8))),
             handshake_sem: Arc::new(Semaphore::new(64)),
             unbonded_handshake_sem: Arc::new(Semaphore::new(16)),
             active_handshakes_by_ep: StdMutex::new(BTreeMap::new()),

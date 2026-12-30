@@ -226,6 +226,12 @@ pub(crate) struct Cli {
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     pub(crate) use_cgroup: Option<bool>,
 
+    /// Maximum concurrent Lean 4 proof verification lanes (`1..=16`; default `1` = serial, safe
+    /// for 16 GiB RAM machines since each sandbox lane allows up to 8 GiB RSS; increase explicitly
+    /// on 32+ GiB servers)
+    #[arg(long, default_value_t = 1)]
+    pub(crate) verify_lanes: usize,
+
     /// Override `export_profile` in `--devnet-single-node` (`0` = PROP_ONLY, `1` = SLIM_ROUTE_C)
     #[arg(long)]
     pub(crate) export_profile: Option<u8>,
@@ -399,6 +405,13 @@ pub(crate) fn validate_early_cli(cli: &Cli) -> Result<ValidatedCliArgs, String> 
             "SECURITY VIOLATION: --admin-listen MUST bind a loopback address (127.0.0.1 / ::1), got {admin_addr}"
         ));
     }
+    if cli.verify_lanes == 0 || cli.verify_lanes > lemmarium_node::p2p::node::MAX_VERIFY_LANES {
+        return Err(format!(
+            "--verify-lanes must be within 1..={}, got {}",
+            lemmarium_node::p2p::node::MAX_VERIFY_LANES,
+            cli.verify_lanes
+        ));
+    }
     if cli.bundle_chunk_bytes == 0 || cli.bundle_chunk_bytes > MAX_SNAPSHOT_CHUNK_BYTES {
         return Err(format!(
             "--bundle-chunk-bytes must be within 1..={MAX_SNAPSHOT_CHUNK_BYTES}, got {}",
@@ -498,6 +511,23 @@ mod tests {
                 .expect("disabling cgroup on production must fail closed");
             assert!(err_cg.contains("SECURITY VIOLATION"));
         }
+    }
+
+    #[test]
+    fn verify_lanes_defaults_to_serial_one_and_validates_bounds() {
+        let cli_default = Cli::try_parse_from(["lemmarium-node"]).unwrap();
+        assert_eq!(cli_default.verify_lanes, 1);
+        assert!(validate_early_cli(&cli_default).is_ok());
+
+        let cli_zero = Cli::try_parse_from(["lemmarium-node", "--verify-lanes", "0"]).unwrap();
+        assert!(validate_early_cli(&cli_zero).is_err());
+
+        let cli_many = Cli::try_parse_from(["lemmarium-node", "--verify-lanes", "17"]).unwrap();
+        assert!(validate_early_cli(&cli_many).is_err());
+
+        let cli_two = Cli::try_parse_from(["lemmarium-node", "--verify-lanes", "2"]).unwrap();
+        assert_eq!(cli_two.verify_lanes, 2);
+        assert!(validate_early_cli(&cli_two).is_ok());
     }
 
     #[test]
