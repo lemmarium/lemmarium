@@ -38,6 +38,10 @@ impl UpstreamRpcClient {
         Ok(Self { base_url, http })
     }
 
+    pub(crate) fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
     pub(crate) fn ws_url(&self) -> String {
         if let Some(rest) = self.base_url.strip_prefix("https://") {
             format!("wss://{rest}/ws")

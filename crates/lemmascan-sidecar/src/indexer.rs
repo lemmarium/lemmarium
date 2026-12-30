@@ -63,6 +63,7 @@ pub(crate) struct UpstreamStatusCache {
     pub transfer_fee_lemma: String,
     pub last_error: Option<String>,
     pub last_sync_ok_unix: u64,
+    pub warned_non_archive: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -86,6 +87,19 @@ impl IndexerRuntime {
         let status_val = self.upstream.call("lmr_getStatus", json!({})).await?;
         let (network, genesis_hash, upstream_height, status_snap) =
             parse_upstream_status(&status_val)?;
+
+        if !status_snap.is_archive {
+            let mut st = self.status.lock().unwrap();
+            if !st.warned_non_archive {
+                st.warned_non_archive = true;
+                eprintln!(
+                    "[lemmascan-sidecar][WARN] Upstream RPC ({}) reports is_archive=false (hot node); \
+                     historical blocks and lmr_getSource queries may return evicted/incomplete data. \
+                     Pair public explorers with an --archive DA node.",
+                    self.upstream.base_url()
+                );
+            }
+        }
 
         if let Some(exp_net) = self.cfg.expected_network
             && exp_net != network
@@ -194,7 +208,9 @@ impl IndexerRuntime {
 
         {
             let mut st = self.status.lock().unwrap();
+            let prev_warned = st.warned_non_archive;
             *st = status_snap;
+            st.warned_non_archive = prev_warned;
             st.reachable = true;
             st.last_error = None;
             st.last_sync_ok_unix = unix_now_secs();
@@ -521,6 +537,7 @@ fn parse_upstream_status(
     let chain = val
         .get("chain")
         .ok_or_else(|| "lmr_getStatus missing chain".to_string())?;
+    let fees = val.get("fees").unwrap_or(chain);
     let network = parse_network(
         chain
             .get("network")
@@ -566,23 +583,24 @@ fn parse_upstream_status(
             .get("active_archive_count")
             .and_then(Value::as_u64)
             .unwrap_or(0),
-        base_rate_lemma: chain
+        base_rate_lemma: fees
             .get("base_rate")
             .and_then(Value::as_str)
             .unwrap_or("0")
             .to_string(),
-        ema_base_rate_lemma: chain
+        ema_base_rate_lemma: fees
             .get("ema_base_rate")
             .and_then(Value::as_str)
             .unwrap_or("0")
             .to_string(),
-        transfer_fee_lemma: chain
+        transfer_fee_lemma: fees
             .get("transfer_fee")
             .and_then(Value::as_str)
             .unwrap_or("0")
             .to_string(),
         last_error: None,
         last_sync_ok_unix: unix_now_secs(),
+        warned_non_archive: false,
     };
     Ok((network, genesis_hash, latest_height, snap))
 }

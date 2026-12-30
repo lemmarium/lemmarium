@@ -319,6 +319,8 @@ async fn sidecar_e2e_indexes_live_archive_node_serves_cors_api_source_lru_and_de
     let st_json: Value = st_resp.json().await.unwrap();
     assert_eq!(st_json["network"], "devnet");
     assert_eq!(st_json["faucet_enabled"], true);
+    assert_ne!(st_json["fees"]["base_rate_lemma"], "0");
+    assert_ne!(st_json["fees"]["transfer_fee_lemma"], "0");
     assert!(st_json["counts"]["open_goals"].as_u64().unwrap() >= 1);
     assert!(st_json["counts"]["active_stubs"].as_u64().unwrap() >= 1);
 

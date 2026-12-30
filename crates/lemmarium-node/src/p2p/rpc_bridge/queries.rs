@@ -661,8 +661,9 @@ impl LiveNodeHandle {
         }
         let effective_count = match detail {
             BlockDetailMode::Headers => count.min(128),
-            BlockDetailMode::Body => count.min(64),
-            BlockDetailMode::Results | BlockDetailMode::Full => count.min(32),
+            BlockDetailMode::Body | BlockDetailMode::Results | BlockDetailMode::Full => {
+                count.min(64)
+            }
         };
         let core = self.inner.core.lock().unwrap();
         let latest = core.store.latest_height();
