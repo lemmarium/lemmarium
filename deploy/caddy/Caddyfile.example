@@ -9,7 +9,7 @@ api.devnet.lemmascan.org {
 }
 
 # Pattern B (Optional single-domain self-hosted deployment):
-# Caddy serves prebuilt `lemmascan` dist/ directly and proxies `/api/*` to local `lemmascan`.
+# Caddy serves prebuilt `lemmascan-web` dist/ directly and proxies `/api/*` to local `lemmascan`.
 # devnet.lemmascan.org {
 #     encode zstd gzip
 #     handle /api/* {

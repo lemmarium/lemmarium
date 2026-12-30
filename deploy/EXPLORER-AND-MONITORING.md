@@ -65,12 +65,12 @@ A hardened systemd unit and env file are provided in `deploy/systemd/lemmascan.s
 | `GET /api/v1/metrics/fees?limit=64` | Recent base-rate and tx-count series for charts |
 | `POST /api/v1/faucet` | Devnet-only `0xF0` airdrop (strictly gated & per-IP/wallet rate-limited) |
 
-## 3. Host the Decoupled `lemmascan` Static Web Frontend
+## 3. Host the Decoupled `lemmascan-web` Static Frontend
 
-The React + TypeScript frontend lives in its own standalone repository (`lemmascan`):
+The React + TypeScript frontend lives in its own standalone repository (`lemmascan-web`):
 
 ```bash
-cd ../lemmascan
+cd ../lemmascan-web
 npm install
 VITE_DEFAULT_API_HOST=https://api.devnet.lemmascan.org npm run build
 ```
