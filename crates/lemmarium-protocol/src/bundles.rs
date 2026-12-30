@@ -1467,49 +1467,8 @@ fn strip_protected_literals_for_scan(source: &str) -> Result<String, &'static st
                     continue;
                 }
 
-                // 4. Char literal: '...'
-                if ch == '\'' && (i == 0 || !is_ident_cont(chars[i - 1])) {
-                    let mut j = i + 1;
-                    if j >= n {
-                        return Err("unclosed char literal");
-                    }
-                    if chars[j] == '\\' {
-                        j += 1;
-                        if j >= n {
-                            return Err("unclosed char literal escape");
-                        }
-                        match chars[j] {
-                            'x' => {
-                                if j + 2 >= n
-                                    || !chars[j + 1..j + 3].iter().all(|c| c.is_ascii_hexdigit())
-                                {
-                                    return Err("invalid hex char escape");
-                                }
-                                j += 3;
-                            }
-                            'u' => {
-                                if j + 4 >= n
-                                    || !chars[j + 1..j + 5].iter().all(|c| c.is_ascii_hexdigit())
-                                {
-                                    return Err("invalid unicode char escape");
-                                }
-                                j += 5;
-                            }
-                            '\\' | 'n' | 'r' | 't' | '\'' | '"' | '0' => {
-                                j += 1;
-                            }
-                            _ => return Err("invalid char escape"),
-                        }
-                    } else {
-                        let c = chars[j];
-                        if c == '\n' || c == '\'' || (c as u32) < 0x20 {
-                            return Err("invalid char literal");
-                        }
-                        j += 1;
-                    }
-                    if j >= n || chars[j] != '\'' {
-                        return Err("unclosed char literal");
-                    }
+                // 4. Char literal: '...' (closed & valid only; Mathlib `''`, `∑'`, `∏'`, `⁻¹'`, `a[i]'h` fall through)
+                if let Some(j) = crate::lean_canon::try_match_char_literal(&chars, i) {
                     out.push(' ');
                     i = j + 1;
                     continue;
@@ -1703,15 +1662,40 @@ pub fn scan_static_escapes(source: &str) -> Result<(), PreflightStaticError> {
         "dbgTraceVal",
         "dbgSleep",
         "Task",
-        "set_option",
         "#eval",
         "#guard",
         "#guard_msgs",
         "#print",
         "#check",
+        "#check_failure",
+        "#check_tactic",
+        "#check_simp",
         "#reduce",
         "#synth",
         "#exit",
+        "#lint",
+        "#find",
+        "#help",
+        "#where",
+        "#align",
+        "#explode",
+        "#loogle",
+        "#min_imports",
+        "#count_heartbeats",
+        "#version",
+        "#show_term",
+        "#discr_tree_simp_key",
+        "#discr_tree_key",
+        "#whnf",
+        "#simp",
+        "#conv",
+        "#dsimp",
+        "#aesop",
+        "#norm_num",
+        "#ring",
+        "#omega",
+        "#decide",
+        "#time",
         "elab",
         "elab_rules",
         "macro",
@@ -1761,6 +1745,23 @@ pub fn scan_static_escapes(source: &str) -> Result<(), PreflightStaticError> {
 
     let live_code = strip_protected_literals_for_scan(source)
         .map_err(|msg| PreflightStaticError::StaticEscape(msg.to_string()))?;
+
+    // Reject any unindented column-0 `#command` (matches `prescreen.py` `_COL0_HASH_CMD_RE`),
+    // while permitting Mathlib cardinality prefix notation (`#S`, `#A`, `#T`, `#t`) inside expressions.
+    for line in live_code.split('\n') {
+        let lb = line.as_bytes();
+        if lb.len() >= 2 && lb[0] == b'#' && (lb[1].is_ascii_alphabetic() || lb[1] == b'_') {
+            let mut end = 2usize;
+            while end < lb.len() && (lb[end].is_ascii_alphanumeric() || lb[end] == b'_') {
+                end += 1;
+            }
+            let cmd = &line[..end];
+            return Err(PreflightStaticError::StaticEscape(alloc::format!(
+                "forbidden top-level hash command '{cmd}'"
+            )));
+        }
+    }
+
     let tokens = tokenize_live_lean_code(&live_code);
 
     for (idx, &tok) in tokens.iter().enumerate() {
@@ -1811,6 +1812,18 @@ pub fn scan_static_escapes(source: &str) -> Result<(), PreflightStaticError> {
             return Err(PreflightStaticError::StaticEscape(alloc::format!(
                 "forbidden primitive '{tok}'"
             )));
+        }
+
+        if tok == "set_option" {
+            let next_opt = tokens.get(idx + 1).copied().unwrap_or("");
+            let is_safe = next_opt.starts_with("linter.")
+                || next_opt == "quotPrecheck"
+                || next_opt == "tactic.hygienic";
+            if !is_safe {
+                return Err(PreflightStaticError::StaticEscape(alloc::format!(
+                    "forbidden set_option '{next_opt}'"
+                )));
+            }
         }
 
         if tok == "import"
@@ -2754,6 +2767,9 @@ mod tests {
             "def note1 := \"by_elab by_elabq include_str run_io\"\n",
             "def note2 := r#\"include_str \"/proc/self/environ\" Task.spawn BaseIO Std.Time\"#\n",
             "def est : Nat := 1\ndef task_count : Nat := 2\n",
+            // Mathlib cardinality prefix notation (`#S`, `#A`, `#T`, `#t`) + safe math `set_option` allowlist
+            "open scoped Finset\npublic theorem card_ok (S A : Finset Nat) : #S + #A = #A + #S := by\n  have h :\n    #S ≤ #S + #A := Nat.le_add_right _ _\n  exact Nat.add_comm _ _\n",
+            "set_option linter.unusedVariables false\nset_option quotPrecheck false\nset_option tactic.hygienic false\npublic theorem opt_ok : True := trivial\n",
         ];
         for src in safe_cases {
             assert!(
@@ -2804,6 +2820,12 @@ mod tests {
             "run_elab pure ()\n",
             "run_meta pure ()\n",
             "set_option maxHeartbeats 0\n",
+            "set_option maxRecDepth 100000\n",
+            "set_option synthInstance.maxSize 2048\n",
+            "set_option debug.trace true\n",
+            "#lint\n",
+            "#custom_unknown_cmd 1\n",
+            "open Nat in #check 1\n",
             "elab \"foo\" : term => pure ()\n",
             "elab_rules | `(foo) => pure ()\n",
             "macro \"m\" : term => `(1)\n",

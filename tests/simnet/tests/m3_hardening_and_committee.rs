@@ -125,7 +125,7 @@ async fn spawn_node_with_verifier(
     byzantine: ByzantineMode,
     lookup: MemoryLookup,
     bootstrap_gossip: Vec<iroh::EndpointId>,
-    verifier: Arc<MockVerifier>,
+    verifier: Arc<dyn lemmarium_verifier::ProofVerifier>,
 ) -> LiveP2pNode {
     LiveP2pNode::start_with_verifier(
         LiveNodeConfig {
@@ -1255,6 +1255,167 @@ async fn test_m3_harden_03_live_0x02_dispute_0x55_0x56_review_panel_0x60_genesis
     let r_end = nodes[0].state_roots();
     for (idx, n) in nodes.iter().enumerate() {
         assert_eq!(n.state_roots(), r_end, "node {idx} state roots diverged after 0x56 ruling");
+    }
+
+    for n in nodes {
+        n.shutdown().await;
+    }
+    let _ = std::fs::remove_dir_all(&root_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn committee_in_flight_singleflight_deduplicates_escalated_slow_verification() {
+    use std::sync::Mutex as StdMutex;
+    use lemmarium_crypto::Hash32;
+    use lemmarium_verifier::{ProofVerifier, VerifierInfraError, VerifyRequest, VerifyResult};
+
+    struct CountingSlowVerifier {
+        inner: MockVerifier,
+        delay: Duration,
+        calls: Arc<StdMutex<BTreeMap<(NodeId, Hash32), usize>>>,
+    }
+
+    impl ProofVerifier for CountingSlowVerifier {
+        fn verify(&self, req: &VerifyRequest) -> Result<VerifyResult, VerifierInfraError> {
+            let cid = req.tx_header.tx_cid();
+            *self
+                .calls
+                .lock()
+                .unwrap()
+                .entry((req.node_id, cid))
+                .or_insert(0) += 1;
+            std::thread::sleep(self.delay);
+            self.inner.verify(req)
+        }
+    }
+
+    let salt = 0x84;
+    let flags = [true, true, false, false, false, false];
+    let (genesis, goals, params, secrets) = make_genesis(salt, &flags);
+    let gh = genesis.genesis_hash();
+    let root_dir = temp_test_dir("m3_harden_singleflight");
+    let calls: Arc<StdMutex<BTreeMap<(NodeId, Hash32), usize>>> =
+        Arc::new(StdMutex::new(BTreeMap::new()));
+    let verifier: Arc<dyn ProofVerifier> = Arc::new(CountingSlowVerifier {
+        inner: MockVerifier::new(),
+        delay: Duration::from_millis(650),
+        calls: calls.clone(),
+    });
+
+    let lookups: Vec<MemoryLookup> = (0..6).map(|_| MemoryLookup::new()).collect();
+    let mut nodes: Vec<LiveP2pNode> = Vec::new();
+    for (i, sec) in secrets.into_iter().enumerate() {
+        let dir = root_dir.join(format!("node_{i}"));
+        let bootstrap = if i == 0 {
+            vec![]
+        } else {
+            lookups[i].add_endpoint_info(nodes[0].endpoint_addr());
+            vec![nodes[0].endpoint_id()]
+        };
+        let n = spawn_node_with_verifier(
+            &genesis,
+            &goals,
+            &params,
+            sec,
+            dir,
+            true,
+            10,
+            Duration::from_millis(450),
+            ByzantineMode::Honest,
+            lookups[i].clone(),
+            bootstrap,
+            verifier.clone(),
+        )
+        .await;
+        // Force aggressive escalation (180ms < 650ms compile time) so `attempt = 1` & `attempt = 2`
+        // arrive on `attempt = 0` checkers WHILE `attempt = 0` is still blocked inside `verify()`.
+        n.set_committee_attempt_timeout_for_test(Duration::from_millis(180));
+        nodes.push(n);
+    }
+    connect_full_mesh(&nodes, &lookups).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    for n in &nodes {
+        n.broadcast_genesis_ready()
+            .await
+            .expect("broadcast 0x60 GENESIS_READY");
+    }
+    wait_all_height(&nodes, 1, Duration::from_secs(15)).await;
+
+    // Fund prover
+    let mut faucet = SimWallet::from_seed(SIG_ALG_ED25519, 210);
+    let mut prover = SimWallet::from_seed(SIG_ALG_ED25519, 211);
+    let airdrop_hdr = faucet.sign_tx(
+        Network::Devnet,
+        gh,
+        0,
+        None,
+        Some(true),
+        TxPayloadHead::DevnetAirdrop {
+            recipient: prover.wallet_id,
+        },
+    );
+    nodes[0]
+        .submit_tx_envelope(TxEnvelope {
+            header: airdrop_hdr,
+            blobs: Vec::new(),
+        })
+        .await
+        .expect("airdrop");
+    wait_all_height(&nodes, 2, Duration::from_secs(15)).await;
+
+    // Submit a slow proof: `attempt = 0` starts compiling (650ms), `attempt = 1` fires at 180ms,
+    // `attempt = 2` fires at 360ms -> overlapping checkers MUST deduplicate via `in_flight_verifications`!
+    let src = "theorem slow_singleflight : True := trivial\n";
+    let proof_hdr = build_proof_submit_tx(
+        &mut prover,
+        Network::Devnet,
+        gh,
+        2,
+        "SimHardening.SlowSingleflight",
+        "mathlib-v4.36.0",
+        10,
+        BTreeMap::new(),
+        None,
+        src,
+    );
+    let tx_cid = proof_hdr.tx_cid();
+    nodes[0]
+        .submit_tx_envelope(TxEnvelope {
+            header: proof_hdr,
+            blobs: vec![encode_wire_zstd(src.as_bytes()).unwrap()],
+        })
+        .await
+        .expect("submit slow proof");
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while nodes[0].get_stub_leaf(&tx_cid).is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "slow proof did not finalize after in-flight singleflight deduplication"
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    let snap0 = nodes[0].metrics_snapshot().await;
+    assert!(
+        snap0.committee_attempt_escalations >= 1,
+        "expected >= 1 escalation during 650ms slow compile with 180ms timeout (got {})",
+        snap0.committee_attempt_escalations
+    );
+    let recorded = calls.lock().unwrap().clone();
+    assert!(
+        !recorded.is_empty(),
+        "expected at least one checker verification call"
+    );
+    for ((nid, cid), count) in &recorded {
+        assert_eq!(
+            *count,
+            1,
+            "checker {} ran duplicate verify() ({count}x) for overlapping attempts of tx {}!",
+            hex::encode(&nid[..4]),
+            hex::encode(&cid[..4])
+        );
     }
 
     for n in nodes {

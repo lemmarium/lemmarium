@@ -71,9 +71,9 @@ fn write_bootstrap_toml(path: &Path, peers: &[&NodeManifest], rpc_urls: &[String
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    if args.len() != 4 {
+    if !(4..=5).contains(&args.len()) {
         eprintln!(
-            "Usage: {} <out_dir> <wsl_lan_ip> <hermes_lan_ip>",
+            "Usage: {} <out_dir> <wsl_lan_ip> <hermes_lan_ip> [block_duration_sec]",
             args.first().map(String::as_str).unwrap_or("init_lan_testnet")
         );
         std::process::exit(2);
@@ -81,6 +81,13 @@ fn main() {
     let out_dir = PathBuf::from(&args[1]);
     let wsl_ip = &args[2];
     let hermes_ip = &args[3];
+    let block_duration_sec: u64 = args
+        .get(4)
+        .map(|s| {
+            s.parse::<u64>()
+                .expect("block_duration_sec must be positive u64")
+        })
+        .unwrap_or(3);
     fs::create_dir_all(&out_dir).expect("create out_dir");
 
     struct LanNodeSpec {
@@ -222,7 +229,7 @@ fn main() {
         genesis_seeds: seeds.clone(),
         genesis_goals_merkle_root: goals_root,
         devnet_overrides: Some(DevnetOverrides {
-            block_duration_sec: Some(3),
+            block_duration_sec: Some(block_duration_sec),
             blocks_per_epoch: Some(12),
             lease_expiry_blocks: Some(30),
             medium_goal_delay_blocks: Some(2),
@@ -262,7 +269,7 @@ fn main() {
         "genesis_seeds": seeds_json,
         "genesis_goals_merkle_root": format!("sha256:{}", hex::encode(genesis.genesis_goals_merkle_root)),
         "devnet_overrides": {
-            "block_duration_sec": 3,
+            "block_duration_sec": block_duration_sec,
             "blocks_per_epoch": 12,
             "lease_expiry_blocks": 30,
             "medium_goal_delay_blocks": 2,

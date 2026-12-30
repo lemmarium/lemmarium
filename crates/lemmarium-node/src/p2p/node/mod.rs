@@ -43,8 +43,8 @@ use lemmarium_protocol::types::{
     NodeControlEnvelope, NodeHeartbeatUpdate, RecoveryTuple, ReviewCert, ReviewRuling, TxEnvelope,
     TxExecutionRecord, TxHeader, WIRE_ALPN, gossip_blk_topic_id, gossip_tx_topic_id,
 };
-use lemmarium_verifier::{MockVerifier, ProofVerifier};
-use tokio::sync::{Notify, RwLock, Semaphore, broadcast};
+use lemmarium_verifier::{MockVerifier, ProofVerifier, VerifyResult};
+use tokio::sync::{Notify, RwLock, Semaphore, broadcast, watch};
 
 use crate::archive::{ArchiveDaStore, DEFAULT_HOT_CACHE_MAX_BYTES, encode_genesis_goals_zstd};
 use crate::bft::BftEngine;
@@ -65,7 +65,9 @@ use crate::wal::{ConsensusWal, WalContext};
 
 pub(super) const MAX_PENDING_LEDGER_TXS: usize = 4096;
 pub(in crate::p2p) const MAX_COMMITTEE_STDERR_PREVIEWS: usize = 256;
-const DEFAULT_COMMITTEE_ATTEMPT_TIMEOUT_MS: u64 = 12_000;
+
+/// Singleflight receiver table for in-flight `ProofVerifier::verify` executions keyed by `tx_cid`.
+pub(super) type InFlightVerifyRx = watch::Receiver<Option<Result<VerifyResult, String>>>;
 
 /// Bounded non-consensus FIFO cache of sanitized Lean verifier diagnostics (`stderr_preview`)
 /// captured by VRF-elected committee checkers so non-ingress committee nodes also serve
@@ -398,6 +400,10 @@ pub(super) struct NodeInner {
     pub(in crate::p2p) header_event_tx: broadcast::Sender<crate::p2p::rpc_bridge::NodeEvent>,
     /// Bounded concurrency semaphore for `spawn_blocking(verifier.verify)` (`F-09`).
     pub(super) verify_sem: Arc<Semaphore>,
+    /// Singleflight deduplication map for in-flight `ProofVerifier::verify` calls keyed by `tx_cid`,
+    /// preventing escalated `attempt = 1 / 2` proposals from spawning duplicate Lean sandboxes while
+    /// `attempt = 0` is still verifying the exact same `tx_cid`.
+    pub(super) in_flight_verifications: StdMutex<HashMap<Hash32, InFlightVerifyRx>>,
     /// Bounded background worker queue cap for inbound `0x50 COMMITTEE_PROPOSE` (`R2A-05`).
     pub(super) committee_queue_sem: Arc<Semaphore>,
     /// Pre-handshake inbound accept concurrency cap (`64`, `R2A-02`).
@@ -447,7 +453,9 @@ pub(super) struct NodeInner {
     pub(super) metrics: NodeMetrics,
     pub(super) stopped: AtomicBool,
     pub(super) nonce_counter: AtomicU64,
-    pub(super) committee_attempt_timeout_ms: AtomicU64,
+    /// Optional test-only fixed committee escalation timeout in milliseconds (`0` = use SPEC-01 §3.2
+    /// dynamic `attempt_timeout_sec` formula based on `cu_declared` and `tx_inclusion_window_blocks`).
+    pub(super) committee_attempt_timeout_override_ms: AtomicU64,
 }
 
 /// Handle to a running async `LiveP2pNode` over real `iroh 1.7.0` QUIC BBRv3.
@@ -837,6 +845,7 @@ impl LiveP2pNode {
             event_tx,
             header_event_tx,
             verify_sem: Arc::new(Semaphore::new(verify_lanes)),
+            in_flight_verifications: StdMutex::new(HashMap::new()),
             committee_queue_sem: Arc::new(Semaphore::new(verify_lanes.saturating_mul(4))),
             handshake_sem: Arc::new(Semaphore::new(64)),
             unbonded_handshake_sem: Arc::new(Semaphore::new(16)),
@@ -870,7 +879,7 @@ impl LiveP2pNode {
             metrics: NodeMetrics::default(),
             stopped: AtomicBool::new(false),
             nonce_counter: AtomicU64::new(1),
-            committee_attempt_timeout_ms: AtomicU64::new(DEFAULT_COMMITTEE_ATTEMPT_TIMEOUT_MS),
+            committee_attempt_timeout_override_ms: AtomicU64::new(0),
         });
 
         let wire_handler = wire_server::LemmariumWireHandler {
@@ -1294,7 +1303,7 @@ impl LiveP2pNode {
 
     pub fn set_committee_attempt_timeout_for_test(&self, d: Duration) {
         self.inner
-            .committee_attempt_timeout_ms
+            .committee_attempt_timeout_override_ms
             .store(d.as_millis().max(1) as u64, Ordering::Release);
     }
 

@@ -33,8 +33,9 @@ pub const WS_CONNECT_TIMEOUT_SECS: u64 = 15;
 pub const WS_SEND_TIMEOUT_SECS: u64 = 10;
 /// WebSocket per-frame read/idle timeout (`60s` — server pings every `30s`, `R2C-09`).
 pub const WS_READ_TIMEOUT_SECS: u64 = 60;
-/// Total deadline for `wait_for_tx_terminal` (`300s`, `R2C-09`).
-pub const WS_TX_WAIT_TOTAL_TIMEOUT_SECS: u64 = 300;
+/// Total deadline for `wait_for_tx_terminal` (`960s` = 16m, covering full Mainnet `300 CU`
+/// `735s` dynamic wall-clock + `900s` inclusion window + finality buffer, `R2C-09`).
+pub const WS_TX_WAIT_TOTAL_TIMEOUT_SECS: u64 = 960;
 
 pub(crate) type HardenedWsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 

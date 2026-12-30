@@ -37,8 +37,8 @@ use lemmarium_protocol::types::{
     TAG_REVIEW_CERT, TAG_REVIEW_VOTE, TAG_TX_PROOF_SUBMIT, TxEnvelope, TxExecutionRecord, TxHeader,
     TxPayloadHead,
 };
-use lemmarium_verifier::{DepStubInput, VerifyRequest};
-use tokio::sync::OwnedSemaphorePermit;
+use lemmarium_verifier::{DepStubInput, VerifyRequest, VerifyResult};
+use tokio::sync::{OwnedSemaphorePermit, watch};
 
 use crate::archive::{DaPushOutcome, decode_wire_zstd};
 use crate::p2p::peer_dir::{
@@ -1475,6 +1475,54 @@ async fn handle_committee_propose(
     }
 }
 
+const TX_ALREADY_SEALED_SENTINEL: &str = "__LMR_TX_ALREADY_SEALED__";
+
+/// SPEC-01 §3.2 dynamic per-transaction committee escalation timeout (`attempt_timeout_sec`):
+/// `window_sec = tx_inclusion_window_blocks * effective_block_sec`
+/// `attempt_timeout_sec = max(3, min(floor(window_sec / 3), max(min(15, floor(window_sec / 3)), floor(effective_block_sec * 3 / 4), ceil(cu_declared * 1.5))))`
+///
+/// Mainnet V1 (`window_sec = 900s`, `block_duration_sec = 60s`):
+/// - `1..=30 CU -> 45s`
+/// - `60 CU -> 90s`
+/// - `200..=300 CU -> 300s`
+pub(crate) fn calc_committee_attempt_timeout_sec(
+    params: &ProtocolParams,
+    effective_block_sec: u64,
+    cu_declared: u16,
+) -> u64 {
+    let blk_sec = effective_block_sec.max(1);
+    let window_sec = params.tx_inclusion_window_blocks.saturating_mul(blk_sec);
+    let third_window = window_sec / 3;
+    let floor_min_15 = 15u64.min(third_window);
+    let three_quarter_blk = blk_sec.saturating_mul(3) / 4;
+    let cu_scaled = (u64::from(cu_declared.max(1)).saturating_mul(3)).div_ceil(2);
+    let target = floor_min_15.max(three_quarter_blk).max(cu_scaled);
+    target.min(third_window).max(3)
+}
+
+/// RAII cleanup guard ensuring an entry in `NodeInner::in_flight_verifications` is always removed
+/// even if the leader verification task is dropped or cancelled.
+struct InFlightVerifyGuard {
+    node: Arc<NodeInner>,
+    tx_cid: Hash32,
+}
+
+impl Drop for InFlightVerifyGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.node.in_flight_verifications.lock() {
+            map.remove(&self.tx_cid);
+        }
+    }
+}
+
+enum InFlightVerifyRole {
+    Leader {
+        tx: watch::Sender<Option<Result<VerifyResult, String>>>,
+        _guard: InFlightVerifyGuard,
+    },
+    Follower(watch::Receiver<Option<Result<VerifyResult, String>>>),
+}
+
 async fn run_committee_propose_work(
     node: Arc<NodeInner>,
     prop: CommitteePropose,
@@ -1540,209 +1588,305 @@ async fn run_committee_propose_work_inner(
     let vres = if let Some(cached) = cached_vres {
         cached
     } else {
-        // F-07 + P3D-02/03/05/09/12/18 + R2D-03a/b + R3D-03: Collect transitive `deps_lock`
-        // closure, `0x22` parent goal statement + `goal_dep_stubs`, `0x03` root Stub.lean +
-        // `root_dep_stubs`, and `0x01` goal_close statement + `goal_dep_stubs`. Abort cleanly as
-        // Priority-0 `DepsUnavailable` if any required dependency artifact is missing!
-        let resolved = {
-            let core = node.core.lock().unwrap();
-            if core.committee.is_tx_sealed(&tx_cid) || core.pending_records.contains_key(&tx_cid) {
-                return Ok(());
-            }
-
-            // 0x03 PROOF_PATCH (`R2D-03a/b` & `R2C-13`): allow patching BOTH `TAINTED` and
-            // `REVOKED_UNSOUND` 0x01 roots, forbid self-reference in `deps_lock`, and collect
-            // transitive `root_dep_stubs` for re-projecting the root's `Stub.lean`!
-            let (patch_target_opt, root_stub_opt, root_dep_stubs) =
-                if let TxPayloadHead::ProofPatch {
-                    target_tx_cid,
-                    deps_lock,
-                    ..
-                } = &prop.tx_envelope.header.payload_head
-                {
-                    if deps_lock.values().any(|c| c == target_tx_cid) {
-                        return Err("0x03 deps_lock must not reference target_tx_cid".into());
-                    }
-                    let Some(target_leaf) = core
-                        .store
-                        .get_leaf(StateTreeId::Stubs, &key_hash32(PREFIX_STUB, target_tx_cid))
-                        .and_then(|raw| StubLeaf::decode_canonical(&raw).ok())
-                    else {
-                        return Err("DepsUnavailable: 0x03 target StubLeaf missing".into());
-                    };
-                    if target_leaf.tx_kind != TAG_TX_PROOF_SUBMIT {
-                        return Err("0x03 target root stub must be a 0x01 ProofSubmit stub".into());
-                    }
-                    if !matches!(
-                        target_leaf.status,
-                        StubLeaf::STATUS_TAINTED | StubLeaf::STATUS_REVOKED_UNSOUND
-                    ) {
-                        return Err(
-                            "0x03 target root stub must be TAINTED or REVOKED_UNSOUND".into(),
-                        );
-                    }
-                    let root_stub = load_stub_lean_utf8(&core.store, target_tx_cid)
-                        .ok_or_else(|| {
-                            "DepsUnavailable: 0x03 target root Stub.lean missing".to_string()
-                        })?;
-
-                    let root_deps = if target_leaf.used_dep_cids_sorted.is_empty() {
-                        Vec::new()
-                    } else {
-                        let r_queue: VecDeque<(Option<String>, Hash32)> = target_leaf
-                            .used_dep_cids_sorted
-                            .iter()
-                            .copied()
-                            .map(|cid| (None, cid))
-                            .collect();
-                        collect_transitive_dep_stubs_from_queue(
-                            &core.store,
-                            r_queue,
-                            false,
-                            true,
-                            "0x03 root dep",
-                        )?
-                    };
-                    (Some(*target_tx_cid), Some(root_stub), root_deps)
-                } else {
-                    (None, None, Vec::new())
-                };
-
-            // Transitive closure of `deps_lock` via `StubLeaf.used_dep_cids_sorted` (`P3D-05/09/18`)
-            let is_patch = patch_target_opt.is_some();
-            let dep_stubs =
-                if let Some(deps_lock) = prop.tx_envelope.header.payload_head.deps_lock_opt() {
-                    collect_transitive_dep_stubs(&core.store, deps_lock, is_patch, false)?
-                } else {
-                    Vec::new()
-                };
-
-            // R3D-03: For `0x01 ProofSubmit { goal_close: Some(gc) }`, resolve BOTH the goal's
-            // statement AND the transitive closure of `GoalLeaf.deps_lock` into `goal_dep_stubs`
-            // (with `require_healthy = false` + root fallback so even a refutation of a goal
-            // importing a tainted stub can compile `LmrGoalStmt`!).
-            let (goal_close_stmt, goal_close_deps) = if let TxPayloadHead::ProofSubmit {
-                goal_close: Some(gc),
-                ..
-            } = &prop.tx_envelope.header.payload_head
-            {
-                let raw = core
-                    .store
-                    .get_goal_statement_raw(&gc.goal_id)
-                    .ok()
-                    .flatten()
-                    .ok_or_else(|| {
-                        "DepsUnavailable: goal_close statement missing locally".to_string()
-                    })?;
-                let stmt = String::from_utf8(raw).map_err(|_| {
-                    "DepsUnavailable: goal_close statement invalid UTF-8".to_string()
-                })?;
-                let goal_leaf = core
-                    .store
-                    .get_leaf(StateTreeId::Goals, &key_str(PREFIX_GOAL, &gc.goal_id))
-                    .and_then(|raw_leaf| GoalLeaf::decode_canonical(&raw_leaf).ok())
-                    .ok_or_else(|| {
-                        "DepsUnavailable: goal_close GoalLeaf missing locally".to_string()
-                    })?;
-                let g_deps = collect_transitive_dep_stubs(
-                    &core.store,
-                    &goal_leaf.deps_lock,
-                    false,
-                    true,
-                )?;
-                (Some(stmt), g_deps)
+        // Singleflight deduplication by `tx_cid`: if an earlier `attempt` on this node is already
+        // verifying the exact same `tx_cid`, await its completion instead of consuming a second
+        // `verify_sem` lane and spawning a duplicate 8 GiB Lean sandbox!
+        let role = {
+            let mut inflight = node.in_flight_verifications.lock().unwrap();
+            if let Some(rx) = inflight.get(&tx_cid) {
+                InFlightVerifyRole::Follower(rx.clone())
             } else {
-                (None, Vec::new())
-            };
-
-            // R3D-03: For `0x22 GoalDecompose { parent_goal_id }`, resolve BOTH the parent goal's
-            // statement AND the transitive closure of parent `GoalLeaf.deps_lock` into `goal_dep_stubs`!
-            let (parent_goal_stmt, parent_goal_deps) =
-                if let TxPayloadHead::GoalDecompose { parent_goal_id, .. } =
-                    &prop.tx_envelope.header.payload_head
-                {
-                    let raw = core
-                        .store
-                        .get_goal_statement_raw(parent_goal_id)
-                        .ok()
-                        .flatten()
-                        .ok_or_else(|| {
-                            "DepsUnavailable: 0x22 parent goal statement missing locally"
-                                .to_string()
-                        })?;
-                    let stmt = String::from_utf8(raw).map_err(|_| {
-                        "DepsUnavailable: 0x22 parent goal statement invalid UTF-8".to_string()
-                    })?;
-                    let parent_leaf = core
-                        .store
-                        .get_leaf(StateTreeId::Goals, &key_str(PREFIX_GOAL, parent_goal_id))
-                        .and_then(|raw_leaf| GoalLeaf::decode_canonical(&raw_leaf).ok())
-                        .ok_or_else(|| {
-                            "DepsUnavailable: 0x22 parent GoalLeaf missing locally".to_string()
-                        })?;
-                    let g_deps = collect_transitive_dep_stubs(
-                        &core.store,
-                        &parent_leaf.deps_lock,
-                        false,
-                        true,
-                    )?;
-                    (Some(stmt), g_deps)
-                } else {
-                    (None, Vec::new())
-                };
-
-            let goal_dep_stubs = if !goal_close_deps.is_empty() {
-                goal_close_deps
-            } else {
-                parent_goal_deps
-            };
-
-            ResolvedVerifyInputs {
-                dep_stubs,
-                goal_close_stmt,
-                parent_goal_stmt,
-                patch_target_opt,
-                root_stub_opt,
-                root_dep_stubs,
-                goal_dep_stubs,
+                let (tx, rx) = watch::channel(None);
+                inflight.insert(tx_cid, rx);
+                InFlightVerifyRole::Leader {
+                    tx,
+                    _guard: InFlightVerifyGuard {
+                        node: node.clone(),
+                        tx_cid,
+                    },
+                }
             }
         };
 
-        // Run `ProofVerifier::verify` on blocking threadpool gated by `node.verify_sem` (`F-09`)!
-        let verify_req = VerifyRequest::from_tx(
-            node.network,
-            node.genesis_hash,
-            prop.tx_envelope.header.clone(),
-            source_utf8,
-            node.node_id,
-            params_ref,
-        )
-        .with_context(resolved.dep_stubs, resolved.goal_close_stmt)
-        .with_decompose_context(resolved.parent_goal_stmt, subgoal_sources_utf8)
-        .with_patch_context_opt(resolved.patch_target_opt, resolved.root_stub_opt)
-        .with_patch_root_deps(resolved.root_dep_stubs)
-        .with_goal_deps(resolved.goal_dep_stubs);
+        let verify_outcome: Result<VerifyResult, String> = match role {
+            InFlightVerifyRole::Follower(mut rx) => {
+                let waited = rx
+                    .wait_for(|opt| opt.is_some())
+                    .await
+                    .map_err(|_| "in-flight verification leader dropped".to_string())?;
+                waited.as_ref().expect("wait_for ensured Some").clone()
+            }
+            InFlightVerifyRole::Leader { tx, _guard } => {
+                // Re-check `verify_cache` after claiming leadership to close the narrow race window
+                // where a prior leader cached & removed `in_flight_verifications` right before us.
+                let raced_cache = node
+                    .core
+                    .lock()
+                    .unwrap()
+                    .committee
+                    .get_cached_verify_result(&tx_cid);
+                let outcome = if let Some(cached) = raced_cache {
+                    Ok(cached)
+                } else {
+                    async {
+                        // F-07 + P3D-02/03/05/09/12/18 + R2D-03a/b + R3D-03: Collect transitive
+                        // `deps_lock` closure, `0x22` parent goal statement + `goal_dep_stubs`,
+                        // `0x03` root Stub.lean + `root_dep_stubs`, and `0x01` goal_close statement
+                        // + `goal_dep_stubs`. Abort cleanly as Priority-0 `DepsUnavailable` if any
+                        // required dependency artifact is missing!
+                        let resolved = {
+                            let core = node.core.lock().unwrap();
+                            if core.committee.is_tx_sealed(&tx_cid)
+                                || core.pending_records.contains_key(&tx_cid)
+                            {
+                                return Err(TX_ALREADY_SEALED_SENTINEL.to_string());
+                            }
 
-        let verify_permit = node
-            .verify_sem
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| "verifier semaphore closed".to_string())?;
-        let verifier = node.verifier.clone();
-        let res = tokio::task::spawn_blocking(move || verifier.verify(&verify_req))
-            .await
-            .map_err(|e| format!("verifier join error: {e}"))?
-            .map_err(|e| format!("verifier infra error (Priority 0): {e}"))?;
-        drop(verify_permit);
+                            // 0x03 PROOF_PATCH (`R2D-03a/b` & `R2C-13`): allow patching BOTH
+                            // `TAINTED` and `REVOKED_UNSOUND` 0x01 roots, forbid self-reference in
+                            // `deps_lock`, and collect transitive `root_dep_stubs` for re-projecting
+                            // the root's `Stub.lean`!
+                            let (patch_target_opt, root_stub_opt, root_dep_stubs) =
+                                if let TxPayloadHead::ProofPatch {
+                                    target_tx_cid,
+                                    deps_lock,
+                                    ..
+                                } = &prop.tx_envelope.header.payload_head
+                                {
+                                    if deps_lock.values().any(|c| c == target_tx_cid) {
+                                        return Err(
+                                            "0x03 deps_lock must not reference target_tx_cid"
+                                                .into(),
+                                        );
+                                    }
+                                    let Some(target_leaf) = core
+                                        .store
+                                        .get_leaf(
+                                            StateTreeId::Stubs,
+                                            &key_hash32(PREFIX_STUB, target_tx_cid),
+                                        )
+                                        .and_then(|raw| StubLeaf::decode_canonical(&raw).ok())
+                                    else {
+                                        return Err(
+                                            "DepsUnavailable: 0x03 target StubLeaf missing".into(),
+                                        );
+                                    };
+                                    if target_leaf.tx_kind != TAG_TX_PROOF_SUBMIT {
+                                        return Err(
+                                            "0x03 target root stub must be a 0x01 ProofSubmit stub"
+                                                .into(),
+                                        );
+                                    }
+                                    if !matches!(
+                                        target_leaf.status,
+                                        StubLeaf::STATUS_TAINTED
+                                            | StubLeaf::STATUS_REVOKED_UNSOUND
+                                    ) {
+                                        return Err(
+                                            "0x03 target root stub must be TAINTED or REVOKED_UNSOUND"
+                                                .into(),
+                                        );
+                                    }
+                                    let root_stub = load_stub_lean_utf8(&core.store, target_tx_cid)
+                                        .ok_or_else(|| {
+                                            "DepsUnavailable: 0x03 target root Stub.lean missing"
+                                                .to_string()
+                                        })?;
 
-        // R2A-05: Cache local `VerifyResult` per `tx_cid` so `attempt = 1 / 2` reuses it!
-        node.core
-            .lock()
-            .unwrap()
-            .committee
-            .cache_verify_result(tx_cid, res.clone());
-        res
+                                    let root_deps = if target_leaf.used_dep_cids_sorted.is_empty() {
+                                        Vec::new()
+                                    } else {
+                                        let r_queue: VecDeque<(Option<String>, Hash32)> =
+                                            target_leaf
+                                                .used_dep_cids_sorted
+                                                .iter()
+                                                .copied()
+                                                .map(|cid| (None, cid))
+                                                .collect();
+                                        collect_transitive_dep_stubs_from_queue(
+                                            &core.store,
+                                            r_queue,
+                                            false,
+                                            true,
+                                            "0x03 root dep",
+                                        )?
+                                    };
+                                    (Some(*target_tx_cid), Some(root_stub), root_deps)
+                                } else {
+                                    (None, None, Vec::new())
+                                };
+
+                            // Transitive closure of `deps_lock` via `StubLeaf.used_dep_cids_sorted`
+                            // (`P3D-05/09/18`)
+                            let is_patch = patch_target_opt.is_some();
+                            let dep_stubs = if let Some(deps_lock) =
+                                prop.tx_envelope.header.payload_head.deps_lock_opt()
+                            {
+                                collect_transitive_dep_stubs(&core.store, deps_lock, is_patch, false)?
+                            } else {
+                                Vec::new()
+                            };
+
+                            // R3D-03: For `0x01 ProofSubmit { goal_close: Some(gc) }`, resolve BOTH
+                            // the goal's statement AND the transitive closure of `GoalLeaf.deps_lock`
+                            // into `goal_dep_stubs` (with `require_healthy = false` + root fallback so
+                            // even a refutation of a goal importing a tainted stub can compile
+                            // `LmrGoalStmt`!).
+                            let (goal_close_stmt, goal_close_deps) =
+                                if let TxPayloadHead::ProofSubmit {
+                                    goal_close: Some(gc),
+                                    ..
+                                } = &prop.tx_envelope.header.payload_head
+                                {
+                                    let raw = core
+                                        .store
+                                        .get_goal_statement_raw(&gc.goal_id)
+                                        .ok()
+                                        .flatten()
+                                        .ok_or_else(|| {
+                                            "DepsUnavailable: goal_close statement missing locally"
+                                                .to_string()
+                                        })?;
+                                    let stmt = String::from_utf8(raw).map_err(|_| {
+                                        "DepsUnavailable: goal_close statement invalid UTF-8"
+                                            .to_string()
+                                    })?;
+                                    let goal_leaf = core
+                                        .store
+                                        .get_leaf(
+                                            StateTreeId::Goals,
+                                            &key_str(PREFIX_GOAL, &gc.goal_id),
+                                        )
+                                        .and_then(|raw_leaf| {
+                                            GoalLeaf::decode_canonical(&raw_leaf).ok()
+                                        })
+                                        .ok_or_else(|| {
+                                            "DepsUnavailable: goal_close GoalLeaf missing locally"
+                                                .to_string()
+                                        })?;
+                                    let g_deps = collect_transitive_dep_stubs(
+                                        &core.store,
+                                        &goal_leaf.deps_lock,
+                                        false,
+                                        true,
+                                    )?;
+                                    (Some(stmt), g_deps)
+                                } else {
+                                    (None, Vec::new())
+                                };
+
+                            // R3D-03: For `0x22 GoalDecompose { parent_goal_id }`, resolve BOTH the
+                            // parent goal's statement AND the transitive closure of parent
+                            // `GoalLeaf.deps_lock` into `goal_dep_stubs`!
+                            let (parent_goal_stmt, parent_goal_deps) =
+                                if let TxPayloadHead::GoalDecompose { parent_goal_id, .. } =
+                                    &prop.tx_envelope.header.payload_head
+                                {
+                                    let raw = core
+                                        .store
+                                        .get_goal_statement_raw(parent_goal_id)
+                                        .ok()
+                                        .flatten()
+                                        .ok_or_else(|| {
+                                            "DepsUnavailable: 0x22 parent goal statement missing locally"
+                                                .to_string()
+                                        })?;
+                                    let stmt = String::from_utf8(raw).map_err(|_| {
+                                        "DepsUnavailable: 0x22 parent goal statement invalid UTF-8"
+                                            .to_string()
+                                    })?;
+                                    let parent_leaf = core
+                                        .store
+                                        .get_leaf(
+                                            StateTreeId::Goals,
+                                            &key_str(PREFIX_GOAL, parent_goal_id),
+                                        )
+                                        .and_then(|raw_leaf| {
+                                            GoalLeaf::decode_canonical(&raw_leaf).ok()
+                                        })
+                                        .ok_or_else(|| {
+                                            "DepsUnavailable: 0x22 parent GoalLeaf missing locally"
+                                                .to_string()
+                                        })?;
+                                    let g_deps = collect_transitive_dep_stubs(
+                                        &core.store,
+                                        &parent_leaf.deps_lock,
+                                        false,
+                                        true,
+                                    )?;
+                                    (Some(stmt), g_deps)
+                                } else {
+                                    (None, Vec::new())
+                                };
+
+                            let goal_dep_stubs = if !goal_close_deps.is_empty() {
+                                goal_close_deps
+                            } else {
+                                parent_goal_deps
+                            };
+
+                            ResolvedVerifyInputs {
+                                dep_stubs,
+                                goal_close_stmt,
+                                parent_goal_stmt,
+                                patch_target_opt,
+                                root_stub_opt,
+                                root_dep_stubs,
+                                goal_dep_stubs,
+                            }
+                        };
+
+                        // Run `ProofVerifier::verify` on blocking threadpool gated by `node.verify_sem`
+                        // (`F-09`)!
+                        let verify_req = VerifyRequest::from_tx(
+                            node.network,
+                            node.genesis_hash,
+                            prop.tx_envelope.header.clone(),
+                            source_utf8,
+                            node.node_id,
+                            params_ref,
+                        )
+                        .with_context(resolved.dep_stubs, resolved.goal_close_stmt)
+                        .with_decompose_context(resolved.parent_goal_stmt, subgoal_sources_utf8)
+                        .with_patch_context_opt(resolved.patch_target_opt, resolved.root_stub_opt)
+                        .with_patch_root_deps(resolved.root_dep_stubs)
+                        .with_goal_deps(resolved.goal_dep_stubs);
+
+                        let verify_permit = node
+                            .verify_sem
+                            .clone()
+                            .acquire_owned()
+                            .await
+                            .map_err(|_| "verifier semaphore closed".to_string())?;
+                        let verifier = node.verifier.clone();
+                        let res = tokio::task::spawn_blocking(move || verifier.verify(&verify_req))
+                            .await
+                            .map_err(|e| format!("verifier join error: {e}"))?
+                            .map_err(|e| format!("verifier infra error (Priority 0): {e}"))?;
+                        drop(verify_permit);
+
+                        // R2A-05: Cache local `VerifyResult` per `tx_cid` BEFORE clearing
+                        // `in_flight_verifications` so `attempt = 1 / 2` reuses it cleanly!
+                        node.core
+                            .lock()
+                            .unwrap()
+                            .committee
+                            .cache_verify_result(tx_cid, res.clone());
+                        Ok(res)
+                    }
+                    .await
+                };
+                let _ = tx.send(Some(outcome.clone()));
+                drop(_guard);
+                outcome
+            }
+        };
+
+        match verify_outcome {
+            Ok(res) => res,
+            Err(e) if e == TX_ALREADY_SEALED_SENTINEL => return Ok(()),
+            Err(e) => return Err(e),
+        }
     };
 
     if vres.simulated_delay_ms > 0 {
@@ -2982,7 +3126,9 @@ async fn broadcast_review_cert_to_witnesses(node: Arc<NodeInner>, cert: ReviewCe
 }
 
 pub(super) async fn maybe_escalate_committee_attempts(node: Arc<NodeInner>) {
-    let timeout = Duration::from_millis(node.committee_attempt_timeout_ms.load(Ordering::Acquire));
+    let override_ms = node
+        .committee_attempt_timeout_override_ms
+        .load(Ordering::Acquire);
     let dispatches: Vec<(Vec<NodeId>, CommitteePropose)> = {
         let mut core = node.core.lock().unwrap();
         if core.committee_escalations.is_empty() {
@@ -3012,16 +3158,37 @@ pub(super) async fn maybe_escalate_committee_attempts(node: Arc<NodeInner>) {
                 let entry = &core.committee_escalations[&cid];
                 (entry.0.clone(), entry.1, entry.2)
             };
-            let win = core
-                .store
-                .params_at(env_ref.header.block_ref.max(1))
-                .tx_inclusion_window_blocks;
+            let params_ref = core.store.params_at(env_ref.header.block_ref.max(1));
+            let win = params_ref.tx_inclusion_window_blocks;
             if h_next > env_ref.header.block_ref.saturating_add(win)
                 || cur_attempt >= MAX_COMMITTEE_ATTEMPT
             {
                 to_remove.push(cid);
                 continue;
             }
+            let timeout = if override_ms > 0 {
+                Duration::from_millis(override_ms)
+            } else {
+                let effective_blk_sec = if node.network == lemmarium_protocol::types::Network::Devnet
+                    && node.block_interval.as_secs() > 0
+                {
+                    node.block_interval
+                        .as_secs()
+                        .min(params_ref.block_duration_sec.max(1))
+                } else {
+                    params_ref.block_duration_sec.max(1)
+                };
+                let cu = env_ref
+                    .header
+                    .payload_head
+                    .compute_units_opt()
+                    .unwrap_or(1);
+                Duration::from_secs(calc_committee_attempt_timeout_sec(
+                    &params_ref,
+                    effective_blk_sec,
+                    cu,
+                ))
+            };
             if last_sent.elapsed() >= timeout {
                 let next_attempt = cur_attempt + 1;
                 if next_attempt > MAX_COMMITTEE_ATTEMPT {
@@ -3619,5 +3786,40 @@ mod tests {
             ips.contains(&static_sa),
             "static bootstrap address must always be preserved"
         );
+    }
+
+    #[test]
+    fn spec01_dynamic_committee_attempt_timeout_matches_mainnet_and_short_devnet() {
+        use lemmarium_protocol::params::ProtocolParams;
+
+        use super::calc_committee_attempt_timeout_sec;
+
+        // Mainnet V1: `block_duration_sec = 60`, `tx_inclusion_window_blocks = 15`, `window = 900s`
+        let mainnet = ProtocolParams::mainnet_v1();
+        assert_eq!(calc_committee_attempt_timeout_sec(&mainnet, 60, 1), 45);
+        assert_eq!(calc_committee_attempt_timeout_sec(&mainnet, 60, 30), 45);
+        assert_eq!(calc_committee_attempt_timeout_sec(&mainnet, 60, 31), 47);
+        assert_eq!(calc_committee_attempt_timeout_sec(&mainnet, 60, 60), 90);
+        assert_eq!(calc_committee_attempt_timeout_sec(&mainnet, 60, 200), 300);
+        assert_eq!(calc_committee_attempt_timeout_sec(&mainnet, 60, 300), 300);
+
+        // Short-block Devnet: `block_interval = 4s`, `tx_inclusion_window_blocks = 15` (`window = 60s`, `third = 20s`)
+        assert_eq!(calc_committee_attempt_timeout_sec(&mainnet, 4, 1), 15);
+        assert_eq!(calc_committee_attempt_timeout_sec(&mainnet, 4, 10), 15);
+        assert_eq!(calc_committee_attempt_timeout_sec(&mainnet, 4, 20), 20);
+        assert_eq!(calc_committee_attempt_timeout_sec(&mainnet, 4, 300), 20);
+
+        // Long-window heavy Devnet: `block_interval = 5s`, `tx_inclusion_window_blocks = 120` (`window = 600s`, `third = 200s`)
+        let mut heavy_dev = ProtocolParams::devnet_v1();
+        heavy_dev.tx_inclusion_window_blocks = 120;
+        assert_eq!(calc_committee_attempt_timeout_sec(&heavy_dev, 5, 1), 15);
+        assert_eq!(calc_committee_attempt_timeout_sec(&heavy_dev, 5, 50), 75);
+        assert_eq!(calc_committee_attempt_timeout_sec(&heavy_dev, 5, 100), 150);
+        assert_eq!(calc_committee_attempt_timeout_sec(&heavy_dev, 5, 300), 200);
+
+        // Ultra-short Devnet floor clamps cleanly at >= 3s
+        let mut tiny = ProtocolParams::devnet_v1();
+        tiny.tx_inclusion_window_blocks = 2;
+        assert_eq!(calc_committee_attempt_timeout_sec(&tiny, 1, 1), 3);
     }
 }

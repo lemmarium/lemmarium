@@ -263,53 +263,8 @@ impl Lexer {
                         continue;
                     }
 
-                    // 4. Char literal: '...'
-                    if ch == '\'' && (self.i == 0 || !is_ident_cont(self.chars[self.i - 1])) {
-                        let mut j = self.i + 1;
-                        if j >= n {
-                            return Err(CanonicalSourceError::UnclosedCharLiteral);
-                        }
-                        if self.chars[j] == '\\' {
-                            j += 1;
-                            if j >= n {
-                                return Err(CanonicalSourceError::UnclosedCharLiteral);
-                            }
-                            match self.chars[j] {
-                                'x' => {
-                                    if j + 2 >= n
-                                        || !self.chars[j + 1..j + 3]
-                                            .iter()
-                                            .all(|c| c.is_ascii_hexdigit())
-                                    {
-                                        return Err(CanonicalSourceError::InvalidCharEscape);
-                                    }
-                                    j += 3;
-                                }
-                                'u' => {
-                                    if j + 4 >= n
-                                        || !self.chars[j + 1..j + 5]
-                                            .iter()
-                                            .all(|c| c.is_ascii_hexdigit())
-                                    {
-                                        return Err(CanonicalSourceError::InvalidCharEscape);
-                                    }
-                                    j += 5;
-                                }
-                                '\\' | 'n' | 'r' | 't' | '\'' | '"' | '0' => {
-                                    j += 1;
-                                }
-                                _ => return Err(CanonicalSourceError::InvalidCharEscape),
-                            }
-                        } else {
-                            let c = self.chars[j];
-                            if c == '\n' || c == '\'' || (c as u32) < 0x20 {
-                                return Err(CanonicalSourceError::InvalidCharEscape);
-                            }
-                            j += 1;
-                        }
-                        if j >= n || self.chars[j] != '\'' {
-                            return Err(CanonicalSourceError::UnclosedCharLiteral);
-                        }
+                    // 4. Char literal: '...' (closed & valid only; Mathlib `''`, `∑'`, `∏'`, `⁻¹'`, `a[i]'h` fall through)
+                    if let Some(j) = try_match_char_literal(&self.chars, self.i) {
                         for &c in &self.chars[self.i..=j] {
                             self.out.push((c, true));
                         }
@@ -531,6 +486,65 @@ pub fn verify_canonical_source(raw_bytes: &[u8]) -> Result<(), CanonicalSourceEr
     Ok(())
 }
 
+/// If `chars[i] == '\''` begins a valid, closed Lean 4 character literal (and does not follow an
+/// identifier continuation or a Mathlib/Lean apostrophe-operator prefix such as `]`, `'`, `∑`, `∏`,
+/// or `¹`), returns `Some(close_idx)` pointing to the closing `'`.
+///
+/// Unmatched apostrophes (e.g. Mathlib `f '' S`, `∑' n`, `∏' n`, `f ⁻¹' S`, `a[i]'h`) return
+/// `None` so callers emit `'` as ordinary code instead of falsely rejecting valid Mathlib syntax.
+#[inline]
+pub(crate) fn try_match_char_literal(chars: &[char], i: usize) -> Option<usize> {
+    let n = chars.len();
+    if i >= n || chars[i] != '\'' {
+        return None;
+    }
+    if i > 0 {
+        let prev = chars[i - 1];
+        if is_ident_cont(prev) || matches!(prev, ']' | '\'' | '\u{2211}' | '\u{220F}' | '\u{00B9}') {
+            return None;
+        }
+    }
+    let mut j = i + 1;
+    if j >= n {
+        return None;
+    }
+    if chars[j] == '\\' {
+        j += 1;
+        if j >= n {
+            return None;
+        }
+        match chars[j] {
+            'x' => {
+                if j + 2 >= n || !chars[j + 1..j + 3].iter().all(|c| c.is_ascii_hexdigit()) {
+                    return None;
+                }
+                j += 3;
+            }
+            'u' => {
+                if j + 4 >= n || !chars[j + 1..j + 5].iter().all(|c| c.is_ascii_hexdigit()) {
+                    return None;
+                }
+                j += 5;
+            }
+            '\\' | 'n' | 'r' | 't' | '\'' | '"' | '0' => {
+                j += 1;
+            }
+            _ => return None,
+        }
+    } else {
+        let c = chars[j];
+        if c == '\n' || c == '\'' || (c as u32) < 0x20 {
+            return None;
+        }
+        j += 1;
+    }
+    if j < n && chars[j] == '\'' {
+        Some(j)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -573,5 +587,27 @@ mod tests {
             canonicalize_lean_source(&bad_src),
             Err(CanonicalSourceError::InterpDepthExceeded)
         );
+    }
+
+    #[test]
+    fn mathlib_apostrophe_notations_and_char_literals_canonicalize_cleanly() {
+        let src = concat!(
+            "def t1 := ∑' n : ℕ, (1 : ℝ) / n ^ 3 -- strip me\n",
+            "def t2 := ∏' n : ℕ, n\n",
+            "def t3 (f : ℕ → ℕ) (S : Set ℕ) := f '' S\n",
+            "def t4 (f : ℕ → ℕ) (S : Set ℕ) := f ⁻¹' S\n",
+            "def t5 (a : Array ℕ) (h : 0 < a.size) (h' : 0 < a.size) := (a[0]'h, a[0]'h')\n",
+            "def t6 : Char := '\"' -- real comment after quote char\n",
+        );
+        let canon = canonicalize_lean_source(src).expect("valid Mathlib apostrophe forms");
+        assert!(canon.contains("∑' n"));
+        assert!(canon.contains("∏' n"));
+        assert!(canon.contains("f '' S"));
+        assert!(canon.contains("f ⁻¹' S"));
+        assert!(canon.contains("a[0]'h, a[0]'h'"));
+        assert!(canon.contains("def t6 : Char := '\"'"));
+        assert!(!canon.contains("strip me"));
+        assert!(!canon.contains("real comment"));
+        assert_eq!(verify_canonical_source(canon.as_bytes()), Ok(()));
     }
 }
