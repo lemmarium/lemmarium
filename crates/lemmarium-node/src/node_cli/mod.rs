@@ -200,7 +200,7 @@ pub(crate) struct Cli {
     #[arg(long, value_enum)]
     pub(crate) verifier: Option<VerifierBackendArg>,
 
-    /// Path to `lemmarium-harness` repository (contains `verifier/cli.py`, used when `--verifier != mock`)
+    /// Path to Lemmarium Lean 4.36.0 harness directory (contains `verifier/cli.py`, defaults to `LEMMARIUM_HARNESS_DIR` or `./harness`)
     #[arg(long)]
     pub(crate) harness_dir: Option<PathBuf>,
 
@@ -212,7 +212,7 @@ pub(crate) struct Cli {
     #[arg(long)]
     pub(crate) preflight: bool,
 
-    /// Python interpreter used to launch `lemmarium-harness` IPC (`python3` by default)
+    /// Python interpreter used to launch the Lean harness IPC (`python3` by default)
     #[arg(long, default_value = "python3")]
     pub(crate) python_bin: String,
 
@@ -355,7 +355,27 @@ pub(crate) fn resolve_harness_dir(cli_opt: Option<&Path>) -> PathBuf {
     {
         return PathBuf::from(env_p);
     }
-    PathBuf::from("../lemmarium-harness")
+    let cwd_harness = PathBuf::from("harness");
+    if cwd_harness.join("verifier").join("cli.py").is_file() {
+        return cwd_harness;
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        for cand in [
+            exe_dir.join("harness"),
+            exe_dir.parent().map(|p| p.join("harness")).unwrap_or_default(),
+        ] {
+            if !cand.as_os_str().is_empty() && cand.join("verifier").join("cli.py").is_file() {
+                return cand;
+            }
+        }
+    }
+    let legacy = PathBuf::from("../lemmarium-harness");
+    if legacy.join("verifier").join("cli.py").is_file() {
+        return legacy;
+    }
+    cwd_harness
 }
 
 pub(crate) fn resolve_foundation_dir(cli_opt: Option<&Path>) -> Option<PathBuf> {

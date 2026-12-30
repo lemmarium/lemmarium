@@ -1,6 +1,6 @@
 //! Real Lean 4.36.0 / Multi-Kernel Subprocess JSON IPC `ProofVerifier` (`harness-protocol-v1`).
 //!
-//! Bridges Rust `lemmarium-node` to `lemmarium-harness`'s `python3 -m verifier.cli`
+//! Bridges Rust `lemmarium-node` to `harness/`'s `python3 -m verifier.cli`
 //! (`--backend=sandbox | shadow-nanoda | shadow | mock`), executing real Lean 4.36.0
 //! verification, optional Linux `bwrap --unshare-all` / `systemd-run` cgroup v2 isolation,
 //! upstream `Stub.lean` lazy `.olean` compilation, `Lemmarium.KernelGate` `isDefEq` checks,

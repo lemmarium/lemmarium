@@ -15,7 +15,7 @@ Environment=RUST_LOG=info
 Environment=RUST_MIN_STACK=134217728
 Environment=LEMMARIUM_NETWORK=devnet
 Environment=LEMMARIUM_DATA_DIR=/var/lib/lemmarium/data
-Environment=LEMMARIUM_HARNESS_DIR=/opt/lemmarium/lemmarium-harness
+Environment=LEMMARIUM_HARNESS_DIR=/opt/lemmarium/harness
 Environment=LEMMARIUM_FOUNDATION_DIR=/var/lib/lemmarium/foundation
 Environment=LEMMARIUM_LEAN_BIN=/opt/lemmarium/lean-v4.36.0/bin/lean
 Environment=LEMMARIUM_GENESIS=/etc/lemmarium/genesis.json

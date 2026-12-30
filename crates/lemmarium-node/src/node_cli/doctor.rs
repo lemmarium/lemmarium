@@ -26,7 +26,7 @@ pub(crate) struct DoctorArgs {
     #[arg(long, default_value = "./lemmarium-data")]
     pub(crate) data_dir: PathBuf,
 
-    /// Path to `lemmarium-harness` repository (defaults to `LEMMARIUM_HARNESS_DIR` or `../lemmarium-harness`)
+    /// Path to Lemmarium Lean harness directory (defaults to `LEMMARIUM_HARNESS_DIR` or `./harness`)
     #[arg(long)]
     pub(crate) harness_dir: Option<PathBuf>,
 
@@ -463,7 +463,7 @@ fn run_harness_doctor(args: &DoctorArgs, net: Network) -> (Vec<CheckItem>, Optio
                     doctor_py.display()
                 ),
                 true,
-                Some("Pass --harness-dir <PATH> or set LEMMARIUM_HARNESS_DIR pointing to lemmarium-harness.".into()),
+                Some("Pass --harness-dir <PATH> or set LEMMARIUM_HARNESS_DIR pointing to the Lemmarium harness directory.".into()),
                 None,
             )],
             None,

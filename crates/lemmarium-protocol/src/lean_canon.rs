@@ -1,7 +1,7 @@
 //! Exact Lean 4.36.0 interpolation-stack source canonicalizer (`SPEC-02 §1`, `L01 Option A`).
 //!
 //! Byte-for-byte parity with `specs/spec-vectors/verify_vectors.py::canonicalize_lean_source`
-//! and `lemmarium-harness`, including exact `Lean.isLetterLike` / `Lean.isSubScriptAlnum` / `Lean.isIdRest`
+//! and `harness/tools/canonicalize.py`, including exact `Lean.isLetterLike` / `Lean.isSubScriptAlnum` / `Lean.isIdRest`
 //! character classes so Unicode brackets (`⟨`, `⟩`) never break `'"'` or `r#"..."#`.
 
 use alloc::string::String;

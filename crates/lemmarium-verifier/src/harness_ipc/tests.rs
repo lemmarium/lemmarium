@@ -800,9 +800,7 @@ fn harness_ipc_mock_backend_roundtrip_if_available() {
         .unwrap()
         .parent()
         .unwrap()
-        .parent()
-        .unwrap()
-        .join("lemmarium-harness");
+        .join("harness");
     if !harness_dir.join("verifier").join("cli.py").is_file() {
         return;
     }

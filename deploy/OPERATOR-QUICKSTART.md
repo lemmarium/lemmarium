@@ -27,7 +27,7 @@ sudo apt-get update && sudo apt-get install -y bubblewrap zstd python3 curl
 发布方通过 `tools/package_foundation.py` 打包 Stripped Mathlib（零 `.olean.private`）与 `Lemmarium.*.olean`；节点运营者只需下载 `.tar.zst` 并校验安装：
 
 ```bash
-python3 /opt/lemmarium/lemmarium-harness/tools/install_foundation.py \
+python3 /opt/lemmarium/harness/tools/install_foundation.py \
   --source /path/or/https/lemmarium-foundation-mathlib-v4.36.0-x86_64-linux.tar.zst \
   --expected-sha256 <TARBALL_SHA256> \
   --expected-manifest-sha256 <MATHLIB_MANIFEST_SHA256> \
@@ -37,7 +37,7 @@ python3 /opt/lemmarium/lemmarium-harness/tools/install_foundation.py \
 后续随时可复验完整性：
 
 ```bash
-python3 /opt/lemmarium/lemmarium-harness/tools/install_foundation.py \
+python3 /opt/lemmarium/harness/tools/install_foundation.py \
   --verify-only --dest /var/lib/lemmarium/foundation
 ```
 
@@ -51,7 +51,7 @@ python3 /opt/lemmarium/lemmarium-harness/tools/install_foundation.py \
 lemmarium-node doctor \
   --network devnet \
   --data-dir /var/lib/lemmarium/data \
-  --harness-dir /opt/lemmarium/lemmarium-harness \
+  --harness-dir /opt/lemmarium/harness \
   --foundation-dir /var/lib/lemmarium/foundation \
   --bench
 ```
@@ -106,7 +106,7 @@ bash deploy/scripts/install_node.sh \
   --mode user \
   --network devnet \
   --node-bin ./target/release/lemmarium-node \
-  --harness-dir ../lemmarium-harness \
+  --harness-dir ./harness \
   --foundation-tarball ./lemmarium-foundation-mathlib-v4.36.0-x86_64-linux.tar.zst \
   --bench
 
@@ -115,7 +115,7 @@ sudo bash deploy/scripts/install_node.sh \
   --mode system \
   --network devnet \
   --node-bin ./target/release/lemmarium-node \
-  --harness-dir ../lemmarium-harness \
+  --harness-dir ./harness \
   --foundation-tarball ./lemmarium-foundation-mathlib-v4.36.0-x86_64-linux.tar.zst \
   --archive
 ```

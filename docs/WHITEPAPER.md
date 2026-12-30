@@ -343,7 +343,7 @@ Lemmarium **绝不实行“1 QED = 1 票”的持币投票**，亦不留任何�
 本协议将**静态机器证明**与**运行时系统压测**的职责边界清晰区分：
 
 1. **Lean 4.36.0 核心形式化定理库（[`specs/formal/`](../specs/formal/README.md)）**：零外部依赖的 6 大核心模块（`Unbond0x02`、`Economics`、`GoalSettlement`、`BondSeats`、`PatchDag`、`BftSafety`）共计 **97 条旗舰定理**全部通过 **`0 sorry`** 与纯核心公理审计，覆盖退网底仓防滞留、全协议逐 `1 lemma` 供给守恒、通道 B 字节防爆、Mode-2 递归分账与 `DEAD` 不可逆性、1D VRF 排列不变性、动态 $2\times$ 放款安全裕度、有效依赖图无环性与多源污染不动点、Tendermint-Lite 跨轮锁安全与 `0x66` 可归责证据提取，并导出 6 套跨语言黄金向量与 Rust 实现（`crates/lemmarium-protocol`）逐字节对拍。
-2. **实现层异步活性、持久化与压测回归**：超出静态公理证明范围的异步调度、有限缓存淘汰、物理磁盘 WAL 帧完整性、单机进程锁、沙盒红队隔离与跨洲 QUIC BBRv3 拥塞控制，由 `lemmarium` Rust 工作区的混沌 BFT / WAL 模糊测试（`SimNet`）、`lemmarium-harness` 6 大安全测试套件以及多进程 Linux `ip netns + tc netem` 全球广域网压测持续回归覆盖（实证数据详载于 [`specs/experiment.md`](../specs/experiment.md)）。
+2. **实现层异步活性、持久化与压测回归**：超出静态公理证明范围的异步调度、有限缓存淘汰、物理磁盘 WAL 帧完整性、单机进程锁、沙盒红队隔离与跨洲 QUIC BBRv3 拥塞控制，由 `lemmarium` Rust 工作区的混沌 BFT / WAL 模糊测试（`SimNet`）、[`harness/`](../harness/README.md) 6 大安全测试套件以及多进程 Linux `ip netns + tc netem` 全球广域网压测持续回归覆盖（实证数据详载于 [`specs/experiment.md`](../specs/experiment.md)）。
 
 ### 8.4 诚实边界与演进路线
 

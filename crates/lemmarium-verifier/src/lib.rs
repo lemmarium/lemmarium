@@ -2,7 +2,7 @@
 
 //! Pluggable `ProofVerifier` trait & deterministic `MockVerifier`.
 //!
-//! Mirrors the frozen `harness-protocol-v1` schema (`lemmarium-harness/schema/harness-protocol-v1.schema.json`):
+//! Mirrors the frozen `harness-protocol-v1` schema (`harness/schema/harness-protocol-v1.schema.json`):
 //! - Layer 1 (`ProofVerifier`): decoupled interface consumed by `lemmarium-node` and `SimNet`.
 //! - `MockVerifier`: 0-Lean, thread-safe, 3-tier precedence (`(node_id, tx_cid)` fault table >
 //!   inline `-- @mock` / `"@mock ..."` directives > deterministic honest baseline), supporting

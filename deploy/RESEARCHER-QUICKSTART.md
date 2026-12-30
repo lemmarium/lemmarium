@@ -52,7 +52,7 @@ lemmarium-cli shake \
   --file ./raw_proof.lean \
   --key ~/.lemmarium/wallet.json \
   --local \
-  --harness-dir /path/to/lemmarium-harness \
+  --harness-dir ./harness \
   --foundation-dir /path/to/foundation \
   --out ./proof.lean
 ```
@@ -74,7 +74,7 @@ lemmarium-cli check \
   --target-decl U_<hex16>.cube_identity \
   --catalog ./local-catalog \
   --local \
-  --harness-dir /path/to/lemmarium-harness \
+  --harness-dir ./harness \
   --foundation-dir /path/to/foundation \
   --out-stub ./BinomialCube.stub.lean \
   --strict

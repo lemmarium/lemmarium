@@ -119,7 +119,7 @@ pub(crate) struct CheckArgs {
     #[arg(long)]
     pub(crate) local: bool,
 
-    /// Path to `lemmarium-harness` repo (defaults to `LEMMARIUM_HARNESS_DIR` or `../lemmarium-harness`)
+    /// Path to Lemmarium Lean harness directory (defaults to `LEMMARIUM_HARNESS_DIR` or `./harness`)
     #[arg(long)]
     pub(crate) harness_dir: Option<PathBuf>,
 
@@ -402,7 +402,27 @@ pub(crate) fn resolve_cli_harness_dir(cli_opt: Option<&Path>) -> PathBuf {
     {
         return PathBuf::from(env_p);
     }
-    PathBuf::from("../lemmarium-harness")
+    let cwd_harness = PathBuf::from("harness");
+    if cwd_harness.join("verifier").join("cli.py").is_file() {
+        return cwd_harness;
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        for cand in [
+            exe_dir.join("harness"),
+            exe_dir.parent().map(|p| p.join("harness")).unwrap_or_default(),
+        ] {
+            if !cand.as_os_str().is_empty() && cand.join("verifier").join("cli.py").is_file() {
+                return cand;
+            }
+        }
+    }
+    let legacy = PathBuf::from("../lemmarium-harness");
+    if legacy.join("verifier").join("cli.py").is_file() {
+        return legacy;
+    }
+    cwd_harness
 }
 
 pub(crate) fn resolve_cli_foundation_dir(cli_opt: Option<&Path>) -> Option<PathBuf> {

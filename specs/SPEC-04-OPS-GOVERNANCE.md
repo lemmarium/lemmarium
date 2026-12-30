@@ -125,10 +125,10 @@ Lemmarium 坚持**零币权投票（绝不实行 `1 QED = 1 票`）、零协议�
 3. **Testnet（`network = 2` · 长期保留的前哨网）**：与 Mainnet 共享 **100% 同一生产代码路径**（物理禁 `devnet_overrides` 与 `0xF0`），按块高验收 4 节点 `4-of-4` 创世点火、首日 `Epoch #0`（`1,440 Blocks`）无空投冷启动、4 节点期间验证 `[25, 10k) QED` 中档题免外审锁顺滑放款（及 `< 25 QED` 2× 安全垫秒放）、扩容至 `≥ 8` 独立节点后检验 `≥ 5` 外部复审池旗舰大额放款、深层重算 Cut DAG 压测与 1 次完整 LIP Epoch Feature Gate 锁存激活（注：初创极早期由项目官方运营的核心全功能种子服务器提供高可用托底，复审庭保持极简 `(5, 4)` 不设特判，随社区节点自然扩充至 `≥ 7~8` 台平滑进入标准成熟去中心化模式）。
 4. **Mainnet v1（`network = 1`）**：沿用 Testnet 通关的**同一套流程、7 字段结构与正式版二进制**（主网独立生成 `network = 1`、主网专属未来 BTC 创世熵与主网 4 台异地双栈归档种子清单，解决 `B08`），4 台种子签齐 `4-of-4 GENESIS_READY` 同步点火开放。
 
-### 5.2 多仓解耦工程边界
-- **`lemmarium`**（核心 Rust Cargo Workspace 与规范真理源）：
+### 5.2 仓库工程边界
+- **`lemmarium`**（统一主仓：Rust Cargo Workspace + 协议规范 + Lean 4.36.0 验证底座）：
   - `specs/`：全网技术规范与真理源（`SPEC-01..05`、`spec-vectors/` 黄金测试向量、`formal/` 零依赖 Lean 4.36.0 形式化定理库、`experiment.md` 实证记录）；
   - `docs/`：对外技术文档（[WHITEPAPER.md](../docs/WHITEPAPER.md)）；
   - `crates/`：`lemmarium-crypto`、`lemmarium-protocol`（纯 `#![no_std]`，对应 `SPEC-01`）、`lemmarium-verifier`、`lemmarium-node`（对应 `SPEC-01..05`）、`lemmarium-cli`、`lemmascan`（无头归档 DA 浏览器索引 API 服务端）；
-- **`lemmarium-harness`**（Lean 4 高安全独立仓）：`Lemmarium.Harness`、`Lemmarium.Shake`、`Lemmarium.GoalCheck`、双样本基准与 3-of-5 多签 `mathlib-manifest.json`（对应 `SPEC-02`）；
+  - `harness/`（Lean 4.36.0 高安全验证底座）：`Lemmarium.Harness`、`Lemmarium.Shake`、`Lemmarium.GoalCheck`、`bwrap + lmr-seccomp-v1 + cgroup v2` 沙盒、多内核驱动与 3-of-5 多签 `mathlib-manifest.json` 打包工具（对应 `SPEC-02`）；
 - **独立生态仓**：`lemmascan-web`（纯静态 React 19 + TypeScript 区块与形式化证明浏览器，托管至 CDN/Pages 直连任意 `lemmascan` `/api/v1/*` API 节点）及后续 `lemmarium-networks`（公网创世/恢复/运维配置）。

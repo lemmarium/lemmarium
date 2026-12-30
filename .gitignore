@@ -1,6 +1,17 @@
 /target
 specs/formal/.lake/
 **/__pycache__/
+*.pyc
+.pytest_cache/
+harness/build/
+harness/_tmp*/
+harness/**/*.olean
+harness/**/*.olean.server
+harness/**/*.olean.private
+harness/**/*.ir
+harness/**/*.ir.sig
+harness/**/*.setup.json
+harness/**/harness_arts_*.json
 **/*.rs.bk
 *.pdb
 .DS_Store

@@ -9,7 +9,7 @@
 | 文档 / 目录 | 覆盖范围 | 对应实现模块 |
 | :--- | :--- | :--- |
 | [SPEC-01-PROTOCOL.md](SPEC-01-PROTOCOL.md) | 线协议、RFC 8949 Canonical CBOR、39 个协议标签、17 个签名域、`BlockHeader / BlockBody` 分离、8 阶段确定性状态机、4 棵 256-bit Binary JMT 状态树、Scheme A2 1D VRF、Tendermint-Lite BFT、模式二跨路线结算、双通道动态费率、`0x03` 补丁 DAG 与 `rc17` Sector DRG + Sloth-256 归档 PoRep | `crates/lemmarium-crypto`, `crates/lemmarium-protocol`, `crates/lemmarium-node` |
-| [SPEC-02-LEAN-VERIFIER.md](SPEC-02-LEAN-VERIFIER.md) | Lean 4.36.0 源码词法规范化（插值栈）、静态预筛与 `bwrap + seccomp + cgroup v2` 防逃逸沙盒、Heartbeats / CU 确定性计量、双档 `export_profile`（`PROP_ONLY` / `SLIM_ROUTE_C`）、`Kernel.isDefEq` 健全性墙、具名 `Stub.lean`、题面匹配与 `0x03` 纯证明补丁 | `crates/lemmarium-verifier`, `lemmarium-harness` |
+| [SPEC-02-LEAN-VERIFIER.md](SPEC-02-LEAN-VERIFIER.md) | Lean 4.36.0 源码词法规范化（插值栈）、静态预筛与 `bwrap + seccomp + cgroup v2` 防逃逸沙盒、Heartbeats / CU 确定性计量、双档 `export_profile`（`PROP_ONLY` / `SLIM_ROUTE_C`）、`Kernel.isDefEq` 健全性墙、具名 `Stub.lean`、题面匹配与 `0x03` 纯证明补丁 | `crates/lemmarium-verifier`, `harness/` |
 | [SPEC-03-SYNC-STORAGE-RPC.md](SPEC-03-SYNC-STORAGE-RPC.md) | 单一 ALPN `/lemmarium/wire/1` 帧顶与流控、S2d `16+4` Cauchy RS-FEC 全球低延迟块分发、Archive DA 单副本 `256 MiB` 封存冷存储引擎、SQLite 热库与可信状态快照同步 | `crates/lemmarium-node::{net,sync,storage,archive}` |
 | [SPEC-04-OPS-GOVERNANCE.md](SPEC-04-OPS-GOVERNANCE.md) | 不可变 Epoch 刻度、节点生命周期与底仓分流、无币 LIP Epoch Feature Gate 盲计票与三级运维预警、`mathlib-manifest.json` 3-of-5 确定性构建多签、4 节点创世点火与三层社会复活 SOP | `crates/lemmarium-node`, 运维工具链 |
 | [SPEC-05-RPC-AND-CLIENT.md](SPEC-05-RPC-AND-CLIENT.md) | 纯 `O(1)` 具名 JSON-RPC 2.0（10 公网方法 / 4 HTTP 路由）、3 个 WebSocket 实时订阅、`GoalBundle / StubBundle` 零信任目录分片同步、轻客户端 256-bit JMT 验真与物理隔离本地管理面 | `crates/lemmarium-node::{rpc,admin}`, `crates/lemmarium-cli`, `crates/lemmascan` |

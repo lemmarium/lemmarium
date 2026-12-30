@@ -1,0 +1,348 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lemmarium.org/schemas/harness-protocol-v1.schema.json",
+  "title": "Lemmarium Harness Protocol v1 (Frozen IPC Schema)",
+  "description": "Frozen v1 request/response contract between lemmarium-node (Rust/Python/Mock) and pluggable Lemmarium Lean/Kernel verifier backends (aligned with SPEC-02 v1.0.0-rc17; CLI IPC ops: verify_tx, verify_file, goal_create, subgoal_balance).",
+  "$defs": {
+    "hex64": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "hex64OrEmpty": {
+      "type": "string",
+      "pattern": "^(|[0-9a-f]{64})$"
+    },
+    "hex64OrNull": {
+      "oneOf": [
+        { "$ref": "#/$defs/hex64" },
+        { "type": "null" }
+      ]
+    },
+    "schemaVersion": {
+      "const": "harness-protocol-v1"
+    },
+    "exportProfileCode": {
+      "type": "integer",
+      "enum": [0, 1],
+      "description": "0 = PROP_ONLY (Mainnet baseline), 1 = SLIM_ROUTE_C (Devnet / Track-2 LIP target)"
+    },
+    "verdictKind": {
+      "type": "integer",
+      "enum": [1, 2],
+      "description": "1 = PASS, 2 = REJECT"
+    },
+    "rejectKind": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 6,
+      "description": "0=NONE, 1=HEARTBEAT_EXCEEDED, 2=TYPE_ERROR, 3=AXIOM_VIOLATION, 4=SYNTAX_OR_CANONICAL_ERROR, 5=INVALID_GOAL_OR_BRIDGE, 6=RESOURCE_LIMIT_EXCEEDED"
+    },
+    "exportedDecl": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "kind",
+        "reducibility",
+        "type_hash",
+        "pe_type_hash",
+        "raw_val_hash",
+        "pe_val_hash",
+        "inst_prio"
+      ],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "kind": { "type": "integer", "enum": [1, 2, 3, 4, 5] },
+        "reducibility": { "type": "integer", "enum": [0, 1] },
+        "type_hash": { "$ref": "#/$defs/hex64" },
+        "pe_type_hash": { "$ref": "#/$defs/hex64" },
+        "raw_val_hash": { "$ref": "#/$defs/hex64OrNull" },
+        "pe_val_hash": { "$ref": "#/$defs/hex64OrNull" },
+        "inst_prio": {
+          "oneOf": [
+            { "type": "integer", "minimum": 0 },
+            { "type": "null" }
+          ]
+        }
+      }
+    },
+    "attrEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["decl", "tag", "scope", "flags", "prio"],
+      "properties": {
+        "decl": { "type": "string", "minLength": 1 },
+        "tag": { "type": "integer", "enum": [1, 2, 3, 4, 5] },
+        "scope": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "null" }
+          ]
+        },
+        "flags": { "type": "integer", "minimum": 0, "maximum": 255 },
+        "prio": {
+          "oneOf": [
+            { "type": "integer", "minimum": 0 },
+            { "type": "null" }
+          ]
+        }
+      }
+    },
+    "VerifyOutcome": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "export_profile",
+        "export_profile_label",
+        "verdict_kind",
+        "reject_kind",
+        "error",
+        "heartbeats_raw",
+        "exported_decls",
+        "attrs",
+        "raw_iface_hash",
+        "pe_iface_hash",
+        "transitive_axioms",
+        "used_dep_cids",
+        "stub_bytes",
+        "stub_sha256"
+      ],
+      "properties": {
+        "schema_version": { "$ref": "#/$defs/schemaVersion" },
+        "export_profile": { "type": "integer", "minimum": 0 },
+        "export_profile_label": {
+          "type": "string",
+          "enum": ["PROP_ONLY", "SLIM_ROUTE_C", "UNKNOWN"]
+        },
+        "verdict_kind": { "$ref": "#/$defs/verdictKind" },
+        "reject_kind": { "$ref": "#/$defs/rejectKind" },
+        "error": { "type": "string" },
+        "heartbeats_raw": { "type": "integer", "minimum": 0 },
+        "exported_decls": {
+          "type": "array",
+          "maxItems": 128,
+          "items": { "$ref": "#/$defs/exportedDecl" }
+        },
+        "attrs": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/attrEntry" }
+        },
+        "raw_iface_hash": { "$ref": "#/$defs/hex64OrNull" },
+        "pe_iface_hash": { "$ref": "#/$defs/hex64OrNull" },
+        "transitive_axioms": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "used_dep_cids": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/hex64" }
+        },
+        "stub_bytes": { "type": "integer", "minimum": 0 },
+        "stub_sha256": { "$ref": "#/$defs/hex64OrEmpty" }
+      }
+    },
+    "GoalCloseOutcome": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "verdict_kind",
+        "reject_kind",
+        "goal_match",
+        "message",
+        "axioms"
+      ],
+      "properties": {
+        "schema_version": { "$ref": "#/$defs/schemaVersion" },
+        "verdict_kind": { "$ref": "#/$defs/verdictKind" },
+        "reject_kind": { "$ref": "#/$defs/rejectKind" },
+        "goal_match": { "type": "integer", "enum": [0, 1, 2] },
+        "message": { "type": "string" },
+        "axioms": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "BridgeOutcome": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "verdict_kind",
+        "reject_kind",
+        "message",
+        "axioms"
+      ],
+      "properties": {
+        "schema_version": { "$ref": "#/$defs/schemaVersion" },
+        "verdict_kind": { "$ref": "#/$defs/verdictKind" },
+        "reject_kind": { "$ref": "#/$defs/rejectKind" },
+        "message": { "type": "string" },
+        "axioms": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "SubgoalBalanceOutcome": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "verdict_kind", "reject_kind", "error"],
+      "properties": {
+        "schema_version": { "$ref": "#/$defs/schemaVersion" },
+        "verdict_kind": { "$ref": "#/$defs/verdictKind" },
+        "reject_kind": { "$ref": "#/$defs/rejectKind" },
+        "error": { "type": "string" }
+      }
+    },
+    "VerifyFileRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "op", "mod_name", "source"],
+      "properties": {
+        "schema_version": { "$ref": "#/$defs/schemaVersion" },
+        "op": { "enum": ["verify_file", "goal_create"] },
+        "base_env_id": { "type": "string", "default": "mathlib-v4.36.0" },
+        "export_profile": { "$ref": "#/$defs/exportProfileCode", "default": 0 },
+        "emit_stub": { "type": "boolean", "default": true },
+        "mod_name": { "type": "string", "minLength": 1 },
+        "source": { "type": "string" },
+        "tx_cid": { "$ref": "#/$defs/hex64OrEmpty", "default": "" },
+        "budget_raw": { "type": "integer", "minimum": 0, "default": 0 },
+        "cu_declared": { "type": "integer", "minimum": 0, "default": 1 },
+        "own_exempt_cid": { "$ref": "#/$defs/hex64OrEmpty", "default": "" },
+        "mod_to_cid": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/hex64" }
+        },
+        "up_axioms": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        },
+        "node_id": { "type": "string", "default": "" },
+        "wall_timeout_sec": { "type": "integer", "minimum": 1, "default": 120 },
+        "use_bwrap": { "type": "boolean", "default": false },
+        "use_cgroup": { "type": "boolean", "default": false }
+      }
+    },
+    "SubgoalBalanceRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "op", "source"],
+      "properties": {
+        "schema_version": { "$ref": "#/$defs/schemaVersion" },
+        "op": { "const": "subgoal_balance" },
+        "tag": { "type": "string", "default": "cli" },
+        "source": { "type": "string" },
+        "base_env_id": { "type": "string", "default": "mathlib-v4.36.0" },
+        "tx_cid": { "$ref": "#/$defs/hex64OrEmpty", "default": "" },
+        "node_id": { "type": "string", "default": "" },
+        "use_bwrap": { "type": "boolean", "default": false }
+      }
+    },
+    "VerifyTxRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "op", "mod_name", "source"],
+      "properties": {
+        "schema_version": { "$ref": "#/$defs/schemaVersion" },
+        "op": { "const": "verify_tx" },
+        "action_tag": { "type": "integer", "enum": [1, 3, 32, 34], "default": 1 },
+        "base_env_id": { "type": "string", "default": "mathlib-v4.36.0" },
+        "export_profile": { "$ref": "#/$defs/exportProfileCode", "default": 0 },
+        "mod_name": { "type": "string", "minLength": 1 },
+        "source": { "type": "string" },
+        "tx_cid": { "$ref": "#/$defs/hex64OrEmpty", "default": "" },
+        "budget_raw": { "type": "integer", "minimum": 0, "default": 0 },
+        "heartbeats_raw_per_cu": { "type": "integer", "minimum": 0 },
+        "cu_declared": { "type": "integer", "minimum": 0, "default": 1 },
+        "own_exempt_cid": { "$ref": "#/$defs/hex64OrEmpty", "default": "" },
+        "node_id": { "type": "string", "default": "" },
+        "wall_timeout_sec": { "type": "integer", "minimum": 1, "default": 120 },
+        "use_bwrap": { "type": "boolean", "default": false },
+        "use_cgroup": { "type": "boolean", "default": false },
+        "deps": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["mod_name", "tx_cid", "stub_lean"],
+            "properties": {
+              "mod_name": { "type": "string", "minLength": 1, "maxLength": 128 },
+              "tx_cid": { "$ref": "#/$defs/hex64" },
+              "active_cid": { "$ref": "#/$defs/hex64OrNull" },
+              "stub_lean": { "type": "string" },
+              "transitive_axioms": { "type": "array", "items": { "type": "string" } }
+            }
+          }
+        },
+        "root_deps": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["mod_name", "tx_cid", "stub_lean"],
+            "properties": {
+              "mod_name": { "type": "string", "minLength": 1, "maxLength": 128 },
+              "tx_cid": { "$ref": "#/$defs/hex64" },
+              "active_cid": { "$ref": "#/$defs/hex64OrNull" },
+              "stub_lean": { "type": "string" },
+              "transitive_axioms": { "type": "array", "items": { "type": "string" } }
+            }
+          }
+        },
+        "goal_deps": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["mod_name", "tx_cid", "stub_lean"],
+            "properties": {
+              "mod_name": { "type": "string", "minLength": 1, "maxLength": 128 },
+              "tx_cid": { "$ref": "#/$defs/hex64" },
+              "active_cid": { "$ref": "#/$defs/hex64OrNull" },
+              "stub_lean": { "type": "string" },
+              "transitive_axioms": { "type": "array", "items": { "type": "string" } }
+            }
+          }
+        },
+        "goal_close": {
+          "oneOf": [
+            {
+              "type": "object",
+              "required": ["target_decl"],
+              "properties": {
+                "goal_id": { "type": "string" },
+                "target_decl": { "type": "string", "minLength": 1, "maxLength": 256 },
+                "statement_utf8": { "type": "string" },
+                "statement_lean": { "type": "string" }
+              }
+            },
+            { "type": "null" }
+          ]
+        },
+        "subgoals_utf8": {
+          "oneOf": [
+            { "type": "array", "items": { "type": "string" } },
+            { "type": "null" }
+          ]
+        },
+        "parent_goal_statement_utf8": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "null" }
+          ]
+        },
+        "patch_target_tx_cid": { "$ref": "#/$defs/hex64OrNull" },
+        "root_stub_lean": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "null" }
+          ]
+        }
+      }
+    }
+  }
+}

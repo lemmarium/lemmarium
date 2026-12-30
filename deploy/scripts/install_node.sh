@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Lemmarium Linux x86_64 Operator Bootstrap Installer
-# Idempotently installs lemmarium-node (+ optional lemmarium-cli), lemmarium-harness,
+# Idempotently installs lemmarium-node (+ optional lemmarium-cli), harness/,
 # Stripped Mathlib v4.36.0 Foundation Pack, 0600 node identity key, and systemd unit,
 # then runs `lemmarium-node doctor` to certify host readiness (`SPEC-02 §2.2`, `SPEC-04 §3.2`).
 
@@ -28,7 +28,7 @@ Options:
   --network devnet|testnet|mainnet Target network profile (default: devnet)
   --node-bin <PATH>                Path to prebuilt x86_64 Linux lemmarium-node binary
   --cli-bin <PATH>                 Optional path to prebuilt x86_64 Linux lemmarium-cli binary
-  --harness-dir <PATH>             Path to lemmarium-harness directory to install/link
+  --harness-dir <PATH>             Path to harness directory (defaults to bundled ../harness)
   --foundation-tarball <PATH|URL>  Path or HTTPS URL to lemmarium-foundation-*.tar.zst
   --foundation-sha256 <HEX>        Expected SHA-256 of the foundation .tar.zst archive
   --foundation-manifest-sha256 <H> Expected SPEC-04 mathlib_manifest_sha256
@@ -91,7 +91,7 @@ if [[ "$MODE" == "system" ]]; then
   BASE_DIR="/var/lib/lemmarium"
   DATA_DIR="/var/lib/lemmarium/data"
   FOUNDATION_DIR="/var/lib/lemmarium/foundation"
-  HARNESS_DST="/opt/lemmarium/lemmarium-harness"
+  HARNESS_DST="/opt/lemmarium/harness"
   CFG_DIR="/etc/lemmarium"
   UNIT_DST="/etc/systemd/system/lemmarium-node.service"
   UNIT_SRC="${DEPLOY_DIR}/systemd/lemmarium-node.service"
@@ -103,7 +103,7 @@ elif [[ "$MODE" == "user" ]]; then
   BASE_DIR="${HOME}/.local/share/lemmarium"
   DATA_DIR="${BASE_DIR}/data"
   FOUNDATION_DIR="${BASE_DIR}/foundation"
-  HARNESS_DST="${BASE_DIR}/lemmarium-harness"
+  HARNESS_DST="${BASE_DIR}/harness"
   CFG_DIR="${HOME}/.config/lemmarium"
   UNIT_DST="${HOME}/.config/systemd/user/lemmarium-node.service"
   UNIT_SRC="${DEPLOY_DIR}/systemd/lemmarium-node-user.service"
@@ -129,7 +129,10 @@ if [[ ! -x "${BIN_DIR}/lemmarium-node" ]]; then
   exit 1
 fi
 
-# 4. Install or refresh lemmarium-harness
+# 4. Install or refresh bundled harness/
+if [[ -z "$HARNESS_SRC" && -f "${DEPLOY_DIR}/../harness/verifier/cli.py" ]]; then
+  HARNESS_SRC="${DEPLOY_DIR}/../harness"
+fi
 if [[ -n "$HARNESS_SRC" ]]; then
   HARNESS_SRC_REAL="$(realpath "$HARNESS_SRC")"
   HARNESS_DST_REAL="$(realpath -m "$HARNESS_DST")"
@@ -137,7 +140,7 @@ if [[ -n "$HARNESS_SRC" ]]; then
     rm -rf "$HARNESS_DST"
     cp -a "$HARNESS_SRC_REAL" "$HARNESS_DST"
   fi
-  echo "[install] Installed lemmarium-harness -> ${HARNESS_DST}"
+  echo "[install] Installed harness -> ${HARNESS_DST}"
 fi
 
 # 5. Zero-trust atomic foundation installation (if tarball/URL provided)

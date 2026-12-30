@@ -17,7 +17,7 @@ set -euo pipefail
 #   9. Zero-trust `sync-catalog` (GoalBundle + StubBundle + intraday catch-up) + isolated `127.0.0.1` Admin RPC
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-DEFAULT_HARNESS_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)/lemmarium-harness"
+DEFAULT_HARNESS_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)/harness"
 
 NODE_BIN="${1:-${HOME}/lmr_wsl_target/debug/lemmarium-node}"
 CLI_BIN="${2:-${HOME}/lmr_wsl_target/debug/lemmarium-cli}"

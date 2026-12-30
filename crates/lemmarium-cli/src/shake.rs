@@ -57,7 +57,7 @@ pub(crate) struct ShakeArgs {
     #[arg(long)]
     pub(crate) local: bool,
 
-    /// Path to `lemmarium-harness` repo (defaults to `LEMMARIUM_HARNESS_DIR` or `../lemmarium-harness`)
+    /// Path to Lemmarium Lean harness directory (defaults to `LEMMARIUM_HARNESS_DIR` or `./harness`)
     #[arg(long)]
     pub(crate) harness_dir: Option<PathBuf>,
 
