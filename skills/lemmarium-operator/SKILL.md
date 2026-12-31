@@ -1,6 +1,6 @@
 ---
 name: lemmarium-operator
-description: Production node operations for Lemmarium validators and Archive DA nodes — verify Ubuntu 26.04 LTS x86_64 host and 6 GiB sandbox via doctor --bench, install Stripped Mathlib v4.36.0 foundation, configure direct-path-only P2P/RPC ports (31415–31418), deploy lemmarium-node with init-devnet/setup.sh/systemd, onboard via Devnet bond or hot-cold 0x11 NODE_BOND, gracefully exit with admin leave, and execute zero-downtime server migrations safely without double-signing.
+description: Production node operations for Lemmarium validators and Archive DA nodes — bootstrap Ubuntu 26.04 LTS x86_64 host via install-node.sh (R2 Stripped Mathlib v4.36.0 + 6 GiB sandbox doctor --bench), manually join via lemmarium-node join, configure direct-path-only P2P/RPC ports (31415–31418), onboard via Devnet bond or hot-cold 0x11 NODE_BOND, gracefully exit with admin leave, and execute zero-downtime server migrations safely without double-signing.
 ---
 
 # Lemmarium Node Operator Skill (`lemmarium-operator`)
@@ -18,61 +18,35 @@ Use this skill when **installing, validating, staking/onboarding, monitoring, gr
 
 ---
 
-## Hot Path 1: Host Requirements, Dependencies & Foundation Install
+## Hot Path 1: One-Line Node Bootstrap & Offline Self-Check (`install-node.sh`)
 
 Minimum host profile:
 - **Hot Validator**: `x86_64` Linux, 2–4+ fast cores (`≤ 2,449 ms/CU`), **≥ 8 GiB RAM**, 30–100 GiB NVMe SSD.
 - **Archive DA Node**: 4–8 cores, 8–16 GiB RAM (16 GiB recommended if co-hosting `lemmascan`), 250 GiB–1 TB+ NVMe SSD.
 
 ```bash
-# 1. Install OS sandbox & archive dependencies (Ubuntu / Debian)
-sudo apt-get update && sudo apt-get install -y bubblewrap zstd python3 curl build-essential pkg-config libssl-dev
-
-# 2. Install Lean 4.36.0 toolchain (via elan) & build Rust binaries from repo
-curl https://elan.lean-lang.org/elan-init.sh -sSf | sh -s -- -y --default-toolchain leanprover/lean4:v4.36.0
-cargo build --release --locked --bin lemmarium-node --bin lemmarium-cli
-
-# 3. Atomically install & verify Stripped Mathlib v4.36.0 foundation from official R2 mirror
-#    (https://r2.lemmarium.org/mathlib/v4.36.0/ — auto-verifies pinned tarball SHA-256 & 36,583-file Merkle root;
-#     pass --source /local/file.tar.zst for offline install)
-python3 ./harness/tools/install_foundation.py --dest /var/lib/lemmarium/foundation
-
-# 4. Run full hardware, bwrap+seccomp, cgroup v2, Lean 4.36.0, and single-core benchmark check
-./target/release/lemmarium-node doctor \
-  --network "$NETWORK" \
-  --data-dir /var/lib/lemmarium/data \
-  --foundation-dir /var/lib/lemmarium/foundation \
-  --bench
-# -> MUST print `Result: READY` and single-core speed `<= 2,449 ms/CU`
+# Self-contained installer: checks OS deps, downloads & SHA-256 verifies release binaries + Lean 4.36.0
+# + R2 Stripped Mathlib v4.36.0, generates persistent 0600 key & public node.pub.json, and runs `doctor --bench`.
+# NEVER auto-starts or joins any network.
+curl -sSfL https://r2.lemmarium.org/install-node.sh | sudo sh
+# Archive DA node: add `-s -- --archive`; rootless/WSL2 user mode: omit `sudo`.
+# Local source build alternative: `cargo build --release --locked --bin lemmarium-node --bin lemmarium-cli && sudo bash deploy/scripts/install-node.sh --from-source .`
 ```
 
-> Official `v4.36.0` foundation bundle size: `471.8 MiB` compressed `.tar.zst` → `2.14 GiB` uncompressed (`36,583` files, zero `.olean.private`). Re-verify anytime with `install_foundation.py --verify-only --dest /var/lib/lemmarium/foundation`.
+> Official `v4.36.0` foundation bundle on `https://r2.lemmarium.org/mathlib/v4.36.0/`: `471.8 MiB` `.tar.zst` → `2.14 GiB` (`36,583` files, zero `.olean.private`). Re-verify anytime with `python3 /opt/lemmarium/harness/tools/install_foundation.py --verify-only --dest /var/lib/lemmarium/foundation`.
 
 ---
 
-## Hot Path 2: Deploy & Start `lemmarium-node`
+## Hot Path 2: Manually Join Network (`lemmarium-node join`)
 
-### Option A: One-command offline kit installer (Devnet) or `systemd` installer
-
-```bash
-# If installing from a packaged offline kit (`pack_devnet_kit.sh`):
-tar -xf lemmarium-devnet1-kit.tar && cd lemmarium-devnet1-kit
-sudo ./setup.sh --key ../seed-1.key.json --archive   # omit --archive for Hot Validator
-
-# Or from a source checkout (`install_node.sh` auto-fetches & verifies foundation from r2.lemmarium.org if omitted):
-sudo bash deploy/scripts/install_node.sh \
-  --mode system \
-  --network "$NETWORK" \
-  --node-bin ./target/release/lemmarium-node \
-  --cli-bin ./target/release/lemmarium-cli \
-  --harness-dir ./harness \
-  --archive   # omit --archive for a standard Hot Validator
-```
-
-Copy network bundle files (`genesis.cbor`, `genesis.json`, `genesis-goals.cbor.zst`, `bootstrap.toml` — supports DNS `hostname:31415` entrypoints) into `/etc/lemmarium/`, review `/etc/lemmarium/node.env`, open **UDP `31415`** in firewall, and start:
+### Option A: Zero-flag manual join (recommended)
 
 ```bash
-sudo systemctl enable --now lemmarium-node
+# Foreground run (auto-fetches & SHA-256 verifies public genesis from r2.lemmarium.org/networks/<net>/ if missing)
+sudo lemmarium-node join --network "$NETWORK"
+
+# Or start as a background systemd daemon (add --archive for Archive DA; add --genesis-dir ./genesis for local genesis)
+sudo lemmarium-node join --network "$NETWORK" --daemon
 sudo journalctl -u lemmarium-node -f
 ```
 
@@ -183,8 +157,7 @@ Zero risk of double-signing and zero downtime; `node_id` only tracks active live
 
 ## Cold-Path Pointers (Read Only When Needed)
 
-- **One-Line Devnet Launch & Kit Packaging (`init-devnet` + `pack_devnet_kit.sh`)**: `lemmarium-node init-devnet --entrypoint <DOMAIN> --goals-dir deploy/devnet/goals` (auto-pins `mathlib-v4.36.0` manifest & `https://r2.lemmarium.org/mathlib/v4.36.0/` mirror) and `deploy/scripts/pack_devnet_kit.sh`.
-- **Multi-Party Genesis Ceremony (`keygen` + `init-network`)**: `deploy/OPERATOR-QUICKSTART.md` §3 and `deploy/devnet/devnet-4node-template.toml`.
+- **One-Line Devnet Ceremony (`init-devnet`) & Multi-Party Ceremony (`init-network`)**: `lemmarium-node init-devnet --entrypoint <DOMAIN> --goals-dir deploy/devnet/goals` (auto-pins `mathlib-v4.36.0` manifest & `https://r2.lemmarium.org/mathlib/v4.36.0/` mirror); multi-party zero-private-key ceremony in `deploy/OPERATOR-QUICKSTART.md` §3 and `deploy/devnet/devnet-4node-template.toml`.
 - **LemmaScan Explorer Sidecar, Caddy TLS & Prometheus Alerts**: `deploy/EXPLORER-AND-MONITORING.md`, `deploy/caddy/Caddyfile.example`, `deploy/prometheus/`.
 - **Admin Utilities (`peers`, `export-bundle`, `seal-sectors`)**: `lemmarium-cli admin --help` and `crates/lemmarium-cli/src/commands/admin.rs`.
 - **Layer-3 Emergency Social Recovery (`recovery.toml`) & LIP Governance**: `specs/SPEC-04-OPS-GOVERNANCE.md` §4–5.

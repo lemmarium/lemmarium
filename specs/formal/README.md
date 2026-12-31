@@ -1,6 +1,6 @@
 # `lemmarium/specs/formal` · Lemmarium 协议核心机制形式化验证基准（终极黄金六件套）
 
-> 规范基线：[SPEC-01-PROTOCOL.md](../SPEC-01-PROTOCOL.md) (`v1.0.0-rc17` · `Delta` 协议参数基线 · 方案 A2 纯经济底仓 + 共识瘦身 + 对抗审查修复 + 后量子密码学敏捷 `ML-DSA-44` 默认 / `Ed25519` 兼容 + 256-bit JMT / 双档 `export_profile` + S2d 全球网块分发 + `BlockHeader/BlockBody` 分离 + `rc15` M3 真实 QUIC BBRv3 & `f + 1` 跳轮/早期 `0x65` 接力证明 + `rc16` `SPEC-05` + `rc17` Sector DRG+Sloth-256 归档封存) · [SPEC-02-LEAN-VERIFIER.md](../SPEC-02-LEAN-VERIFIER.md) · [SPEC-04-OPS-GOVERNANCE.md](../SPEC-04-OPS-GOVERNANCE.md) · [SPEC-05-RPC-AND-CLIENT.md](../SPEC-05-RPC-AND-CLIENT.md) · [spec-vectors/README.md](../spec-vectors/README.md)
+> 规范基线：[SPEC-01-PROTOCOL.md](../SPEC-01-PROTOCOL.md) (`v1.0.0-rc.17` · `Delta` 协议参数基线 · 方案 A2 纯经济底仓 + 共识瘦身 + 对抗审查修复 + 后量子密码学敏捷 `ML-DSA-44` 默认 / `Ed25519` 兼容 + 256-bit JMT / 双档 `export_profile` + S2d 全球网块分发 + `BlockHeader/BlockBody` 分离 + `rc15` M3 真实 QUIC BBRv3 & `f + 1` 跳轮/早期 `0x65` 接力证明 + `rc16` `SPEC-05` + `rc17` Sector DRG+Sloth-256 归档封存) · [SPEC-02-LEAN-VERIFIER.md](../SPEC-02-LEAN-VERIFIER.md) · [SPEC-04-OPS-GOVERNANCE.md](../SPEC-04-OPS-GOVERNANCE.md) · [SPEC-05-RPC-AND-CLIENT.md](../SPEC-05-RPC-AND-CLIENT.md) · [spec-vectors/README.md](../spec-vectors/README.md)
 
 本目录是完全独立、零外部依赖（不引入 Mathlib）的 **Lean 4.36.0** 协议核心可执行规范与机器证明库，完整覆盖 Lemmarium 最复杂、最易隐蔽分叉的**六大纯确定性核心内核**，全部通过 **`0 sorry`** 与 **`#print axioms` 纯核心公理审计**，并导出 **6 套**跨语言黄金向量供 Rust (`lemmarium-protocol`) 与 Python (`spec-vectors`) 差分对拍（历史前端模拟器 `lemmarium-sim` 已归档）。
 

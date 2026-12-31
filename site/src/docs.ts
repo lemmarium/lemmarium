@@ -29,7 +29,7 @@ export const DOC_PAGES: DocPage[] = [
     group: '概览与原理',
     title: '项目总览',
     shortTitle: '项目总览',
-    description: 'Lemmarium 协议核心定位、角色入口与 v1.0.0-rc17 关键参数总览',
+    description: 'Lemmarium 协议核心定位、角色入口与 v1.0.0-rc.17 关键参数总览',
     rawMarkdown: overviewMd,
   },
   {
@@ -47,11 +47,11 @@ export const DOC_PAGES: DocPage[] = [
     group: '概览与原理',
     title: '技术白皮书',
     shortTitle: '技术白皮书 (全文)',
-    description: 'Lemmarium v1.0.0-rc17 完整中文技术白皮书（与仓库 docs/WHITEPAPER.md 实时同步）',
+    description: 'Lemmarium v1.0.0-rc.17 完整中文技术白皮书（与仓库 docs/WHITEPAPER.md 实时同步）',
     rawMarkdown: whitepaperMd,
     copyLabel: '复制白皮书 Markdown',
     sourcePath: 'docs/WHITEPAPER.md',
-    badge: 'v1.0.0-rc17',
+    badge: 'v1.0.0-rc.17',
   },
   {
     id: 'researcher',

@@ -1,13 +1,13 @@
 # Lemmarium Agent Skills (`skills/`)
 
-Modular, token-efficient operational playbooks (`SKILL.md`) for AI coding/proving agents and DevOps copilots working with Lemmarium (`v1.0.0-rc17`).
+Modular, token-efficient operational playbooks (`SKILL.md`) for AI coding/proving agents and DevOps copilots working with Lemmarium (`v1.0.0-rc.17`).
 
 ## Available Skills
 
 | Skill | Audience | Hot-Path Scope |
 | :--- | :--- | :--- |
 | **[`lemmarium-cli`](lemmarium-cli/SKILL.md)** | Researchers, Wallet Users & Autonomous Lean 4.36.0 Provers | Built-in `network` profiles (`devnet` default `https://devnet.lemmarium.org`, `mainnet` `https://mainnet.lemmarium.org`, `local`), ML-DSA-44 wallet (`wallet new`/`balance`/`faucet`/`send`), zero-trust `catalog.sqlite` sync & SQL queries, `PROP_ONLY` Lean rules, `shake`, `check --local --strict`, anti-MEV `goal-commit`, `submit-proof`, reject triage |
-| **[`lemmarium-operator`](lemmarium-operator/SKILL.md)** | Validator & Archive DA Node Operators | Ubuntu 26.04 LTS `x86_64` host & `6 GiB` sandbox readiness (`doctor --bench`), Stripped Mathlib v4.36.0 install, `31415–31418` direct-path P2P/RPC ports, `init-devnet`/`setup.sh`/`systemd` deployment, `bond` & hot-cold `0x11 NODE_BOND`, `admin leave`, zero-downtime server migration |
+| **[`lemmarium-operator`](lemmarium-operator/SKILL.md)** | Validator & Archive DA Node Operators | Ubuntu 26.04 LTS `x86_64` host bootstrap (`install-node.sh` + R2 Stripped Mathlib v4.36.0 + `6 GiB` sandbox `doctor --bench`), `31415–31418` direct-path P2P/RPC ports, manual `lemmarium-node join`, `bond` & hot-cold `0x11 NODE_BOND`, `admin leave`, zero-downtime server migration |
 
 ## Loading Into Your Agent Harness
 

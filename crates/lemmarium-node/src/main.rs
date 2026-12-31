@@ -49,6 +49,7 @@ use crate::node_cli::cluster::{
 };
 use crate::node_cli::doctor::{run_doctor_cli, run_startup_preflight};
 use crate::node_cli::init_network::{run_init_devnet_cli, run_init_network_cli, run_keygen_cli};
+use crate::node_cli::join::{JoinExecution, prepare_join_execution};
 use crate::node_cli::keys::{
     BootstrapConfig, load_bootstrap_config, load_genesis_file, load_genesis_goals_file,
     load_or_create_node_keys, load_recovery_bundle, load_recovery_toml,
@@ -380,24 +381,36 @@ pub(crate) async fn run_event_loop(
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
 
-    // Operator utility subcommands (`doctor`, `keygen`, `init-network`) execute synchronously
-    // without touching daemon locks or spawning a Tokio runtime.
-    if let Some(cmd) = &cli.command {
+    // Operator utility subcommands (`doctor`, `keygen`, `init-network`, `init-devnet`) execute
+    // synchronously without touching daemon locks or spawning a Tokio runtime; `join` resolves
+    // installed paths & public genesis, then either enables systemd (`--daemon`) or runs normally.
+    if let Some(cmd) = cli.command.take() {
         match cmd {
-            NodeCommand::Doctor(args) => run_doctor_cli(args)?,
+            NodeCommand::Doctor(args) => {
+                run_doctor_cli(&args)?;
+                return Ok(());
+            }
             NodeCommand::Keygen(args) => {
-                let _ = run_keygen_cli(args)?;
+                let _ = run_keygen_cli(&args)?;
+                return Ok(());
             }
             NodeCommand::InitNetwork(args) => {
-                let _ = run_init_network_cli(args)?;
+                let _ = run_init_network_cli(&args)?;
+                return Ok(());
             }
             NodeCommand::InitDevnet(args) => {
-                let _ = run_init_devnet_cli(args)?;
+                let _ = run_init_devnet_cli(&args)?;
+                return Ok(());
             }
+            NodeCommand::Join(args) => match prepare_join_execution(&args)? {
+                JoinExecution::DaemonStarted => return Ok(()),
+                JoinExecution::Foreground(join_cli) => {
+                    cli = *join_cli;
+                }
+            },
         }
-        return Ok(());
     }
 
     let validated = validate_early_cli(&cli)?;

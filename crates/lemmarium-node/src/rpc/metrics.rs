@@ -239,6 +239,38 @@ pub fn render_prometheus_metrics(s: &PrometheusMetricsSnapshot) -> String {
         s.peer_scores.hard_banned as u64,
     );
 
+    if !s.roster_peer_versions.is_empty() {
+        let _ = writeln!(
+            out,
+            "# HELP lemmarium_p2p_peer_version_nodes Advisory SemVer distribution across bonded roster nodes discovered via peerdir"
+        );
+        let _ = writeln!(out, "# TYPE lemmarium_p2p_peer_version_nodes gauge");
+        let mut by_count: Vec<(&str, usize)> = s
+            .roster_peer_versions
+            .iter()
+            .filter(|(ver, _)| crate::p2p::peer_dir::is_valid_software_version(ver))
+            .map(|(ver, &cnt)| (ver.as_str(), cnt))
+            .collect();
+        by_count.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        let mut other_count = 0usize;
+        for (idx, (ver, cnt)) in by_count.into_iter().enumerate() {
+            if idx < 32 {
+                let _ = writeln!(
+                    out,
+                    "lemmarium_p2p_peer_version_nodes{{version=\"{ver}\"}} {cnt}"
+                );
+            } else {
+                other_count = other_count.saturating_add(cnt);
+            }
+        }
+        if other_count > 0 {
+            let _ = writeln!(
+                out,
+                "lemmarium_p2p_peer_version_nodes{{version=\"other\"}} {other_count}"
+            );
+        }
+    }
+
     // Mempool / Committee Queues
     push_gauge(
         &mut out,

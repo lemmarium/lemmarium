@@ -8,20 +8,28 @@
 
 ## 1. 获取工具与本地验证环境
 
-### 1.1 编译 `lemmarium-cli`
+### 1.1 一键安装独立 `lemmarium-cli`（无需跑节点 / 无需 sudo）
 
-需要 Rust 工具链（`rustup`）；如果你需要在本地运行真 Lean 4.36.0 验证（`check --local` / `shake --local`，**强烈推荐**），请同时安装 Lean `v4.36.0`、Python 3 和 Stripped Mathlib 底座包：
+支持 Linux（`x86_64`）、macOS（Apple Silicon）与 Windows（`x86_64`），安装脚本源码托管于 GitHub [`deploy/scripts/`](https://github.com/lemmarium/lemmarium/tree/main/deploy/scripts) 并由发版 CI 自动同步至 Cloudflare R2：
 
 ```bash
-git clone <LEMMARIUM_REPO_URL> lemmarium
-cd lemmarium
-cargo build --release --locked --bin lemmarium-cli
+# Linux / macOS（自动校验 SHA-256 并安装到 ~/.local/bin/lemmarium-cli）
+curl -sSfL https://r2.lemmarium.org/install-cli.sh | sh
 
-# 可选：把二进制放到 PATH
-sudo install -m 0755 target/release/lemmarium-cli /usr/local/bin/lemmarium-cli
+# Linux x86_64 若想顺带一键装好 471.8 MiB Mathlib 本地验真底座（供 check --local 使用）：
+curl -sSfL https://r2.lemmarium.org/install-cli.sh | sh -s -- --with-foundation
 ```
 
-### 1.2 安装本地 Stripped Mathlib v4.36.0 底座（用于零花费离线预检）
+```powershell
+# Windows PowerShell 5.1 / 7+（免管理员权限，自动校验 SHA-256 并加入用户 PATH）
+irm https://r2.lemmarium.org/install-cli.ps1 | iex
+```
+
+*(源码编译方式：`git clone https://github.com/lemmarium/lemmarium.git && cd lemmarium && cargo build --release --locked --bin lemmarium-cli`)*
+
+### 1.2 单独安装本地 Lean 4.36.0 与 Mathlib 底座（源码模式或后续补装）
+
+如果你已在上面执行过 `install-cli.sh --with-foundation`，可直接跳过此步；如需单独安装：
 
 ```bash
 # 安装 Lean 4.36.0（通过 elan）

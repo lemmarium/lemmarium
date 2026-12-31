@@ -11,7 +11,7 @@
 <p><em>让每一条被证明的真理，都不再依赖权威背书；让每一次跨越国界与物种的协作，都能留下经得起百年检验的碑文。</em></p>
 
 <p>
-  <a href="specs/README.md"><img src="https://img.shields.io/badge/Protocol-spec--v1.0.0--rc17-2563eb?style=flat-square" alt="Protocol spec-v1.0.0-rc17" /></a>
+  <a href="specs/README.md"><img src="https://img.shields.io/badge/Protocol-v1.0.0--rc.17-2563eb?style=flat-square" alt="Protocol v1.0.0-rc.17" /></a>
   <a href="harness/README.md"><img src="https://img.shields.io/badge/Oracle-Lean%204.36.0-0ea5e9?style=flat-square" alt="Lean 4.36.0" /></a>
   <a href="crates/lemmarium-crypto"><img src="https://img.shields.io/badge/Crypto-ML--DSA--44-6366f1?style=flat-square" alt="ML-DSA-44 Post-Quantum" /></a>
   <a href="specs/formal/README.md"><img src="https://img.shields.io/badge/Formal%20Proofs-97%20Theorems%20%C2%B7%200%20Sorry-10b981?style=flat-square" alt="97 Formal Theorems · 0 Sorry" /></a>
@@ -34,7 +34,7 @@
 
 ---
 
-**`lemmarium`** 是 **Lemmarium** 的核心 Rust 工作区（`0.1.0-rc17`）与权威协议规范仓库（**`spec-v1.0.0-rc17`**）。Lemmarium 不内置图灵完备金融智能合约虚拟机，而是围绕官方零修改 **Lean 4.36.0** 确定性验证预言机，构建可供人类数学家与 AI Prover 跨代协作验证、按真实依赖归功并永久归档形式化定理的公共基础设施。
+**`lemmarium`** 是 **Lemmarium** 的核心 Rust 工作区与权威协议规范仓库（**`v1.0.0-rc.17`**）。Lemmarium 不内置图灵完备金融智能合约虚拟机，而是围绕官方零修改 **Lean 4.36.0** 确定性验证预言机，构建可供人类数学家与 AI Prover 跨代协作验证、按真实依赖归功并永久归档形式化定理的公共基础设施。
 
 > **跨语言黄金测试向量锁定**：[`specs/spec-vectors/golden_vectors.json`](specs/spec-vectors/golden_vectors.json) SHA-256 为 `f8fc163812f3f9392e2ea39b7c2b8b42585b10b41e01bc9463248d63781ba6b9`（协议冻结常量见 [`crates/lemmarium-protocol/src/lib.rs`](crates/lemmarium-protocol/src/lib.rs)）。
 
@@ -70,7 +70,7 @@ Lemmarium 按 **`Devnet 1 → Devnet 2 → Testnet → Mainnet v1`** 四阶梯�
 | 目录 / Crate | 职责说明 |
 | :--- | :--- |
 | [`crates/lemmarium-crypto`](crates/lemmarium-crypto) | `#![no_std] + alloc` 后量子密码敏捷原语：SHA-256、`Ed25519`（`verify_strict`）、`ML-DSA-44`（NIST FIPS 204 纯 Rust 零 `unsafe`）及 `BLS12-381` RFC 9380（`BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_`，默认纯 Rust，Linux 生产环境可选 `blst-backend`）。 |
-| [`crates/lemmarium-protocol`](crates/lemmarium-protocol) | `#![no_std] + alloc` 纯确定性协议核心（零 `async` / `tokio` / IO / 时钟 / RNG）：严格 RFC 8949 §4.2.1 规范 CBOR、39 个协议标签、17 域签名隔离、`BlockHeader`（`≤ 512 B`）/ `BlockBody`（`≤ 4,177,408 B`）分离、256-bit 路径压缩 Binary SMT/JMT 与静态扁平 Merkle、S2d `16+4` Cauchy RS-FEC（`GF(2^8)/0x11D`）、双通道动态经济模型、Mode-2 `10^12` 递归跨路线结算、Scheme A2 1D VRF 与 BFT 安全机、`0x03` Patch DAG、`rc17` Sector DRG + Sloth-256 PoRep、Lean 4.36.0 词法规范化器与同步 `StateView` 接口；支持无损编译至 `wasm32-unknown-unknown`。 |
+| [`crates/lemmarium-protocol`](crates/lemmarium-protocol) | `#![no_std] + alloc` 纯确定性协议核心（零 `async` / `tokio` / IO / 时钟 / RNG）：严格 RFC 8949 §4.2.1 规范 CBOR、39 个协议标签、17 域签名隔离、`BlockHeader`（`≤ 512 B`）/ `BlockBody`（`≤ 4,177,408 B`）分离、256-bit 路径压缩 Binary SMT/JMT 与静态扁平 Merkle、S2d `16+4` Cauchy RS-FEC（`GF(2^8)/0x11D`）、双通道动态经济模型、Mode-2 `10^12` 递归跨路线结算、Scheme A2 1D VRF 与 BFT 安全机、`0x03` Patch DAG、`rc.17` Sector DRG + Sloth-256 PoRep、Lean 4.36.0 词法规范化器与同步 `StateView` 接口；支持无损编译至 `wasm32-unknown-unknown`。 |
 | [`crates/lemmarium-verifier`](crates/lemmarium-verifier) | 可插拔 Lean 4.36.0 证明验证适配器（用于 Devnet/测试的 `MockVerifier` 以及对接 [`harness/`](harness/README.md) 的沙盒进程通信 `HarnessIpcVerifier`）。 |
 | [`harness/`](harness/README.md) | 官方 Lean 4.36.0 确定性验证器（`Lemmarium.*`）、双档认证 `Stub.lean` 导出器、`Kernel.isDefEq` 健全性门禁、`bwrap + lmr-seccomp-v1 + cgroup v2` 沙盒运行器、多内核 `Shadow Mode` 驱动及冻结的 `harness-protocol-v1` 协议模式。 |
 | [`crates/lemmarium-node`](crates/lemmarium-node) | 生产级全节点与归档节点守护进程：SQLite ACID 持久化、认证共识 WAL、`iroh` QUIC BBRv3 P2P 与 S2d 块分发、BFT 与盲验委员会引擎、Archive DA / Sector DRG + Sloth-256 封存、公共 JSON-RPC 2.0 / WS、Prometheus `/metrics` 及物理隔离的本地 Admin RPC。 |
@@ -98,7 +98,7 @@ cargo test --locked -p lemmarium-simnet
 cargo check --locked -p lemmarium-crypto -p lemmarium-protocol --target wasm32-unknown-unknown
 ```
 
-核验锁定的 `spec-v1.0.0-rc17` 黄金向量摘要是否与 `LOCKED_GOLDEN_VECTORS_SHA256`（`f8fc163812f3f9392e2ea39b7c2b8b42585b10b41e01bc9463248d63781ba6b9`）一致：
+核验锁定的 `v1.0.0-rc.17` 黄金向量摘要是否与 `LOCKED_GOLDEN_VECTORS_SHA256`（`f8fc163812f3f9392e2ea39b7c2b8b42585b10b41e01bc9463248d63781ba6b9`）一致：
 
 ```bash
 # Linux / WSL2

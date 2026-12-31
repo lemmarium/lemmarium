@@ -407,6 +407,10 @@ fn prometheus_metrics_exposition_renders_expected_gauges_and_counters() {
         ema_base_rate_lemma: 10_500,
         transfer_fee_lemma: 5_000,
         connected_peers: 3,
+        roster_peer_versions: std::collections::BTreeMap::from([
+            ("1.0.0-rc.17".to_string(), 3),
+            ("1.0.0-rc.18".to_string(), 1),
+        ]),
         peer_scores: PeerScoreSummary {
             tracked: 5,
             healthy: 4,
@@ -454,6 +458,8 @@ fn prometheus_metrics_exposition_renders_expected_gauges_and_counters() {
     assert!(body.contains("lemmarium_active_archive_count 2\n"));
     assert!(body.contains("lemmarium_archive_sealed_sectors 7\n"));
     assert!(body.contains("lemmarium_p2p_peerscore_soft_isolated 1\n"));
+    assert!(body.contains("lemmarium_p2p_peer_version_nodes{version=\"1.0.0-rc.17\"} 3\n"));
+    assert!(body.contains("lemmarium_p2p_peer_version_nodes{version=\"1.0.0-rc.18\"} 1\n"));
     assert!(body.contains("lemmarium_blocks_committed_total 42\n"));
     assert!(body.contains("# TYPE lemmarium_chain_height gauge\n"));
     assert!(body.contains("# TYPE lemmarium_blocks_committed_total counter\n"));

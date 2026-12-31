@@ -704,13 +704,16 @@ async fn admin_get_peers(
 ) -> Result<Value, RpcError> {
     deny_unknown_keys(params, &[])?;
     let peers = node.admin_peers_info().await;
+    let roster_peer_versions = node.roster_peer_versions();
     Ok(json!({
         "peers": peers.iter().map(|p| json!({
             "node_id": hex32(&p.node_id),
             "endpoint_id_opt": p.endpoint_id_opt.map(|e| e.to_string()),
             "rtt_ms_rounded": u64_str(p.rtt_ms.max(0.0).round() as u64),
             "is_archive": p.is_archive,
+            "software_version_opt": p.software_version_opt,
         })).collect::<Vec<_>>(),
+        "roster_peer_versions": roster_peer_versions,
     }))
 }
 

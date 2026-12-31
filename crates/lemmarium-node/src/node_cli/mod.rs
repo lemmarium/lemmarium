@@ -3,6 +3,7 @@
 pub(crate) mod cluster;
 pub(crate) mod doctor;
 pub(crate) mod init_network;
+pub(crate) mod join;
 pub(crate) mod keys;
 
 use std::net::SocketAddr;
@@ -74,6 +75,8 @@ pub(crate) enum NodeCommand {
     InitNetwork(init_network::InitNetworkArgs),
     /// One-line Devnet ceremony: auto-generates 4-node genesis, single-entrypoint bootstrap.toml, and separated 0600 keys/
     InitDevnet(init_network::InitDevnetArgs),
+    /// Manually join a Lemmarium network using installed foundation/harness/keys (auto-fetches verified public genesis from r2.lemmarium.org if missing)
+    Join(join::JoinArgs),
 }
 
 #[derive(Parser, Debug)]
@@ -83,7 +86,7 @@ pub(crate) enum NodeCommand {
     about = "Lemmarium consensus, Archive DA, Public JSON-RPC 2.0 / WS, and Local Admin node daemon"
 )]
 pub(crate) struct Cli {
-    /// Optional operator utility subcommand (`doctor`, `keygen`, `init-network`, `init-devnet`)
+    /// Optional operator utility subcommand (`join`, `doctor`, `keygen`, `init-network`, `init-devnet`)
     #[command(subcommand)]
     pub(crate) command: Option<NodeCommand>,
 

@@ -23,89 +23,47 @@
 
 ---
 
-## 2. 安装系统依赖、Lean 4.36.0 与编译节点
+## 2. 一键装机、下载底座与全套离线自检（推荐）
+
+面向 **Linux `x86_64`** 验证节点与归档节点（脚本源码托管于 GitHub [`deploy/scripts/install-node.sh`](https://github.com/lemmarium/lemmarium/blob/main/deploy/scripts/install-node.sh)，发版 CI 自动同步至 R2）：
 
 ```bash
-# 1. 安装沙盒与归档依赖（Ubuntu / Debian）
-sudo apt-get update && sudo apt-get install -y \
-  bubblewrap zstd python3 curl build-essential pkg-config libssl-dev
+# 生产服务器系统级安装（自动装依赖/放行 UDP 31415/拉取校验二进制 + Lean 4.36.0 + R2 底座 + 生成 0600 身份 + 跑 doctor --bench）
+curl -sSfL https://r2.lemmarium.org/install-node.sh | sudo sh
 
-# 2. 安装官方 Lean 4.36.0 工具链（通过 elan）
-curl https://elan.lean-lang.org/elan-init.sh -sSf | sh -s -- -y --default-toolchain leanprover/lean4:v4.36.0
+# 归档节点（建议 16 GiB RAM）加 --archive：
+curl -sSfL https://r2.lemmarium.org/install-node.sh | sudo sh -s -- --archive
 
-# 3. 拉取仓库并编译 release 二进制（lemmarium-node 与 lemmarium-cli）
-git clone <LEMMARIUM_REPO_URL> lemmarium
-cd lemmarium
-cargo build --release --locked --bin lemmarium-node --bin lemmarium-cli
+# 非 root / WSL2 用户模式（去掉 sudo）：
+curl -sSfL https://r2.lemmarium.org/install-node.sh | sh
 ```
+
+> **安全边界**：`install-node.sh` 只完成本地环境准备、私钥生成（绝不出本机）与全套离线 `doctor --bench` 自检（须看到 **`Result: READY`** 且单核速度 **`≤ 2,449 ms/CU`**），**不会自动并网或启动服务**。
+> - 如果你是**创世阶段 Core Dev**，此时即可把导出的公开身份文件 `/etc/lemmarium/node.pub.json`（零私钥）发给协调方参与创世。
+> - 如果是从源码编译的开发者，可运行 `cargo build --release --locked --bin lemmarium-node --bin lemmarium-cli` 后执行 `sudo bash deploy/scripts/install-node.sh --from-source .`。
 
 ---
 
-## 3. 零信任安装 Stripped Mathlib v4.36.0 底座包
+## 3. 手动并网启动（`lemmarium-node join`）
 
-官方发布物已托管在 Cloudflare R2（`https://r2.lemmarium.org/mathlib/v4.36.0/lemmarium-foundation-mathlib-v4.36.0-x86_64-linux.tar.zst`，经 `zstd --ultra -22` 压缩后仅 **`471.8 MiB`**，解压展开为 `2.14 GiB`、`36,583` 个不含 `.olean.private` 的只读文件，内含 `Lemmarium.*.olean` 验证器）。
-
-使用内置原子安装脚本即可**一行命令**从 `r2.lemmarium.org` 拉取并自动校验锁定压缩包 SHA-256（`dce0392c...`）、逐文件哈希与 `files_merkle_root`（`mathlib_manifest_sha256 = d6eb8e72...`）后原子切换至目标目录（如使用离线包可额外加 `--source /path/to/file.tar.zst`）：
+确认 `doctor --bench` 通过后，由你手动调用 `lemmarium-node join` 并网（自动发现已安装的底座 / Lean / harness 与密钥；若本地尚未放置创世文件，自动从 `https://r2.lemmarium.org/networks/<network>/` 拉取并核验 `SHA256SUMS.txt` 与网络身份）：
 
 ```bash
-python3 ./harness/tools/install_foundation.py --dest /var/lib/lemmarium/foundation
+# 前台运行（默认 devnet；归档节点加 --archive；主网加 --network mainnet）
+sudo lemmarium-node join
+
+# 或交由 systemd 后台常驻运行（推荐生产服务器）
+sudo lemmarium-node join --daemon          # Archive DA 加 --archive
+
+# 若使用本地自定义创世目录（例如离线创世包或自建测试网）：
+sudo lemmarium-node join --genesis-dir ./genesis --daemon
 ```
 
-之后随时可以离线复验底座完整性：
+查看日志与随时离线复验 Mathlib 底座完整性：
 
 ```bash
-python3 ./harness/tools/install_foundation.py \
-  --verify-only --dest /var/lib/lemmarium/foundation
-```
-
----
-
-## 4. 全链路体检与单核基准测试 (`doctor --bench`)
-
-并网前务必运行 `doctor --bench`，它会真实检查内存/磁盘、512 MiB 栈限、`bwrap + lmr-seccomp-v1`、`cgroup v2`、Lean 4.36.0、底座哈希并拉起真实沙盒进行单核 `ms/CU` 标定：
-
-```bash
-./target/release/lemmarium-node doctor \
-  --network devnet \
-  --data-dir /var/lib/lemmarium/data \
-  --foundation-dir /var/lib/lemmarium/foundation \
-  --bench
-```
-
-- 必须看到 **`Result: READY`**；
-- 单核标定速度须满足 **`≤ 2,449 ms/CU`**（目标参考基线 `2,041 ms/CU`）。
-
----
-
-## 5. 一键部署并启动守护进程
-
-### 方式 A：分发包极简一键安装（Devnet 推荐）
-
-如果协调方已通过 `lemmarium-node init-devnet` + `deploy/scripts/pack_devnet_kit.sh` 打包分发包（轻量包仅约 30 MiB，安装时自动从 `https://r2.lemmarium.org/mathlib/v4.36.0/` 拉取并双哈希校验底座；亦支持含本地底座的全离线大包），解压后只需一行命令：
-
-```bash
-tar -xf lemmarium-devnet1-kit.tar && cd lemmarium-devnet1-kit
-sudo ./setup.sh --key ../seed-1.key.json --archive   # 普通热节点去掉 --archive
-```
-
-### 方式 B：从源码手动 `systemd` 部署
-
-```bash
-# 生产服务器系统模式（自动创建 lemmarium 用户、自动从 r2.lemmarium.org 拉取并验签底座、写入加固 systemd unit）
-sudo bash deploy/scripts/install_node.sh \
-  --mode system \
-  --network devnet \
-  --node-bin ./target/release/lemmarium-node \
-  --cli-bin ./target/release/lemmarium-cli \
-  --harness-dir ./harness \
-  --archive   # 标准热节点请去掉 --archive；离线安装可加 --foundation-tarball ./file.tar.zst
-```
-
-将目标网络的创世文件包（`genesis.cbor`、`genesis.json`、`genesis-goals.cbor.zst`、`bootstrap.toml`，`bootstrap.toml` 支持直接写常驻入口域名如 `seed0.devnet.lemmarium.org:31415`）复制到 `/etc/lemmarium/`，检查 `/etc/lemmarium/node.env`（默认 `0.0.0.0:31415` / `127.0.0.1:31416` / `127.0.0.1:31417`），然后启动：
-
-```bash
-sudo systemctl enable --now lemmarium-node
 sudo journalctl -u lemmarium-node -f
+python3 /opt/lemmarium/harness/tools/install_foundation.py --verify-only --dest /var/lib/lemmarium/foundation
 ```
 
 ### 日常健康巡检
@@ -126,7 +84,7 @@ lemmarium-cli network local   # 切回官方公共 Devnet 入口：lemmarium-cli
 
 ---
 
-## 6. 免许可质押并网（`0x11 NODE_BOND`）
+## 4. 免许可质押并网（`0x11 NODE_BOND`）
 
 > **生产安全红线（Testnet / Mainnet）**：永远不要把存有真实资产的 `wallet.json` 私钥上传到公网验证节点！
 
@@ -160,7 +118,7 @@ lemmarium-cli node-bond \
 
 ---
 
-## 7. 优雅退网与运行期状态变更
+## 5. 优雅退网与运行期状态变更
 
 当你计划下线节点或回收 `25 QED` 质押底仓时，务必先发起优雅退网：
 
@@ -174,7 +132,7 @@ sudo lemmarium-cli admin heartbeat --archive true
 
 ---
 
-## 8. 服务器升级与迁机指南（两套方案对比）
+## 6. 服务器升级与迁机指南（两套方案对比）
 
 在 Lemmarium 中，**`node_id` 仅代表一台在线机器的身份与 24 小时在网成熟度凭证**，并不持有你的 QED 收益（收益全在 `reward_wallet` 里）。因此给验证节点换更大服务器时，强烈优先采用**方案 A**。
 
@@ -185,7 +143,7 @@ sudo lemmarium-cli admin heartbeat --archive true
 
 操作步骤：
 1. 在新服务器上安装依赖、底座包并通过 `doctor --bench`，使用全新 `node.key.json` 启动同步至最新高度；
-2. 对新节点执行第 6 节的冷热分离 `admin sign-register` → `node-bond --reg-spec` 并网；
+2. 对新节点执行第 4 节的冷热分离 `admin sign-register` → `node-bond --reg-spec` 并网；
 3. 等待新节点在线满 **24 小时** 成熟（若是 Archive 节点，同时确认已完成初始 Sector 封存）；
 4. 登录**旧服务器**执行 `admin leave`，等待 24 小时旧底仓自动退还至 `reward_wallet` 后销毁旧机器。
 

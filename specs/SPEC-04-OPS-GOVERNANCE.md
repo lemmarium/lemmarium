@@ -1,6 +1,6 @@
 # `[SPEC-04]` Lemmarium 经济参数、LIP 无币治理、供应链多签与创世/复活运维规范
 
-> **版本**：`v1.0.0-rc17`（规范家族分部 04 · 不可变周期刻度、LIP 治理、`mathlib-manifest` 供应链多签、创世点火与灾难复活唯一事实源 · 对齐 `rc11..rc17`：3-of-5 构建者多签采用可插拔 `AuthPubKey / AuthSig`、Track 2 LIP 支持密码学敏捷/升档 `export_profile`/联动调整帧顶与 `rc17` 归档封存参数、以及 `SPEC-05` `lmr_getStatus` 未知 LIP 三级告警对接）  
+> **版本**：`v1.0.0-rc.17`（规范家族分部 04 · 不可变周期刻度、LIP 治理、`mathlib-manifest` 供应链多签、创世点火与灾难复活唯一事实源 · 对齐 `rc11..rc17`：3-of-5 构建者多签采用可插拔 `AuthPubKey / AuthSig`、Track 2 LIP 支持密码学敏捷/升档 `export_profile`/联动调整帧顶与 `rc17` 归档封存参数、以及 `SPEC-05` `lmr_getStatus` 未知 LIP 三级告警对接）  
 > **所属规范家族**：
 > - 分部 01：[SPEC-01-PROTOCOL.md](SPEC-01-PROTOCOL.md)（线协议、Canonical CBOR、39 个类型标签 [10 交易动作 + 29 顶层线/广播帧]、17 签名域、8 阶段状态机与 4 棵 Merkle 树）
 > - 分部 02：[SPEC-02-LEAN-VERIFIER.md](SPEC-02-LEAN-VERIFIER.md)（Lean 4 验证器、具名存根、题面匹配、纯证明补丁与沙盒）

@@ -35,7 +35,7 @@ lemmarium-node \
 
 ```bash
 curl -s http://127.0.0.1:31418/metrics \
-  | grep -E '^lemmarium_(chain_height|active_roster_count|archive_sealed_sectors|p2p_connected_peers|p2p_relay_only_rejected_total)'
+  | grep -E '^lemmarium_(chain_height|active_roster_count|archive_sealed_sectors|p2p_connected_peers|p2p_peer_version_nodes|p2p_relay_only_rejected_total)'
 ```
 
 仓库内已预置开箱即用的监控与告警规则模板：

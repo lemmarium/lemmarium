@@ -23,7 +23,7 @@ lemmarium-node \
 Verify telemetry locally:
 
 ```bash
-curl -s http://127.0.0.1:31418/metrics | grep -E '^lemmarium_(chain_height|active_roster_count|archive_sealed_sectors|p2p_connected_peers|p2p_relay_only_rejected_total)'
+curl -s http://127.0.0.1:31418/metrics | grep -E '^lemmarium_(chain_height|active_roster_count|archive_sealed_sectors|p2p_connected_peers|p2p_peer_version_nodes|p2p_relay_only_rejected_total)'
 ```
 
 Starter Prometheus scrape & alert rules are provided in `deploy/prometheus/prometheus.yml.example` and `deploy/prometheus/alerts.yml.example`.

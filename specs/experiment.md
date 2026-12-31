@@ -1,7 +1,7 @@
 # LemmaNet Phase 0 生死线验证实验计划（`lemmanet-lean` Spike）
 
 > **目标**：在编写任何 Rust P2P、SQLite 或共识代码之前，用真实 Lean 4 与 Mathlib4 数据验证 LemmaNet 最核心的技术生死线——**“官方原版 Lean 4 基准裁判（Reference Oracle）+ Stripped Mathlib 最小子模块 + 内核具名 `Stub.lean` 1-Hop 惰性编译 + `bwrap` 沙盒”能否稳定跑进 1 分钟轻量微交易预算**。  
-> **配套规范**：[SPEC-01-PROTOCOL.md](SPEC-01-PROTOCOL.md) · [SPEC-02-LEAN-VERIFIER.md](SPEC-02-LEAN-VERIFIER.md) · [SPEC-03-SYNC-STORAGE-RPC.md](SPEC-03-SYNC-STORAGE-RPC.md) · [SPEC-04-OPS-GOVERNANCE.md](SPEC-04-OPS-GOVERNANCE.md)（`v1.0.0-rc17`）  
+> **配套规范**：[SPEC-01-PROTOCOL.md](SPEC-01-PROTOCOL.md) · [SPEC-02-LEAN-VERIFIER.md](SPEC-02-LEAN-VERIFIER.md) · [SPEC-03-SYNC-STORAGE-RPC.md](SPEC-03-SYNC-STORAGE-RPC.md) · [SPEC-04-OPS-GOVERNANCE.md](SPEC-04-OPS-GOVERNANCE.md)（`v1.0.0-rc.17`）  
 > **架构原则**：协议开放**多元验证器架构（Client Diversity）**，未来允许节点声明并运行性能特化编译器或独立 Rust 内核（如适配后的 `leck` / `nanoda` / `lean4lean`，支持 Shadow Mode 差分抓 Bug）；但 **Phase 0 必须以官方原版 Lean 4（零魔改）立住唯一 Reference Oracle 语义与 `maxHeartbeats` 契约**，并冻结标准测试向量集供所有三方内核对表验收。
 
 ---

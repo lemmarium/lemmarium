@@ -132,6 +132,8 @@ impl LiveNodeHandle {
         let unknown_lip_alerts_count = compute_unknown_lip_alerts(&core, h, &roster, &params).len();
         let safety_halted = core.bft.safety_halt_reason().is_some();
         let bft_round = core.bft.round;
+        let roster_ids: std::collections::BTreeSet<NodeId> = roster.keys().copied().collect();
+        let roster_peer_versions = core.peer_dir.roster_version_distribution(&roster_ids);
         let peer_scores = core.peer_scores.summary(Instant::now());
         let pending_ledger_txs = core.pending_ledger_txs.len();
         let pending_records = core.pending_records.len();
@@ -170,6 +172,7 @@ impl LiveNodeHandle {
             ema_base_rate_lemma,
             transfer_fee_lemma,
             connected_peers,
+            roster_peer_versions,
             peer_scores,
             pending_ledger_txs,
             pending_records,
@@ -1092,10 +1095,19 @@ impl LiveNodeHandle {
                 endpoint_id_opt: endpoints.get(&nid).copied(),
                 rtt_ms: core.geo.rtt_ms(&nid),
                 is_archive: core.archive_peers.contains(&nid),
+                software_version_opt: core.peer_dir.get(&nid).map(|r| r.software_version.clone()),
             });
         }
         out.sort_by_key(|p| p.node_id);
         out
+    }
+
+    pub fn roster_peer_versions(&self) -> BTreeMap<String, usize> {
+        let core = self.inner.core.lock().unwrap();
+        let h = core.store.latest_height();
+        let roster = core.store.roster_at(h).unwrap_or_default();
+        let roster_ids: std::collections::BTreeSet<NodeId> = roster.keys().copied().collect();
+        core.peer_dir.roster_version_distribution(&roster_ids)
     }
 }
 

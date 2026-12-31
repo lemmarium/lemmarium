@@ -1,6 +1,6 @@
 # `[SPEC-02]` Lemmarium Lean 4 确定性验证器、具名存根、题面匹配与沙盒规范
 
-> **版本**：`v1.0.0-rc17`（规范家族分部 02 · `lemmarium-harness`、`crates/lemmarium-verifier` 及三方内核唯一事实源 · 对齐 `rc12` 双档导出轮廓冻结 [`0 = PROP_ONLY` / `1 = SLIM_ROUTE_C`]、`Kernel.isDefEq` 健全性墙、`LMR_EXPR_V3`、`LMR_STUB_IFACE_V3`、`rc13..rc15` 传输标定、`rc16` [SPEC-05-RPC-AND-CLIENT.md](SPEC-05-RPC-AND-CLIENT.md) 与 `rc17` Sector DRG+Sloth-256 归档封存）  
+> **版本**：`v1.0.0-rc.17`（规范家族分部 02 · `lemmarium-harness`、`crates/lemmarium-verifier` 及三方内核唯一事实源 · 对齐 `rc12` 双档导出轮廓冻结 [`0 = PROP_ONLY` / `1 = SLIM_ROUTE_C`]、`Kernel.isDefEq` 健全性墙、`LMR_EXPR_V3`、`LMR_STUB_IFACE_V3`、`rc13..rc15` 传输标定、`rc16` [SPEC-05-RPC-AND-CLIENT.md](SPEC-05-RPC-AND-CLIENT.md) 与 `rc17` Sector DRG+Sloth-256 归档封存）  
 > **所属规范家族**：
 > - 分部 01：[SPEC-01-PROTOCOL.md](SPEC-01-PROTOCOL.md)（线协议、Canonical CBOR、39 个类型标签 [10 交易动作 + 29 顶层线/广播帧]、17 签名域、8 阶段状态机与 4 棵 Merkle 树）
 > - **分部 02（本文）**：`SPEC-02-LEAN-VERIFIER.md`（源码规范化、沙盒红线、Heartbeats 计量、`type_hash`、具名存根、题面匹配、纯证明补丁与 `shake`）

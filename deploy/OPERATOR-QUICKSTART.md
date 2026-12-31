@@ -92,38 +92,31 @@ lemmarium-node init-network
 
 ---
 
-## 4. 一键部署 `systemd` 守护进程与健康巡检
+## 4. 一键装机自检与手动并网 (`install-node.sh` + `lemmarium-node join`)
 
-### 一键脚本部署
+### 一键装机与全套离线自检（不自动启动/不自动并网）
 
 ```bash
-# 非 root / WSL2 用户模式（默认；省略 --foundation-tarball 自动从 https://r2.lemmarium.org/mathlib/v4.36.0/ 拉取校验）
-bash deploy/scripts/install_node.sh \
-  --mode user \
-  --network devnet \
-  --node-bin ./target/release/lemmarium-node \
-  --harness-dir ./harness \
-  --bench
+# 生产服务器系统模式（自动装依赖、拉取校验二进制 + Lean 4.36.0 + R2 底座、生成 0600 密钥与 node.pub.json、跑 doctor --bench）
+curl -sSfL https://r2.lemmarium.org/install-node.sh | sudo sh
+# 归档节点加：| sudo sh -s -- --archive；WSL2/非 root 用户模式去掉 sudo。
 
-# 生产服务器 root 系统服务模式（自动创建 lemmarium 系统用户 + /etc/lemmarium/node.env + 自动校验安装 R2 底座）
-sudo bash deploy/scripts/install_node.sh \
-  --mode system \
-  --network devnet \
-  --node-bin ./target/release/lemmarium-node \
-  --harness-dir ./harness \
-  --archive
+# 若从源码仓库本地编译安装：
+cargo build --release --locked --bin lemmarium-node --bin lemmarium-cli
+sudo bash deploy/scripts/install-node.sh --from-source . --archive
 ```
 
-将创世包复制到配置目录（`/etc/lemmarium/` 或 `~/.config/lemmarium/`），按需编辑 `node.env` 后启动：
+### 手动并网启动
+
+确认 `doctor --bench` 输出 `Result: READY` 后，手动调用 `lemmarium-node join`（若本地尚未放创世文件，自动从 `https://r2.lemmarium.org/networks/<network>/` 拉取并校 `SHA256SUMS.txt`；本地创世目录可传 `--genesis-dir ./genesis`）：
 
 ```bash
-# 系统模式
-sudo systemctl enable --now lemmarium-node
-sudo journalctl -u lemmarium-node -f
+# 前台运行
+sudo lemmarium-node join --network devnet
 
-# 用户模式 (WSL2 / rootless)
-systemctl --user enable --now lemmarium-node
-journalctl --user -u lemmarium-node -f
+# 或交由 systemd 后台常驻运行（WSL2 用户模式去掉 sudo）
+sudo lemmarium-node join --network devnet --daemon
+sudo journalctl -u lemmarium-node -f
 ```
 
 ### 探针健康检查（可接入 cron / Prometheus / 告警）

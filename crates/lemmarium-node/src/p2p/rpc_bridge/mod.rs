@@ -272,6 +272,7 @@ pub struct AdminPeerInfo {
     pub endpoint_id_opt: Option<EndpointId>,
     pub rtt_ms: f64,
     pub is_archive: bool,
+    pub software_version_opt: Option<String>,
 }
 
 /// Complete point-in-time node telemetry snapshot exported via Prometheus `/metrics`.
@@ -291,6 +292,7 @@ pub struct PrometheusMetricsSnapshot {
     pub ema_base_rate_lemma: Lemma,
     pub transfer_fee_lemma: Lemma,
     pub connected_peers: usize,
+    pub roster_peer_versions: BTreeMap<String, usize>,
     pub peer_scores: PeerScoreSummary,
     pub pending_ledger_txs: usize,
     pub pending_records: usize,

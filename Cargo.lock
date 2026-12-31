@@ -2029,7 +2029,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "lemmarium-cli"
-version = "0.1.0-rc17"
+version = "1.0.0-rc.17"
 dependencies = [
  "clap",
  "futures-util",
@@ -2049,7 +2049,7 @@ dependencies = [
 
 [[package]]
 name = "lemmarium-crypto"
-version = "0.1.0-rc17"
+version = "1.0.0-rc.17"
 dependencies = [
  "bls12_381_plus",
  "blst",
@@ -2062,7 +2062,7 @@ dependencies = [
 
 [[package]]
 name = "lemmarium-node"
-version = "0.1.0-rc17"
+version = "1.0.0-rc.17"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2093,7 +2093,7 @@ dependencies = [
 
 [[package]]
 name = "lemmarium-protocol"
-version = "0.1.0-rc17"
+version = "1.0.0-rc.17"
 dependencies = [
  "hex",
  "lemmarium-crypto",
@@ -2103,7 +2103,7 @@ dependencies = [
 
 [[package]]
 name = "lemmarium-simnet"
-version = "0.1.0-rc17"
+version = "1.0.0-rc.17"
 dependencies = [
  "bytes",
  "futures-util",
@@ -2124,7 +2124,7 @@ dependencies = [
 
 [[package]]
 name = "lemmarium-verifier"
-version = "0.1.0-rc17"
+version = "1.0.0-rc.17"
 dependencies = [
  "hex",
  "lemmarium-crypto",
@@ -2135,7 +2135,7 @@ dependencies = [
 
 [[package]]
 name = "lemmascan"
-version = "0.1.0-rc17"
+version = "1.0.0-rc.17"
 dependencies = [
  "axum",
  "clap",

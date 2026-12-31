@@ -186,7 +186,7 @@ export function App() {
                 <span className="brand-sub">Docs</span>
               </span>
             </a>
-            <span className="version-pill">v1.0.0-rc17</span>
+            <span className="version-pill">v1.0.0-rc.17</span>
           </div>
 
           <div className="topbar-right">
@@ -353,7 +353,7 @@ export function App() {
           <footer className="doc-footer">
             <span>
               <strong>⊢ Lemmarium</strong> · 去中心化形式化数学证明网络（Lean 4.36.0 ·
-              spec-v1.0.0-rc17）
+              v1.0.0-rc.17）
             </span>
             <span>Dual-licensed Apache-2.0 OR MIT</span>
           </footer>

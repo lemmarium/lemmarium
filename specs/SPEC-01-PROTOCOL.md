@@ -1,6 +1,6 @@
 # `[SPEC-01]` Lemmarium v1.0.0 线协议与状态机完整规范
 
-> **版本**：`v1.0.0-rc17`（规范家族分部 01 · 方案 A2 纯经济底仓抗女巫 + 6 项共识瘦身 + `rc10` 对抗审计收口 + `rc11` 后量子密码学敏捷升级 [默认 `ML-DSA-44` / 兼容 `Ed25519`] + `rc12` 256-bit Binary SMT/JMT、通道 B 字节负载与双档 `export_profile` + `rc13` S2d 全球广域网低延迟块分发 + `rc14` `BlockHeader`（定长 16 字段 `≤ 512 B`）/ `BlockBody`（9 字段 `≤ 4 MiB - 16 KiB - 512 B`）分离 + `rc15` M3 真实 QUIC BBRv3 与 WSL2 `ip netns` 全球广域网压测收口 + `rc16` 独立拆分 [SPEC-05-RPC-AND-CLIENT.md](SPEC-05-RPC-AND-CLIENT.md) 锁定纯 `O(1)` 具名 JSON-RPC 2.0、WebSocket 与全量 `GoalBundle / StubBundle` 目录同步 + **`rc17` 零 ZK 轻量节点专属 `32 MiB` Sector DRG + Sloth-256 封存（`0x07` 归档封存叶、`0x32` 4 槽心跳承诺、单副本 `256 MiB` Pack 文件防 inode 爆炸与 `0x76` 16 KiB 抗空盘代理/同盘女巫抽检）**；完整保留 `0x03 PROOF_PATCH`）  
+> **版本**：`v1.0.0-rc.17`（规范家族分部 01 · 方案 A2 纯经济底仓抗女巫 + 6 项共识瘦身 + `rc10` 对抗审计收口 + `rc11` 后量子密码学敏捷升级 [默认 `ML-DSA-44` / 兼容 `Ed25519`] + `rc12` 256-bit Binary SMT/JMT、通道 B 字节负载与双档 `export_profile` + `rc13` S2d 全球广域网低延迟块分发 + `rc14` `BlockHeader`（定长 16 字段 `≤ 512 B`）/ `BlockBody`（9 字段 `≤ 4 MiB - 16 KiB - 512 B`）分离 + `rc15` M3 真实 QUIC BBRv3 与 WSL2 `ip netns` 全球广域网压测收口 + `rc16` 独立拆分 [SPEC-05-RPC-AND-CLIENT.md](SPEC-05-RPC-AND-CLIENT.md) 锁定纯 `O(1)` 具名 JSON-RPC 2.0、WebSocket 与全量 `GoalBundle / StubBundle` 目录同步 + **`rc17` 零 ZK 轻量节点专属 `32 MiB` Sector DRG + Sloth-256 封存（`0x07` 归档封存叶、`0x32` 4 槽心跳承诺、单副本 `256 MiB` Pack 文件防 inode 爆炸与 `0x76` 16 KiB 抗空盘代理/同盘女巫抽检）**；完整保留 `0x03 PROOF_PATCH`）  
 > **所属规范家族**：
 > - 协议白皮书：[../docs/WHITEPAPER.md](../docs/WHITEPAPER.md)
 > - **分部 01（本文）**：`SPEC-01-PROTOCOL.md`（线协议、Canonical CBOR、39 个类型标签 [10 交易动作 + 29 顶层线/广播帧]、17 签名域、8 阶段状态机与 4 棵状态 Merkle 树）
@@ -983,7 +983,7 @@ default_rpc_urls = [
    - **`final_active_archives.len() ≤ K` 直通快路径**：直接返回按 `node_id` 升序的全体 `final_active_archives`（创世 4 种子与前中期 `≤ 16` 台归档自动 100% 全员均分、零方差、零额外哈希）；
    - **`final_active_archives.len() > K` 封顶平权 VRF 抽样**：100% 平权（`tier_priority = 0, sub_tier = 0`）调用同一通用函数 `select_vrf_top_k(final_active_archives, "LMR_SEL_ARCH_REWARD_V1", [h, next_block_seed[h]], K)`，直接按 `(score(v), v.node_id)` 升序返回前 `K` 名中签归档节点供阶段 7 `divmod` 均分——单块状态树写入永远封顶 `O(K)`、每台归档长期期望收益严格等于 `(da_mint + arch_storage) / M`、`divmod` 的 `1 lemma` 尾差随 VRF 序无偏分布，且未来若社区体感方差略大可通过 Track 2 LIP 平滑调高 `K`（如 `32 / 64 / 128`）！
 
-### 6.4 4 棵规范状态 Merkle 树逐叶编码模式（全规范家族唯一事实源 · `v1.0.0-rc17` 后量子敏捷自包含 + 归档封存版）
+### 6.4 4 棵规范状态 Merkle 树逐叶编码模式（全规范家族唯一事实源 · `v1.0.0-rc.17` 后量子敏捷自包含 + 归档封存版）
 所有 4 棵动态状态树均按 §0.5 第 3 项 **256-bit 路径压缩 Binary SMT / JMT** 求根（空树与空子树占位根恒为 **`EMPTY_TREE_ROOT = SHA256("LMR_EMPTY_TREE_V1")`**，路径 `key_hash = SHA256(key_bytes)` MSB-first，叶子哈希 `SHA256(0x00 || key_hash || SHA256(CanonicalCBOR(value_tuple)))`，内节点 `SHA256(0x01 || left || right)`）。**确定性必留/必删铁律（解决 `C01`）**：每个键前缀均规定唯一存在条件——满足删除条件时**必须整叶删除**、存在时**必须完整编码固定长度 Tuple 的全部字段**（严禁不同实现对默认叶自行选择“留或删”！）。
 
 | 状态树 | 键前缀与复合键 `key_bytes` | 值 `value_tuple`（精确 CBOR 类型、枚举值与唯一必留/必删规则） |

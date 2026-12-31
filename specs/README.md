@@ -1,4 +1,4 @@
-# Lemmarium Protocol Specifications (`v1.0.0-rc17`)
+# Lemmarium Protocol Specifications (`v1.0.0-rc.17`)
 
 本目录为 **Lemmarium** 协议的唯一纯技术规范真理源，面向共识节点实现者、第三方验证内核作者、客户端/钱包 SDK 开发者与安全审计方。
 

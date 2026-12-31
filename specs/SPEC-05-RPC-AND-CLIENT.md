@@ -1,6 +1,6 @@
 # `[SPEC-05]` Lemmarium 对外 JSON-RPC 2.0、实时订阅、全量目录包与客户端验真规范
 
-> **版本**：`v1.0.0-rc17`（规范家族分部 05 · `crates/lemmarium-node::{rpc,admin}`、`crates/lemmarium-cli`、AI Prover 本地目录同步器、`lemmascan` 与第三方钱包/SDK 唯一事实源）  
+> **版本**：`v1.0.0-rc.17`（规范家族分部 05 · `crates/lemmarium-node::{rpc,admin}`、`crates/lemmarium-cli`、AI Prover 本地目录同步器、`lemmascan` 与第三方钱包/SDK 唯一事实源）  
 > **所属规范家族**：
 > - 协议白皮书：[../docs/WHITEPAPER.md](../docs/WHITEPAPER.md)
 > - 分部 01：[SPEC-01-PROTOCOL.md](SPEC-01-PROTOCOL.md)（线协议、Canonical CBOR、39 个类型标签、17 签名域、8 阶段状态机与 4 棵 JMT）
@@ -248,14 +248,14 @@
      1. **`Host` 头白名单**：仅允许 `127.0.0.1` / `localhost` / `[::1]`（防 DNS Rebinding）；
      2. **跨站校验**：对浏览器来源校验 `Origin` / `Sec-Fetch-Site: same-origin`（防 CSRF）；
      3. **重启轮换 256-bit `Bearer` 令牌**：每次节点启动生成新随机令牌并**仅写入受限本地文件 `<data_dir>/webui.token`**（POSIX 目录 `0700` / 文件 `0600`，Windows 设当前用户独占 DACL；**严禁向终端标准输出或任何日志打印明文令牌**）；
-3. **独立 Prometheus 指标监听面（`--metrics-listen`，默认关闭，建议绑定 `127.0.0.1:9100`）**：
-   - 与公网 `--rpc-listen` 和本地 `--admin-listen` 物理隔离，仅暴露只读 `GET /metrics`（OpenMetrics / Prometheus text `0.0.4`）与 `GET /health`，不改变公网 RPC 的 4 路由契约；
+3. **独立 Prometheus 指标监听面（`--metrics-listen`，默认关闭，建议绑定 `127.0.0.1:31418`）**：
+   - 与公网 `--rpc-listen` 和本地 `--admin-listen` 物理隔离，仅暴露只读 `GET /metrics`（OpenMetrics / Prometheus text `0.0.4`，含按花名册节点聚合的提示性软件版本分布 `lemmarium_p2p_peer_version_nodes{version="..."}`）与 `GET /health`，不改变公网 RPC 的 4 路由契约；
    - 公开浏览器查询由独立进程 **`lemmascan`** 挂载于本地 Archive DA `--rpc-listen` 之上对外提供 `/api/v1/*`，共识节点零索引/搜索负担。
    - 标准本地管理 JSON-RPC 2.0 方法（共 **7** 个）：
      - `admin_getNodeInfo`（本机 `NodeId`、`iroh::EndpointId`、花名册/租约/底仓与退网锁仓状态、磁盘/缓存水位、Archive 段与已保留 Bundle 检查点列表）
-     - `admin_getPeers`（已连接对端 RTT、地区档、握手/分片健康度）
+     - `admin_getPeers`（已连接对端 RTT、地区档、握手/分片健康度，以及经 `/lemmarium/peerdir/1` 签名宣告的提示性软件版本 `software_version_opt` 与花名册版本聚合 `roster_peer_versions`）
      - `admin_exportBundle({ kind: "state" | "goals" | "stubs" })`（手动触发按当前链头导出指定分片包）
-     - `admin_sealSectors({})`（触发单副本 `pack_*.sealed` DRG+Sloth-256 扇区封装与 `tail.zst` 回收，对应 `rc17` 归档引擎；兼容保留 `admin_compactArchive` 别名）
+     - `admin_sealSectors({})`（触发单副本 `pack_*.sealed` DRG+Sloth-256 扇区封装与 `tail.zst` 回收，对应 `1.0.0-rc.17` 归档引擎；兼容保留 `admin_compactArchive` 别名）
      - `admin_signNodeRegister({ funder_wallet, reward_wallet, is_archive?, kernel_stack?, supported_foundations?, supported_features? })`（由本机节点私钥与 BLS 密钥离线签发 `0x11 NODE_BOND` 所需 `NodeRegisterSpec` 公开注册凭证，实现 `L04` 热节点密钥不出机、冷钱包独立出资并网）
      - `admin_nodeLeave({})`（由本机节点签发并广播 `0x31 NODE_LEAVE` 优雅退网请求并置位 `local_leave_intended`）
      - `admin_nodeHeartbeat({ is_archive? })`（由本机节点签发并广播 `0x32 NODE_HEARTBEAT`，支持在线切换归档开关、主动续租或撤销 `leave_deferred` 退出意向）

@@ -29,6 +29,18 @@ pub const MAX_PEER_DIR_FRAME_BYTES: usize = 256 * 1024;
 /// Maximum direct socket addresses carried per node record.
 pub const MAX_DIRECT_ADDRS: usize = 8;
 
+/// Maximum byte length for advisory `software_version` SemVer tag in `SignedEndpointRecord`.
+pub const MAX_SOFTWARE_VERSION_LEN: usize = 32;
+
+/// Validate advisory `software_version` string (`1..=32` safe SemVer ASCII characters, preventing
+/// log / Prometheus label injection). Purely informational — never used for consensus gating.
+pub fn is_valid_software_version(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= MAX_SOFTWARE_VERSION_LEN
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
+}
+
 /// Classify a `SocketAddr` by Internet reachability so globally-routable public IPs are always
 /// retained ahead of Docker bridges, RFC1918 LAN interfaces, loopback, and link-local addresses
 /// when truncating to `MAX_DIRECT_ADDRS` (`8`).
@@ -95,13 +107,15 @@ pub fn prioritize_direct_ip_addrs(addrs: impl IntoIterator<Item = SocketAddr>) -
     selected
 }
 
-/// Signed off-chain binding from consensus `NodeId` to transport `iroh::EndpointId`.
+/// Signed off-chain binding from consensus `NodeId` to transport `iroh::EndpointId`,
+/// including an advisory `software_version` SemVer string for fleet upgrade telemetry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignedEndpointRecord {
     pub node_id: NodeId,
     pub iroh_endpoint_id: Hash32,
     pub seq: u64,
     pub direct_addrs: Vec<String>,
+    pub software_version: String,
     pub auth_pubkey_opt: Option<AuthPubKey>,
     pub sig: AuthSig,
 }
@@ -123,6 +137,7 @@ impl SignedEndpointRecord {
                         .map(CborValue::Text)
                         .collect(),
                 ),
+                CborValue::text(&self.software_version),
             ]),
         )
     }
@@ -135,14 +150,40 @@ impl SignedEndpointRecord {
         seq: u64,
         include_pubkey: bool,
     ) -> Self {
+        Self::build_signed_with_version(
+            network,
+            genesis_hash,
+            keypair,
+            endpoint_addr,
+            seq,
+            include_pubkey,
+            env!("CARGO_PKG_VERSION"),
+        )
+    }
+
+    pub fn build_signed_with_version(
+        network: Network,
+        genesis_hash: &Hash32,
+        keypair: &AuthKeypair,
+        endpoint_addr: &EndpointAddr,
+        seq: u64,
+        include_pubkey: bool,
+        software_version: &str,
+    ) -> Self {
         let node_id = keypair.public_key().derive_node_id();
         let iroh_endpoint_id: Hash32 = *endpoint_addr.id.as_bytes();
         let direct_addrs = prioritize_direct_ip_addrs(endpoint_addr.ip_addrs().copied());
+        let ver = if is_valid_software_version(software_version) {
+            software_version.to_string()
+        } else {
+            env!("CARGO_PKG_VERSION").to_string()
+        };
         let mut rec = Self {
             node_id,
             iroh_endpoint_id,
             seq,
             direct_addrs,
+            software_version: ver,
             auth_pubkey_opt: include_pubkey.then(|| keypair.public_key()),
             sig: AuthSig {
                 alg_id: keypair.alg_id(),
@@ -183,6 +224,9 @@ impl SignedEndpointRecord {
         if self.direct_addrs.iter().any(|s| s.len() > 64) {
             return Err("direct_addr too long");
         }
+        if !is_valid_software_version(&self.software_version) {
+            return Err("invalid software_version");
+        }
         if EndpointId::from_bytes(&self.iroh_endpoint_id).is_err() {
             return Err("invalid iroh EndpointId bytes");
         }
@@ -217,13 +261,14 @@ impl CanonicalCbor for SignedEndpointRecord {
                     .map(CborValue::Text)
                     .collect(),
             ),
+            CborValue::text(&self.software_version),
             CborValue::opt(self.auth_pubkey_opt.as_ref(), CanonicalCbor::to_cbor),
             self.sig.to_cbor(),
         ])
     }
 
     fn from_cbor(v: &CborValue) -> Result<Self, CborError> {
-        let a = v.as_array_exact(6)?;
+        let a = v.as_array_exact(7)?;
         let addrs_arr = a[3].as_array()?;
         if addrs_arr.len() > MAX_DIRECT_ADDRS {
             return Err(CborError::ConstraintViolation("direct_addrs > MAX_DIRECT_ADDRS"));
@@ -232,13 +277,18 @@ impl CanonicalCbor for SignedEndpointRecord {
         for s in addrs_arr {
             direct_addrs.push(s.as_str()?.to_string());
         }
+        let software_version = a[4].as_str()?.to_string();
+        if !is_valid_software_version(&software_version) {
+            return Err(CborError::ConstraintViolation("invalid software_version"));
+        }
         Ok(Self {
             node_id: a[0].as_hash32()?,
             iroh_endpoint_id: a[1].as_hash32()?,
             seq: a[2].as_u64()?,
             direct_addrs,
-            auth_pubkey_opt: a[4].as_opt(AuthPubKey::from_cbor)?,
-            sig: AuthSig::from_cbor(&a[5])?,
+            software_version,
+            auth_pubkey_opt: a[5].as_opt(AuthPubKey::from_cbor)?,
+            sig: AuthSig::from_cbor(&a[6])?,
         })
     }
 }
@@ -328,6 +378,18 @@ impl PeerDirectory {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Count advisory `software_version` distribution across active on-chain `roster` nodes.
+    /// Restricting to bonded roster nodes prevents Sybil cardinality spam in telemetry & Prometheus.
+    pub fn roster_version_distribution(&self, roster: &BTreeSet<NodeId>) -> BTreeMap<String, usize> {
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for (nid, rec) in &self.entries {
+            if roster.contains(nid) && is_valid_software_version(&rec.software_version) {
+                *counts.entry(rec.software_version.clone()).or_insert(0) += 1;
+            }
+        }
+        counts
     }
 
     /// Returns all currently cached records whose `node_id` is in `roster` in deterministic
@@ -908,6 +970,69 @@ mod tests {
         assert_eq!(
             local_only,
             vec!["10.0.0.1:9000".to_string(), "127.0.0.1:9000".to_string()]
+        );
+    }
+
+    #[test]
+    fn signed_endpoint_record_carries_signed_semver_and_aggregates_roster_versions() {
+        assert!(is_valid_software_version("1.0.0-rc.17"));
+        assert!(is_valid_software_version("1.0.0+build.42"));
+        assert!(!is_valid_software_version(""));
+        assert!(!is_valid_software_version("1.0.0\"\nfake_metric 99"));
+        assert!(!is_valid_software_version(&"a".repeat(MAX_SOFTWARE_VERSION_LEN + 1)));
+
+        let gh = [0x55; 32];
+        let mut dir = PeerDirectory::new();
+        let mut roster = BTreeSet::new();
+
+        // 2 bonded nodes on 1.0.0-rc.17, 1 bonded node on 1.0.0-rc.18, 1 unbonded node on 9.9.9-spam
+        let specs = [
+            (1u8, "1.0.0-rc.17", true),
+            (2u8, "1.0.0-rc.17", true),
+            (3u8, "1.0.0-rc.18", true),
+            (4u8, "9.9.9-spam", false),
+        ];
+        for (tag, ver, in_roster) in specs {
+            let kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[tag; 32]).unwrap();
+            let ep = iroh::SecretKey::from_bytes(&[tag + 10; 32]).public();
+            let addr = EndpointAddr::from_parts(ep, [TransportAddr::Ip("127.0.0.1:31415".parse().unwrap())]);
+            let mut rec = SignedEndpointRecord::build_signed_with_version(
+                Network::Devnet,
+                &gh,
+                &kp,
+                &addr,
+                1,
+                true,
+                ver,
+            );
+            assert_eq!(rec.software_version, ver);
+            // Round-trip CBOR & verify signature
+            let encoded = rec.encode_canonical();
+            let decoded = SignedEndpointRecord::decode_canonical(&encoded).unwrap();
+            assert_eq!(decoded, rec);
+            decoded
+                .verify(Network::Devnet, &gh, &[SIG_ALG_ED25519], |_| None)
+                .expect("valid signed record must verify");
+
+            // Tampering with software_version MUST break signature verification!
+            rec.software_version = "9.9.9-tampered".into();
+            assert!(
+                rec.verify(Network::Devnet, &gh, &[SIG_ALG_ED25519], |_| None)
+                    .is_err()
+            );
+
+            if in_roster {
+                roster.insert(decoded.node_id);
+            }
+            dir.insert_verified_with_roster(decoded, &roster);
+        }
+
+        let dist = dir.roster_version_distribution(&roster);
+        assert_eq!(dist.get("1.0.0-rc.17"), Some(&2));
+        assert_eq!(dist.get("1.0.0-rc.18"), Some(&1));
+        assert!(
+            !dist.contains_key("9.9.9-spam"),
+            "unbonded Sybil nodes MUST NOT pollute bonded roster version telemetry: {dist:?}"
         );
     }
 }
