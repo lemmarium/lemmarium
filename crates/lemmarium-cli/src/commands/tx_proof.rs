@@ -42,7 +42,6 @@ pub(super) async fn execute_proof_command(command: Commands) -> Result<Value, St
             foundation,
             cu,
             tip,
-            max_fee_qed,
             deps,
             goal_id,
             target_decl,
@@ -55,6 +54,11 @@ pub(super) async fn execute_proof_command(command: Commands) -> Result<Value, St
             peer_rpc,
             allow_unanchored_devnet,
         } => {
+            let defaults = crate::config::resolve_cli_defaults()?;
+            let cu = cu.unwrap_or(defaults.cu.submit_proof);
+            let catalog = catalog.or_else(|| defaults.catalog.clone());
+            let peer_rpc = peer_rpc.or_else(|| defaults.peer_rpc.clone());
+            let foundation = foundation.or_else(|| defaults.foundation.clone());
             let (exp_net, exp_gh) =
                 parse_optional_chain_pins(&rpc, network.as_deref(), genesis_hash.as_deref())?;
             let key_path = resolve_wallet_path(key);
@@ -118,7 +122,7 @@ pub(super) async fn execute_proof_command(command: Commands) -> Result<Value, St
                 tip,
                 canon_bytes.len() as u64,
                 &params,
-                max_fee_qed,
+                Some(defaults.max_fee_qed),
             )?;
 
             let commit_salt_opt = commit_salt
@@ -185,7 +189,6 @@ pub(super) async fn execute_proof_command(command: Commands) -> Result<Value, St
             foundation,
             cu,
             tip,
-            max_fee_qed,
             deps,
             preflight_only,
             wait,
@@ -195,6 +198,11 @@ pub(super) async fn execute_proof_command(command: Commands) -> Result<Value, St
             peer_rpc,
             allow_unanchored_devnet,
         } => {
+            let defaults = crate::config::resolve_cli_defaults()?;
+            let cu = cu.unwrap_or(defaults.cu.submit_patch);
+            let catalog = catalog.or_else(|| defaults.catalog.clone());
+            let peer_rpc = peer_rpc.or_else(|| defaults.peer_rpc.clone());
+            let foundation = foundation.or_else(|| defaults.foundation.clone());
             let (exp_net, exp_gh) =
                 parse_optional_chain_pins(&rpc, network.as_deref(), genesis_hash.as_deref())?;
             let key_path = resolve_wallet_path(key);
@@ -260,7 +268,7 @@ pub(super) async fn execute_proof_command(command: Commands) -> Result<Value, St
                 tip,
                 canon_bytes.len() as u64,
                 &params,
-                max_fee_qed,
+                Some(defaults.max_fee_qed),
             )?;
             let chosen_foundation = foundation
                 .or_else(|| ctx.foundations.into_iter().next())
@@ -311,8 +319,6 @@ pub(super) async fn execute_proof_command(command: Commands) -> Result<Value, St
             foundation,
             cu,
             tip,
-            max_fee_qed,
-            max_sincerity_qed,
             deps,
             preflight_only,
             wait,
@@ -322,6 +328,11 @@ pub(super) async fn execute_proof_command(command: Commands) -> Result<Value, St
             peer_rpc,
             allow_unanchored_devnet,
         } => {
+            let defaults = crate::config::resolve_cli_defaults()?;
+            let cu = cu.unwrap_or(defaults.cu.goal_decompose);
+            let catalog = catalog.or_else(|| defaults.catalog.clone());
+            let peer_rpc = peer_rpc.or_else(|| defaults.peer_rpc.clone());
+            let foundation = foundation.or_else(|| defaults.foundation.clone());
             let (exp_net, exp_gh) =
                 parse_optional_chain_pins(&rpc, network.as_deref(), genesis_hash.as_deref())?;
             let key_path = resolve_wallet_path(key);
@@ -446,14 +457,14 @@ pub(super) async fn execute_proof_command(command: Commands) -> Result<Value, St
                 tip,
                 total_raw,
                 &params,
-                max_fee_qed,
+                Some(defaults.max_fee_qed),
             )?;
             let sincerity_deposit = calc_decompose_sincerity(ctx.ema_base_rate);
-            let sincerity_cap_qed = max_sincerity_qed.unwrap_or(20);
+            let sincerity_cap_qed = defaults.max_sincerity_qed;
             let sincerity_cap_lemma = sincerity_cap_qed.saturating_mul(LEMMA_PER_QED);
             if sincerity_deposit > sincerity_cap_lemma {
                 return Err(format!(
-                    "SECURITY VIOLATION: required sincerity_deposit {sincerity_deposit} lemma exceeds --max-sincerity-qed ({sincerity_cap_qed} QED); pass --max-sincerity-qed <N> to override"
+                    "SECURITY VIOLATION: required sincerity_deposit {sincerity_deposit} lemma exceeds defaults.max_sincerity_qed ({sincerity_cap_qed} QED); run `lemmarium-cli config set max_sincerity_qed <N>` to adjust"
                 ));
             }
             let chosen_foundation = foundation
@@ -504,14 +515,11 @@ pub(super) async fn execute_proof_command(command: Commands) -> Result<Value, St
             foundation,
             evidence_files,
             target_cu,
-            max_bond,
-            max_bond_qed,
-            max_fee,
-            max_fee_qed,
             wait,
             network,
             genesis_hash,
         } => {
+            let defaults = crate::config::resolve_cli_defaults()?;
             let (exp_net, exp_gh) =
                 parse_optional_chain_pins(&rpc, network.as_deref(), genesis_hash.as_deref())?;
             let challenge_kind = parse_challenge_kind(&kind)?;
@@ -573,8 +581,11 @@ pub(super) async fn execute_proof_command(command: Commands) -> Result<Value, St
             let client = RpcClient::new(&rpc);
             let ctx =
                 fetch_submit_context(&client, &kp.wallet_id(), exp_net, exp_gh.as_ref()).await?;
-            let bounded_max_fee =
-                compute_bounded_transfer_max_fee(ctx.transfer_fee, max_fee, max_fee_qed)?;
+            let bounded_max_fee = compute_bounded_transfer_max_fee(
+                ctx.transfer_fee,
+                defaults.max_fee_lemma,
+                Some(defaults.max_fee_qed),
+            )?;
 
             // Resolve target `cu_declared` and `foundation` from RPC state
             let (resolved_target_cu, target_foundation_opt) = if challenge_kind <= 4 {
@@ -627,6 +638,7 @@ pub(super) async fn execute_proof_command(command: Commands) -> Result<Value, St
                     tf
                 }
                 _ => foundation
+                    .or_else(|| defaults.foundation.clone())
                     .or_else(|| ctx.foundations.into_iter().next())
                     .ok_or("no active foundation reported by node")?,
             };
@@ -637,17 +649,19 @@ pub(super) async fn execute_proof_command(command: Commands) -> Result<Value, St
             };
             let required_bond =
                 calc_required_challenge_bond(resolved_target_cu, ctx.ema_base_rate, &params);
-            let bond_cap_qed = max_bond_qed.unwrap_or(50);
+            let bond_cap_qed = defaults.max_bond_qed;
             let bond_cap_lemma = bond_cap_qed.saturating_mul(LEMMA_PER_QED);
-            let signed_max_bond = max_bond.unwrap_or(required_bond);
+            let signed_max_bond = defaults
+                .max_challenge_bond_lemma
+                .unwrap_or(required_bond);
             if signed_max_bond < required_bond {
                 return Err(format!(
-                    "--max-bond {signed_max_bond} < required challenge bond {required_bond} lemma"
+                    "defaults.max_challenge_bond_lemma {signed_max_bond} < required challenge bond {required_bond} lemma; run `lemmarium-cli config set max_challenge_bond_lemma <N>` or `null`"
                 ));
             }
             if signed_max_bond > bond_cap_lemma {
                 return Err(format!(
-                    "SECURITY VIOLATION: challenge bond {signed_max_bond} lemma exceeds --max-bond-qed ({bond_cap_qed} QED); pass --max-bond-qed <N> to override"
+                    "SECURITY VIOLATION: challenge bond {signed_max_bond} lemma exceeds defaults.max_bond_qed ({bond_cap_qed} QED); run `lemmarium-cli config set max_bond_qed <N>` to adjust"
                 ));
             }
 

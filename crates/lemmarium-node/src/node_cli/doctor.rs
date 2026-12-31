@@ -13,7 +13,8 @@ use clap::Args;
 use lemmarium_protocol::types::Network;
 use serde::{Deserialize, Serialize};
 
-use super::{Cli, NetworkArg, VerifierBackendArg, resolve_foundation_dir, resolve_harness_dir};
+use super::config::NodeRuntimeConfig;
+use super::{NetworkArg, VerifierBackendArg, resolve_foundation_dir, resolve_harness_dir};
 
 /// CLI arguments for `lemmarium-node doctor`.
 #[derive(Args, Debug, Clone)]
@@ -599,22 +600,22 @@ pub(crate) fn run_doctor_cli(args: &DoctorArgs) -> Result<(), String> {
 }
 
 /// Run fast fail-closed startup preflight when `lemmarium-node --preflight ...` is passed.
-pub(crate) fn run_startup_preflight(cli: &Cli) -> Result<(), String> {
+pub(crate) fn run_startup_preflight(cfg: &NodeRuntimeConfig) -> Result<(), String> {
     let args = DoctorArgs {
-        network: cli.network,
-        data_dir: cli.data_dir.clone(),
-        harness_dir: cli.harness_dir.clone(),
-        foundation_dir: cli.foundation_dir.clone(),
-        python_bin: cli.python_bin.clone(),
+        network: cfg.network,
+        data_dir: cfg.data_dir.clone(),
+        harness_dir: cfg.harness_dir.clone(),
+        foundation_dir: cfg.foundation_dir.clone(),
+        python_bin: cfg.python_bin.clone(),
         lean_bin: None,
-        archive: cli.is_archive(),
-        no_bwrap: !cli.effective_use_bwrap(),
-        no_cgroup: !cli.effective_use_cgroup(),
+        archive: cfg.is_archive(),
+        no_bwrap: !cfg.effective_use_bwrap(),
+        no_cgroup: !cfg.effective_use_cgroup(),
         skip_smoke: false,
         bench: false,
         json: false,
     };
-    let include_harness = cli.effective_verifier() != VerifierBackendArg::Mock;
+    let include_harness = cfg.effective_verifier() != VerifierBackendArg::Mock;
     let report = evaluate_doctor(&args, include_harness);
     print_human_report(&report);
     if report.ok {

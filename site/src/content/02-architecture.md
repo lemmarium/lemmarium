@@ -71,7 +71,7 @@ Lean 4 支持元编程与外部调用，直接在宿主机执行来路不明的�
    - `--unshare-all --die-with-parent` 切断全部网络（含宿主机 `127.0.0.1`）与可写宿主机路径；
    - `lmr-seccomp-v1` 系统调用白名单阻断内核提权与危险 syscall；
    - `cgroup v2` 硬锁单通道 **`MemoryMax=6G`（`6,144 MiB` RSS）** 与 `TasksMax=48`。
-3. **默认单通道串行（`--verify-lanes 1`）**：配合 `512 MiB` 默认热缓存上限，常规 **8 GiB RAM** 服务器即使在满载重型证明下也保有充裕系统余量，绝不因并发 OOM 抖动；大内存服务器（16 GiB+）可由运维者按需显式调高 `--verify-lanes`。
+3. **默认单通道串行（`node.json` `verifier.verify_lanes = 1`）**：配合 `512 MiB` 默认热缓存上限，常规 **8 GiB RAM** 服务器即使在满载重型证明下也保有充裕系统余量，绝不因并发 OOM 抖动；大内存服务器（16 GiB+）可由运维者在 `node.json` 中按需显式调高 `verifier.verify_lanes`。
 
 ---
 

@@ -3,10 +3,10 @@ set -euo pipefail
 
 # Lemmarium Real Lean 4.36.0 Single-Node End-to-End Verification Script (WSL2 / Linux)
 #
-# Launches a REAL `lemmarium-node --devnet-single-node --verifier sandbox --use-bwrap`
+# Launches a REAL `lemmarium-node --devnet-single-node --verifier sandbox` (with `verifier.use_bwrap = true` in `node.json`)
 # backed by real Lean 4.36.0 C++ kernel + Stripped Mathlib + Lemmarium.Harness + KernelGate + GoalCheck,
 # and drives the full user lifecycle via real `lemmarium-cli`:
-#   1. Boot `lemmarium-node --devnet-single-node --verifier sandbox --use-bwrap` + `/health` & `webui.token` non-leakage
+#   1. Boot `lemmarium-node --config <node.json> --devnet-single-node --verifier sandbox` + `/health` & `webui.token` non-leakage
 #   2. ML-DSA-44 (Alice) & Ed25519 (Bob) offline wallet keygen
 #   3. 0xF0 Devnet Airdrop -> 0x10 QED Transfer -> balance verification
 #   4. 0x01 Proof #1 (Mathlib.Tactic.Ring `by ring`) -> real Lean 4.36.0 PASS + Stub.lean + KernelGate + JMT verify
@@ -54,8 +54,26 @@ done
 
 mkdir -p "$WORK_DIR/node_data" "$WORK_DIR/proofs" "$WORK_DIR/catalog"
 
-echo "[E2E-LEAN] 1. Booting real lemmarium-node (--devnet-single-node --verifier sandbox --use-bwrap)..."
+cat > "$WORK_DIR/node.json" <<EOF
+{
+  "bundles": {
+    "interval_blocks": 2
+  },
+  "verifier": {
+    "backend": "sandbox",
+    "harness_dir": "${HARNESS_DIR}",
+    "use_bwrap": true
+  },
+  "runtime": {
+    "round_timeout_ms": 4000,
+    "max_run_secs": 180
+  }
+}
+EOF
+
+echo "[E2E-LEAN] 1. Booting real lemmarium-node (--config node.json --devnet-single-node --verifier sandbox)..."
 "$NODE_BIN" \
+    --config "$WORK_DIR/node.json" \
     --devnet-single-node \
     --data-dir "$WORK_DIR/node_data" \
     --bind 127.0.0.1:0 \
@@ -64,14 +82,7 @@ echo "[E2E-LEAN] 1. Booting real lemmarium-node (--devnet-single-node --verifier
     --archive \
     --serve-catalog \
     --serve-snapshots \
-    --bundle-interval 2 \
     --export-bundles-on-start \
-    --verifier sandbox \
-    --harness-dir "$HARNESS_DIR" \
-    --use-bwrap \
-    --block-interval-ms 1500 \
-    --round-timeout-ms 4000 \
-    --max-run-secs 180 \
     >"$WORK_DIR/node.stdout.log" 2>"$WORK_DIR/node.stderr.log" &
 NODE_PID=$!
 

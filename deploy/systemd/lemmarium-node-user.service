@@ -7,22 +7,15 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=%h/.local/share/lemmarium
 
-# Default environment (override any value in ~/.config/lemmarium/node.env)
+# Default environment (declarative tuning lives in ~/.config/lemmarium/node.json; override env in ~/.config/lemmarium/node.env)
 Environment=RUST_LOG=info
 Environment=RUST_MIN_STACK=134217728
+Environment=LEMMARIUM_CONFIG=%h/.config/lemmarium/node.json
 Environment=LEMMARIUM_NETWORK=devnet
 Environment=LEMMARIUM_DATA_DIR=%h/.local/share/lemmarium/data
 Environment=LEMMARIUM_HARNESS_DIR=%h/.local/share/lemmarium/harness
 Environment=LEMMARIUM_FOUNDATION_DIR=%h/.local/share/lemmarium/foundation
 Environment=LEMMARIUM_LEAN_BIN=%h/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean
-Environment=LEMMARIUM_GENESIS=%h/.config/lemmarium/genesis.json
-Environment=LEMMARIUM_GENESIS_GOALS=%h/.config/lemmarium/genesis-goals.cbor.zst
-Environment=LEMMARIUM_BOOTSTRAP=%h/.config/lemmarium/bootstrap.toml
-Environment=LEMMARIUM_BIND=0.0.0.0:31415
-Environment=LEMMARIUM_RPC_LISTEN=127.0.0.1:31416
-Environment=LEMMARIUM_ADMIN_LISTEN=127.0.0.1:31417
-Environment=LEMMARIUM_VERIFIER=sandbox
-Environment=LEMMARIUM_STORAGE_MODE=hot
 Environment=LEMMARIUM_EXTRA_ARGS=
 EnvironmentFile=-%h/.config/lemmarium/node.env
 
@@ -35,21 +28,7 @@ ExecStartPre=%h/.local/bin/lemmarium-node doctor \
   --skip-smoke
 
 ExecStart=%h/.local/bin/lemmarium-node \
-  --network ${LEMMARIUM_NETWORK} \
-  --data-dir ${LEMMARIUM_DATA_DIR} \
-  --genesis ${LEMMARIUM_GENESIS} \
-  --genesis-goals ${LEMMARIUM_GENESIS_GOALS} \
-  --bootstrap ${LEMMARIUM_BOOTSTRAP} \
-  --bind ${LEMMARIUM_BIND} \
-  --storage-mode ${LEMMARIUM_STORAGE_MODE} \
-  --verifier ${LEMMARIUM_VERIFIER} \
-  --harness-dir ${LEMMARIUM_HARNESS_DIR} \
-  --foundation-dir ${LEMMARIUM_FOUNDATION_DIR} \
-  --use-bwrap=true \
-  --use-cgroup=true \
-  --rpc-listen ${LEMMARIUM_RPC_LISTEN} \
-  --admin-listen ${LEMMARIUM_ADMIN_LISTEN} \
-  --status-out ${LEMMARIUM_DATA_DIR}/status.json \
+  --config ${LEMMARIUM_CONFIG} \
   ${LEMMARIUM_EXTRA_ARGS}
 
 LimitSTACK=536870912

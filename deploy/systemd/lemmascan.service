@@ -8,14 +8,11 @@ Wants=network-online.target lemmarium-node.service
 Type=simple
 User=lemmarium
 Group=lemmarium
+Environment=LEMMASCAN_CONFIG=/etc/lemmarium/lemmascan.json
+Environment=LEMMASCAN_EXTRA_ARGS=
 EnvironmentFile=-/etc/lemmarium/lemmascan.env
 ExecStart=/usr/local/bin/lemmascan \
-  --rpc ${LEMMASCAN_UPSTREAM_RPC} \
-  --listen ${LEMMASCAN_LISTEN} \
-  --data-dir ${LEMMASCAN_DATA_DIR} \
-  --cors-allow-origin ${LEMMASCAN_CORS_ORIGIN} \
-  --source-cache-mb ${LEMMASCAN_SOURCE_CACHE_MB} \
-  --rate-limit-rps ${LEMMASCAN_RATE_LIMIT_RPS} \
+  --config ${LEMMASCAN_CONFIG} \
   ${LEMMASCAN_EXTRA_ARGS}
 Restart=on-failure
 RestartSec=5s

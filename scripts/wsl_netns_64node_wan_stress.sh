@@ -14,7 +14,7 @@ set -euo pipefail
 #         + 3-peer decentralized cross-region gossip bootstrap (full-directory propagation test).
 #       * `cold`: sparse 3-seed initial dial & gossip bootstrap topology (2 intra-continent + 1 diverse
 #         cross-continent seed per node, with `"preseed_directory": false` in `cluster.json`).
-#   - Tuned per-process Tokio worker threads (`--worker-threads 2`) & WSL2 kernel limits (`inotify/neigh`)
+#   - Tuned per-process Tokio worker threads (`runtime.worker_threads = 2` via `node.json`) & WSL2 kernel limits (`inotify/neigh`)
 #   - `W = 5` rotating BFT witnesses, 1 Byzantine equivocator (`n63`), medium-heavy `~1.54 MiB`
 #     (`400` first-spend `ML-DSA-44` txs, `6 + 2` Cauchy RS-FEC) block at `h = 3`, live double fault
 #     (`kill -9` on 2 nodes + hard EU continental partition) + ext4 SQLite/WAL recovery + heal!
@@ -397,21 +397,30 @@ launch_node() {
         extra_args+=(--cold-discovery)
     fi
 
+    local cfg_file="$WORK_DIR/node_cfg_${idx}_g${gen}.json"
+    cat > "$cfg_file" <<EOF
+{
+  "runtime": {
+    "worker_threads": 2,
+    "max_run_secs": ${max_run_secs}
+  }
+}
+EOF
+
     LAUNCH_TS[$idx]="$(now_epoch_sec)"
     GENERATIONS[$idx]="$gen"
     ip netns exec "lmr64_n${idx}" "$BIN" \
+        --config "$cfg_file" \
         --index "$idx" \
         --cluster "$WORK_DIR/cluster.json" \
         --data-dir "$WORK_DIR/data/n${idx}" \
         --status-out "$WORK_DIR/status/n${idx}.json" \
         --heavy-body-file "$WORK_DIR/heavy_body.cbor" \
-        --worker-threads 2 \
-        --max-run-secs "$max_run_secs" \
         "${extra_args[@]}" > "$WORK_DIR/logs/n${idx}${log_suffix}.log" 2>&1 &
     PIDS[$idx]="$!"
 }
 
-echo "[NETNS-64] Launching 64 independent OS lemmarium-node processes (mode=${DISCOVERY_MODE}, --worker-threads 2, n63=Byzantine)..."
+echo "[NETNS-64] Launching 64 independent OS lemmarium-node processes (mode=${DISCOVERY_MODE}, worker_threads=2, n63=Byzantine)..."
 START_TS=$(date +%s)
 for ((i = 0; i < N_NODES; i++)); do
     OLD_PIDS[$i]=""

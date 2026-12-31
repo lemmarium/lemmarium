@@ -47,6 +47,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 pub(crate) enum Commands {
+    /// Inspect or configure `~/.lemmarium/config.json` safety caps & personal defaults (`show`, `init`, `set`, `reset`)
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
     /// Show or switch active network & default RPC (`devnet` default: https://devnet.lemmarium.org, `mainnet`: https://mainnet.lemmarium.org, `local`: http://127.0.0.1:31416)
     #[command(visible_alias = "net")]
     Network {
@@ -108,18 +113,13 @@ pub(crate) enum Commands {
     Transfer {
         #[arg(long, default_value_t = default_rpc_url())]
         rpc: String,
-        /// Signing wallet keystore (defaults to `~/.lemmarium/wallet.json`)
+        /// Signing wallet keystore (defaults to `config.json` `defaults.wallet` or `~/.lemmarium/wallet.json`)
         #[arg(short = 'k', long)]
         key: Option<PathBuf>,
         #[arg(long)]
         to: String,
         #[arg(long)]
         amount: u64,
-        #[arg(long)]
-        max_fee: Option<u64>,
-        /// Safety ceiling on signed transfer fee in whole QED (default: 5 QED)
-        #[arg(long)]
-        max_fee_qed: Option<u64>,
         #[arg(long)]
         memo: Option<u64>,
         #[arg(long)]
@@ -152,11 +152,6 @@ pub(crate) enum Commands {
         /// Optional explicit bond amount in lemma (defaults to chain `required_bond_lemma`)
         #[arg(long)]
         amount: Option<u64>,
-        #[arg(long)]
-        max_fee: Option<u64>,
-        /// Safety ceiling on signed transfer fee in whole QED (default: 5 QED)
-        #[arg(long)]
-        max_fee_qed: Option<u64>,
         /// Return immediately after RPC acceptance without waiting for block confirmation
         #[arg(long)]
         no_wait: bool,
@@ -197,11 +192,6 @@ pub(crate) enum Commands {
         #[arg(long)]
         amount: Option<u64>,
         #[arg(long)]
-        max_fee: Option<u64>,
-        /// Safety ceiling on signed transfer fee in whole QED (default: 5 QED)
-        #[arg(long)]
-        max_fee_qed: Option<u64>,
-        #[arg(long)]
         wait: bool,
         #[arg(long)]
         network: Option<String>,
@@ -225,12 +215,11 @@ pub(crate) enum Commands {
         escrow: u64,
         #[arg(long)]
         foundation: Option<String>,
-        #[arg(long, default_value_t = 2)]
-        cu: u16,
+        /// Declared compute units (defaults to `config.json` `defaults.cu.goal_create` = `2`)
+        #[arg(long)]
+        cu: Option<u16>,
         #[arg(long, default_value_t = 0)]
         tip: u64,
-        #[arg(long)]
-        max_fee_qed: Option<u64>,
         #[arg(long = "dep")]
         deps: Vec<String>,
         #[arg(long)]
@@ -260,10 +249,6 @@ pub(crate) enum Commands {
         #[arg(long)]
         amount: u64,
         #[arg(long)]
-        max_fee: Option<u64>,
-        #[arg(long)]
-        max_fee_qed: Option<u64>,
-        #[arg(long)]
         wait: bool,
         #[arg(long)]
         network: Option<String>,
@@ -271,6 +256,7 @@ pub(crate) enum Commands {
         genesis_hash: Option<String>,
     },
     /// Canonicalize final proof file, generate/use salt, and submit anti-MEV `0x23 GOAL_COMMIT`
+    /// (window length & deposit/fee guardrails configured in `~/.lemmarium/config.json`)
     GoalCommit {
         #[arg(long, default_value_t = default_rpc_url())]
         rpc: String,
@@ -280,19 +266,9 @@ pub(crate) enum Commands {
         goal_id: String,
         #[arg(long)]
         file: PathBuf,
-        /// Exclusive reveal priority window in blocks (V1 range: 10..=360)
-        #[arg(long, default_value_t = 10)]
-        window_blocks: u64,
         /// Optional 64-hex salt (CSPRNG generated if omitted)
         #[arg(long)]
         salt: Option<String>,
-        /// Optional max deposit ceiling in lemma (defaults to exact required deposit)
-        #[arg(long)]
-        max_deposit: Option<u64>,
-        #[arg(long)]
-        max_fee: Option<u64>,
-        #[arg(long)]
-        max_fee_qed: Option<u64>,
         #[arg(long)]
         wait: bool,
         #[arg(long)]
@@ -312,13 +288,11 @@ pub(crate) enum Commands {
         file: PathBuf,
         #[arg(long)]
         foundation: Option<String>,
-        #[arg(long, default_value_t = 1)]
-        cu: u16,
+        /// Declared compute units (defaults to `config.json` `defaults.cu.submit_proof` = `1`)
+        #[arg(long)]
+        cu: Option<u16>,
         #[arg(long, default_value_t = 0)]
         tip: u64,
-        /// Safety ceiling on estimated compile fee + tip in whole QED (default: 5 QED)
-        #[arg(long)]
-        max_fee_qed: Option<u64>,
         /// Repeatable upstream module dependency lock: `--dep <MOD_NAME>=<TX_CID_HEX>`
         #[arg(long = "dep")]
         deps: Vec<String>,
@@ -365,13 +339,11 @@ pub(crate) enum Commands {
         file: PathBuf,
         #[arg(long)]
         foundation: Option<String>,
-        #[arg(long, default_value_t = 2)]
-        cu: u16,
+        /// Declared compute units (defaults to `config.json` `defaults.cu.submit_patch` = `2`)
+        #[arg(long)]
+        cu: Option<u16>,
         #[arg(long, default_value_t = 0)]
         tip: u64,
-        /// Safety ceiling on estimated compile fee + tip in whole QED (default: 5 QED)
-        #[arg(long)]
-        max_fee_qed: Option<u64>,
         /// Repeatable upstream module dependency lock: `--dep <MOD_NAME>=<TX_CID_HEX>`
         #[arg(long = "dep")]
         deps: Vec<String>,
@@ -410,16 +382,11 @@ pub(crate) enum Commands {
         subgoals: Vec<String>,
         #[arg(long)]
         foundation: Option<String>,
-        #[arg(long, default_value_t = 5)]
-        cu: u16,
+        /// Declared compute units (defaults to `config.json` `defaults.cu.goal_decompose` = `5`)
+        #[arg(long)]
+        cu: Option<u16>,
         #[arg(long, default_value_t = 0)]
         tip: u64,
-        /// Safety ceiling on estimated compile fee + tip in whole QED (default: 5 QED)
-        #[arg(long)]
-        max_fee_qed: Option<u64>,
-        /// Safety ceiling on `sincerity_deposit_lemma` in whole QED (default: 20 QED)
-        #[arg(long)]
-        max_sincerity_qed: Option<u64>,
         /// Repeatable upstream module dependency lock: `--dep <MOD_NAME>=<TX_CID_HEX>`
         #[arg(long = "dep")]
         deps: Vec<String>,
@@ -459,16 +426,6 @@ pub(crate) enum Commands {
         /// Optional explicit target CU (used if RPC cannot report `cu_declared` for a kind-5 rejected tx)
         #[arg(long)]
         target_cu: Option<u16>,
-        /// Optional explicit `max_bond_lemma` ceiling (defaults to exact `calc_required_challenge_bond`)
-        #[arg(long)]
-        max_bond: Option<u64>,
-        /// Safety ceiling on required challenge bond in whole QED (default: 50 QED)
-        #[arg(long)]
-        max_bond_qed: Option<u64>,
-        #[arg(long)]
-        max_fee: Option<u64>,
-        #[arg(long)]
-        max_fee_qed: Option<u64>,
         #[arg(long)]
         wait: bool,
         #[arg(long)]
@@ -569,6 +526,27 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         action: AdminAction,
     },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub(crate) enum ConfigAction {
+    /// Display the effective `~/.lemmarium/config.json` settings
+    Show,
+    /// Initialize `~/.lemmarium/config.json` with documented default guardrails
+    Init {
+        /// Overwrite existing config file
+        #[arg(long)]
+        force: bool,
+    },
+    /// Update a `defaults.*` setting (e.g. `config set max_fee_qed 10`, `config set commit_window_blocks 15`)
+    Set {
+        /// Setting key (`max_fee_qed`, `max_sincerity_qed`, `max_bond_qed`, `commit_window_blocks`, `max_fee_lemma`, `max_commit_deposit_lemma`, `max_challenge_bond_lemma`, `wallet`, `catalog`, `peer_rpc`, `foundation`, `cu.submit_proof`, `cu.goal_create`, `cu.submit_patch`, `cu.goal_decompose`)
+        key: String,
+        /// New value (use `null` or `none` to clear optional keys)
+        value: String,
+    },
+    /// Reset `defaults` back to built-in safety guardrails (preserves active network profile)
+    Reset,
 }
 
 #[derive(Subcommand)]

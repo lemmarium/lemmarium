@@ -47,6 +47,7 @@ use crate::node_cli::cluster::{
     ClusterConfig, build_cluster_genesis_and_peers, build_heavy_mldsa_airdrop_body,
     run_cluster_node,
 };
+use crate::node_cli::config::{NodeRuntimeConfig, resolve_runtime_config, run_config_cli};
 use crate::node_cli::doctor::{run_doctor_cli, run_startup_preflight};
 use crate::node_cli::init_network::{run_init_devnet_cli, run_init_network_cli, run_keygen_cli};
 use crate::node_cli::join::{JoinExecution, prepare_join_execution};
@@ -54,7 +55,7 @@ use crate::node_cli::keys::{
     BootstrapConfig, load_bootstrap_config, load_genesis_file, load_genesis_goals_file,
     load_or_create_node_keys, load_recovery_bundle, load_recovery_toml,
 };
-use crate::node_cli::{Cli, NodeCommand, validate_early_cli};
+use crate::node_cli::{Cli, NodeCommand, validate_early_config};
 
 pub(crate) struct AttachedServices {
     rpc: Option<RpcServerHandle>,
@@ -82,15 +83,15 @@ impl AttachedServices {
 
 pub(crate) async fn attach_services(
     node: &LiveP2pNode,
-    cli: &Cli,
+    cfg: &NodeRuntimeConfig,
     data_dir: &Path,
 ) -> Result<AttachedServices, String> {
-    if let Some(mib) = cli.hot_cache_mib {
+    if let Some(mib) = cfg.hot_cache_mib {
         let bytes = (mib as usize).saturating_mul(1024 * 1024);
         node.set_hot_cache_max_bytes(bytes);
     }
 
-    let bundle_cfg = cli.effective_bundle_config();
+    let bundle_cfg = cfg.effective_bundle_config();
     if bundle_cfg.serve_snapshots
         || bundle_cfg.serve_catalog
         || bundle_cfg.bundle_interval != DEFAULT_BUNDLE_INTERVAL_BLOCKS
@@ -99,7 +100,7 @@ pub(crate) async fn attach_services(
         node.configure_bundles(bundle_cfg.clone());
     }
 
-    let export_task = if cli.export_bundles_on_start
+    let export_task = if cfg.export_bundles_on_start
         && (bundle_cfg.serve_snapshots || bundle_cfg.serve_catalog)
     {
         let handle = node.handle();
@@ -142,7 +143,7 @@ pub(crate) async fn attach_services(
         None
     };
 
-    let rpc = if let Some(addr) = cli.rpc_listen {
+    let rpc = if let Some(addr) = cfg.rpc_listen {
         let srv = start_public_rpc_server(addr, node.handle()).await?;
         eprintln!("[lemmarium-node] Public RPC listening on {}", srv.base_url());
         Some(srv)
@@ -150,7 +151,7 @@ pub(crate) async fn attach_services(
         None
     };
 
-    let admin = if let Some(addr) = cli.admin_listen {
+    let admin = if let Some(addr) = cfg.admin_listen {
         let token_path = data_dir.join("webui.token");
         let srv = start_admin_rpc_server(addr, token_path.clone(), node.handle()).await?;
         // SECURITY INVARIANT (`SPEC-05 §6`): NEVER print the bearer token itself!
@@ -164,7 +165,7 @@ pub(crate) async fn attach_services(
         None
     };
 
-    let metrics = if let Some(addr) = cli.metrics_listen {
+    let metrics = if let Some(addr) = cfg.metrics_listen {
         if !addr.ip().is_loopback() {
             eprintln!(
                 "[lemmarium-node][WARN] --metrics-listen {addr} is non-loopback; prefer 127.0.0.1:31418 behind a private scrape tunnel or firewall"
@@ -383,11 +384,16 @@ pub(crate) async fn run_event_loop(
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut cli = Cli::parse();
 
-    // Operator utility subcommands (`doctor`, `keygen`, `init-network`, `init-devnet`) execute
-    // synchronously without touching daemon locks or spawning a Tokio runtime; `join` resolves
-    // installed paths & public genesis, then either enables systemd (`--daemon`) or runs normally.
+    // Operator utility subcommands (`config`, `doctor`, `keygen`, `init-network`, `init-devnet`)
+    // execute synchronously without touching daemon locks or spawning a Tokio runtime; `join`
+    // resolves installed paths & public genesis, then either enables systemd (`--daemon`) or runs.
+    let mut join_runtime_cfg: Option<NodeRuntimeConfig> = None;
     if let Some(cmd) = cli.command.take() {
         match cmd {
+            NodeCommand::Config(args) => {
+                run_config_cli(&args)?;
+                return Ok(());
+            }
             NodeCommand::Doctor(args) => {
                 run_doctor_cli(&args)?;
                 return Ok(());
@@ -406,21 +412,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             NodeCommand::Join(args) => match prepare_join_execution(&args)? {
                 JoinExecution::DaemonStarted => return Ok(()),
-                JoinExecution::Foreground(join_cli) => {
-                    cli = *join_cli;
+                JoinExecution::Foreground(run_cfg) => {
+                    join_runtime_cfg = Some(*run_cfg);
                 }
             },
         }
     }
 
-    let validated = validate_early_cli(&cli)?;
-    if cli.preflight {
-        run_startup_preflight(&cli)?;
+    let cfg = match join_runtime_cfg {
+        Some(c) => c,
+        None => resolve_runtime_config(&cli)?,
+    };
+
+    let validated = validate_early_config(&cfg)?;
+    if cfg.preflight {
+        run_startup_preflight(&cfg)?;
     }
 
     // Fast pre-generation mode for `--cluster` 64+ process WAN stress suites
-    if let Some(out_path) = &cli.gen_heavy_body {
-        let cluster_path = cli
+    if let Some(out_path) = &cfg.gen_heavy_body {
+        let cluster_path = cfg
             .cluster
             .as_ref()
             .ok_or("--gen-heavy-body requires --cluster <PATH>")?;
@@ -447,17 +458,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
     rt_builder.enable_all();
-    if let Some(wt) = cli.worker_threads {
+    if let Some(wt) = cfg.worker_threads {
         rt_builder.worker_threads(wt.max(1));
         rt_builder.max_blocking_threads((wt * 4).clamp(4, 16));
     }
     let rt = rt_builder.build()?;
 
-    if let Some(cluster_path) = cli.cluster.clone() {
-        rt.block_on(run_cluster_node(cli, cluster_path, validated.verifier))
+    if let Some(cluster_path) = cfg.cluster.clone() {
+        rt.block_on(run_cluster_node(cfg, cluster_path, validated.verifier))
     } else {
         rt.block_on(run_standalone_node(
-            cli,
+            cfg,
             validated.reward_wallet,
             validated.trusted_checkpoint,
             validated.verifier,
@@ -492,12 +503,12 @@ fn persist_devnet_genesis(data_dir: &Path, genesis: &GenesisConfig) -> Result<()
 }
 
 async fn run_standalone_node(
-    cli: Cli,
+    cfg: NodeRuntimeConfig,
     reward_wallet_opt: Option<WalletId>,
     trusted_cp_opt: Option<(u64, Hash32)>,
     verifier: Arc<dyn ProofVerifier>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if !cli.devnet_single_node && cli.genesis.is_none() {
+    if !cfg.devnet_single_node && cfg.genesis.is_none() {
         return Err(
             "missing network genesis: pass --devnet-single-node for an instant local 1-node Devnet, \
              --genesis <PATH> to join a multi-node network, or --cluster <PATH> for cluster stress testing"
@@ -505,21 +516,21 @@ async fn run_standalone_node(
         );
     }
 
-    let network: Network = cli.network.into();
-    let is_archive = cli.is_archive();
+    let network: Network = cfg.network.into();
+    let is_archive = cfg.is_archive();
 
     // Fail fast before creating keys or mutating `<data_dir>` if another instance already holds
     // the exclusive writer lock (`#06`). Hold this pre-flight guard through key initialization and
     // drop it right before handing long-lived ownership to `LiveP2pNode::start_with_verifier`.
-    let preflight_lock = DataDirLock::acquire(&cli.data_dir)?;
+    let preflight_lock = DataDirLock::acquire(&cfg.data_dir)?;
 
     let (auth_keypair, bls_secret, iroh_secret) =
-        load_or_create_node_keys(&cli.data_dir, cli.key_alg)?;
+        load_or_create_node_keys(&cfg.data_dir, cfg.key_alg)?;
     let my_nid = auth_keypair.public_key().derive_node_id();
     let reward_wallet = reward_wallet_opt
         .unwrap_or_else(|| sha256(&[b"lemmarium-reward-wallet-".as_slice(), &my_nid].concat()));
 
-    let (genesis, genesis_goals, params, bootstrap_cfg) = if cli.devnet_single_node {
+    let (genesis, genesis_goals, params, bootstrap_cfg) = if cfg.devnet_single_node {
         let goals = vec![GenesisGoalEntry {
             goal_id: "devnet/welcome".into(),
             title: "Devnet Welcome Seed Goal".into(),
@@ -538,10 +549,10 @@ async fn run_standalone_node(
             .map(|(k, v)| (k.as_slice(), v.as_slice()))
             .collect();
 
-        // #27: Embed canonical SPEC-01:706 8th-slot `DevnetOverrides { allow_single_node_bootstrap: Some(true) }`
-        // into the persisted `<data_dir>/genesis.cbor` and derive `params` via the exact same
-        // `GenesisConfig::derive_protocol_params()` path used by `--genesis`, so re-importing the
-        // exported `genesis.cbor` reproduces 100% identical consensus parameters & State[0]!
+        // #27: Embed canonical SPEC-01:706 8th-slot `DevnetOverrides` (`allow_single_node_bootstrap`
+        // + `block_duration_sec = 2`) into the persisted `<data_dir>/genesis.cbor` and derive
+        // `params` via `GenesisConfig::derive_protocol_params()`, so re-importing the exported
+        // `genesis.cbor` reproduces 100% identical block cadence, consensus parameters, and State[0]!
         let genesis = GenesisConfig {
             version: 1,
             network: Network::Devnet,
@@ -557,17 +568,15 @@ async fn run_standalone_node(
             genesis_goals_merkle_root: merkle_root(&goal_refs),
             devnet_overrides: Some(DevnetOverrides {
                 allow_single_node_bootstrap: Some(true),
+                block_duration_sec: Some(2),
                 ..Default::default()
             }),
         };
-        let mut params = genesis
+        let params = genesis
             .derive_protocol_params()
             .map_err(|e| format!("devnet single-node genesis derivation failed: {e:?}"))?;
-        if let Some(ep) = cli.export_profile {
-            params.export_profile = ep;
-        }
         (genesis, goals, params, BootstrapConfig::empty())
-    } else if let Some(genesis_path) = &cli.genesis {
+    } else if let Some(genesis_path) = &cfg.genesis {
         let genesis = load_genesis_file(genesis_path)?;
         if genesis.network != network {
             return Err(format!(
@@ -576,7 +585,7 @@ async fn run_standalone_node(
             )
             .into());
         }
-        let goals = match &cli.genesis_goals {
+        let goals = match &cfg.genesis_goals {
             Some(p) => load_genesis_goals_file(p)?,
             None => Vec::new(),
         };
@@ -585,7 +594,7 @@ async fn run_standalone_node(
         let params = genesis
             .derive_protocol_params()
             .map_err(|e| format!("genesis parameter derivation failed: {e:?}"))?;
-        let bootstrap_cfg = match &cli.bootstrap {
+        let bootstrap_cfg = match &cfg.bootstrap {
             Some(p) => load_bootstrap_config(p)?,
             None => BootstrapConfig::empty(),
         };
@@ -602,10 +611,10 @@ async fn run_standalone_node(
 
     // #09: Load optional `--recovery-bundle` (`Vec<RecoveryTuple>`) and/or `--recovery` (`recovery.toml`).
     let mut initial_recoveries: Vec<RecoveryTuple> = Vec::new();
-    if let Some(bundle_path) = &cli.recovery_bundle {
+    if let Some(bundle_path) = &cfg.recovery_bundle {
         initial_recoveries.extend(load_recovery_bundle(bundle_path)?);
     }
-    if let Some(rec_path) = &cli.recovery {
+    if let Some(rec_path) = &cfg.recovery {
         let rec = load_recovery_toml(rec_path)?;
         if !initial_recoveries.iter().any(|existing| existing == &rec) {
             initial_recoveries.push(rec);
@@ -634,13 +643,13 @@ async fn run_standalone_node(
         );
     }
 
-    let block_interval_ms = cli
-        .block_interval_ms
-        .unwrap_or(if cli.devnet_single_node { 2_000 } else { 60_000 });
-    let max_auto_height = if cli.max_height == 0 {
+    // Network block cadence is strictly Genesis-locked (`params.block_duration_sec`); never
+    // overridable per-node via CLI or `node.json`.
+    let block_interval_ms = params.block_duration_sec.max(1).saturating_mul(1_000);
+    let max_auto_height = if cfg.max_height == 0 {
         u64::MAX
     } else {
-        cli.max_height
+        cfg.max_height
     };
     let bootstrap_eps: Vec<EndpointId> = bootstrap_peers
         .iter()
@@ -668,14 +677,14 @@ async fn run_standalone_node(
                 bls_secret,
                 iroh_secret,
                 is_archive,
-                data_dir: Some(cli.data_dir.clone()),
-                round_timeout: Duration::from_millis(cli.round_timeout_ms),
+                data_dir: Some(cfg.data_dir.clone()),
+                round_timeout: Duration::from_millis(cfg.round_timeout_ms),
                 block_interval: Duration::from_millis(block_interval_ms),
                 auto_produce_blocks: true,
                 max_auto_height,
                 byzantine: ByzantineMode::Honest,
                 transport: P2pTransportMode::UdpWithRelay {
-                    bind_addr: cli.bind,
+                    bind_addr: cfg.bind,
                     static_lookup: lookup,
                     relay_mode,
                 },
@@ -683,13 +692,13 @@ async fn run_standalone_node(
             bootstrap_eps,
             initial_recoveries,
             verifier,
-            cli.verify_lanes,
+            cfg.verify_lanes,
         )
         .await?,
     );
 
-    if cli.devnet_single_node
-        && let Err(e) = persist_devnet_genesis(&cli.data_dir, &genesis)
+    if cfg.devnet_single_node
+        && let Err(e) = persist_devnet_genesis(&cfg.data_dir, &genesis)
     {
         if let Ok(owned) = Arc::try_unwrap(node) {
             owned.shutdown().await;
@@ -703,18 +712,19 @@ async fn run_standalone_node(
         }
     }
 
-    let services = attach_services(&node, &cli, &cli.data_dir).await?;
+    let services = attach_services(&node, &cfg, &cfg.data_dir).await?;
 
     eprintln!(
-        "[lemmarium-node] Started | network={:?} verifier={:?} verify_lanes={} node_id={} endpoint_id={} archive={} serve_catalog={} serve_snapshots={} genesis_hash={}",
+        "[lemmarium-node] Started | network={:?} verifier={:?} verify_lanes={} block_duration_sec={} node_id={} endpoint_id={} archive={} serve_catalog={} serve_snapshots={} genesis_hash={}",
         network,
-        cli.verifier,
-        cli.verify_lanes,
+        cfg.effective_verifier(),
+        cfg.verify_lanes,
+        block_interval_ms / 1_000,
         hex::encode(node.node_id()),
         node.endpoint_id(),
         is_archive,
-        cli.serve_catalog || cli.serve_snapshots,
-        cli.serve_snapshots,
+        cfg.serve_catalog || cfg.serve_snapshots,
+        cfg.serve_snapshots,
         hex::encode(genesis.genesis_hash())
     );
 
@@ -729,12 +739,12 @@ async fn run_standalone_node(
         None
     };
 
-    let deadline = cli
+    let deadline = cfg
         .max_run_secs
         .filter(|&s| s > 0)
         .map(|s| Instant::now() + Duration::from_secs(s));
 
-    run_event_loop(&node, cli.status_out.as_deref(), deadline).await;
+    run_event_loop(&node, cfg.status_out.as_deref(), deadline).await;
 
     if let Some(t) = dial_task {
         t.abort();
@@ -844,10 +854,11 @@ mod tests {
             "127.0.0.1:0",
         ])
         .unwrap();
-        let validated = validate_early_cli(&cli).unwrap();
+        let cfg = resolve_runtime_config(&cli).unwrap();
+        let validated = validate_early_config(&cfg).unwrap();
 
         let err = run_standalone_node(
-            cli,
+            cfg,
             validated.reward_wallet,
             validated.trusted_checkpoint,
             validated.verifier,
@@ -1089,26 +1100,27 @@ mod tests {
         let dir = temp_main_dir("audit27_reimport");
 
         // Phase 1: Start via `--devnet-single-node`, wait for block h >= 1, then shut down cleanly!
+        let cfg1_path = dir.join("phase1.json");
+        fs::write(
+            &cfg1_path,
+            r#"{ "runtime": { "round_timeout_ms": 1000, "max_height": 1, "max_run_secs": 4 } }"#,
+        )
+        .unwrap();
         let cli1 = Cli::try_parse_from([
             "lemmarium-node",
+            "--config",
+            cfg1_path.to_str().unwrap(),
             "--devnet-single-node",
             "--data-dir",
             dir.to_str().unwrap(),
             "--bind",
             "127.0.0.1:0",
-            "--block-interval-ms",
-            "200",
-            "--round-timeout-ms",
-            "1000",
-            "--max-height",
-            "1",
-            "--max-run-secs",
-            "3",
         ])
         .unwrap();
-        let val1 = validate_early_cli(&cli1).unwrap();
+        let cfg1 = resolve_runtime_config(&cli1).unwrap();
+        let val1 = validate_early_config(&cfg1).unwrap();
         run_standalone_node(
-            cli1,
+            cfg1,
             val1.reward_wallet,
             val1.trusted_checkpoint,
             val1.verifier,
@@ -1123,18 +1135,29 @@ mod tests {
             loaded_gen
                 .devnet_overrides
                 .as_ref()
-                .is_some_and(|ov| ov.allow_single_node_bootstrap == Some(true)),
-            "persisted genesis.cbor must embed SPEC-01:706 allow_single_node_bootstrap override"
+                .is_some_and(|ov| ov.allow_single_node_bootstrap == Some(true)
+                    && ov.block_duration_sec == Some(2)),
+            "persisted genesis.cbor must embed SPEC-01:706 allow_single_node_bootstrap + block_duration_sec overrides"
         );
         let derived_params = loaded_gen.derive_protocol_params().unwrap();
         assert!(derived_params.allow_single_node_bootstrap);
         assert_eq!(derived_params.min_genesis_nodes, 1);
+        assert_eq!(derived_params.block_duration_sec, 2);
 
         // Phase 2: Restart on the SAME data_dir using ONLY `--network devnet --genesis <genesis.cbor>`
-        // (NO `--devnet-single-node` and NO `--genesis-goals`!), verify it advances past h=1 to h >= 2!
+        // (NO `--devnet-single-node` and NO `--genesis-goals`!), verify it derives 2s cadence from
+        // genesis.cbor and advances past h=1 to h >= 2!
         let status_path = dir.join("status_phase2.json");
+        let cfg2_path = dir.join("phase2.json");
+        fs::write(
+            &cfg2_path,
+            r#"{ "runtime": { "round_timeout_ms": 1000, "max_height": 3, "max_run_secs": 6 } }"#,
+        )
+        .unwrap();
         let cli2 = Cli::try_parse_from([
             "lemmarium-node",
+            "--config",
+            cfg2_path.to_str().unwrap(),
             "--network",
             "devnet",
             "--genesis",
@@ -1143,21 +1166,14 @@ mod tests {
             dir.to_str().unwrap(),
             "--bind",
             "127.0.0.1:0",
-            "--block-interval-ms",
-            "200",
-            "--round-timeout-ms",
-            "1000",
-            "--max-height",
-            "3",
-            "--max-run-secs",
-            "4",
             "--status-out",
             status_path.to_str().unwrap(),
         ])
         .unwrap();
-        let val2 = validate_early_cli(&cli2).unwrap();
+        let cfg2 = resolve_runtime_config(&cli2).unwrap();
+        let val2 = validate_early_config(&cfg2).unwrap();
         run_standalone_node(
-            cli2,
+            cfg2,
             val2.reward_wallet,
             val2.trusted_checkpoint,
             val2.verifier,

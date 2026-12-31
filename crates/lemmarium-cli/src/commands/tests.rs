@@ -1405,6 +1405,21 @@ fn block2_cli_parsers_for_challenge_kind_subgoal_and_all_new_subcommands() {
     assert_eq!(crate::config::LOCAL_RPC_URL, "http://127.0.0.1:31416");
     let expected_rpc = crate::default_rpc_url();
 
+    assert!(crate::Cli::try_parse_from(["lemmarium-cli", "config", "show"]).is_ok());
+    assert!(crate::Cli::try_parse_from(["lemmarium-cli", "config", "init", "--force"]).is_ok());
+    assert!(crate::Cli::try_parse_from(["lemmarium-cli", "config", "set", "max_fee_qed", "10"]).is_ok());
+    assert!(crate::Cli::try_parse_from(["lemmarium-cli", "config", "reset"]).is_ok());
+    // Stripped repetitive guardrail flags must no longer parse on CLI
+    assert!(crate::Cli::try_parse_from([
+        "lemmarium-cli", "send", "--to", &"cc".repeat(32), "--amount", "1000", "--max-fee-qed", "5"
+    ]).is_err());
+    assert!(crate::Cli::try_parse_from([
+        "lemmarium-cli", "goal-commit", "--goal-id", "g/1", "--file", "p.lean", "--window-blocks", "10"
+    ]).is_err());
+    assert!(crate::Cli::try_parse_from([
+        "lemmarium-cli", "proof-challenge", "--kind", "1", "--target-tx-cid", &"bb".repeat(32), "--max-bond-qed", "50"
+    ]).is_err());
+
     assert!(crate::Cli::try_parse_from(["lemmarium-cli", "network"]).is_ok());
     assert!(crate::Cli::try_parse_from(["lemmarium-cli", "network", "mainnet"]).is_ok());
     assert!(crate::Cli::try_parse_from(["lemmarium-cli", "network", "use", "devnet"]).is_ok());

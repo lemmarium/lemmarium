@@ -1,4 +1,5 @@
-//! Persistent `lemmarium-cli` network profile & default RPC endpoint configuration.
+//! Persistent `lemmarium-cli` network profile, default RPC endpoint, and safety guardrail
+//! defaults (`~/.lemmarium/config.json` or `$LEMMARIUM_CONFIG`).
 //!
 //! Built-in network profiles:
 //! - `devnet`  (current release default) -> `https://devnet.lemmarium.org`
@@ -19,6 +20,8 @@ use lemmarium_protocol::types::Network;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::ConfigAction;
+
 /// Built-in official Devnet public JSON-RPC / WebSocket endpoint.
 pub const DEVNET_RPC_URL: &str = "https://devnet.lemmarium.org";
 /// Built-in official Mainnet public JSON-RPC / WebSocket endpoint.
@@ -30,6 +33,11 @@ pub const LOCAL_RPC_URL: &str = "http://127.0.0.1:31416";
 
 /// Default active network profile for the current release (`devnet`).
 pub const DEFAULT_NETWORK_PROFILE: CliNetworkProfile = CliNetworkProfile::Devnet;
+
+pub const DEFAULT_MAX_FEE_QED: u64 = 5;
+pub const DEFAULT_MAX_SINCERITY_QED: u64 = 20;
+pub const DEFAULT_MAX_BOND_QED: u64 = 50;
+pub const DEFAULT_COMMIT_WINDOW_BLOCKS: u64 = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -88,12 +96,126 @@ pub fn infer_protocol_network_from_rpc(rpc: &str) -> Option<Network> {
     }
 }
 
+/// Default CU budgets used when `--cu` is omitted on compile transactions.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CliDefaultCu {
+    pub submit_proof: u16,
+    pub goal_create: u16,
+    pub submit_patch: u16,
+    pub goal_decompose: u16,
+}
+
+impl Default for CliDefaultCu {
+    fn default() -> Self {
+        Self {
+            submit_proof: 1,
+            goal_create: 2,
+            submit_patch: 2,
+            goal_decompose: 5,
+        }
+    }
+}
+
+/// Declarative safety guardrails & personal defaults stored in `~/.lemmarium/config.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CliDefaults {
+    /// Safety ceiling on signed transfer / compile fees in whole QED (default `5`).
+    pub max_fee_qed: u64,
+    /// Safety ceiling on `0x22 GOAL_DECOMPOSE` sincerity deposit in whole QED (default `20`).
+    pub max_sincerity_qed: u64,
+    /// Safety ceiling on `0x02 PROOF_CHALLENGE` bond in whole QED (default `50`).
+    pub max_bond_qed: u64,
+    /// Exclusive reveal priority window in blocks for `0x23 GOAL_COMMIT` (`1..=360`; default `10`).
+    pub commit_window_blocks: u64,
+    /// Optional explicit transfer `max_fee_lemma` ceiling (overrides `2 * rpc_transfer_fee` when set).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_fee_lemma: Option<u64>,
+    /// Optional explicit `0x23 GOAL_COMMIT` `max_deposit_lemma` ceiling.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_commit_deposit_lemma: Option<u64>,
+    /// Optional explicit `0x02 PROOF_CHALLENGE` `max_bond_lemma` ceiling.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_challenge_bond_lemma: Option<u64>,
+    /// Optional default wallet keystore path (overridden by `--key` or `$LEMMARIUM_WALLET`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wallet: Option<PathBuf>,
+    /// Optional default local catalog directory (overridden by `--catalog`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog: Option<PathBuf>,
+    /// Optional default independent peer RPC URL (overridden by `--peer-rpc`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_rpc: Option<String>,
+    /// Optional default foundation string (overridden by `--foundation`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub foundation: Option<String>,
+    /// Per-command default CU declarations used when `--cu` is omitted.
+    pub cu: CliDefaultCu,
+}
+
+impl Default for CliDefaults {
+    fn default() -> Self {
+        Self {
+            max_fee_qed: DEFAULT_MAX_FEE_QED,
+            max_sincerity_qed: DEFAULT_MAX_SINCERITY_QED,
+            max_bond_qed: DEFAULT_MAX_BOND_QED,
+            commit_window_blocks: DEFAULT_COMMIT_WINDOW_BLOCKS,
+            max_fee_lemma: None,
+            max_commit_deposit_lemma: None,
+            max_challenge_bond_lemma: None,
+            wallet: None,
+            catalog: None,
+            peer_rpc: None,
+            foundation: None,
+            cu: CliDefaultCu::default(),
+        }
+    }
+}
+
+impl CliDefaults {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.max_fee_qed == 0 {
+            return Err("defaults.max_fee_qed must be >= 1".into());
+        }
+        if self.max_sincerity_qed == 0 {
+            return Err("defaults.max_sincerity_qed must be >= 1".into());
+        }
+        if self.max_bond_qed == 0 {
+            return Err("defaults.max_bond_qed must be >= 1".into());
+        }
+        if !(1..=360).contains(&self.commit_window_blocks) {
+            return Err(format!(
+                "defaults.commit_window_blocks must be within 1..=360, got {}",
+                self.commit_window_blocks
+            ));
+        }
+        for (name, val) in [
+            ("defaults.cu.submit_proof", self.cu.submit_proof),
+            ("defaults.cu.goal_create", self.cu.goal_create),
+            ("defaults.cu.submit_patch", self.cu.submit_patch),
+            ("defaults.cu.goal_decompose", self.cu.goal_decompose),
+        ] {
+            if !(1..=300).contains(&val) {
+                return Err(format!("{name} must be within 1..=300, got {val}"));
+            }
+        }
+        if let Some(ref peer) = self.peer_rpc {
+            validate_rpc_url(peer)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CliConfig {
     pub version: u8,
     pub network: CliNetworkProfile,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rpc_override: Option<String>,
+    #[serde(default)]
+    pub defaults: CliDefaults,
 }
 
 impl Default for CliConfig {
@@ -102,6 +224,7 @@ impl Default for CliConfig {
             version: 1,
             network: DEFAULT_NETWORK_PROFILE,
             rpc_override: None,
+            defaults: CliDefaults::default(),
         }
     }
 }
@@ -174,10 +297,12 @@ pub fn load_config(path: &Path) -> Result<Option<CliConfig>, String> {
     if let Some(ref ov) = cfg.rpc_override {
         validate_rpc_url(ov)?;
     }
+    cfg.defaults.validate()?;
     Ok(Some(cfg))
 }
 
 pub fn save_config(path: &Path, cfg: &CliConfig) -> Result<(), String> {
+    cfg.defaults.validate()?;
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -191,6 +316,11 @@ pub fn save_config(path: &Path, cfg: &CliConfig) -> Result<(), String> {
     let body = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
     fs::write(path, format!("{body}\n"))
         .map_err(|e| format!("failed to write CLI config '{}': {e}", path.display()))
+}
+
+pub fn resolve_cli_defaults() -> Result<CliDefaults, String> {
+    let path = default_config_path();
+    Ok(load_config(&path)?.unwrap_or_default().defaults)
 }
 
 pub fn resolve_network_config_at(
@@ -291,7 +421,6 @@ pub(crate) fn execute_network_command_at(
     let normalized_target = target.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let normalized_name = name.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
-    // Read-only inspect mode: `network`, `network show`, `network status`, `network list`
     if normalized_target.is_none() && rpc.is_none() {
         return show_status();
     }
@@ -314,7 +443,6 @@ pub(crate) fn execute_network_command_at(
 
     let (next_network, next_rpc_override) = match normalized_target {
         None => {
-            // `lemmarium-cli network --rpc <URL>` updates custom RPC on current profile
             let validated = validate_rpc_url(rpc.as_deref().unwrap())?;
             (current.network, Some(validated))
         }
@@ -355,6 +483,7 @@ pub(crate) fn execute_network_command_at(
         version: 1,
         network: next_network,
         rpc_override: next_rpc_override,
+        defaults: current.defaults,
     };
     save_config(path, &updated)?;
 
@@ -385,6 +514,154 @@ pub(crate) fn execute_network_command_at(
     Ok(out)
 }
 
+fn is_clear_sentinel(val: &str) -> bool {
+    matches!(
+        val.trim().to_ascii_lowercase().as_str(),
+        "null" | "none" | "unset" | ""
+    )
+}
+
+fn parse_u64_key(key: &str, raw: &str) -> Result<u64, String> {
+    raw.trim()
+        .parse::<u64>()
+        .map_err(|e| format!("invalid integer for '{key}': '{raw}' ({e})"))
+}
+
+fn parse_u16_key(key: &str, raw: &str) -> Result<u16, String> {
+    raw.trim()
+        .parse::<u16>()
+        .map_err(|e| format!("invalid integer for '{key}': '{raw}' ({e})"))
+}
+
+pub(crate) fn apply_config_set(cfg: &mut CliConfig, key: &str, value: &str) -> Result<(), String> {
+    let norm_key = key.trim().strip_prefix("defaults.").unwrap_or(key.trim());
+    match norm_key {
+        "max_fee_qed" => cfg.defaults.max_fee_qed = parse_u64_key(norm_key, value)?,
+        "max_sincerity_qed" => cfg.defaults.max_sincerity_qed = parse_u64_key(norm_key, value)?,
+        "max_bond_qed" => cfg.defaults.max_bond_qed = parse_u64_key(norm_key, value)?,
+        "commit_window_blocks" => {
+            cfg.defaults.commit_window_blocks = parse_u64_key(norm_key, value)?;
+        }
+        "max_fee_lemma" => {
+            cfg.defaults.max_fee_lemma = if is_clear_sentinel(value) {
+                None
+            } else {
+                Some(parse_u64_key(norm_key, value)?)
+            };
+        }
+        "max_commit_deposit_lemma" => {
+            cfg.defaults.max_commit_deposit_lemma = if is_clear_sentinel(value) {
+                None
+            } else {
+                Some(parse_u64_key(norm_key, value)?)
+            };
+        }
+        "max_challenge_bond_lemma" => {
+            cfg.defaults.max_challenge_bond_lemma = if is_clear_sentinel(value) {
+                None
+            } else {
+                Some(parse_u64_key(norm_key, value)?)
+            };
+        }
+        "wallet" => {
+            cfg.defaults.wallet = if is_clear_sentinel(value) {
+                None
+            } else {
+                Some(PathBuf::from(value.trim()))
+            };
+        }
+        "catalog" => {
+            cfg.defaults.catalog = if is_clear_sentinel(value) {
+                None
+            } else {
+                Some(PathBuf::from(value.trim()))
+            };
+        }
+        "peer_rpc" => {
+            cfg.defaults.peer_rpc = if is_clear_sentinel(value) {
+                None
+            } else {
+                Some(validate_rpc_url(value)?)
+            };
+        }
+        "foundation" => {
+            cfg.defaults.foundation = if is_clear_sentinel(value) {
+                None
+            } else {
+                Some(value.trim().to_string())
+            };
+        }
+        "cu.submit_proof" => cfg.defaults.cu.submit_proof = parse_u16_key(norm_key, value)?,
+        "cu.goal_create" => cfg.defaults.cu.goal_create = parse_u16_key(norm_key, value)?,
+        "cu.submit_patch" => cfg.defaults.cu.submit_patch = parse_u16_key(norm_key, value)?,
+        "cu.goal_decompose" => cfg.defaults.cu.goal_decompose = parse_u16_key(norm_key, value)?,
+        other => {
+            return Err(format!(
+                "unknown config key '{other}' (supported: max_fee_qed, max_sincerity_qed, max_bond_qed, \
+                 commit_window_blocks, max_fee_lemma, max_commit_deposit_lemma, max_challenge_bond_lemma, \
+                 wallet, catalog, peer_rpc, foundation, cu.submit_proof, cu.goal_create, cu.submit_patch, cu.goal_decompose)"
+            ));
+        }
+    }
+    cfg.defaults.validate()
+}
+
+pub fn execute_config_command(action: ConfigAction) -> Result<Value, String> {
+    let path = default_config_path();
+    execute_config_command_at(&path, action)
+}
+
+pub(crate) fn execute_config_command_at(path: &Path, action: ConfigAction) -> Result<Value, String> {
+    match action {
+        ConfigAction::Show => {
+            let exists = path.is_file();
+            let cfg = load_config(path)?.unwrap_or_default();
+            Ok(json!({
+                "config_path": path.display().to_string(),
+                "exists": exists,
+                "effective_rpc_url": cfg.effective_rpc_url(),
+                "config": cfg,
+            }))
+        }
+        ConfigAction::Init { force } => {
+            if path.exists() && !force {
+                return Err(format!(
+                    "refusing to overwrite existing '{}' (pass --force to replace)",
+                    path.display()
+                ));
+            }
+            let cfg = CliConfig::default();
+            save_config(path, &cfg)?;
+            Ok(json!({
+                "initialized": true,
+                "config_path": path.display().to_string(),
+                "config": cfg,
+            }))
+        }
+        ConfigAction::Set { key, value } => {
+            let mut cfg = load_config(path)?.unwrap_or_default();
+            apply_config_set(&mut cfg, &key, &value)?;
+            save_config(path, &cfg)?;
+            Ok(json!({
+                "updated": true,
+                "key": key,
+                "config_path": path.display().to_string(),
+                "defaults": cfg.defaults,
+            }))
+        }
+        ConfigAction::Reset => {
+            let mut cfg = load_config(path)?.unwrap_or_default();
+            cfg.defaults = CliDefaults::default();
+            save_config(path, &cfg)?;
+            Ok(json!({
+                "reset": true,
+                "config_path": path.display().to_string(),
+                "defaults": cfg.defaults,
+            }))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -407,13 +684,11 @@ mod tests {
     fn default_network_is_devnet_and_switch_persists_across_profiles() {
         let path = temp_config_path("switch");
 
-        // Fresh environment defaults to devnet -> https://devnet.lemmarium.org
         let init = resolve_network_config_at(&path, None, None);
         assert_eq!(init.network, CliNetworkProfile::Devnet);
         assert_eq!(init.rpc_url, DEVNET_RPC_URL);
         assert_eq!(init.source, "default");
 
-        // `network mainnet` persists mainnet -> https://mainnet.lemmarium.org
         let sw = execute_network_command_at(&path, None, None, Some("mainnet".into()), None, None)
             .unwrap();
         assert_eq!(sw["switched"], true);
@@ -426,7 +701,6 @@ mod tests {
         assert_eq!(after_main.rpc_url, MAINNET_RPC_URL);
         assert_eq!(after_main.source, "config");
 
-        // `network use local` switches cleanly to http://127.0.0.1:31416
         let sw_local = execute_network_command_at(
             &path,
             None,
@@ -439,7 +713,6 @@ mod tests {
         assert_eq!(sw_local["active_network"], "local");
         assert_eq!(sw_local["rpc_url"], LOCAL_RPC_URL);
 
-        // Custom RPC override works and is cleared on clean `network devnet`
         let sw_custom = execute_network_command_at(
             &path,
             None,
@@ -457,7 +730,6 @@ mod tests {
         assert_eq!(sw_clean["rpc_url"], DEVNET_RPC_URL);
         assert!(sw_clean.get("rpc_override").is_none());
 
-        // Environment variables take precedence over saved config
         let env_net = resolve_network_config_at(&path, None, Some("mainnet"));
         assert_eq!(env_net.network, CliNetworkProfile::Mainnet);
         assert_eq!(env_net.rpc_url, MAINNET_RPC_URL);
@@ -468,7 +740,6 @@ mod tests {
         assert_eq!(env_rpc.rpc_url, "http://127.0.0.1:18545");
         assert_eq!(env_rpc.source, "env:LEMMARIUM_RPC");
 
-        // Official RPC domains automatically infer strict cross-network safety pins
         assert_eq!(
             infer_protocol_network_from_rpc("https://devnet.lemmarium.org/"),
             Some(Network::Devnet)
@@ -482,6 +753,83 @@ mod tests {
             Some(Network::Testnet)
         );
         assert_eq!(infer_protocol_network_from_rpc("http://127.0.0.1:31416"), None);
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn cli_config_defaults_init_set_reset_and_backward_compat() {
+        let path = temp_config_path("defaults");
+
+        // Backward compatibility: legacy config.json without `defaults` loads cleanly
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, r#"{ "version": 1, "network": "devnet" }"#).unwrap();
+        let loaded = load_config(&path).unwrap().unwrap();
+        assert_eq!(loaded.defaults, CliDefaults::default());
+
+        // `config set` updates guardrails & CU defaults and validates bounds
+        execute_config_command_at(
+            &path,
+            ConfigAction::Set {
+                key: "max_fee_qed".into(),
+                value: "12".into(),
+            },
+        )
+        .unwrap();
+        execute_config_command_at(
+            &path,
+            ConfigAction::Set {
+                key: "commit_window_blocks".into(),
+                value: "25".into(),
+            },
+        )
+        .unwrap();
+        execute_config_command_at(
+            &path,
+            ConfigAction::Set {
+                key: "cu.submit_proof".into(),
+                value: "4".into(),
+            },
+        )
+        .unwrap();
+        let after_set = load_config(&path).unwrap().unwrap();
+        assert_eq!(after_set.defaults.max_fee_qed, 12);
+        assert_eq!(after_set.defaults.commit_window_blocks, 25);
+        assert_eq!(after_set.defaults.cu.submit_proof, 4);
+
+        // Switching networks preserves `defaults`
+        execute_network_command_at(&path, None, None, Some("local".into()), None, None).unwrap();
+        let after_net = load_config(&path).unwrap().unwrap();
+        assert_eq!(after_net.network, CliNetworkProfile::Local);
+        assert_eq!(after_net.defaults.max_fee_qed, 12);
+
+        // Out-of-range values fail closed
+        assert!(
+            execute_config_command_at(
+                &path,
+                ConfigAction::Set {
+                    key: "commit_window_blocks".into(),
+                    value: "361".into(),
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            execute_config_command_at(
+                &path,
+                ConfigAction::Set {
+                    key: "max_fee_qed".into(),
+                    value: "0".into(),
+                }
+            )
+            .is_err()
+        );
+
+        // `config reset` restores built-in defaults while preserving network profile
+        execute_config_command_at(&path, ConfigAction::Reset).unwrap();
+        let after_reset = load_config(&path).unwrap().unwrap();
+        assert_eq!(after_reset.network, CliNetworkProfile::Local);
+        assert_eq!(after_reset.defaults, CliDefaults::default());
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }

@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{attach_services, run_event_loop};
 
-use super::Cli;
+use super::config::NodeRuntimeConfig;
 
 fn default_true() -> bool {
     true
@@ -193,14 +193,14 @@ pub(crate) fn build_cluster_genesis_and_peers_scoped(
 }
 
 pub(crate) async fn run_cluster_node(
-    cli: Cli,
+    cfg: NodeRuntimeConfig,
     cluster_path: PathBuf,
     verifier: Arc<dyn ProofVerifier>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let cluster: ClusterConfig = serde_json::from_slice(&fs::read(&cluster_path)?)?;
-    let my_idx = cli.index.ok_or("missing --index for --cluster mode")?;
-    let max_run_secs = cli.max_run_secs.unwrap_or(120);
-    let preseed_dir = cluster.preseed_directory && !cli.cold_discovery;
+    let my_idx = cfg.index.ok_or("missing --index for --cluster mode")?;
+    let max_run_secs = cfg.max_run_secs.unwrap_or(120);
+    let preseed_dir = cluster.preseed_directory && !cfg.cold_discovery;
 
     let my_spec = cluster
         .nodes
@@ -247,8 +247,8 @@ pub(crate) async fn run_cluster_node(
                 auth_keypair: my_auth,
                 bls_secret: my_bls,
                 iroh_secret: my_iroh_sk,
-                is_archive: my_spec.is_archive || cli.is_archive(),
-                data_dir: Some(cli.data_dir.clone()),
+                is_archive: my_spec.is_archive || cfg.is_archive(),
+                data_dir: Some(cfg.data_dir.clone()),
                 round_timeout: Duration::from_millis(cluster.round_timeout_ms),
                 block_interval: Duration::from_millis(cluster.block_interval_ms),
                 auto_produce_blocks: true,
@@ -265,7 +265,7 @@ pub(crate) async fn run_cluster_node(
         .await?,
     );
 
-    let services = attach_services(&node, &cli, &cli.data_dir).await?;
+    let services = attach_services(&node, &cfg, &cfg.data_dir).await?;
 
     // Register known endpoints: full cluster when `preseed_dir == true` (pre-seeded propagation
     // benchmark), or ONLY sparse `gossip_bootstrap ∪ peers` when `preseed_dir == false` (`#32` cold discovery)!
@@ -292,7 +292,7 @@ pub(crate) async fn run_cluster_node(
         && cluster.heavy_block_tx_count > 0
         && node.latest_height() < cluster.heavy_block_height
     {
-        let heavy_body = if let Some(path) = &cli.heavy_body_file {
+        let heavy_body = if let Some(path) = &cfg.heavy_body_file {
             let raw = fs::read(path)?;
             BlockBody::decode_canonical(&raw).map_err(|e| format!("decode heavy body: {e:?}"))?
         } else {
@@ -359,7 +359,7 @@ pub(crate) async fn run_cluster_node(
         Some(Instant::now() + Duration::from_secs(max_run_secs))
     };
 
-    run_event_loop(&node, cli.status_out.as_deref(), deadline).await;
+    run_event_loop(&node, cfg.status_out.as_deref(), deadline).await;
 
     dial_task.abort();
     services.shutdown().await;

@@ -25,7 +25,7 @@
 3. **16 层目标树与 Mode-2 跨路线归功**：支持递归拆题（`0x22 GOAL_DECOMPOSE`，当场校验柯里化桥接证明 $Q_1 \to \dots \to Q_m \to P$）、抗抢跑两步承诺（`0x23 GOAL_COMMIT`）与沿真实有效依赖图溯源的逐 `1 lemma` 守恒归功。
 4. **独立复审庭与原地依赖图自愈（`0x03 PROOF_PATCH`）**：高额悬赏挂钩冷静期与 5-of-4 独立复审庭；坏根一旦被保持相同接口哈希的新证明替换，整棵受污染下游依赖树单块内自动切换为 `HEALED`。
 5. **零 ZK 轻量逐节点封存（DRG + Sloth-256 PoRep）**：Archive DA 节点以 `32 MiB` Sector 与节点专属延迟编码永久保存全量 Lean 原文，每 5 块接受热见证人 `3 µs` 无状态抽检。
-6. **低门槛硬件、后量子敏捷与无币治理**：单核沙盒默认单通道串行（`--verify-lanes 1`、`MemoryMax=6G`、`512 MiB` 热缓存），普通 **8 GiB RAM** Linux 云服务器即可稳定运行；默认使用 NIST FIPS 204 **`ML-DSA-44`** 后量子签名与 1 活跃节点 1 票的无币 80% 盲计票治理。
+6. **低门槛硬件、后量子敏捷与无币治理**：单核沙盒默认单通道串行（`node.json` `verifier.verify_lanes = 1`、`MemoryMax=6G`、`512 MiB` 热缓存），普通 **8 GiB RAM** Linux 云服务器即可稳定运行；默认使用 NIST FIPS 204 **`ML-DSA-44`** 后量子签名与 1 活跃节点 1 票的无币 80% 盲计票治理。
 
 ---
 
@@ -38,7 +38,7 @@
 | **创世导出档位 (`export_profile`)** | `0`（`PROP_ONLY`） | 仅允许导出 `1..=128` 条公开 `: Prop` 定理/引理 |
 | **计量单位** | `1 QED = 1,000,000,000 lemma` | 所有链上金额与费率以 `u64` 整数 `lemma` 精确计算 |
 | **出块节奏与终局性** | **60 秒 / 块** · 即时终局 | Tendermint-Lite BFT，`W ∈ {4, 5}`，无概率分叉 |
-| **默认沙盒资源墙** | 单通道 `6 GiB` RSS · `--verify-lanes 1` | `bwrap + lmr-seccomp-v1 + cgroup v2` 硬隔离 |
+| **默认沙盒资源墙** | 单通道 `6 GiB` RSS · `verify_lanes = 1` | `bwrap + lmr-seccomp-v1 + cgroup v2` 硬隔离 |
 | **节点质押底仓（`0x11 NODE_BOND`）** | 创世底线 `25 QED` | 抗女巫纯经济底仓，优雅退网后 24 小时原路退还 |
 | **单核基准红线（`doctor --bench`）** | `≤ 2,449 ms/CU` | 目标参考基线 `2,041 ms/CU` |
 | **默认签名算法** | **`ML-DSA-44`**（Ed25519 兼容保留） | 17 域严格隔离，含 `BLS12-381` RFC 9380 每块 VRF 揭示 |

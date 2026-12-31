@@ -1,0 +1,36 @@
+{
+  "network": "devnet",
+  "data_dir": "/var/lib/lemmarium/data",
+  "genesis": "/etc/lemmarium/genesis.cbor",
+  "genesis_goals": "/etc/lemmarium/genesis-goals.cbor.zst",
+  "bootstrap": "/etc/lemmarium/bootstrap.toml",
+  "storage_mode": "hot",
+  "key_alg": "mldsa44",
+  "preflight": true,
+  "status_out": "/var/lib/lemmarium/data/status.json",
+  "listen": {
+    "p2p_udp": "0.0.0.0:31415",
+    "rpc": "127.0.0.1:31416",
+    "admin": "127.0.0.1:31417",
+    "metrics": "127.0.0.1:31418"
+  },
+  "storage": {
+    "hot_cache_mib": 512
+  },
+  "bundles": {
+    "serve_snapshots": false,
+    "serve_catalog": true,
+    "export_on_start": false,
+    "interval_blocks": 360,
+    "chunk_bytes": 1048576
+  },
+  "verifier": {
+    "backend": "sandbox",
+    "harness_dir": "/opt/lemmarium/harness",
+    "foundation_dir": "/var/lib/lemmarium/foundation",
+    "python_bin": "python3",
+    "use_bwrap": true,
+    "use_cgroup": true,
+    "verify_lanes": 1
+  }
+}

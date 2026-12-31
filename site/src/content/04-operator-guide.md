@@ -12,8 +12,8 @@
 
 | 节点角色 | CPU（`x86_64` 高单核 IPC） | 内存 (RAM) | 磁盘 (NVMe SSD) | 内存与通道配置说明 |
 | :--- | :--- | :--- | :--- | :--- |
-| **早期 Devnet 轻负载节点** | 2–4 核 | **8 GiB** | 30 GiB+ | 默认 `--verify-lanes 1`（单通道串行 `MemoryMax=6G`）+ `512 MiB` 热缓存，稳定不 OOM |
-| **生产热验证节点 (Hot)** | 4–8 核 | **8–16 GiB**（底线 8 GiB） | 100 GiB+ | 含 `bwrap + lmr-seccomp-v1 + cgroup v2`；仅在 `16+ GiB` 服务器上显式调高 `--verify-lanes` |
+| **早期 Devnet 轻负载节点** | 2–4 核 | **8 GiB** | 30 GiB+ | 默认 `verifier.verify_lanes = 1`（单通道串行 `MemoryMax=6G`）+ `512 MiB` 热缓存，稳定不 OOM |
+| **生产热验证节点 (Hot)** | 4–8 核 | **8–16 GiB**（底线 8 GiB） | 100 GiB+ | 含 `bwrap + lmr-seccomp-v1 + cgroup v2`；仅在 `16+ GiB` 服务器上于 `node.json` 显式调高 `verifier.verify_lanes` |
 | **生产归档节点 (Archive DA)** | 4–8 核 | **8–16 GiB**（推荐 16 GiB） | 250 GiB–1 TB+ | 永久保存源文本 Sector 与 PoRep 证明；若同机跑 `lemmascan` 建议 16 GiB |
 
 **专属端口规划（`31415` π 系列，避开以太坊 `8545/8546/9000` 与 Prometheus `9100`）**：

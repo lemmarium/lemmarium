@@ -1695,6 +1695,7 @@ async fn test_m3_rpc_03_standalone_lemmarium_node_binary_startup_flags_and_cli_e
     assert!(help_out.status.success(), "lemmarium-node --help failed");
     let help_txt = String::from_utf8_lossy(&help_out.stdout);
     for flag in [
+        "--config",
         "--data-dir",
         "--network",
         "--bind",
@@ -1707,17 +1708,32 @@ async fn test_m3_rpc_03_standalone_lemmarium_node_binary_startup_flags_and_cli_e
         "--admin-listen",
         "--serve-snapshots",
         "--serve-catalog",
-        "--bundle-interval",
         "--export-bundles-on-start",
         "--devnet-single-node",
         "--verifier",
         "--harness-dir",
-        "--use-bwrap",
         "--cluster",
     ] {
         assert!(
             help_txt.contains(flag),
             "lemmarium-node --help missing expected flag '{flag}'"
+        );
+    }
+    for removed_flag in [
+        "--block-interval-ms",
+        "--round-timeout-ms",
+        "--bundle-interval",
+        "--bundle-chunk-bytes",
+        "--verify-lanes",
+        "--use-bwrap",
+        "--use-cgroup",
+        "--hot-cache-mib",
+        "--max-run-secs",
+        "--worker-threads",
+    ] {
+        assert!(
+            !help_txt.contains(removed_flag),
+            "lemmarium-node --help must no longer expose removed tuning flag '{removed_flag}'"
         );
     }
 
@@ -1763,8 +1779,26 @@ async fn test_m3_rpc_03_standalone_lemmarium_node_binary_startup_flags_and_cli_e
     let stdout_file = std::fs::File::create(&stdout_log).unwrap();
     let stderr_file = std::fs::File::create(&stderr_log).unwrap();
 
+    let node_cfg_path = root_dir.join("node.json");
+    std::fs::write(
+        &node_cfg_path,
+        r#"{
+  "bundles": {
+    "interval_blocks": 2
+  },
+  "runtime": {
+    "round_timeout_ms": 2000,
+    "max_run_secs": 45
+  }
+}
+"#,
+    )
+    .unwrap();
+
     let mut child = tokio::process::Command::new(&node_bin)
         .args([
+            "--config",
+            &node_cfg_path.to_string_lossy(),
             "--devnet-single-node",
             "--data-dir",
             &data_dir.to_string_lossy(),
@@ -1777,15 +1811,7 @@ async fn test_m3_rpc_03_standalone_lemmarium_node_binary_startup_flags_and_cli_e
             "--archive",
             "--serve-catalog",
             "--serve-snapshots",
-            "--bundle-interval",
-            "2",
             "--export-bundles-on-start",
-            "--block-interval-ms",
-            "300",
-            "--round-timeout-ms",
-            "2000",
-            "--max-run-secs",
-            "45",
         ])
         .stdout(std::process::Stdio::from(stdout_file))
         .stderr(std::process::Stdio::from(stderr_file))

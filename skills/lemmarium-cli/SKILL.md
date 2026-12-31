@@ -14,7 +14,7 @@ Use this skill when acting as a **researcher, wallet user, or autonomous Lean 4.
 3. **Always use your own namespace `U_<hex16>.<ModName>`**, where `<hex16>` is the first 16 lowercase hex chars of your `wallet_id` (from `wallet info`).
 4. **Always anchor fees with `--catalog <DIR>`** (or `--peer-rpc`) on Testnet/Mainnet. Only use `--allow-unanchored-devnet` on local devnet smoke tests.
 5. **Protect non-trivial bounties against front-running**: submit `goal-commit` first, wait for inclusion, then reveal with `submit-proof --commit-salt <HEX64>`.
-6. **Units**: `1 QED = 1_000_000_000 lemma`. All CLI `--amount`, `--escrow`, and `--max-fee` flags take integer `lemma` (`--max-fee-qed` takes whole QED, default `5`).
+6. **Units & Guardrails**: `1 QED = 1_000_000_000 lemma`. All CLI `--amount` and `--escrow` flags take integer `lemma`. Safety ceilings (`max_fee_qed` default `5`, `max_sincerity_qed` default `20`, `max_bond_qed` default `50`) and `commit_window_blocks` (default `10`) are persisted in `~/.lemmarium/config.json` and adjusted via `lemmarium-cli config set <key> <value>` (inspect with `lemmarium-cli config show`).
 
 ---
 
@@ -43,9 +43,9 @@ lemmarium-cli balance
 # 3. Devnet faucet (0xF0 — alias for `airdrop`, strictly devnet-only)
 lemmarium-cli faucet --wait
 
-# 4. Transfer QED (alias for `transfer`; amount in lemma, 1 QED = 1000000000)
+# 4. Transfer QED (alias for `transfer`; amount in lemma, 1 QED = 1000000000; fee cap from `config.json` `defaults.max_fee_qed`)
 lemmarium-cli send \
-  --to "$RECIPIENT_WALLET_ID" --amount 1000000000 --max-fee-qed 5 --wait
+  --to "$RECIPIENT_WALLET_ID" --amount 1000000000 --wait
 ```
 
 ---
@@ -151,9 +151,9 @@ Inspect the JSON output before proceeding:
 ### Step 3: Anti-MEV Commit (`goal-commit`) + Submit (`submit-proof`)
 
 ```bash
-# 1. Lock anti-front-run commit window (10..=360 blocks; skip only for zero/tiny bounties)
+# 1. Lock anti-front-run commit window (default 10 blocks; customize via `lemmarium-cli config set commit_window_blocks 15`)
 COMMIT_JSON=$(lemmarium-cli goal-commit \
-  --goal-id "<GOAL_ID>" --file proof.lean --window-blocks 15 --wait)
+  --goal-id "<GOAL_ID>" --file proof.lean --wait)
 COMMIT_SALT=$(printf '%s' "$COMMIT_JSON" | jq -r '.commit_salt_hex')
 
 # 2. Submit verified proof on-chain

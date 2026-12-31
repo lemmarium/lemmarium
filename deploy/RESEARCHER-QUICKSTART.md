@@ -96,9 +96,9 @@ lemmarium-cli check \
 > **高额悬赏防抢跑 (`0x23 GOAL_COMMIT`)**：对于大额悬赏题，先跑 `goal-commit` 锁定优先揭示窗口，拿到 `commit_salt_hex` 后再带 `--commit-salt` 提交 `submit-proof`。
 
 ```bash
-# （可选，大额悬赏防 MEV 抢跑；默认读 ~/.lemmarium/wallet.json 与当前 network 的 RPC）
+# （可选，大额悬赏防 MEV 抢跑；默认读 ~/.lemmarium/wallet.json 与 ~/.lemmarium/config.json 的 defaults.commit_window_blocks = 10）
 lemmarium-cli goal-commit \
-  --goal-id devnet/01-binomial-cube --file ./proof.lean --window-blocks 10 --wait
+  --goal-id devnet/01-binomial-cube --file ./proof.lean --wait
 
 # 提交证明（可同时引用上游已确认模块 --dep ModName=<TX_CID>）
 lemmarium-cli submit-proof \

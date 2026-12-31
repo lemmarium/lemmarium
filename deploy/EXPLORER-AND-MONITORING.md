@@ -30,23 +30,18 @@ Starter Prometheus scrape & alert rules are provided in `deploy/prometheus/prome
 
 ## 2. Run the Headless `lemmascan` API Server
 
-`lemmascan` connects to the local Archive DA node over loopback (`http://127.0.0.1:31416`), indexes structured chain state (blocks, txs, goals, active stubs, roster/archive status) into its own WAL SQLite database, and proxies immutable `lmr_getSource` reads through a bounded in-memory LRU cache (`--source-cache-mb`).
+`lemmascan` connects to the local Archive DA node over loopback (`http://127.0.0.1:31416`), indexes structured chain state (blocks, txs, goals, active stubs, roster/archive status) into its own WAL SQLite database, and proxies immutable `lmr_getSource` reads through a bounded in-memory LRU cache (`source_cache_mb` in `lemmascan.json`).
 
 ```bash
-lemmascan \
-  --rpc http://127.0.0.1:31416 \
-  --listen 127.0.0.1:8080 \
-  --data-dir /var/lib/lemmascan \
-  --cors-allow-origin '*' \
-  --source-cache-mb 128 \
-  --rate-limit-rps 60 \
-  --network devnet \
-  --enable-devnet-faucet \
-  --faucet-cooldown-secs 300
+# Generate starter declarative config (`source_cache_mb`, `rate_limit_rps`, `poll_interval_ms`, `faucet`)
+lemmascan --init-config /etc/lemmarium/lemmascan.json
+
+# Run with declarative config (add `--enable-devnet-faucet` on Devnet if desired)
+lemmascan --config /etc/lemmarium/lemmascan.json
 ```
 
 Put Caddy or Nginx in front of `127.0.0.1:8080` to terminate TLS (e.g. `https://api.devnet.lemmascan.org`; see `deploy/caddy/Caddyfile.example`).
-A hardened systemd unit and env file are provided in `deploy/systemd/lemmascan.service` and `deploy/systemd/lemmascan.env.example`.
+A hardened systemd unit, JSON config template, and env file are provided in `deploy/systemd/lemmascan.service`, `deploy/systemd/lemmascan.json.example`, and `deploy/systemd/lemmascan.env.example`.
 
 ### Key Explorer API Endpoints (`/api/v1/*`)
 

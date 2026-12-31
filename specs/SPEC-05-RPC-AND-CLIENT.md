@@ -45,7 +45,7 @@
 | **`POST /`** | `application/json`（JSON-RPC 2.0） | 承载 §3 全部 **11 个**业务方法；支持单对象请求与批量数组 Batch（**单批硬顶 `1 ..= 20` 条**，单条请求体硬顶 `256 KiB`，Batch 整包硬顶 `1 MiB`）；天然绕过代理默认 GET 缓存 |
 | **`GET /ws`** | WebSocket（同构 JSON-RPC 2.0 帧） | 承载 §3.5 的 **3 个**实时订阅方法与块头/交易状态推送通知；文本帧硬顶 `16 KiB` |
 | **`GET /health`** | `application/json` | 极简存活探针（给 Docker / systemd / 负载均衡 `curl`），仅返 `{ ok, chain_halted, latest_height }`；正常返 `200 OK`，链停等（`< 4` 独立席或无活跃底座）返 `503 Service Unavailable` |
-| **`GET /bundles/{kind}/{height}/chunk/{index}`** | `application/octet-stream` | 统一静态下载 `≤ 1 MiB` 冷启动分片，其中 `kind ∈ { "state", "goals", "stubs" }`（`state` 需开启 `--serve-snapshots`；`goals / stubs` 需开启 `--serve-catalog` 或 `--serve-snapshots`）。**节点仅按本地周期（如 `--bundle-interval 360` 每 6 小时或每 1 Epoch `1,440` 块）滚动导出并保留最近 `1 ..= 2` 个检查点高度（不支持查询任意历史高度，未保留高度直返 `404`）**；URL 显式带精确 `{height}`（从清单读取）专门防止下载中途跨周期换代导致分片撕裂，并兼容 `--trusted-checkpoint <H_cp>:<sha256>` 精确锚定 |
+| **`GET /bundles/{kind}/{height}/chunk/{index}`** | `application/octet-stream` | 统一静态下载 `≤ 1 MiB` 冷启动分片，其中 `kind ∈ { "state", "goals", "stubs" }`（`state` 需开启 `--serve-snapshots`；`goals / stubs` 需开启 `--serve-catalog` 或 `--serve-snapshots`）。**节点仅按本地周期（如 `node.json` `bundles.interval_blocks = 360` 每 6 小时或每 1 Epoch `1,440` 块）滚动导出并保留最近 `1 ..= 2` 个检查点高度（不支持查询任意历史高度，未保留高度直返 `404`）**；URL 显式带精确 `{height}`（从清单读取）专门防止下载中途跨周期换代导致分片撕裂，并兼容 `--trusted-checkpoint <H_cp>:<sha256>` 精确锚定 |
 
 > **安全红线**：`--rpc-listen` 端口严格**零管理写操作**，绝不挂载任何 `admin_*` 方法或配置变更路由（详见 §6）。
 
@@ -167,7 +167,7 @@
 
 ### 4.2 平行冷启动目录包 Schema、滚动检查点与零信任验真
 
-为不拖慢新节点 10 秒共识冷启动，`goals` 与 `stubs` 包独立于 `state` 共识快照存在。开启 `--serve-catalog` / `--serve-snapshots` 的节点按本地周期（例如默认 `--bundle-interval 360` 每 6 小时，或每 1 Epoch `1,440` 块）导出并**滚动保留最近 `1 ..= 2` 个检查点**（为正在下载前一份包的客户端提供完整宽限期，绝不撕裂）：
+为不拖慢新节点 10 秒共识冷启动，`goals` 与 `stubs` 包独立于 `state` 共识快照存在。开启 `--serve-catalog` / `--serve-snapshots` 的节点按本地周期（例如 `node.json` 默认 `bundles.interval_blocks = 360` 每 6 小时，或每 1 Epoch `1,440` 块）导出并**滚动保留最近 `1 ..= 2` 个检查点**（为正在下载前一份包的客户端提供完整宽限期，绝不撕裂）：
 
 1. **全量题库包 `GoalBundle`（`kind = "goals"`，万题仅 `~2–5 MB`）**：
    ```text

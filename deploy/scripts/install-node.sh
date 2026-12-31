@@ -253,12 +253,32 @@ if [[ "$HARNESS_SRC_REAL" != "$HARNESS_DST_REAL" ]]; then
 fi
 
 cp -f "${DEPLOY_SRC}/systemd/${UNIT_FILE}" "$UNIT_DST"
+if [[ ! -f "${CFG_DIR}/node.json" ]]; then
+  CFG_INIT_ARGS=(config init --out "${CFG_DIR}/node.json" --network "$NETWORK")
+  [[ "$ARCHIVE" -eq 1 ]] && CFG_INIT_ARGS+=(--archive)
+  "${BIN_DIR}/lemmarium-node" "${CFG_INIT_ARGS[@]}" >/dev/null
+  python3 - "${CFG_DIR}/node.json" "$DATA_DIR" "$CFG_DIR" "$HARNESS_DST" "$FOUNDATION_DIR" <<'PY'
+import json, pathlib, sys
+p, data_dir, cfg_dir, harness_dir, foundation_dir = sys.argv[1:]
+path = pathlib.Path(p)
+cfg = json.loads(path.read_text(encoding="utf-8"))
+cfg["data_dir"] = data_dir
+cfg["genesis"] = str(pathlib.Path(cfg_dir) / "genesis.cbor")
+cfg["genesis_goals"] = str(pathlib.Path(cfg_dir) / "genesis-goals.cbor.zst")
+cfg["bootstrap"] = str(pathlib.Path(cfg_dir) / "bootstrap.toml")
+cfg["status_out"] = str(pathlib.Path(data_dir) / "status.json")
+cfg.setdefault("verifier", {})["harness_dir"] = harness_dir
+cfg["verifier"]["foundation_dir"] = foundation_dir
+path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+PY
+fi
 if [[ ! -f "${CFG_DIR}/node.env" ]]; then
   cp -f "${DEPLOY_SRC}/systemd/node.env.example" "${CFG_DIR}/node.env"
-  sed -i "s/^LEMMARIUM_NETWORK=.*/LEMMARIUM_NETWORK=${NETWORK}/" "${CFG_DIR}/node.env"
-  if [[ "$ARCHIVE" -eq 1 ]]; then
-    sed -i "s/^LEMMARIUM_STORAGE_MODE=.*/LEMMARIUM_STORAGE_MODE=archive/" "${CFG_DIR}/node.env"
-  fi
+  sed -i "s|^LEMMARIUM_CONFIG=.*|LEMMARIUM_CONFIG=${CFG_DIR}/node.json|" "${CFG_DIR}/node.env"
+  sed -i "s|^LEMMARIUM_NETWORK=.*|LEMMARIUM_NETWORK=${NETWORK}|" "${CFG_DIR}/node.env"
+  sed -i "s|^LEMMARIUM_DATA_DIR=.*|LEMMARIUM_DATA_DIR=${DATA_DIR}|" "${CFG_DIR}/node.env"
+  sed -i "s|^LEMMARIUM_HARNESS_DIR=.*|LEMMARIUM_HARNESS_DIR=${HARNESS_DST}|" "${CFG_DIR}/node.env"
+  sed -i "s|^LEMMARIUM_FOUNDATION_DIR=.*|LEMMARIUM_FOUNDATION_DIR=${FOUNDATION_DIR}|" "${CFG_DIR}/node.env"
 fi
 
 # 5. Install official Lean 4.36.0 toolchain

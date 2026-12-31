@@ -130,13 +130,12 @@ pub(super) async fn execute_ledger_command(command: Commands) -> Result<Value, S
             key,
             to,
             amount,
-            max_fee,
-            max_fee_qed,
             memo,
             wait,
             network,
             genesis_hash,
         } => {
+            let defaults = crate::config::resolve_cli_defaults()?;
             let (exp_net, exp_gh) =
                 parse_optional_chain_pins(&rpc, network.as_deref(), genesis_hash.as_deref())?;
             let key_path = resolve_wallet_path(key);
@@ -145,8 +144,11 @@ pub(super) async fn execute_ledger_command(command: Commands) -> Result<Value, S
             let to_wallet = parse_hash32_str(&to, "to")?;
             let ctx =
                 fetch_submit_context(&client, &kp.wallet_id(), exp_net, exp_gh.as_ref()).await?;
-            let bounded_max_fee =
-                compute_bounded_transfer_max_fee(ctx.transfer_fee, max_fee, max_fee_qed)?;
+            let bounded_max_fee = compute_bounded_transfer_max_fee(
+                ctx.transfer_fee,
+                defaults.max_fee_lemma,
+                Some(defaults.max_fee_qed),
+            )?;
             let hdr = build_signed_tx_header(
                 &kp,
                 ctx.network,
@@ -175,12 +177,11 @@ pub(super) async fn execute_ledger_command(command: Commands) -> Result<Value, S
             reward_wallet,
             archive,
             amount,
-            max_fee,
-            max_fee_qed,
             no_wait,
             network,
             genesis_hash,
         } => {
+            let defaults = crate::config::resolve_cli_defaults()?;
             let (exp_net, exp_gh) =
                 parse_optional_chain_pins(&rpc, network.as_deref(), genesis_hash.as_deref())?;
             let key_path = resolve_wallet_path(key);
@@ -219,8 +220,11 @@ pub(super) async fn execute_ledger_command(command: Commands) -> Result<Value, S
             let client = RpcClient::new(&rpc);
             let ctx =
                 fetch_submit_context(&client, &kp.wallet_id(), exp_net, exp_gh.as_ref()).await?;
-            let bounded_max_fee =
-                compute_bounded_transfer_max_fee(ctx.transfer_fee, max_fee, max_fee_qed)?;
+            let bounded_max_fee = compute_bounded_transfer_max_fee(
+                ctx.transfer_fee,
+                defaults.max_fee_lemma,
+                Some(defaults.max_fee_qed),
+            )?;
             let hdr = build_signed_tx_header(
                 &kp,
                 ctx.network,
@@ -261,12 +265,11 @@ pub(super) async fn execute_ledger_command(command: Commands) -> Result<Value, S
             foundations,
             kernel_stack,
             amount,
-            max_fee,
-            max_fee_qed,
             wait,
             network,
             genesis_hash,
         } => {
+            let defaults = crate::config::resolve_cli_defaults()?;
             let (exp_net, exp_gh) =
                 parse_optional_chain_pins(&rpc, network.as_deref(), genesis_hash.as_deref())?;
             let key_path = resolve_wallet_path(key);
@@ -274,8 +277,11 @@ pub(super) async fn execute_ledger_command(command: Commands) -> Result<Value, S
             let client = RpcClient::new(&rpc);
             let ctx =
                 fetch_submit_context(&client, &kp.wallet_id(), exp_net, exp_gh.as_ref()).await?;
-            let bounded_max_fee =
-                compute_bounded_transfer_max_fee(ctx.transfer_fee, max_fee, max_fee_qed)?;
+            let bounded_max_fee = compute_bounded_transfer_max_fee(
+                ctx.transfer_fee,
+                defaults.max_fee_lemma,
+                Some(defaults.max_fee_qed),
+            )?;
 
             let (target_node_id, bond_amount, register_opt) = match (reg_spec, node_key, node_id) {
                 (Some(reg_path), None, None) => {
@@ -412,7 +418,6 @@ pub(super) async fn execute_ledger_command(command: Commands) -> Result<Value, S
             foundation,
             cu,
             tip,
-            max_fee_qed,
             deps,
             preflight_only,
             wait,
@@ -422,6 +427,11 @@ pub(super) async fn execute_ledger_command(command: Commands) -> Result<Value, S
             peer_rpc,
             allow_unanchored_devnet,
         } => {
+            let defaults = crate::config::resolve_cli_defaults()?;
+            let cu = cu.unwrap_or(defaults.cu.goal_create);
+            let catalog = catalog.or_else(|| defaults.catalog.clone());
+            let peer_rpc = peer_rpc.or_else(|| defaults.peer_rpc.clone());
+            let foundation = foundation.or_else(|| defaults.foundation.clone());
             let (exp_net, exp_gh) =
                 parse_optional_chain_pins(&rpc, network.as_deref(), genesis_hash.as_deref())?;
             let key_path = resolve_wallet_path(key);
@@ -475,7 +485,7 @@ pub(super) async fn execute_ledger_command(command: Commands) -> Result<Value, S
                 tip,
                 canon_bytes.len() as u64,
                 &params,
-                max_fee_qed,
+                Some(defaults.max_fee_qed),
             )?;
             let chosen_foundation = foundation
                 .or_else(|| ctx.foundations.into_iter().next())
@@ -520,12 +530,11 @@ pub(super) async fn execute_ledger_command(command: Commands) -> Result<Value, S
             key,
             goal_id,
             amount,
-            max_fee,
-            max_fee_qed,
             wait,
             network,
             genesis_hash,
         } => {
+            let defaults = crate::config::resolve_cli_defaults()?;
             let (exp_net, exp_gh) =
                 parse_optional_chain_pins(&rpc, network.as_deref(), genesis_hash.as_deref())?;
             let key_path = resolve_wallet_path(key);
@@ -533,8 +542,11 @@ pub(super) async fn execute_ledger_command(command: Commands) -> Result<Value, S
             let client = RpcClient::new(&rpc);
             let ctx =
                 fetch_submit_context(&client, &kp.wallet_id(), exp_net, exp_gh.as_ref()).await?;
-            let bounded_max_fee =
-                compute_bounded_transfer_max_fee(ctx.transfer_fee, max_fee, max_fee_qed)?;
+            let bounded_max_fee = compute_bounded_transfer_max_fee(
+                ctx.transfer_fee,
+                defaults.max_fee_lemma,
+                Some(defaults.max_fee_qed),
+            )?;
             let hdr = build_signed_tx_header(
                 &kp,
                 ctx.network,
@@ -563,15 +575,13 @@ pub(super) async fn execute_ledger_command(command: Commands) -> Result<Value, S
             key,
             goal_id,
             file,
-            window_blocks,
             salt,
-            max_deposit,
-            max_fee,
-            max_fee_qed,
             wait,
             network,
             genesis_hash,
         } => {
+            let defaults = crate::config::resolve_cli_defaults()?;
+            let window_blocks = defaults.commit_window_blocks;
             let (exp_net, exp_gh) =
                 parse_optional_chain_pins(&rpc, network.as_deref(), genesis_hash.as_deref())?;
             let key_path = resolve_wallet_path(key);
@@ -592,8 +602,11 @@ pub(super) async fn execute_ledger_command(command: Commands) -> Result<Value, S
             let client = RpcClient::new(&rpc);
             let ctx =
                 fetch_submit_context(&client, &kp.wallet_id(), exp_net, exp_gh.as_ref()).await?;
-            let bounded_max_fee =
-                compute_bounded_transfer_max_fee(ctx.transfer_fee, max_fee, max_fee_qed)?;
+            let bounded_max_fee = compute_bounded_transfer_max_fee(
+                ctx.transfer_fee,
+                defaults.max_fee_lemma,
+                Some(defaults.max_fee_qed),
+            )?;
             let ginfo = client
                 .call("lmr_getGoal", json!({ "goal_id": goal_id }))
                 .await?;
@@ -621,10 +634,12 @@ pub(super) async fn execute_ledger_command(command: Commands) -> Result<Value, S
                 &params,
             )
             .map_err(|e| format!("invalid commit window/escrow: {e}"))?;
-            let max_deposit_lemma = max_deposit.unwrap_or(required_deposit);
+            let max_deposit_lemma = defaults
+                .max_commit_deposit_lemma
+                .unwrap_or(required_deposit);
             if max_deposit_lemma < required_deposit {
                 return Err(format!(
-                    "--max-deposit {max_deposit_lemma} < required commit deposit {required_deposit}"
+                    "defaults.max_commit_deposit_lemma {max_deposit_lemma} < required commit deposit {required_deposit}; run `lemmarium-cli config set max_commit_deposit_lemma <N>` or `null`"
                 ));
             }
             let commit_hash = calc_goal_commit_hash(

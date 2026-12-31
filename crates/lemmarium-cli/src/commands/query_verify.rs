@@ -137,6 +137,9 @@ pub(super) async fn execute_query_command(command: Commands) -> Result<Value, St
             catalog,
             allow_unanchored_devnet,
         } => {
+            let defaults = crate::config::resolve_cli_defaults()?;
+            let catalog = catalog.or_else(|| defaults.catalog.clone());
+            let peer_rpc = peer_rpc.or_else(|| defaults.peer_rpc.clone());
             let (exp_net, exp_gh) =
                 parse_optional_chain_pins(&rpc, network.as_deref(), genesis_hash.as_deref())?;
             let client = RpcClient::new(&rpc);

@@ -21,12 +21,17 @@ pub(crate) fn zeroize_string(s: &mut String) {
 }
 
 /// Default operator/user wallet keystore location:
-/// `$LEMMARIUM_WALLET` -> `$HOME/.lemmarium/wallet.json` (or `%USERPROFILE%\.lemmarium\wallet.json`).
+/// `$LEMMARIUM_WALLET` -> `~/.lemmarium/config.json` (`defaults.wallet`) -> `$HOME/.lemmarium/wallet.json`.
 pub(crate) fn default_wallet_path() -> PathBuf {
     if let Ok(env_p) = std::env::var("LEMMARIUM_WALLET")
         && !env_p.trim().is_empty()
     {
         return PathBuf::from(env_p.trim());
+    }
+    if let Ok(defaults) = crate::config::resolve_cli_defaults()
+        && let Some(w) = defaults.wallet
+    {
+        return w;
     }
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))

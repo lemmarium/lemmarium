@@ -83,7 +83,7 @@ Lemmarium 利用类型论中的**证明无关性（Proof Irrelevance）**——�
 Lean 4 允许元编程与外部调用，直接在宿主机执行未经隔离的 `.lean` 源码存在远程代码执行（RCE）风险。Lemmarium 强制实施两层纵深防御：
 
 1. **词法规范化与静态预筛（`< 10 ms`）**：客户端签名前须通过带完整插值栈与精确 `Lean.isIdRest` 字符类的词法规范化器（消除注释、CRLF、尾随空格差异，同时逐字节保护原始字符串与字符字面量）；静态预筛直接拒收 `run_cmd`、`#eval`、`elab`、`macro`、`syntax`、`initialize`、`extern`、`unsafe`、`implemented_by`、`import Lean`、`import Init.System.IO` 等逃逸原语，而零误杀纯数学声明式 `notation` / `infixl`。
-2. **OS 级硬沙盒**：每次核验在独立的 Linux **`bubblewrap` (`--unshare-all --die-with-parent`) + `lmr-seccomp-v1` + `cgroup v2`** 容器中执行，文件系统仅只读挂载本次最小 Mathlib 闭包与上游存根，网络命名空间完全切断（包括宿主机 `127.0.0.1`），并硬锁单通道 **`6 GiB` RSS**、`TasksMax` 与动态墙钟熔断。验证器默认以**单通道串行（`--verify-lanes 1`）**运行，配合 `512 MiB` 默认热缓存上限，确保 8 GiB RAM 普通云服务器在遭遇满载重型证明时亦绝不 OOM 抖动。
+2. **OS 级硬沙盒**：每次核验在独立的 Linux **`bubblewrap` (`--unshare-all --die-with-parent`) + `lmr-seccomp-v1` + `cgroup v2`** 容器中执行，文件系统仅只读挂载本次最小 Mathlib 闭包与上游存根，网络命名空间完全切断（包括宿主机 `127.0.0.1`），并硬锁单通道 **`6 GiB` RSS**、`TasksMax` 与动态墙钟熔断。验证器默认以**单通道串行（`node.json` `verifier.verify_lanes = 1`）**运行，配合 `512 MiB` 默认热缓存上限，确保 8 GiB RAM 普通云服务器在遭遇满载重型证明时亦绝不 OOM 抖动。
 
 ---
 

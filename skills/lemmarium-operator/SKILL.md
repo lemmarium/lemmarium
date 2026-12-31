@@ -12,7 +12,7 @@ Use this skill when **installing, validating, staking/onboarding, monitoring, gr
 1. **NEVER run two nodes with the same `keys/node.key.json` simultaneously.** Double-signing (`0x66`) permanently slashes the node's bond and blacklists the `node_id`.
 2. **NEVER store a funded wallet's `wallet.json` private key on a public production validator VPS.** On Testnet/Mainnet, always use hot-cold separation (`admin sign-register` → `node-bond --reg-spec`); single-host `lemmarium-cli bond` is for Devnet convenience only.
 3. **NEVER expose `--admin-listen` (`127.0.0.1:31417`), `--metrics-listen` (`127.0.0.1:31418`), or `<data_dir>/webui.token` (`0600`)** off loopback.
-4. **Keep `--verify-lanes 1` (serial default) on 8 GiB RAM servers.** Each Lean 4.36.0 sandbox lane enforces `MemoryMax=6G` (`6,144 MiB` RSS) alongside the `512 MiB` default hot cache; only raise `--verify-lanes` explicitly on `16+ GiB` hosts.
+4. **Keep `verifier.verify_lanes = 1` (serial default in `node.json`) on 8 GiB RAM servers.** Each Lean 4.36.0 sandbox lane enforces `MemoryMax=6G` (`6,144 MiB` RSS) alongside the `512 MiB` default hot cache (`storage.hot_cache_mib`); only raise `verifier.verify_lanes` explicitly in `node.json` on `16+ GiB` hosts.
 5. **Consensus checkers MUST run on `x86_64-unknown-linux-gnu`** (recommended baseline: **Ubuntu 26.04 LTS** KVM or WSL2 `x86_64` with `systemd=true`).
 6. **Direct-path-only P2P (`UDP 31415`)**: `DirectPathOnlyHook` strictly forbids transmitting application data over iroh relays (relays are permitted ONLY for TLS/STUN/NAT hole-punching signaling). Always open **UDP `31415`** and keep `lemmarium_p2p_relay_only_rejected_total == 0`.
 
@@ -50,25 +50,15 @@ sudo lemmarium-node join --network "$NETWORK" --daemon
 sudo journalctl -u lemmarium-node -f
 ```
 
-### Option B: Direct CLI invocation (reference flags; dedicated π port series `31415–31418`)
+### Option B: Declarative `node.json` + Direct CLI Invocation (dedicated π port series `31415–31418`)
 
 ```bash
-lemmarium-node \
-  --network "$NETWORK" \
-  --data-dir /var/lib/lemmarium/data \
-  --genesis /etc/lemmarium/genesis.cbor \
-  --genesis-goals /etc/lemmarium/genesis-goals.cbor.zst \
-  --bootstrap /etc/lemmarium/bootstrap.toml \
-  --bind 0.0.0.0:31415 \
-  --verifier sandbox \
-  --foundation-dir /var/lib/lemmarium/foundation \
-  --verify-lanes 1 \
-  --use-bwrap --use-cgroup \
-  --rpc-listen 127.0.0.1:31416 \
-  --admin-listen 127.0.0.1:31417 \
-  --metrics-listen 127.0.0.1:31418 \
-  --preflight
-# Add `--archive --serve-catalog --serve-snapshots` for an Archive DA + bundle-serving node
+# Generate starter `node.json` (contains per-node listen/storage/bundles/verifier/runtime tuning;
+# consensus parameters like `block_duration_sec` are locked in `genesis.cbor` and never set in `node.json`)
+lemmarium-node config init --out /etc/lemmarium/node.json --network "$NETWORK"
+
+# Start directly from declarative `node.json` (pass `--archive --serve-snapshots` for Archive DA)
+lemmarium-node --config /etc/lemmarium/node.json
 ```
 
 ### Health & Sync Verification

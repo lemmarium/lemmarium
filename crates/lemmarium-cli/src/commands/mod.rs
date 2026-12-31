@@ -101,18 +101,18 @@ pub(crate) fn compute_bounded_transfer_max_fee(
     let cap_lemma = cap_qed.saturating_mul(LEMMA_PER_QED);
     if rpc_transfer_fee > cap_lemma {
         return Err(format!(
-            "SECURITY VIOLATION: RPC reported transfer_fee {rpc_transfer_fee} lemma exceeds --max-fee-qed safety cap ({cap_qed} QED = {cap_lemma} lemma); pass --max-fee-qed <N> to override"
+            "SECURITY VIOLATION: RPC reported transfer_fee {rpc_transfer_fee} lemma exceeds defaults.max_fee_qed safety cap ({cap_qed} QED = {cap_lemma} lemma); run `lemmarium-cli config set max_fee_qed <N>` to adjust"
         ));
     }
     if let Some(user_max) = explicit_max_fee_lemma {
         if user_max > cap_lemma {
             return Err(format!(
-                "SECURITY VIOLATION: --max-fee {user_max} lemma exceeds --max-fee-qed safety cap ({cap_qed} QED = {cap_lemma} lemma); pass --max-fee-qed <N> to override"
+                "SECURITY VIOLATION: defaults.max_fee_lemma {user_max} lemma exceeds defaults.max_fee_qed safety cap ({cap_qed} QED = {cap_lemma} lemma); run `lemmarium-cli config set max_fee_qed <N>` to adjust"
             ));
         }
         if rpc_transfer_fee > user_max {
             return Err(format!(
-                "RPC reported transfer_fee {rpc_transfer_fee} lemma exceeds --max-fee {user_max} lemma"
+                "RPC reported transfer_fee {rpc_transfer_fee} lemma exceeds defaults.max_fee_lemma {user_max} lemma"
             ));
         }
         Ok(user_max)
@@ -158,7 +158,7 @@ pub(crate) fn enforce_compile_fee_cap(
     }
     if exact_fee > cap_lemma {
         return Err(format!(
-            "SECURITY VIOLATION: exact consensus compile fee ({exact_fee} lemma = compute {compute_fee} + storage {storage_fee}) exceeds --max-fee-qed safety cap ({cap_qed} QED = {cap_lemma} lemma); pass --max-fee-qed <N> to override"
+            "SECURITY VIOLATION: exact consensus compile fee ({exact_fee} lemma = compute {compute_fee} + storage {storage_fee}) exceeds defaults.max_fee_qed safety cap ({cap_qed} QED = {cap_lemma} lemma); run `lemmarium-cli config set max_fee_qed <N>` to adjust"
         ));
     }
     Ok(exact_fee)
@@ -166,6 +166,7 @@ pub(crate) fn enforce_compile_fee_cap(
 
 pub(crate) async fn execute(command: Commands) -> Result<Value, String> {
     match command {
+        Commands::Config { action } => crate::config::execute_config_command(action),
         Commands::Network { target, name, rpc } => {
             crate::config::execute_network_command(target, name, rpc)
         }

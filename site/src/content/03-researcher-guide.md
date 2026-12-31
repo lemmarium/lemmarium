@@ -73,11 +73,10 @@ lemmarium-cli balance    # 不传地址时自动查询 ~/.lemmarium/wallet.json 
 # Devnet 测试网领水（0xF0，airdrop 别名 faucet；Testnet/Mainnet 协议级禁用）
 lemmarium-cli faucet --wait
 
-# QED 转账（transfer 别名 send；--amount 单位为 lemma，1 QED = 1000000000）
+# QED 转账（transfer 别名 send；--amount 单位为 lemma，1 QED = 1000000000；默认手续费保护上限 5 QED，可用 `lemmarium-cli config set max_fee_qed <N>` 调整）
 lemmarium-cli send \
   --to "<RECIPIENT_WALLET_ID>" \
   --amount 1000000000 \
-  --max-fee-qed 5 \
   --wait
 ```
 
@@ -194,11 +193,10 @@ lemmarium-cli check \
 ### 第三步：防抢跑承诺（`goal-commit`）与正式提交（`submit-proof`）
 
 ```bash
-# 1. 高价值悬赏务必先锁定抗 MEV 承诺窗口（10..=360 块；自动使用 LEMMARIUM_RPC 与 ~/.lemmarium/wallet.json）
+# 1. 高价值悬赏务必先锁定抗 MEV 承诺窗口（默认 10 块，可通过 `lemmarium-cli config set commit_window_blocks 15` 调整）
 COMMIT_JSON=$(lemmarium-cli goal-commit \
   --goal-id "devnet/01-binomial-cube" \
   --file ./proof.lean \
-  --window-blocks 15 \
   --wait)
 COMMIT_SALT=$(printf '%s' "$COMMIT_JSON" | jq -r '.commit_salt_hex')
 
