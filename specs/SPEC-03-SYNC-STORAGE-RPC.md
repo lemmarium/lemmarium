@@ -1,6 +1,6 @@
 # `[SPEC-03]` Lemmarium 同步协议、可信状态快照与冷热存储引擎规范（对外 RPC 见 `SPEC-05`）
 
-> **版本**：`v1.0.0-rc17`（规范家族分部 03 · `crates/lemmarium-node::{net,sync,storage,archive}` 唯一事实源 · 对齐 `rc11..rc16` 后量子密码学敏捷、256-bit JMT、S2d 全球网块分发、`BlockHeader / BlockBody` 分离、QUIC BBRv3 压测与 `SPEC-05` 拆分，并于 **`rc17` 升级归档冷存储引擎为单副本 `256 MiB` (`8 × 32 MiB`) Sector DRG + Sloth-256 封存包（`archive/pack_*.sealed` + `< 32 MiB` `archive/tail.zst`，~40 inode/年、按需 `~75 MiB/s` 内存还原明文重压 Wire `level = 3` Zstd，彻底根治空盘代理外挂与同盘女巫）**）  
+> **版本**：`v1.0.0-rc17`（规范家族分部 03 · `crates/lemmarium-node::{net,sync,storage,archive}` 唯一事实源 · 对齐 `rc11..rc16` 后量子密码学敏捷、256-bit JMT、S2d 全球网块分发、`BlockHeader / BlockBody` 分离、QUIC BBRv3 压测与 `SPEC-05` 拆分，并于 **`rc17` 升级归档冷存储引擎为单副本 `256 MiB` (`8 × 32 MiB`) Sector DRG + Sloth-256 封存包（`archive/pack_*.sealed` + `< 32 MiB` `archive/tail.zst`，约 40 inode/年、按需 `~75 MiB/s` 内存还原明文重压 Wire `level = 3` Zstd，彻底根治空盘代理外挂与同盘女巫）**）  
 > **所属规范家族**：
 > - 分部 01：[SPEC-01-PROTOCOL.md](SPEC-01-PROTOCOL.md)（线协议、Canonical CBOR、39 个类型标签 [10 交易动作 + 29 顶层线/广播帧]、17 签名域、8 阶段状态机与 4 棵 Merkle 树）
 > - 分部 02：[SPEC-02-LEAN-VERIFIER.md](SPEC-02-LEAN-VERIFIER.md)（Lean 4 验证器、具名存根、题面匹配、纯证明补丁与沙盒）

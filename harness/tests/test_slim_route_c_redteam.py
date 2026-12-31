@@ -9,6 +9,7 @@ Lean 4.36.0 Harness and `tools.{canonicalize,prescreen,sandbox_runner}`.
 """
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -17,8 +18,11 @@ import time
 from pathlib import Path
 
 if sys.platform == "win32":
-    wsl_self = "/mnt/d/Workspace/lemmanet/lemmarium/harness/tests/test_slim_route_c_redteam.py"
-    sys.exit(subprocess.call(["wsl", "-d", "Ubuntu-26.04", "--", "python3", wsl_self]))
+    _p = Path(__file__).resolve()
+    _wsl_self = f"/mnt/{_p.drive[0].lower()}{_p.as_posix()[2:]}"
+    _distro = os.environ.get("LEMMARIUM_WSL_DISTRO")
+    _cmd = ["wsl", *(["-d", _distro] if _distro else []), "--", "python3", _wsl_self, *sys.argv[1:]]
+    sys.exit(subprocess.call(_cmd))
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))

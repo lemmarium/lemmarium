@@ -171,7 +171,15 @@ export function App() {
               }}
             >
               <span className="brand-glyph" aria-hidden="true">
-                ⊢
+                <svg viewBox="0 0 512 512" width="30" height="30" fill="none">
+                  <path
+                    d="M188 134V378M188 256H366"
+                    stroke="currentColor"
+                    strokeWidth="50"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
               </span>
               <span className="brand-text">
                 <span className="brand-name">Lemmarium</span>

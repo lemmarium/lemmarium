@@ -13,7 +13,7 @@ members = [
 [workspace.package]
 version = "0.1.0-rc17"
 edition = "2024"
-license = "Apache-2.0 OR MIT"
+license = "Apache-2.0"
 repository = "https://github.com/lemmarium/lemmarium"
 rust-version = "1.87"
 

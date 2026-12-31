@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Lemmarium Monochrome Dark">
+  <title>Lemmarium</title>
+  <rect width="512" height="512" rx="128" fill="#0f172a"/>
+  <path d="M188 134V378M188 256H366" fill="none" stroke="#ffffff" stroke-width="50" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

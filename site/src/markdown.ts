@@ -140,6 +140,21 @@ export function renderMarkdown(raw: string): RenderedMarkdown {
   const marked = new Marked({ gfm: true, breaks: false });
 
   marked.use({
+    tokenizer: {
+      // Only allow double-tilde ~~strikethrough~~ so single '~' approximations (e.g. ~10 分钟) never strike through text
+      del(src: string) {
+        const cap = /^~~(?=\S)([\s\S]*?\S)~~(?!~)/.exec(src);
+        if (cap) {
+          return {
+            type: 'del',
+            raw: cap[0],
+            text: cap[1],
+            tokens: this.lexer.inlineTokens(cap[1]),
+          };
+        }
+        return undefined;
+      },
+    },
     renderer: {
       heading({ tokens, depth }) {
         const innerHtml = this.parser.parseInline(tokens);
