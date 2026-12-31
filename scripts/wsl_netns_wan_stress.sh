@@ -166,23 +166,15 @@ cat > "$WORK_DIR/cluster.json" <<'EOF'
 }
 EOF
 
-cat > "$WORK_DIR/node.json" <<'EOF'
-{
-  "runtime": {
-    "max_run_secs": 180
-  }
-}
-EOF
-
 launch_node() {
     local idx="$1"
-    mkdir -p "$WORK_DIR/data/n${idx}"
-    ip netns exec "lmr_n${idx}" "$BIN" \
-        --config "$WORK_DIR/node.json" \
+    mkdir -p "$WORK_DIR/home/n${idx}"
+    ip netns exec "lmr_n${idx}" "$BIN" cluster \
+        --spec "$WORK_DIR/cluster.json" \
         --index "$idx" \
-        --cluster "$WORK_DIR/cluster.json" \
-        --data-dir "$WORK_DIR/data/n${idx}" \
+        --home "$WORK_DIR/home/n${idx}" \
         --status-out "$WORK_DIR/status/n${idx}.json" \
+        --max-run-secs 180 \
         >"$WORK_DIR/logs/n${idx}.log" 2>&1 &
     local pid=$!
     PIDS[$idx]=$pid

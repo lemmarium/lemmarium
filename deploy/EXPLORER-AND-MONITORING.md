@@ -4,20 +4,11 @@ Lemmarium separates public explorer queries and operator telemetry from the cons
 
 ## 1. Enable Prometheus `/metrics` on `lemmarium-node`
 
-Start any validator or Archive DA node with `--metrics-listen` bound to loopback (recommended):
+Starter configs created by `lemmarium-node config init` / `install-node.sh` already bind `listen.metrics` to loopback `127.0.0.1:31418` in `<home>/config/node.json`. Place `genesis.json` (or `genesis.cbor`), `genesis-goals.cbor.zst`, and `bootstrap.toml` in `/var/lib/lemmarium/config/` (or run `lemmarium-node join`) and start with a single flag:
 
 ```bash
-lemmarium-node \
-  --network devnet \
-  --archive \
-  --serve-catalog \
-  --serve-snapshots \
-  --rpc-listen 127.0.0.1:31416 \
-  --admin-listen 127.0.0.1:31417 \
-  --metrics-listen 127.0.0.1:31418 \
-  --genesis /etc/lemmarium/genesis.cbor \
-  --genesis-goals /etc/lemmarium/genesis-goals.cbor.zst \
-  --bootstrap /etc/lemmarium/bootstrap.toml
+lemmarium-node config init --home /var/lib/lemmarium --network devnet --archive
+lemmarium-node --home /var/lib/lemmarium
 ```
 
 Verify telemetry locally:

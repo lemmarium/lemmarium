@@ -52,11 +52,20 @@ for bin in "$NODE_BIN" "$CLI_BIN"; do
     fi
 done
 
-mkdir -p "$WORK_DIR/node_data" "$WORK_DIR/proofs" "$WORK_DIR/catalog"
+mkdir -p "$WORK_DIR/node_home/config" "$WORK_DIR/proofs" "$WORK_DIR/catalog"
 
-cat > "$WORK_DIR/node.json" <<EOF
+cat > "$WORK_DIR/node_home/config/node.json" <<EOF
 {
+  "storage_mode": "archive",
+  "listen": {
+    "p2p_udp": "127.0.0.1:0",
+    "rpc": "127.0.0.1:${RPC_PORT}",
+    "admin": "127.0.0.1:${ADMIN_PORT}"
+  },
   "bundles": {
+    "serve_catalog": true,
+    "serve_snapshots": true,
+    "export_on_start": true,
     "interval_blocks": 2
   },
   "verifier": {
@@ -71,18 +80,10 @@ cat > "$WORK_DIR/node.json" <<EOF
 }
 EOF
 
-echo "[E2E-LEAN] 1. Booting real lemmarium-node (--config node.json --devnet-single-node --verifier sandbox)..."
+echo "[E2E-LEAN] 1. Booting real lemmarium-node (--home node_home --devnet-single-node)..."
 "$NODE_BIN" \
-    --config "$WORK_DIR/node.json" \
+    --home "$WORK_DIR/node_home" \
     --devnet-single-node \
-    --data-dir "$WORK_DIR/node_data" \
-    --bind 127.0.0.1:0 \
-    --rpc-listen "127.0.0.1:${RPC_PORT}" \
-    --admin-listen "127.0.0.1:${ADMIN_PORT}" \
-    --archive \
-    --serve-catalog \
-    --serve-snapshots \
-    --export-bundles-on-start \
     >"$WORK_DIR/node.stdout.log" 2>"$WORK_DIR/node.stderr.log" &
 NODE_PID=$!
 
@@ -96,7 +97,7 @@ for _ in $(seq 1 60); do
     fi
     if H_JSON=$(curl -sf "${RPC_URL}/health" 2>/dev/null); then
         H_VAL=$(python3 -c "import json,sys; d=json.loads(sys.argv[1]); print(int(d['latest_height']) if d.get('ok') else 0)" "$H_JSON" 2>/dev/null || echo 0)
-        if [[ "$H_VAL" -ge 1 && -f "$WORK_DIR/node_data/webui.token" ]]; then
+        if [[ "$H_VAL" -ge 1 && -f "$WORK_DIR/node_home/data/webui.token" ]]; then
             READY=1
             break
         fi
@@ -111,7 +112,7 @@ if [[ "$READY" -ne 1 ]]; then
 fi
 echo "[E2E-LEAN]    Node online (h=${H_VAL}), checking token non-leakage..."
 
-TOKEN_VAL=$(tr -d '[:space:]' < "$WORK_DIR/node_data/webui.token")
+TOKEN_VAL=$(tr -d '[:space:]' < "$WORK_DIR/node_home/data/webui.token")
 if grep -q "$TOKEN_VAL" "$WORK_DIR/node.stdout.log" "$WORK_DIR/node.stderr.log"; then
     echo "SECURITY VIOLATION: webui.token leaked to node logs!" >&2
     exit 1
@@ -284,9 +285,9 @@ assert res is not None and res.get("manifest_sha256"), f"Expected exported state
 print(f"{res['height']}:{res['manifest_sha256']}")
 PY
 )
-SYNC_OUT=$("$CLI_BIN" sync-catalog --rpc "$RPC_URL" --out "$WORK_DIR/catalog" --genesis "$WORK_DIR/node_data/genesis.cbor" --trusted-checkpoint "$TRUSTED_CP")
+SYNC_OUT=$("$CLI_BIN" sync-catalog --rpc "$RPC_URL" --out "$WORK_DIR/catalog" --genesis "$WORK_DIR/node_home/config/genesis.cbor" --trusted-checkpoint "$TRUSTED_CP")
 P1_CAT_STUB=$("$CLI_BIN" stub --rpc "$RPC_URL" --module "$MOD1" --verify --catalog "$WORK_DIR/catalog")
-ADMIN_OUT=$("$CLI_BIN" admin --admin-rpc "$ADMIN_URL" --token-file "$WORK_DIR/node_data/webui.token" info)
+ADMIN_OUT=$("$CLI_BIN" admin --admin-rpc "$ADMIN_URL" --token-file "$WORK_DIR/node_home/data/webui.token" info)
 python3 - "$SYNC_OUT" "$P1_CAT_STUB" "$ADMIN_OUT" "$WORK_DIR/catalog/catalog.sqlite" <<'PY'
 import json, sqlite3, sys
 sync = json.loads(sys.argv[1])

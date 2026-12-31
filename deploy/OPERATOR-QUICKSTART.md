@@ -45,10 +45,8 @@ python3 /opt/lemmarium/harness/tools/install_foundation.py \
 
 ```bash
 lemmarium-node doctor \
+  --home /var/lib/lemmarium \
   --network devnet \
-  --data-dir /var/lib/lemmarium/data \
-  --harness-dir /opt/lemmarium/harness \
-  --foundation-dir /var/lib/lemmarium/foundation \
   --bench
 ```
 
@@ -62,14 +60,14 @@ lemmarium-node doctor \
 
 ```bash
 lemmarium-node keygen \
-  --data-dir /var/lib/lemmarium/data \
+  --home /var/lib/lemmarium \
   --alg mldsa44 \
   --archive \
   --direct-addr <YOUR_DOMAIN_OR_IP>:31415 \
   --out-pub ./my-node.pub.json
 ```
 
-私钥仅保存在本地 `<data_dir>/keys/node.key.json`（权限 `0600`），`my-node.pub.json` **不含任何私钥种子**，可安全发给创世协调方。
+私钥仅保存在本地 `<home>/keys/node.key.json`（权限 `0600`），`my-node.pub.json` **不含任何私钥种子**，可安全发给创世协调方。
 
 ### 3.2 协调方编译创世包 (`init-devnet` / `init-network`)
 

@@ -7,28 +7,22 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=%h/.local/share/lemmarium
 
-# Default environment (declarative tuning lives in ~/.config/lemmarium/node.json; override env in ~/.config/lemmarium/node.env)
+# Structured node home (`config/`, `keys/`, `data/`, `foundation/`, `harness/`).
+# Per-node settings live in `~/.local/share/lemmarium/config/node.json`.
 Environment=RUST_LOG=info
 Environment=RUST_MIN_STACK=134217728
-Environment=LEMMARIUM_CONFIG=%h/.config/lemmarium/node.json
-Environment=LEMMARIUM_NETWORK=devnet
-Environment=LEMMARIUM_DATA_DIR=%h/.local/share/lemmarium/data
-Environment=LEMMARIUM_HARNESS_DIR=%h/.local/share/lemmarium/harness
-Environment=LEMMARIUM_FOUNDATION_DIR=%h/.local/share/lemmarium/foundation
-Environment=LEMMARIUM_LEAN_BIN=%h/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean
+Environment=LEMMARIUM_HOME=%h/.local/share/lemmarium
+Environment=LEMMARIUM_LEAN_BIN=%h/.local/share/lemmarium/lean-v4.36.0/bin/lean
 Environment=LEMMARIUM_EXTRA_ARGS=
-EnvironmentFile=-%h/.config/lemmarium/node.env
+EnvironmentFile=-%h/.local/share/lemmarium/config/node.env
 
 ExecStartPre=%h/.local/bin/lemmarium-node doctor \
-  --network ${LEMMARIUM_NETWORK} \
-  --data-dir ${LEMMARIUM_DATA_DIR} \
-  --harness-dir ${LEMMARIUM_HARNESS_DIR} \
-  --foundation-dir ${LEMMARIUM_FOUNDATION_DIR} \
+  --home ${LEMMARIUM_HOME} \
   --lean-bin ${LEMMARIUM_LEAN_BIN} \
   --skip-smoke
 
 ExecStart=%h/.local/bin/lemmarium-node \
-  --config ${LEMMARIUM_CONFIG} \
+  --home ${LEMMARIUM_HOME} \
   ${LEMMARIUM_EXTRA_ARGS}
 
 LimitSTACK=536870912

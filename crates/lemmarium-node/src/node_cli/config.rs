@@ -1,18 +1,37 @@
-//! Declarative JSON configuration (`node.json`) for `lemmarium-node`.
+//! Structured node home directory (`--home <DIR>`) and declarative JSON configuration
+//! (`<home>/config/node.json`) for `lemmarium-node`.
+//!
+//! ## Standard Node Home Layout (`--home <DIR>`)
+//!
+//! ```text
+//! <home>/
+//! ├── config/
+//! │   ├── node.json               # Per-node declarative settings (`deny_unknown_fields`)
+//! │   ├── genesis.json / .cbor    # Network-locked Genesis (auto-discovered)
+//! │   ├── genesis-goals.cbor.zst  # Optional seed goals (auto-discovered)
+//! │   ├── bootstrap.toml          # Optional bootstrap peers & relay signaling (auto-discovered)
+//! │   ├── recovery.toml           # Optional social-recovery file (auto-discovered)
+//! │   └── recovery_bundle.cbor    # Optional social-recovery bundle (auto-discovered)
+//! ├── keys/
+//! │   └── node.key.json           # 0600 persistent node identity keys
+//! ├── data/
+//! │   ├── state.sqlite            # Chain state DB
+//! │   ├── consensus.wal           # BFT WAL
+//! │   ├── archive/                # Archive DA sectors
+//! │   ├── bundles/                # Exported rolling checkpoint bundles
+//! │   ├── status.json             # Live node metrics snapshot
+//! │   └── webui.token             # 0600 loopback Admin Bearer token
+//! ├── foundation/                 # Optional local Stripped Mathlib foundation
+//! └── harness/                    # Optional local Lean 4.36.0 harness
+//! ```
 //!
 //! Strictly separates two parameter domains:
-//! 1. **Network-wide Genesis-locked parameters** (e.g., `block_duration_sec`, `export_profile`,
-//!    `blocks_per_epoch`, `max_tx_cu`): derived exclusively from `GenesisConfig` / `ProtocolParams`
-//!    and NEVER overridable via `node.json` or CLI.
-//! 2. **Per-node locally tunable parameters** (listen addresses, storage cache, bundle export
-//!    cadence/chunk sizing, Lean verifier sandbox & lanes, local BFT liveness timeout & Tokio
-//!    runtime sizing): declared in strict (`deny_unknown_fields`) `node.json` so any node can
-//!    adjust them locally at any time without affecting network consensus.
-//!
-//! Resolution precedence:
-//! 1. Built-in defaults
-//! 2. `node.json` (explicit `-c/--config <PATH>`, or auto-discovered `<data_dir>/node.json`)
-//! 3. Explicit operational CLI flags passed on this invocation
+//! 1. **Genesis-locked network parameters** (`block_duration_sec`, `export_profile`, etc.):
+//!    derived exclusively from `GenesisConfig` / `ProtocolParams` and NEVER overridable via
+//!    `node.json` or CLI.
+//! 2. **Per-node locally tunable parameters** (listen addresses, storage cache, bundle cadence,
+//!    verifier lanes/sandbox, local BFT liveness timeout & Tokio worker threads): declared in
+//!    `<home>/config/node.json` so any node can adjust them locally at any time.
 
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -39,6 +58,169 @@ pub(crate) const DEFAULT_PYTHON_BIN: &str = "python3";
 
 pub(crate) fn default_p2p_bind() -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 31415)
+}
+
+/// Resolve `--home` -> `$LEMMARIUM_HOME` -> `./lemmarium-home`.
+pub(crate) fn resolve_home_dir(cli_home: Option<&Path>) -> PathBuf {
+    if let Some(p) = cli_home {
+        return p.to_path_buf();
+    }
+    if let Ok(env_p) = std::env::var("LEMMARIUM_HOME")
+        && !env_p.trim().is_empty()
+    {
+        return PathBuf::from(env_p.trim());
+    }
+    PathBuf::from("./lemmarium-home")
+}
+
+/// Structured directory layout rooted at `<home>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NodeHomeLayout {
+    pub(crate) home_dir: PathBuf,
+    pub(crate) config_dir: PathBuf,
+    pub(crate) keys_dir: PathBuf,
+    pub(crate) data_dir: PathBuf,
+    pub(crate) foundation_dir: PathBuf,
+    pub(crate) harness_dir: PathBuf,
+}
+
+impl NodeHomeLayout {
+    pub(crate) fn from_home(home: impl Into<PathBuf>) -> Self {
+        let home_dir = home.into();
+        Self {
+            config_dir: home_dir.join("config"),
+            keys_dir: home_dir.join("keys"),
+            data_dir: home_dir.join("data"),
+            foundation_dir: home_dir.join("foundation"),
+            harness_dir: home_dir.join("harness"),
+            home_dir,
+        }
+    }
+
+    pub(crate) fn node_config_path(&self) -> PathBuf {
+        self.config_dir.join("node.json")
+    }
+
+    pub(crate) fn status_out_path(&self) -> PathBuf {
+        self.data_dir.join("status.json")
+    }
+
+    pub(crate) fn key_file_path(&self) -> PathBuf {
+        self.keys_dir.join("node.key.json")
+    }
+
+    /// Auto-discover `genesis.cbor` or `genesis.json` inside `<home>/config/`.
+    pub(crate) fn discover_genesis(&self) -> Option<PathBuf> {
+        let cbor = self.config_dir.join("genesis.cbor");
+        if cbor.is_file() {
+            return Some(cbor);
+        }
+        let json = self.config_dir.join("genesis.json");
+        if json.is_file() {
+            return Some(json);
+        }
+        None
+    }
+
+    pub(crate) fn discover_genesis_goals(&self) -> Option<PathBuf> {
+        let p = self.config_dir.join("genesis-goals.cbor.zst");
+        p.is_file().then_some(p)
+    }
+
+    pub(crate) fn discover_bootstrap(&self) -> Option<PathBuf> {
+        let p = self.config_dir.join("bootstrap.toml");
+        p.is_file().then_some(p)
+    }
+
+    pub(crate) fn discover_recovery(&self) -> Option<PathBuf> {
+        let p = self.config_dir.join("recovery.toml");
+        p.is_file().then_some(p)
+    }
+
+    pub(crate) fn discover_recovery_bundle(&self) -> Option<PathBuf> {
+        let p = self.config_dir.join("recovery_bundle.cbor");
+        p.is_file().then_some(p)
+    }
+
+    /// Resolve Lean harness directory:
+    /// 1. Explicit `verifier.harness_dir` in `node.json`
+    /// 2. `<home>/harness`
+    /// 3. `$LEMMARIUM_HARNESS_DIR`
+    /// 4. System shared `/opt/lemmarium/harness`
+    /// 5. `./harness` or sibling of executable
+    pub(crate) fn resolve_harness_dir(&self, config_override: Option<&Path>) -> PathBuf {
+        if let Some(p) = config_override {
+            return p.to_path_buf();
+        }
+        if self.harness_dir.join("verifier").join("cli.py").is_file()
+            || self.harness_dir.join("tools").join("doctor.py").is_file()
+        {
+            return self.harness_dir.clone();
+        }
+        if let Ok(env_p) = std::env::var("LEMMARIUM_HARNESS_DIR")
+            && !env_p.trim().is_empty()
+        {
+            return PathBuf::from(env_p.trim());
+        }
+        let sys_harness = PathBuf::from("/opt/lemmarium/harness");
+        if sys_harness.join("verifier").join("cli.py").is_file() {
+            return sys_harness;
+        }
+        let cwd_harness = PathBuf::from("harness");
+        if cwd_harness.join("verifier").join("cli.py").is_file() {
+            return cwd_harness;
+        }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(exe_dir) = exe.parent()
+        {
+            for cand in [
+                exe_dir.join("harness"),
+                exe_dir
+                    .parent()
+                    .map(|p| p.join("harness"))
+                    .unwrap_or_default(),
+            ] {
+                if !cand.as_os_str().is_empty() && cand.join("verifier").join("cli.py").is_file() {
+                    return cand;
+                }
+            }
+        }
+        cwd_harness
+    }
+
+    /// Resolve Stripped Mathlib foundation directory:
+    /// 1. Explicit `verifier.foundation_dir` in `node.json`
+    /// 2. `<home>/foundation` (if directory exists)
+    /// 3. `$LEMMARIUM_FOUNDATION_DIR`
+    /// 4. System shared `/var/lib/lemmarium/foundation` or `~/.local/share/lemmarium/foundation`
+    pub(crate) fn resolve_foundation_dir(&self, config_override: Option<&Path>) -> Option<PathBuf> {
+        if let Some(p) = config_override {
+            return Some(p.to_path_buf());
+        }
+        if self.foundation_dir.is_dir() {
+            return Some(self.foundation_dir.clone());
+        }
+        if let Ok(env_p) = std::env::var("LEMMARIUM_FOUNDATION_DIR")
+            && !env_p.trim().is_empty()
+        {
+            return Some(PathBuf::from(env_p.trim()));
+        }
+        let sys_f = PathBuf::from("/var/lib/lemmarium/foundation");
+        if sys_f.is_dir() {
+            return Some(sys_f);
+        }
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            let user_f = PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("lemmarium")
+                .join("foundation");
+            if user_f.is_dir() {
+                return Some(user_f);
+            }
+        }
+        None
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,23 +306,16 @@ impl NodeRuntimeTuningConfig {
     }
 }
 
+/// Declarative per-node configuration file (`<home>/config/node.json`).
+///
+/// Path fields (`genesis`, `genesis_goals`, `bootstrap`, `recovery`, `recovery_bundle`,
+/// `status_out`) are optional escape-hatch overrides; when omitted, `lemmarium-node`
+/// automatically discovers them from the structured `--home` directory layout.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct NodeConfigFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) network: Option<NetworkArg>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) data_dir: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) genesis: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) genesis_goals: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) bootstrap: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) recovery: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) recovery_bundle: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) storage_mode: Option<StorageModeArg>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -154,9 +329,20 @@ pub(crate) struct NodeConfigFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) preflight: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) status_out: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) devnet_single_node: Option<bool>,
+    // Optional path overrides (omitted from standard templates; auto-discovered from `<home>`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) genesis: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) genesis_goals: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) bootstrap: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) recovery: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) recovery_bundle: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) status_out: Option<PathBuf>,
     #[serde(default)]
     pub(crate) listen: NodeListenConfig,
     #[serde(default)]
@@ -170,17 +356,11 @@ pub(crate) struct NodeConfigFile {
 }
 
 impl NodeConfigFile {
-    /// Clean starter template for operator deployments (omits default local runtime overrides).
+    /// Clean, path-free starter template for `<home>/config/node.json`.
     pub(crate) fn starter_template(network: NetworkArg, archive: bool) -> Self {
         let is_linux = cfg!(target_os = "linux");
         Self {
             network: Some(network),
-            data_dir: Some(PathBuf::from("/var/lib/lemmarium/data")),
-            genesis: Some(PathBuf::from("/etc/lemmarium/genesis.cbor")),
-            genesis_goals: Some(PathBuf::from("/etc/lemmarium/genesis-goals.cbor.zst")),
-            bootstrap: Some(PathBuf::from("/etc/lemmarium/bootstrap.toml")),
-            recovery: None,
-            recovery_bundle: None,
             storage_mode: Some(if archive {
                 StorageModeArg::Archive
             } else {
@@ -191,8 +371,13 @@ impl NodeConfigFile {
             sync_mode: None,
             trusted_checkpoint: None,
             preflight: Some(true),
-            status_out: Some(PathBuf::from("/var/lib/lemmarium/data/status.json")),
             devnet_single_node: None,
+            genesis: None,
+            genesis_goals: None,
+            bootstrap: None,
+            recovery: None,
+            recovery_bundle: None,
+            status_out: None,
             listen: NodeListenConfig {
                 p2p_udp: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 31415)),
                 rpc: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 31416)),
@@ -211,8 +396,8 @@ impl NodeConfigFile {
             },
             verifier: NodeVerifierConfig {
                 backend: Some(VerifierBackendArg::Sandbox),
-                harness_dir: Some(PathBuf::from("/opt/lemmarium/harness")),
-                foundation_dir: Some(PathBuf::from("/var/lib/lemmarium/foundation")),
+                harness_dir: None,
+                foundation_dir: None,
                 python_bin: Some(DEFAULT_PYTHON_BIN.to_string()),
                 use_bwrap: Some(is_linux),
                 use_cgroup: Some(is_linux),
@@ -223,11 +408,10 @@ impl NodeConfigFile {
     }
 }
 
-/// Fully merged, validated per-node runtime configuration used by `main.rs`, `join.rs`,
-/// `cluster.rs`, and `doctor.rs`.
+/// Fully merged, validated per-node runtime configuration resolved from `--home` + `config/node.json` + CLI.
 #[derive(Clone, Debug)]
 pub(crate) struct NodeRuntimeConfig {
-    pub(crate) data_dir: PathBuf,
+    pub(crate) layout: NodeHomeLayout,
     pub(crate) network: NetworkArg,
     pub(crate) genesis: Option<PathBuf>,
     pub(crate) genesis_goals: Option<PathBuf>,
@@ -263,11 +447,6 @@ pub(crate) struct NodeRuntimeConfig {
     pub(crate) max_run_secs: Option<u64>,
     pub(crate) worker_threads: Option<usize>,
     pub(crate) status_out: Option<PathBuf>,
-    pub(crate) cluster: Option<PathBuf>,
-    pub(crate) index: Option<usize>,
-    pub(crate) heavy_body_file: Option<PathBuf>,
-    pub(crate) gen_heavy_body: Option<PathBuf>,
-    pub(crate) cold_discovery: bool,
 }
 
 impl NodeRuntimeConfig {
@@ -314,20 +493,19 @@ impl NodeRuntimeConfig {
     pub(crate) fn to_config_file(&self) -> NodeConfigFile {
         NodeConfigFile {
             network: Some(self.network),
-            data_dir: Some(self.data_dir.clone()),
-            genesis: self.genesis.clone(),
-            genesis_goals: self.genesis_goals.clone(),
-            bootstrap: self.bootstrap.clone(),
-            recovery: self.recovery.clone(),
-            recovery_bundle: self.recovery_bundle.clone(),
             storage_mode: Some(self.storage_mode),
             reward_wallet: self.reward_wallet.clone(),
             key_alg: Some(self.key_alg),
             sync_mode: (self.sync_mode != SyncModeArg::Full).then_some(self.sync_mode),
             trusted_checkpoint: self.trusted_checkpoint.clone(),
             preflight: Some(self.preflight),
-            status_out: self.status_out.clone(),
             devnet_single_node: self.devnet_single_node.then_some(true),
+            genesis: self.genesis.clone(),
+            genesis_goals: self.genesis_goals.clone(),
+            bootstrap: self.bootstrap.clone(),
+            recovery: self.recovery.clone(),
+            recovery_bundle: self.recovery_bundle.clone(),
+            status_out: self.status_out.clone(),
             listen: NodeListenConfig {
                 p2p_udp: Some(self.bind),
                 rpc: self.rpc_listen,
@@ -372,6 +550,12 @@ pub(crate) fn load_node_config_file(path: &Path) -> Result<NodeConfigFile, Strin
 }
 
 pub(crate) fn save_node_config_file(path: &Path, cfg: &NodeConfigFile) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create directory '{}': {e}", parent.display()))?;
+    }
     let json = serde_json::to_string_pretty(cfg)
         .map_err(|e| format!("serialize node config: {e}"))?;
     atomic_write_file(path, format!("{json}\n").as_bytes())
@@ -379,56 +563,54 @@ pub(crate) fn save_node_config_file(path: &Path, cfg: &NodeConfigFile) -> Result
 }
 
 pub(crate) fn resolve_runtime_config(cli: &Cli) -> Result<NodeRuntimeConfig, String> {
-    let file_cfg = if let Some(ref cfg_path) = cli.config {
-        load_node_config_file(cfg_path)?
+    let layout = NodeHomeLayout::from_home(resolve_home_dir(cli.home.as_deref()));
+    let cfg_path = layout.node_config_path();
+    let file_cfg = if cfg_path.is_file() {
+        load_node_config_file(&cfg_path)?
     } else {
-        let probe_data_dir = cli
-            .data_dir
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("./lemmarium-data"));
-        let auto_path = probe_data_dir.join("node.json");
-        if auto_path.is_file() {
-            load_node_config_file(&auto_path)?
-        } else {
-            NodeConfigFile::default()
-        }
+        NodeConfigFile::default()
     };
-    Ok(merge_cli_and_file_config(cli, file_cfg))
+    Ok(merge_cli_and_file_config(layout, cli, file_cfg))
 }
 
-pub(crate) fn merge_cli_and_file_config(cli: &Cli, file: NodeConfigFile) -> NodeRuntimeConfig {
+pub(crate) fn merge_cli_and_file_config(
+    layout: NodeHomeLayout,
+    cli: &Cli,
+    file: NodeConfigFile,
+) -> NodeRuntimeConfig {
     let storage_mode = if cli.archive {
         StorageModeArg::Archive
-    } else if let Some(sm) = cli.storage_mode {
-        sm
     } else {
         file.storage_mode.unwrap_or(StorageModeArg::Hot)
     };
+    let genesis = file.genesis.or_else(|| layout.discover_genesis());
+    let genesis_goals = file
+        .genesis_goals
+        .or_else(|| layout.discover_genesis_goals());
+    let bootstrap = file.bootstrap.or_else(|| layout.discover_bootstrap());
+    let recovery = file.recovery.or_else(|| layout.discover_recovery());
+    let recovery_bundle = file
+        .recovery_bundle
+        .or_else(|| layout.discover_recovery_bundle());
+    let status_out = Some(file.status_out.unwrap_or_else(|| layout.status_out_path()));
 
     NodeRuntimeConfig {
-        data_dir: cli
-            .data_dir
-            .clone()
-            .or(file.data_dir)
-            .unwrap_or_else(|| PathBuf::from("./lemmarium-data")),
+        layout,
         network: cli.network.or(file.network).unwrap_or(NetworkArg::Devnet),
-        genesis: cli.genesis.clone().or(file.genesis),
-        genesis_goals: cli.genesis_goals.clone().or(file.genesis_goals),
-        bootstrap: cli.bootstrap.clone().or(file.bootstrap),
-        recovery: cli.recovery.clone().or(file.recovery),
-        recovery_bundle: cli.recovery_bundle.clone().or(file.recovery_bundle),
-        bind: cli
-            .bind
-            .or(file.listen.p2p_udp)
-            .unwrap_or_else(default_p2p_bind),
+        genesis,
+        genesis_goals,
+        bootstrap,
+        recovery,
+        recovery_bundle,
+        bind: file.listen.p2p_udp.unwrap_or_else(default_p2p_bind),
         storage_mode,
         hot_cache_mib: file.storage.hot_cache_mib,
-        reward_wallet: cli.reward_wallet.clone().or(file.reward_wallet),
-        key_alg: cli.key_alg.or(file.key_alg).unwrap_or(KeyAlgArg::Mldsa44),
+        reward_wallet: file.reward_wallet,
+        key_alg: file.key_alg.unwrap_or(KeyAlgArg::Mldsa44),
         sync_mode: cli.sync_mode.or(file.sync_mode).unwrap_or(SyncModeArg::Full),
         trusted_checkpoint: cli.trusted_checkpoint.clone().or(file.trusted_checkpoint),
-        serve_snapshots: cli.serve_snapshots || file.bundles.serve_snapshots.unwrap_or(false),
-        serve_catalog: cli.serve_catalog || file.bundles.serve_catalog.unwrap_or(false),
+        serve_snapshots: file.bundles.serve_snapshots.unwrap_or(false),
+        serve_catalog: file.bundles.serve_catalog.unwrap_or(false),
         bundle_interval: file
             .bundles
             .interval_blocks
@@ -437,16 +619,15 @@ pub(crate) fn merge_cli_and_file_config(cli: &Cli, file: NodeConfigFile) -> Node
             .bundles
             .chunk_bytes
             .unwrap_or(MAX_SNAPSHOT_CHUNK_BYTES),
-        export_bundles_on_start: cli.export_bundles_on_start
-            || file.bundles.export_on_start.unwrap_or(false),
-        rpc_listen: cli.rpc_listen.or(file.listen.rpc),
-        admin_listen: cli.admin_listen.or(file.listen.admin),
-        metrics_listen: cli.metrics_listen.or(file.listen.metrics),
+        export_bundles_on_start: file.bundles.export_on_start.unwrap_or(false),
+        rpc_listen: file.listen.rpc,
+        admin_listen: file.listen.admin,
+        metrics_listen: file.listen.metrics,
         devnet_single_node: cli.devnet_single_node || file.devnet_single_node.unwrap_or(false),
-        verifier: cli.verifier.or(file.verifier.backend),
-        harness_dir: cli.harness_dir.clone().or(file.verifier.harness_dir),
-        foundation_dir: cli.foundation_dir.clone().or(file.verifier.foundation_dir),
-        preflight: cli.preflight.unwrap_or_else(|| file.preflight.unwrap_or(false)),
+        verifier: file.verifier.backend,
+        harness_dir: file.verifier.harness_dir,
+        foundation_dir: file.verifier.foundation_dir,
+        preflight: file.preflight.unwrap_or(false),
         python_bin: file
             .verifier
             .python_bin
@@ -461,12 +642,7 @@ pub(crate) fn merge_cli_and_file_config(cli: &Cli, file: NodeConfigFile) -> Node
         max_height: file.runtime.max_height.unwrap_or(0),
         max_run_secs: file.runtime.max_run_secs,
         worker_threads: file.runtime.worker_threads,
-        status_out: cli.status_out.clone().or(file.status_out),
-        cluster: cli.cluster.clone(),
-        index: cli.index,
-        heavy_body_file: cli.heavy_body_file.clone(),
-        gen_heavy_body: cli.gen_heavy_body.clone(),
-        cold_discovery: cli.cold_discovery,
+        status_out,
     }
 }
 
@@ -479,37 +655,39 @@ pub(crate) struct ConfigArgs {
 
 #[derive(Subcommand, Debug, Clone)]
 pub(crate) enum ConfigAction {
-    /// Generate a starter `node.json` configuration file with operator-friendly defaults
+    /// Generate a starter `<home>/config/node.json` configuration file
     Init {
-        /// Output path for `node.json` (defaults to `./node.json`)
-        #[arg(short = 'o', long, default_value = "./node.json")]
-        out: PathBuf,
+        /// Node home directory (defaults to `$LEMMARIUM_HOME` or `./lemmarium-home`)
+        #[arg(long)]
+        home: Option<PathBuf>,
         /// Target network profile (`devnet`, `testnet`, `mainnet`)
         #[arg(short = 'n', long, value_enum, default_value_t = NetworkArg::Devnet)]
         network: NetworkArg,
         /// Configure starter template for Archive DA mode
         #[arg(long)]
         archive: bool,
-        /// Overwrite existing file if present
+        /// Overwrite existing `config/node.json` if present
         #[arg(long)]
         force: bool,
     },
-    /// Show the effective merged configuration as pretty JSON
+    /// Show the effective merged configuration & discovered layout for `<home>` as pretty JSON
     Show {
-        /// Optional path to `node.json`
-        #[arg(short = 'c', long)]
-        config: Option<PathBuf>,
+        /// Node home directory (defaults to `$LEMMARIUM_HOME` or `./lemmarium-home`)
+        #[arg(long)]
+        home: Option<PathBuf>,
     },
 }
 
 pub(crate) fn run_config_cli(args: &ConfigArgs) -> Result<(), String> {
     match &args.action {
         ConfigAction::Init {
-            out,
+            home,
             network,
             archive,
             force,
         } => {
+            let layout = NodeHomeLayout::from_home(resolve_home_dir(home.as_deref()));
+            let out = layout.node_config_path();
             if out.exists() && !force {
                 return Err(format!(
                     "refusing to overwrite existing '{}' (pass --force to replace)",
@@ -517,26 +695,28 @@ pub(crate) fn run_config_cli(args: &ConfigArgs) -> Result<(), String> {
                 ));
             }
             let tmpl = NodeConfigFile::starter_template(*network, *archive);
-            save_node_config_file(out, &tmpl)?;
+            save_node_config_file(&out, &tmpl)?;
             println!("Wrote starter node config: {}", out.display());
             Ok(())
         }
-        ConfigAction::Show { config } => {
-            let file = match config {
-                Some(p) => load_node_config_file(p)?,
-                None => {
-                    let default_p = PathBuf::from("./node.json");
-                    if default_p.is_file() {
-                        load_node_config_file(&default_p)?
-                    } else {
-                        NodeConfigFile::default()
-                    }
-                }
+        ConfigAction::Show { home } => {
+            let layout = NodeHomeLayout::from_home(resolve_home_dir(home.as_deref()));
+            let cfg_path = layout.node_config_path();
+            let file = if cfg_path.is_file() {
+                load_node_config_file(&cfg_path)?
+            } else {
+                NodeConfigFile::default()
             };
             let cli_empty = Cli::default_empty();
-            let resolved = merge_cli_and_file_config(&cli_empty, file);
-            let json = serde_json::to_string_pretty(&resolved.to_config_file())
-                .map_err(|e| e.to_string())?;
+            let resolved = merge_cli_and_file_config(layout.clone(), &cli_empty, file);
+            let out = serde_json::json!({
+                "home_dir": layout.home_dir.display().to_string(),
+                "config_file": cfg_path.display().to_string(),
+                "keys_file": layout.key_file_path().display().to_string(),
+                "data_dir": layout.data_dir.display().to_string(),
+                "config": resolved.to_config_file(),
+            });
+            let json = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
             println!("{json}");
             Ok(())
         }

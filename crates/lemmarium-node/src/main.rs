@@ -43,10 +43,7 @@ use lemmarium_protocol::snapshot::MAX_SNAPSHOT_CHUNK_BYTES;
 use lemmarium_protocol::types::{Network, RecoveryTuple};
 use lemmarium_verifier::ProofVerifier;
 
-use crate::node_cli::cluster::{
-    ClusterConfig, build_cluster_genesis_and_peers, build_heavy_mldsa_airdrop_body,
-    run_cluster_node,
-};
+use crate::node_cli::cluster::run_cluster_command;
 use crate::node_cli::config::{NodeRuntimeConfig, resolve_runtime_config, run_config_cli};
 use crate::node_cli::doctor::{run_doctor_cli, run_startup_preflight};
 use crate::node_cli::init_network::{run_init_devnet_cli, run_init_network_cli, run_keygen_cli};
@@ -386,7 +383,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Operator utility subcommands (`config`, `doctor`, `keygen`, `init-network`, `init-devnet`)
     // execute synchronously without touching daemon locks or spawning a Tokio runtime; `join`
-    // resolves installed paths & public genesis, then either enables systemd (`--daemon`) or runs.
+    // resolves `<home>` & public genesis, then either enables systemd (`--daemon`) or runs.
     let mut join_runtime_cfg: Option<NodeRuntimeConfig> = None;
     if let Some(cmd) = cli.command.take() {
         match cmd {
@@ -416,6 +413,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     join_runtime_cfg = Some(*run_cfg);
                 }
             },
+            NodeCommand::Cluster(args) => {
+                return run_cluster_command(args);
+            }
         }
     }
 
@@ -429,33 +429,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         run_startup_preflight(&cfg)?;
     }
 
-    // Fast pre-generation mode for `--cluster` 64+ process WAN stress suites
-    if let Some(out_path) = &cfg.gen_heavy_body {
-        let cluster_path = cfg
-            .cluster
-            .as_ref()
-            .ok_or("--gen-heavy-body requires --cluster <PATH>")?;
-        let cluster: ClusterConfig = serde_json::from_slice(&fs::read(cluster_path)?)?;
-        let (genesis, _, _) = build_cluster_genesis_and_peers(&cluster);
-        let gh = genesis.genesis_hash();
-        let body = build_heavy_mldsa_airdrop_body(
-            Network::Devnet,
-            gh,
-            cluster.heavy_block_height.saturating_sub(1),
-            cluster.heavy_block_tx_count,
-        );
-        let raw = body.encode_canonical();
-        fs::write(out_path, &raw)?;
-        println!(
-            "Generated heavy ML-DSA-44 BlockBody: h={} txs={} bytes={} -> {}",
-            cluster.heavy_block_height,
-            body.ledger_txs.len(),
-            raw.len(),
-            out_path.display()
-        );
-        return Ok(());
-    }
-
     let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
     rt_builder.enable_all();
     if let Some(wt) = cfg.worker_threads {
@@ -464,22 +437,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let rt = rt_builder.build()?;
 
-    if let Some(cluster_path) = cfg.cluster.clone() {
-        rt.block_on(run_cluster_node(cfg, cluster_path, validated.verifier))
-    } else {
-        rt.block_on(run_standalone_node(
-            cfg,
-            validated.reward_wallet,
-            validated.trusted_checkpoint,
-            validated.verifier,
-        ))
-    }
+    rt.block_on(run_standalone_node(
+        cfg,
+        validated.reward_wallet,
+        validated.trusted_checkpoint,
+        validated.verifier,
+    ))
 }
 
-/// Atomically persist `<data_dir>/genesis.cbor` for `--devnet-single-node` strictly AFTER
+/// Atomically persist `<home>/config/genesis.cbor` for `--devnet-single-node` strictly AFTER
 /// `LiveP2pNode::start_with_verifier` holds `DataDirLock` and has validated genesis against SQLite.
-fn persist_devnet_genesis(data_dir: &Path, genesis: &GenesisConfig) -> Result<(), String> {
-    let gen_path = data_dir.join("genesis.cbor");
+fn persist_devnet_genesis(config_dir: &Path, genesis: &GenesisConfig) -> Result<(), String> {
+    fs::create_dir_all(config_dir).map_err(|e| {
+        format!(
+            "failed to create devnet config dir {}: {e}",
+            config_dir.display()
+        )
+    })?;
+    let gen_path = config_dir.join("genesis.cbor");
     let canonical = genesis.encode_canonical();
     let needs_write = match fs::symlink_metadata(&gen_path) {
         Err(_) => true,
@@ -509,23 +484,25 @@ async fn run_standalone_node(
     verifier: Arc<dyn ProofVerifier>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if !cfg.devnet_single_node && cfg.genesis.is_none() {
-        return Err(
-            "missing network genesis: pass --devnet-single-node for an instant local 1-node Devnet, \
-             --genesis <PATH> to join a multi-node network, or --cluster <PATH> for cluster stress testing"
-                .into(),
-        );
+        return Err(format!(
+            "missing network genesis under '{}': place genesis.json / genesis.cbor in '<home>/config/', \
+             run `lemmarium-node join --home {}`, or pass `--devnet-single-node` for an instant local 1-node Devnet",
+            cfg.layout.config_dir.display(),
+            cfg.layout.home_dir.display()
+        )
+        .into());
     }
 
     let network: Network = cfg.network.into();
     let is_archive = cfg.is_archive();
 
-    // Fail fast before creating keys or mutating `<data_dir>` if another instance already holds
+    // Fail fast before creating keys or mutating `<home>` if another instance already holds
     // the exclusive writer lock (`#06`). Hold this pre-flight guard through key initialization and
     // drop it right before handing long-lived ownership to `LiveP2pNode::start_with_verifier`.
-    let preflight_lock = DataDirLock::acquire(&cfg.data_dir)?;
+    let preflight_lock = DataDirLock::acquire(&cfg.layout.data_dir)?;
 
     let (auth_keypair, bls_secret, iroh_secret) =
-        load_or_create_node_keys(&cfg.data_dir, cfg.key_alg)?;
+        load_or_create_node_keys(&cfg.layout.home_dir, cfg.key_alg)?;
     let my_nid = auth_keypair.public_key().derive_node_id();
     let reward_wallet = reward_wallet_opt
         .unwrap_or_else(|| sha256(&[b"lemmarium-reward-wallet-".as_slice(), &my_nid].concat()));
@@ -677,7 +654,7 @@ async fn run_standalone_node(
                 bls_secret,
                 iroh_secret,
                 is_archive,
-                data_dir: Some(cfg.data_dir.clone()),
+                data_dir: Some(cfg.layout.data_dir.clone()),
                 round_timeout: Duration::from_millis(cfg.round_timeout_ms),
                 block_interval: Duration::from_millis(block_interval_ms),
                 auto_produce_blocks: true,
@@ -698,7 +675,7 @@ async fn run_standalone_node(
     );
 
     if cfg.devnet_single_node
-        && let Err(e) = persist_devnet_genesis(&cfg.data_dir, &genesis)
+        && let Err(e) = persist_devnet_genesis(&cfg.layout.config_dir, &genesis)
     {
         if let Ok(owned) = Arc::try_unwrap(node) {
             owned.shutdown().await;
@@ -712,7 +689,7 @@ async fn run_standalone_node(
         }
     }
 
-    let services = attach_services(&node, &cfg, &cfg.data_dir).await?;
+    let services = attach_services(&node, &cfg, &cfg.layout.data_dir).await?;
 
     eprintln!(
         "[lemmarium-node] Started | network={:?} verifier={:?} verify_lanes={} block_duration_sec={} node_id={} endpoint_id={} archive={} serve_catalog={} serve_snapshots={} genesis_hash={}",
@@ -838,20 +815,26 @@ mod tests {
 
     #[tokio::test]
     async fn standalone_startup_fails_fast_when_data_dir_locked_without_clobbering_files() {
-        let dir = temp_main_dir("locked_startup");
+        let home = temp_main_dir("locked_startup");
+        let cfg_dir = home.join("config");
+        let data_dir = home.join("data");
+        fs::create_dir_all(&cfg_dir).unwrap();
         let existing_genesis = b"original-active-node-genesis-bytes";
-        let gen_path = dir.join("genesis.cbor");
+        let gen_path = cfg_dir.join("genesis.cbor");
         fs::write(&gen_path, existing_genesis).unwrap();
+        fs::write(
+            cfg_dir.join("node.json"),
+            r#"{ "listen": { "p2p_udp": "127.0.0.1:0" } }"#,
+        )
+        .unwrap();
 
-        let active_lock = DataDirLock::acquire(&dir).expect("acquire active DataDirLock");
+        let active_lock = DataDirLock::acquire(&data_dir).expect("acquire active DataDirLock");
 
         let cli = Cli::try_parse_from([
             "lemmarium-node",
             "--devnet-single-node",
-            "--data-dir",
-            dir.to_str().unwrap(),
-            "--bind",
-            "127.0.0.1:0",
+            "--home",
+            home.to_str().unwrap(),
         ])
         .unwrap();
         let cfg = resolve_runtime_config(&cli).unwrap();
@@ -871,20 +854,20 @@ mod tests {
         );
         assert_eq!(fs::read(&gen_path).unwrap(), existing_genesis);
         assert!(
-            !dir.join("keys").join("node.key.json").exists(),
+            !home.join("keys").join("node.key.json").exists(),
             "keys/node.key.json must not be created while data_dir is locked"
         );
         assert!(
-            !dir.join("state.sqlite").exists(),
+            !data_dir.join("state.sqlite").exists(),
             "state.sqlite must not be created while data_dir is locked"
         );
         assert!(
-            !dir.join("consensus.wal").exists(),
+            !data_dir.join("consensus.wal").exists(),
             "consensus.wal must not be created while data_dir is locked"
         );
 
         drop(active_lock);
-        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -1099,22 +1082,24 @@ mod tests {
     async fn audit_27_devnet_single_node_genesis_reimport_continues_producing_blocks() {
         let dir = temp_main_dir("audit27_reimport");
 
-        // Phase 1: Start via `--devnet-single-node`, wait for block h >= 1, then shut down cleanly!
-        let cfg1_path = dir.join("phase1.json");
+        // Phase 1: Start via `--devnet-single-node --home <dir>`, persist `<home>/config/genesis.cbor`,
+        // produce h >= 1, and shut down cleanly!
+        let cfg_dir = dir.join("config");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        let node_cfg_path = cfg_dir.join("node.json");
         fs::write(
-            &cfg1_path,
-            r#"{ "runtime": { "round_timeout_ms": 1000, "max_height": 1, "max_run_secs": 4 } }"#,
+            &node_cfg_path,
+            r#"{
+  "listen": { "p2p_udp": "127.0.0.1:0" },
+  "runtime": { "round_timeout_ms": 1000, "max_height": 1, "max_run_secs": 4 }
+}"#,
         )
         .unwrap();
         let cli1 = Cli::try_parse_from([
             "lemmarium-node",
-            "--config",
-            cfg1_path.to_str().unwrap(),
-            "--devnet-single-node",
-            "--data-dir",
+            "--home",
             dir.to_str().unwrap(),
-            "--bind",
-            "127.0.0.1:0",
+            "--devnet-single-node",
         ])
         .unwrap();
         let cfg1 = resolve_runtime_config(&cli1).unwrap();
@@ -1126,10 +1111,13 @@ mod tests {
             val1.verifier,
         )
         .await
-        .expect("devnet-single-node phase 1 must run and persist genesis.cbor");
+        .expect("devnet-single-node phase 1 must run and persist config/genesis.cbor");
 
-        let gen_path = dir.join("genesis.cbor");
-        assert!(gen_path.exists(), "genesis.cbor must be persisted on disk");
+        let gen_path = cfg_dir.join("genesis.cbor");
+        assert!(
+            gen_path.exists(),
+            "config/genesis.cbor must be persisted on disk"
+        );
         let loaded_gen = load_genesis_file(&gen_path).expect("persisted genesis.cbor must validate");
         assert!(
             loaded_gen
@@ -1144,32 +1132,20 @@ mod tests {
         assert_eq!(derived_params.min_genesis_nodes, 1);
         assert_eq!(derived_params.block_duration_sec, 2);
 
-        // Phase 2: Restart on the SAME data_dir using ONLY `--network devnet --genesis <genesis.cbor>`
-        // (NO `--devnet-single-node` and NO `--genesis-goals`!), verify it derives 2s cadence from
-        // genesis.cbor and advances past h=1 to h >= 2!
-        let status_path = dir.join("status_phase2.json");
-        let cfg2_path = dir.join("phase2.json");
+        // Phase 2: Restart on the SAME `--home` with ZERO `--devnet-single-node` and ZERO `--genesis`
+        // flags! `<home>/config/genesis.cbor` and `<home>/data/status.json` are auto-discovered!
+        let status_path = dir.join("data").join("status.json");
         fs::write(
-            &cfg2_path,
-            r#"{ "runtime": { "round_timeout_ms": 1000, "max_height": 3, "max_run_secs": 6 } }"#,
+            &node_cfg_path,
+            r#"{
+  "network": "devnet",
+  "listen": { "p2p_udp": "127.0.0.1:0" },
+  "runtime": { "round_timeout_ms": 1000, "max_height": 3, "max_run_secs": 6 }
+}"#,
         )
         .unwrap();
-        let cli2 = Cli::try_parse_from([
-            "lemmarium-node",
-            "--config",
-            cfg2_path.to_str().unwrap(),
-            "--network",
-            "devnet",
-            "--genesis",
-            gen_path.to_str().unwrap(),
-            "--data-dir",
-            dir.to_str().unwrap(),
-            "--bind",
-            "127.0.0.1:0",
-            "--status-out",
-            status_path.to_str().unwrap(),
-        ])
-        .unwrap();
+        let cli2 = Cli::try_parse_from(["lemmarium-node", "--home", dir.to_str().unwrap()])
+            .unwrap();
         let cfg2 = resolve_runtime_config(&cli2).unwrap();
         let val2 = validate_early_config(&cfg2).unwrap();
         run_standalone_node(

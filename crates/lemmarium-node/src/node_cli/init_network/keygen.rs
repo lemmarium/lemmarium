@@ -12,6 +12,7 @@ use lemmarium_node::rpc::strict_json::parse_hash32_str;
 use lemmarium_node::wal::atomic_write_file;
 
 use super::super::KeyAlgArg;
+use super::super::config::{NodeHomeLayout, resolve_home_dir};
 use super::super::keys::{
     TomlValue, load_or_create_node_keys, parse_hex_bytes, parse_prefixed_hash32,
     read_file_bounded, validate_bootstrap_addr_str,
@@ -25,7 +26,8 @@ pub(crate) fn run_keygen_cli(args: &KeygenArgs) -> Result<PublicOperatorIdentity
         Some(raw) => Some(parse_hash32_str(raw.trim(), "--reward-wallet")?),
         None => None,
     };
-    let (auth, bls, iroh_sk) = load_or_create_node_keys(&args.data_dir, args.alg)?;
+    let layout = NodeHomeLayout::from_home(resolve_home_dir(args.home.as_deref()));
+    let (auth, bls, iroh_sk) = load_or_create_node_keys(&layout.home_dir, args.alg)?;
     let auth_pk = auth.public_key();
     let seed_pk = bls.public_key();
     let nid = auth_pk.derive_node_id();
@@ -72,7 +74,7 @@ pub(crate) fn run_keygen_cli(args: &KeygenArgs) -> Result<PublicOperatorIdentity
             .map_err(|e| format!("failed to write {}: {e}", out_p.display()))?;
         eprintln!(
             "[lemmarium-node keygen] Keystore: {} | Public descriptor written to {}",
-            args.data_dir.join("keys").join("node.key.json").display(),
+            layout.key_file_path().display(),
             out_p.display()
         );
     }

@@ -10,29 +10,23 @@ User=lemmarium
 Group=lemmarium
 WorkingDirectory=/var/lib/lemmarium
 
-# Default environment (declarative tuning lives in /etc/lemmarium/node.json; override env in /etc/lemmarium/node.env)
+# Structured node home (`config/`, `keys/`, `data/`, `foundation/`, `harness/`).
+# Per-node settings live in `/var/lib/lemmarium/config/node.json`.
 Environment=RUST_LOG=info
 Environment=RUST_MIN_STACK=134217728
-Environment=LEMMARIUM_CONFIG=/etc/lemmarium/node.json
-Environment=LEMMARIUM_NETWORK=devnet
-Environment=LEMMARIUM_DATA_DIR=/var/lib/lemmarium/data
-Environment=LEMMARIUM_HARNESS_DIR=/opt/lemmarium/harness
-Environment=LEMMARIUM_FOUNDATION_DIR=/var/lib/lemmarium/foundation
+Environment=LEMMARIUM_HOME=/var/lib/lemmarium
 Environment=LEMMARIUM_LEAN_BIN=/opt/lemmarium/lean-v4.36.0/bin/lean
 Environment=LEMMARIUM_EXTRA_ARGS=
-EnvironmentFile=-/etc/lemmarium/node.env
+EnvironmentFile=-/var/lib/lemmarium/config/node.env
 
 # Fast fail-closed preflight check before joining P2P consensus
 ExecStartPre=/usr/local/bin/lemmarium-node doctor \
-  --network ${LEMMARIUM_NETWORK} \
-  --data-dir ${LEMMARIUM_DATA_DIR} \
-  --harness-dir ${LEMMARIUM_HARNESS_DIR} \
-  --foundation-dir ${LEMMARIUM_FOUNDATION_DIR} \
+  --home ${LEMMARIUM_HOME} \
   --lean-bin ${LEMMARIUM_LEAN_BIN} \
   --skip-smoke
 
 ExecStart=/usr/local/bin/lemmarium-node \
-  --config ${LEMMARIUM_CONFIG} \
+  --home ${LEMMARIUM_HOME} \
   ${LEMMARIUM_EXTRA_ARGS}
 
 # SPEC-02 §2.2 & Goldbach CI v4 Parity Limits

@@ -13,47 +13,31 @@ use clap::Args;
 use lemmarium_protocol::types::Network;
 use serde::{Deserialize, Serialize};
 
-use super::config::NodeRuntimeConfig;
-use super::{NetworkArg, VerifierBackendArg, resolve_foundation_dir, resolve_harness_dir};
+use super::config::{
+    NodeConfigFile, NodeHomeLayout, NodeRuntimeConfig, load_node_config_file,
+    merge_cli_and_file_config, resolve_home_dir,
+};
+use super::{Cli, NetworkArg, VerifierBackendArg};
 
 /// CLI arguments for `lemmarium-node doctor`.
 #[derive(Args, Debug, Clone)]
 pub(crate) struct DoctorArgs {
-    /// Target network profile (`devnet`, `testnet`, `mainnet`)
-    #[arg(long, value_enum, default_value_t = NetworkArg::Devnet)]
-    pub(crate) network: NetworkArg,
-
-    /// Node data directory whose parent/volume writability and free space will be verified
-    #[arg(long, default_value = "./lemmarium-data")]
-    pub(crate) data_dir: PathBuf,
-
-    /// Path to Lemmarium Lean harness directory (defaults to `LEMMARIUM_HARNESS_DIR` or `./harness`)
+    /// Structured node home directory (`config/node.json`, `data/`, `foundation/`, `harness/`;
+    /// defaults to `$LEMMARIUM_HOME` or `./lemmarium-home`)
     #[arg(long)]
-    pub(crate) harness_dir: Option<PathBuf>,
+    pub(crate) home: Option<PathBuf>,
 
-    /// Path to packaged Stripped Mathlib + Harness foundation root (`LEMMARIUM_FOUNDATION_DIR`)
+    /// Optional network override (`devnet`, `testnet`, `mainnet`; defaults to `<home>/config/node.json` or `devnet`)
+    #[arg(short = 'n', long, value_enum)]
+    pub(crate) network: Option<NetworkArg>,
+
+    /// Check Archive DA disk headroom thresholds (`>= 100 GiB`) instead of Hot (`>= 30 GiB`)
     #[arg(long)]
-    pub(crate) foundation_dir: Option<PathBuf>,
-
-    /// Python interpreter for running `tools/doctor.py`
-    #[arg(long, default_value = "python3")]
-    pub(crate) python_bin: String,
+    pub(crate) archive: bool,
 
     /// Explicit path to Lean 4.36.0 `lean` binary (overrides `LEMMARIUM_LEAN_BIN` / elan default)
     #[arg(long)]
     pub(crate) lean_bin: Option<PathBuf>,
-
-    /// Check Archive DA node disk headroom thresholds (`>= 100 GiB` recommended) instead of Hot node (`>= 30 GiB`)
-    #[arg(long)]
-    pub(crate) archive: bool,
-
-    /// Do not require `bwrap + lmr-seccomp-v1` (devnet only)
-    #[arg(long)]
-    pub(crate) no_bwrap: bool,
-
-    /// Do not require `cgroup v2` `systemd-run --scope` (devnet only)
-    #[arg(long)]
-    pub(crate) no_cgroup: bool,
 
     /// Skip live Lean 4.36.0 sandbox verification smoke test
     #[arg(long)]
@@ -66,6 +50,21 @@ pub(crate) struct DoctorArgs {
     /// Emit machine-readable JSON report to stdout
     #[arg(long)]
     pub(crate) json: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DoctorSpec {
+    pub(crate) layout: NodeHomeLayout,
+    pub(crate) network: NetworkArg,
+    pub(crate) harness_dir: Option<PathBuf>,
+    pub(crate) foundation_dir: Option<PathBuf>,
+    pub(crate) python_bin: String,
+    pub(crate) lean_bin: Option<PathBuf>,
+    pub(crate) archive: bool,
+    pub(crate) no_bwrap: bool,
+    pub(crate) no_cgroup: bool,
+    pub(crate) skip_smoke: bool,
+    pub(crate) bench: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -430,8 +429,8 @@ fn check_data_dir_and_disk(data_dir: &Path, net: Network, is_archive: bool) -> C
     )
 }
 
-fn run_harness_doctor(args: &DoctorArgs, net: Network) -> (Vec<CheckItem>, Option<serde_json::Value>) {
-    let harness_dir = resolve_harness_dir(args.harness_dir.as_deref());
+fn run_harness_doctor(spec: &DoctorSpec, net: Network) -> (Vec<CheckItem>, Option<serde_json::Value>) {
+    let harness_dir = spec.layout.resolve_harness_dir(spec.harness_dir.as_deref());
     let doctor_py = harness_dir.join("tools").join("doctor.py");
     if !doctor_py.is_file() {
         return (
@@ -442,36 +441,36 @@ fn run_harness_doctor(args: &DoctorArgs, net: Network) -> (Vec<CheckItem>, Optio
                     doctor_py.display()
                 ),
                 true,
-                Some("Pass --harness-dir <PATH> or set LEMMARIUM_HARNESS_DIR pointing to the Lemmarium harness directory.".into()),
+                Some("Place harness at <home>/harness, set verifier.harness_dir in config/node.json, or set LEMMARIUM_HARNESS_DIR.".into()),
                 None,
             )],
             None,
         );
     }
 
-    let mut cmd = Command::new(&args.python_bin);
+    let mut cmd = Command::new(&spec.python_bin);
     cmd.current_dir(&harness_dir)
         .arg(&doctor_py)
         .arg("--json")
         .arg("--network")
         .arg(network_label(net));
 
-    if args.no_bwrap && !net.is_production() {
+    if spec.no_bwrap && !net.is_production() {
         cmd.arg("--no-bwrap");
     }
-    if args.no_cgroup && !net.is_production() {
+    if spec.no_cgroup && !net.is_production() {
         cmd.arg("--no-cgroup");
     }
-    if args.skip_smoke {
+    if spec.skip_smoke {
         cmd.arg("--skip-smoke");
     }
-    if args.bench {
+    if spec.bench {
         cmd.arg("--bench");
     }
-    if let Some(fdir) = resolve_foundation_dir(args.foundation_dir.as_deref()) {
+    if let Some(fdir) = spec.layout.resolve_foundation_dir(spec.foundation_dir.as_deref()) {
         cmd.arg("--foundation-dir").arg(fdir);
     }
-    if let Some(lbin) = &args.lean_bin {
+    if let Some(lbin) = &spec.lean_bin {
         cmd.arg("--lean-bin").arg(lbin);
     }
 
@@ -481,9 +480,9 @@ fn run_harness_doctor(args: &DoctorArgs, net: Network) -> (Vec<CheckItem>, Optio
             return (
                 vec![fail_item(
                     "harness_doctor",
-                    format!("Failed to execute '{} {}': {e}", args.python_bin, doctor_py.display()),
+                    format!("Failed to execute '{} {}': {e}", spec.python_bin, doctor_py.display()),
                     true,
-                    Some("Install Python 3.10+ or pass --python-bin <PATH>.".into()),
+                    Some("Install Python 3.10+ or set verifier.python_bin in config/node.json.".into()),
                     None,
                 )],
                 None,
@@ -516,22 +515,22 @@ fn run_harness_doctor(args: &DoctorArgs, net: Network) -> (Vec<CheckItem>, Optio
     }
 }
 
-pub(crate) fn evaluate_doctor(args: &DoctorArgs, include_harness: bool) -> DoctorReport {
-    let net: Network = args.network.into();
+pub(crate) fn evaluate_doctor(spec: &DoctorSpec, include_harness: bool) -> DoctorReport {
+    let net: Network = spec.network.into();
     let mut checks = vec![
         check_host_cpu(net),
         check_host_ram(net),
-        check_data_dir_and_disk(&args.data_dir, net, args.archive),
+        check_data_dir_and_disk(&spec.layout.data_dir, net, spec.archive),
     ];
 
     let benchmark = if include_harness {
-        let (h_checks, bench) = run_harness_doctor(args, net);
+        let (h_checks, bench) = run_harness_doctor(spec, net);
         checks.extend(h_checks);
         bench
     } else {
         checks.push(skip_item(
             "harness_doctor",
-            "Skipped harness/sandbox checks (--verifier mock on devnet)".into(),
+            "Skipped harness/sandbox checks (verifier.backend=mock on devnet)".into(),
         ));
         None
     };
@@ -580,7 +579,33 @@ fn print_human_report(report: &DoctorReport) {
 }
 
 pub(crate) fn run_doctor_cli(args: &DoctorArgs) -> Result<(), String> {
-    let report = evaluate_doctor(args, true);
+    let layout = NodeHomeLayout::from_home(resolve_home_dir(args.home.as_deref()));
+    let cfg_path = layout.node_config_path();
+    let file_cfg = if cfg_path.is_file() {
+        load_node_config_file(&cfg_path)?
+    } else {
+        NodeConfigFile::default()
+    };
+    let mut overlay = Cli::default_empty();
+    overlay.home = Some(layout.home_dir.clone());
+    overlay.network = args.network;
+    overlay.archive = args.archive;
+    let runtime = merge_cli_and_file_config(layout.clone(), &overlay, file_cfg);
+
+    let spec = DoctorSpec {
+        layout,
+        network: runtime.network,
+        harness_dir: runtime.harness_dir.clone(),
+        foundation_dir: runtime.foundation_dir.clone(),
+        python_bin: runtime.python_bin.clone(),
+        lean_bin: args.lean_bin.clone(),
+        archive: runtime.is_archive(),
+        no_bwrap: !runtime.effective_use_bwrap(),
+        no_cgroup: !runtime.effective_use_cgroup(),
+        skip_smoke: args.skip_smoke,
+        bench: args.bench,
+    };
+    let report = evaluate_doctor(&spec, true);
     if args.json {
         let out = serde_json::to_string_pretty(&report)
             .map_err(|e| format!("failed to serialize doctor JSON: {e}"))?;
@@ -599,11 +624,11 @@ pub(crate) fn run_doctor_cli(args: &DoctorArgs) -> Result<(), String> {
     }
 }
 
-/// Run fast fail-closed startup preflight when `lemmarium-node --preflight ...` is passed.
+/// Run fast fail-closed startup preflight when `preflight = true` in `config/node.json`.
 pub(crate) fn run_startup_preflight(cfg: &NodeRuntimeConfig) -> Result<(), String> {
-    let args = DoctorArgs {
+    let spec = DoctorSpec {
+        layout: cfg.layout.clone(),
         network: cfg.network,
-        data_dir: cfg.data_dir.clone(),
         harness_dir: cfg.harness_dir.clone(),
         foundation_dir: cfg.foundation_dir.clone(),
         python_bin: cfg.python_bin.clone(),
@@ -613,16 +638,15 @@ pub(crate) fn run_startup_preflight(cfg: &NodeRuntimeConfig) -> Result<(), Strin
         no_cgroup: !cfg.effective_use_cgroup(),
         skip_smoke: false,
         bench: false,
-        json: false,
     };
     let include_harness = cfg.effective_verifier() != VerifierBackendArg::Mock;
-    let report = evaluate_doctor(&args, include_harness);
+    let report = evaluate_doctor(&spec, include_harness);
     print_human_report(&report);
     if report.ok {
         Ok(())
     } else {
         Err(format!(
-            "startup --preflight aborted node boot ({} fatal check(s): {})",
+            "startup preflight aborted node boot ({} fatal check(s): {})",
             report.fatal_failures.len(),
             report.fatal_failures.join(", ")
         ))
@@ -658,9 +682,9 @@ Filesystem     1024-blocks      Used Available Capacity Mounted on\n\
         let tmp = std::env::temp_dir().join(format!("lmr_doctor_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
-        let args = DoctorArgs {
+        let spec = DoctorSpec {
+            layout: NodeHomeLayout::from_home(&tmp),
             network: NetworkArg::Devnet,
-            data_dir: tmp.clone(),
             harness_dir: None,
             foundation_dir: None,
             python_bin: "python3".into(),
@@ -670,9 +694,8 @@ Filesystem     1024-blocks      Used Available Capacity Mounted on\n\
             no_cgroup: true,
             skip_smoke: true,
             bench: false,
-            json: false,
         };
-        let rep = evaluate_doctor(&args, false);
+        let rep = evaluate_doctor(&spec, false);
         assert_eq!(rep.network, "devnet");
         assert!(rep.checks.iter().any(|c| c.name == "host_cpu"));
         assert!(rep.checks.iter().any(|c| c.name == "data_dir_disk" && c.status != "FAIL"));

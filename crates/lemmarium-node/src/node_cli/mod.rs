@@ -7,8 +7,7 @@ pub(crate) mod init_network;
 pub(crate) mod join;
 pub(crate) mod keys;
 
-use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -75,18 +74,21 @@ pub(crate) enum VerifierBackendArg {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum NodeCommand {
-    /// Generate or inspect declarative `node.json` configuration (`init`, `show`)
+    /// Generate or inspect `<home>/config/node.json` configuration (`init`, `show`)
     Config(config::ConfigArgs),
     /// Verify host hardware, Linux bwrap+seccomp/cgroup v2 sandbox, Lean 4.36.0 & Stripped Mathlib readiness
     Doctor(doctor::DoctorArgs),
-    /// Generate or inspect persistent 0600 node identity keys and export public-only ceremony descriptor
+    /// Generate or inspect persistent 0600 `<home>/keys/node.key.json` and export public ceremony descriptor
     Keygen(init_network::KeygenArgs),
     /// Generate verified SPEC-01 genesis.cbor, genesis.json, genesis-goals.cbor.zst, and bootstrap.toml
     InitNetwork(init_network::InitNetworkArgs),
     /// One-line Devnet ceremony: auto-generates 4-node genesis, single-entrypoint bootstrap.toml, and separated 0600 keys/
     InitDevnet(init_network::InitDevnetArgs),
-    /// Manually join a Lemmarium network using installed foundation/harness/keys (auto-fetches verified public genesis from r2.lemmarium.org if missing)
+    /// Manually join a Lemmarium network into `<home>` (auto-fetches verified public genesis from r2.lemmarium.org if missing)
     Join(join::JoinArgs),
+    /// Internal multi-process WAN cluster benchmark runner (`scripts/wsl_netns_*wan_stress.sh`)
+    #[command(hide = true)]
+    Cluster(cluster::ClusterArgs),
 }
 
 #[derive(Parser, Debug)]
@@ -96,68 +98,27 @@ pub(crate) enum NodeCommand {
     about = "Lemmarium consensus, Archive DA, Public JSON-RPC 2.0 / WS, and Local Admin node daemon"
 )]
 pub(crate) struct Cli {
-    /// Optional operator utility subcommand (`config`, `join`, `doctor`, `keygen`, `init-network`, `init-devnet`)
+    /// Optional operator utility subcommand (`join`, `config`, `doctor`, `keygen`, `init-devnet`, `init-network`)
     #[command(subcommand)]
     pub(crate) command: Option<NodeCommand>,
 
-    /// Path to declarative JSON node configuration (`node.json`); auto-loads `<data_dir>/node.json` if omitted
-    #[arg(short = 'c', long)]
-    pub(crate) config: Option<PathBuf>,
-
-    // -----------------------------------------------------------------------
-    // Core Identity, Network & Storage (`SPEC-01 / SPEC-03 / SPEC-04`)
-    // -----------------------------------------------------------------------
-    /// Persistent data directory (SQLite state, WAL, archive sectors, bundles, keys, webui.token; default `./lemmarium-data`)
+    /// Structured node home directory (`config/`, `keys/`, `data/`, `foundation/`, `harness/`;
+    /// defaults to `$LEMMARIUM_HOME` or `./lemmarium-home`)
     #[arg(long)]
-    pub(crate) data_dir: Option<PathBuf>,
+    pub(crate) home: Option<PathBuf>,
 
-    /// Target Lemmarium network (`devnet`, `testnet`, `mainnet`; default `devnet`)
-    #[arg(long, value_enum)]
+    /// Target Lemmarium network (`devnet`, `testnet`, `mainnet`; overrides `config/node.json`)
+    #[arg(short = 'n', long, value_enum)]
     pub(crate) network: Option<NetworkArg>,
 
-    /// Path to `genesis.json` (`SPEC-01 §5.1`) or canonical CBOR `genesis.cbor` (required for multi-node join without `--cluster`)
-    #[arg(long)]
-    pub(crate) genesis: Option<PathBuf>,
-
-    /// Optional path to `genesis-goals.cbor.zst` seed goals archive
-    #[arg(long)]
-    pub(crate) genesis_goals: Option<PathBuf>,
-
-    /// Optional path to `bootstrap.toml` (`SPEC-01 §5.3`, multi-address + relay signaling)
-    #[arg(long)]
-    pub(crate) bootstrap: Option<PathBuf>,
-
-    /// Optional path to `SPEC-04 §4.2` 6-field social-recovery `recovery.toml` (activates at `halt_block`)
-    #[arg(long)]
-    pub(crate) recovery: Option<PathBuf>,
-
-    /// Optional path to `SPEC-01 §3.3` ordered canonical CBOR `recovery_bundle.cbor` (`Vec<RecoveryTuple>`)
-    #[arg(long)]
-    pub(crate) recovery_bundle: Option<PathBuf>,
-
-    /// Local UDP bind address for QUIC BBRv3 P2P transport (default `127.0.0.1:31415`; use `:0` for ephemeral port)
-    #[arg(long)]
-    pub(crate) bind: Option<SocketAddr>,
-
-    /// Historical source retention mode (`hot` bounded LRU cache vs `archive` permanent DA + Pack Sectors)
-    #[arg(long, value_enum)]
-    pub(crate) storage_mode: Option<StorageModeArg>,
-
-    /// Shorthand alias for `--storage-mode archive`
+    /// Shorthand override for Archive DA mode (`storage_mode = "archive"`)
     #[arg(long)]
     pub(crate) archive: bool,
 
-    /// 32-byte `WalletId` hex address receiving block/committee/archive rewards (NEVER accepts private keys!)
+    /// Boot an immediate standalone 1-node Devnet (`allow_single_node_bootstrap = true`, `block_duration_sec = 2`, persisted into `<home>/config/genesis.cbor`)
     #[arg(long)]
-    pub(crate) reward_wallet: Option<String>,
+    pub(crate) devnet_single_node: bool,
 
-    /// Signature algorithm used when generating a new persistent `<data_dir>/keys/node.key.json`
-    #[arg(long, value_enum)]
-    pub(crate) key_alg: Option<KeyAlgArg>,
-
-    // -----------------------------------------------------------------------
-    // Sync & Rolling Checkpoint Bundles (`SPEC-03 §3` & `SPEC-05 §2.1, §4.2`)
-    // -----------------------------------------------------------------------
     /// Initial synchronization strategy (`full` genesis replay vs `checkpoint` snapshot anchor;
     /// note: `checkpoint` fails closed until automated remote snapshot download is wired in Phase 4)
     #[arg(long, value_enum)]
@@ -166,124 +127,18 @@ pub(crate) struct Cli {
     /// Trusted checkpoint anchor `<height>:<manifest_sha256_hex>` (required with `--sync-mode checkpoint`)
     #[arg(long)]
     pub(crate) trusted_checkpoint: Option<String>,
-
-    /// Enable rolling `state` (plus `goals` & `stubs`) checkpoint bundle serving (`GET /bundles/...`)
-    #[arg(long)]
-    pub(crate) serve_snapshots: bool,
-
-    /// Enable rolling `goals` & `stubs` zero-trust catalog bundle serving (`GET /bundles/...`)
-    #[arg(long)]
-    pub(crate) serve_catalog: bool,
-
-    /// Export initial checkpoint bundles for enabled kinds as soon as block height >= 1
-    #[arg(long)]
-    pub(crate) export_bundles_on_start: bool,
-
-    // -----------------------------------------------------------------------
-    // Public RPC & Physically Isolated Local Admin (`SPEC-05 §2.1 & §6`)
-    // -----------------------------------------------------------------------
-    /// Bind address for Public 4-route JSON-RPC 2.0 + WebSocket server (zero `admin_*` routes!)
-    #[arg(long)]
-    pub(crate) rpc_listen: Option<SocketAddr>,
-
-    /// Bind address for physically isolated Local Admin JSON-RPC 2.0 server (MUST be 127.0.0.1 / ::1;
-    /// writes startup 256-bit Bearer token ONLY to `<data_dir>/webui.token` and never logs it)
-    #[arg(long)]
-    pub(crate) admin_listen: Option<SocketAddr>,
-
-    /// Optional bind address for Prometheus `/metrics` exporter (recommended loopback e.g. `127.0.0.1:31418`)
-    #[arg(long)]
-    pub(crate) metrics_listen: Option<SocketAddr>,
-
-    // -----------------------------------------------------------------------
-    // Devnet & Verifier Paths (fine-grained numeric tuning lives in `node.json`)
-    // -----------------------------------------------------------------------
-    /// Boot an immediate standalone 1-node Devnet (`allow_single_node_bootstrap = true`, `block_duration_sec = 2`, persisted keys)
-    #[arg(long)]
-    pub(crate) devnet_single_node: bool,
-
-    /// Proof verification backend (`mock` [devnet only], `sandbox` [real Lean 4.36.0],
-    /// `shadow-nanoda`, `shadow`; defaults to `sandbox` on `mainnet`/`testnet`, `mock` on `devnet`)
-    #[arg(long, value_enum)]
-    pub(crate) verifier: Option<VerifierBackendArg>,
-
-    /// Path to Lemmarium Lean 4.36.0 harness directory (contains `verifier/cli.py`, defaults to `LEMMARIUM_HARNESS_DIR` or `./harness`)
-    #[arg(long)]
-    pub(crate) harness_dir: Option<PathBuf>,
-
-    /// Path to packaged Stripped Mathlib + Harness foundation root (`LEMMARIUM_FOUNDATION_DIR`)
-    #[arg(long)]
-    pub(crate) foundation_dir: Option<PathBuf>,
-
-    /// Run `lemmarium-node doctor` preflight readiness checks before starting the daemon (fails closed; accepts `=false` to override `node.json`)
-    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
-    pub(crate) preflight: Option<bool>,
-
-    /// Periodically atomically write JSON `NodeMetricsSnapshot` to this path
-    #[arg(long)]
-    pub(crate) status_out: Option<PathBuf>,
-
-    // -----------------------------------------------------------------------
-    // Multi-Process WAN Stress Cluster Mode (`scripts/wsl_netns_*wan_stress.sh`)
-    // -----------------------------------------------------------------------
-    /// Run in deterministic multi-process cluster mode from a `cluster.json` file
-    #[arg(long)]
-    pub(crate) cluster: Option<PathBuf>,
-
-    /// Node index inside `--cluster` JSON (required with `--cluster` unless `--gen-heavy-body` is set)
-    #[arg(long)]
-    pub(crate) index: Option<usize>,
-
-    /// Pre-generated canonical CBOR heavy `BlockBody` file (cluster mode)
-    #[arg(long)]
-    pub(crate) heavy_body_file: Option<PathBuf>,
-
-    /// Pre-generate shared heavy ML-DSA-44 `BlockBody` CBOR once from `--cluster` and exit
-    #[arg(long)]
-    pub(crate) gen_heavy_body: Option<PathBuf>,
-
-    /// Disable full-cluster directory pre-seeding in `--cluster` mode (only seed each node's
-    /// sparse `gossip_bootstrap` + `peers` so the remaining peers are discovered cold via PeerDir, `#32`)
-    #[arg(long)]
-    pub(crate) cold_discovery: bool,
 }
 
 impl Cli {
     pub(crate) fn default_empty() -> Self {
         Self {
             command: None,
-            config: None,
-            data_dir: None,
+            home: None,
             network: None,
-            genesis: None,
-            genesis_goals: None,
-            bootstrap: None,
-            recovery: None,
-            recovery_bundle: None,
-            bind: None,
-            storage_mode: None,
             archive: false,
-            reward_wallet: None,
-            key_alg: None,
+            devnet_single_node: false,
             sync_mode: None,
             trusted_checkpoint: None,
-            serve_snapshots: false,
-            serve_catalog: false,
-            export_bundles_on_start: false,
-            rpc_listen: None,
-            admin_listen: None,
-            metrics_listen: None,
-            devnet_single_node: false,
-            verifier: None,
-            harness_dir: None,
-            foundation_dir: None,
-            preflight: None,
-            status_out: None,
-            cluster: None,
-            index: None,
-            heavy_body_file: None,
-            gen_heavy_body: None,
-            cold_discovery: false,
         }
     }
 }
@@ -308,46 +163,6 @@ fn parse_trusted_checkpoint(raw: &str) -> Result<(u64, Hash32), String> {
     Ok((height, digest))
 }
 
-pub(crate) fn resolve_harness_dir(cli_opt: Option<&Path>) -> PathBuf {
-    if let Some(p) = cli_opt {
-        return p.to_path_buf();
-    }
-    if let Ok(env_p) = std::env::var("LEMMARIUM_HARNESS_DIR")
-        && !env_p.trim().is_empty()
-    {
-        return PathBuf::from(env_p);
-    }
-    let cwd_harness = PathBuf::from("harness");
-    if cwd_harness.join("verifier").join("cli.py").is_file() {
-        return cwd_harness;
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(exe_dir) = exe.parent()
-    {
-        for cand in [
-            exe_dir.join("harness"),
-            exe_dir.parent().map(|p| p.join("harness")).unwrap_or_default(),
-        ] {
-            if !cand.as_os_str().is_empty() && cand.join("verifier").join("cli.py").is_file() {
-                return cand;
-            }
-        }
-    }
-    cwd_harness
-}
-
-pub(crate) fn resolve_foundation_dir(cli_opt: Option<&Path>) -> Option<PathBuf> {
-    if let Some(p) = cli_opt {
-        return Some(p.to_path_buf());
-    }
-    if let Ok(env_p) = std::env::var("LEMMARIUM_FOUNDATION_DIR")
-        && !env_p.trim().is_empty()
-    {
-        return Some(PathBuf::from(env_p));
-    }
-    None
-}
-
 pub(crate) fn build_verifier_from_config(
     cfg: &NodeRuntimeConfig,
 ) -> Result<Arc<dyn ProofVerifier>, String> {
@@ -364,12 +179,14 @@ pub(crate) fn build_verifier_from_config(
         VerifierBackendArg::ShadowNanoda => HarnessBackend::ShadowNanoda,
         VerifierBackendArg::Shadow => HarnessBackend::Shadow,
     };
-    let harness_dir = resolve_harness_dir(cfg.harness_dir.as_deref());
+    let harness_dir = cfg.layout.resolve_harness_dir(cfg.harness_dir.as_deref());
     let mut ipc_cfg = HarnessIpcConfig::new(backend, harness_dir);
     ipc_cfg.python_bin = cfg.python_bin.clone();
     ipc_cfg.use_bwrap = cfg.effective_use_bwrap();
     ipc_cfg.use_cgroup = cfg.effective_use_cgroup();
-    ipc_cfg.foundation_dir = resolve_foundation_dir(cfg.foundation_dir.as_deref());
+    ipc_cfg.foundation_dir = cfg
+        .layout
+        .resolve_foundation_dir(cfg.foundation_dir.as_deref());
     // Enforce fail-closed production sandbox & cgroup isolation guard (`P3C-08`, `P3D-07`)
     ipc_cfg
         .validate_for_network(network)
@@ -383,7 +200,7 @@ pub(crate) fn validate_early_config(cfg: &NodeRuntimeConfig) -> Result<Validated
         && !admin_addr.ip().is_loopback()
     {
         return Err(format!(
-            "SECURITY VIOLATION: admin listen address MUST bind a loopback address (127.0.0.1 / ::1), got {admin_addr}"
+            "SECURITY VIOLATION: listen.admin MUST bind a loopback address (127.0.0.1 / ::1), got {admin_addr}"
         ));
     }
     if cfg.verify_lanes == 0 || cfg.verify_lanes > lemmarium_node::p2p::node::MAX_VERIFY_LANES {
@@ -412,7 +229,7 @@ pub(crate) fn validate_early_config(cfg: &NodeRuntimeConfig) -> Result<Validated
         return Err("--devnet-single-node is ONLY allowed with --network devnet".into());
     }
     let reward_wallet = match &cfg.reward_wallet {
-        Some(hex_str) => Some(parse_hash32_str(hex_str.trim(), "--reward-wallet")?),
+        Some(hex_str) => Some(parse_hash32_str(hex_str.trim(), "reward_wallet")?),
         None => None,
     };
     let trusted_cp = match &cfg.trusted_checkpoint {
@@ -443,18 +260,19 @@ pub(crate) fn validate_early_config(cfg: &NodeRuntimeConfig) -> Result<Validated
 #[cfg(test)]
 mod tests {
     use super::config::{
-        NodeConfigFile, NodeRuntimeTuningConfig, NodeVerifierConfig, load_node_config_file,
-        merge_cli_and_file_config, resolve_runtime_config, save_node_config_file,
+        NodeConfigFile, NodeHomeLayout, NodeRuntimeTuningConfig, NodeVerifierConfig,
+        load_node_config_file, merge_cli_and_file_config, resolve_runtime_config,
+        save_node_config_file,
     };
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NODE_CLI_TEST_CTR: AtomicU64 = AtomicU64::new(0);
 
-    fn temp_cfg_dir(tag: &str) -> PathBuf {
+    fn temp_home_dir(tag: &str) -> PathBuf {
         let n = NODE_CLI_TEST_CTR.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "lemmarium_node_cfg_test_{tag}_{}_{}",
+            "lemmarium_node_home_test_{tag}_{}_{}",
             std::process::id(),
             n
         ));
@@ -465,11 +283,22 @@ mod tests {
 
     #[test]
     fn production_networks_reject_mock_verifier_and_default_to_sandbox() {
-        for net in ["mainnet", "testnet"] {
-            let cli_mock =
-                Cli::try_parse_from(["lemmarium-node", "--network", net, "--verifier", "mock"])
-                    .unwrap();
-            let cfg_mock = resolve_runtime_config(&cli_mock).unwrap();
+        let home = temp_home_dir("prod");
+        let layout = NodeHomeLayout::from_home(&home);
+        for (net, net_arg) in [
+            ("mainnet", NetworkArg::Mainnet),
+            ("testnet", NetworkArg::Testnet),
+        ] {
+            let file_mock = NodeConfigFile {
+                network: Some(net_arg),
+                verifier: NodeVerifierConfig {
+                    backend: Some(VerifierBackendArg::Mock),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let cfg_mock =
+                merge_cli_and_file_config(layout.clone(), &Cli::default_empty(), file_mock);
             let err = validate_early_config(&cfg_mock)
                 .err()
                 .expect("mock must fail");
@@ -478,7 +307,14 @@ mod tests {
                 "unexpected error for {net}: {err}"
             );
 
-            let cli_default = Cli::try_parse_from(["lemmarium-node", "--network", net]).unwrap();
+            let cli_default = Cli::try_parse_from([
+                "lemmarium-node",
+                "--home",
+                home.to_str().unwrap(),
+                "--network",
+                net,
+            ])
+            .unwrap();
             let cfg_default = resolve_runtime_config(&cli_default).unwrap();
             assert_eq!(cfg_default.effective_verifier(), VerifierBackendArg::Sandbox);
             #[cfg(target_os = "linux")]
@@ -488,11 +324,7 @@ mod tests {
             }
 
             let file_no_bwrap = NodeConfigFile {
-                network: Some(if net == "mainnet" {
-                    NetworkArg::Mainnet
-                } else {
-                    NetworkArg::Testnet
-                }),
+                network: Some(net_arg),
                 verifier: NodeVerifierConfig {
                     backend: Some(VerifierBackendArg::Sandbox),
                     use_bwrap: Some(false),
@@ -500,7 +332,8 @@ mod tests {
                 },
                 ..Default::default()
             };
-            let cfg_no_bwrap = merge_cli_and_file_config(&Cli::default_empty(), file_no_bwrap);
+            let cfg_no_bwrap =
+                merge_cli_and_file_config(layout.clone(), &Cli::default_empty(), file_no_bwrap);
             assert!(!cfg_no_bwrap.effective_use_bwrap());
             let err_bwrap = build_verifier_from_config(&cfg_no_bwrap)
                 .err()
@@ -508,11 +341,7 @@ mod tests {
             assert!(err_bwrap.contains("SECURITY VIOLATION"));
 
             let file_no_cgroup = NodeConfigFile {
-                network: Some(if net == "mainnet" {
-                    NetworkArg::Mainnet
-                } else {
-                    NetworkArg::Testnet
-                }),
+                network: Some(net_arg),
                 verifier: NodeVerifierConfig {
                     backend: Some(VerifierBackendArg::Sandbox),
                     use_cgroup: Some(false),
@@ -520,18 +349,23 @@ mod tests {
                 },
                 ..Default::default()
             };
-            let cfg_no_cgroup = merge_cli_and_file_config(&Cli::default_empty(), file_no_cgroup);
+            let cfg_no_cgroup =
+                merge_cli_and_file_config(layout.clone(), &Cli::default_empty(), file_no_cgroup);
             assert!(!cfg_no_cgroup.effective_use_cgroup());
             let err_cg = build_verifier_from_config(&cfg_no_cgroup)
                 .err()
                 .expect("disabling cgroup on production must fail closed");
             assert!(err_cg.contains("SECURITY VIOLATION"));
         }
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
     fn verify_lanes_defaults_to_serial_one_and_validates_bounds_from_node_json() {
-        let cli_default = Cli::try_parse_from(["lemmarium-node"]).unwrap();
+        let home = temp_home_dir("lanes");
+        let layout = NodeHomeLayout::from_home(&home);
+        let cli_default =
+            Cli::try_parse_from(["lemmarium-node", "--home", home.to_str().unwrap()]).unwrap();
         let cfg_default = resolve_runtime_config(&cli_default).unwrap();
         assert_eq!(cfg_default.verify_lanes, 1);
         assert!(validate_early_config(&cfg_default).is_ok());
@@ -544,7 +378,8 @@ mod tests {
                 },
                 ..Default::default()
             };
-            let cfg_bad = merge_cli_and_file_config(&Cli::default_empty(), file_bad);
+            let cfg_bad =
+                merge_cli_and_file_config(layout.clone(), &Cli::default_empty(), file_bad);
             assert!(validate_early_config(&cfg_bad).is_err());
         }
 
@@ -555,14 +390,23 @@ mod tests {
             },
             ..Default::default()
         };
-        let cfg_two = merge_cli_and_file_config(&Cli::default_empty(), file_two);
+        let cfg_two = merge_cli_and_file_config(layout, &Cli::default_empty(), file_two);
         assert_eq!(cfg_two.verify_lanes, 2);
         assert!(validate_early_config(&cfg_two).is_ok());
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
     fn devnet_defaults_to_mock_and_checkpoint_sync_mode_fails_closed() {
-        let cli_dev = Cli::try_parse_from(["lemmarium-node", "--network", "devnet"]).unwrap();
+        let home = temp_home_dir("cp");
+        let cli_dev = Cli::try_parse_from([
+            "lemmarium-node",
+            "--home",
+            home.to_str().unwrap(),
+            "--network",
+            "devnet",
+        ])
+        .unwrap();
         let cfg_dev = resolve_runtime_config(&cli_dev).unwrap();
         assert_eq!(cfg_dev.effective_verifier(), VerifierBackendArg::Mock);
         assert!(validate_early_config(&cfg_dev).is_ok());
@@ -570,6 +414,8 @@ mod tests {
         let cp_anchor = format!("10:{}", "ab".repeat(32));
         let cli_cp = Cli::try_parse_from([
             "lemmarium-node",
+            "--home",
+            home.to_str().unwrap(),
             "--sync-mode",
             "checkpoint",
             "--trusted-checkpoint",
@@ -581,16 +427,22 @@ mod tests {
             .err()
             .expect("--sync-mode checkpoint must fail closed");
         assert!(err.contains("Phase 4"), "unexpected error: {err}");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
     fn default_round_timeout_matches_spec_01_and_allows_local_node_json_override() {
-        let cli_default = Cli::try_parse_from(["lemmarium-node"]).unwrap();
-        let cfg_default = resolve_runtime_config(&cli_default).unwrap();
-        assert_eq!(cfg_default.round_timeout_ms, 8_000);
-
+        let home = temp_home_dir("rt");
+        let layout = NodeHomeLayout::from_home(&home);
         for net in ["devnet", "testnet", "mainnet"] {
-            let cli_net = Cli::try_parse_from(["lemmarium-node", "--network", net]).unwrap();
+            let cli_net = Cli::try_parse_from([
+                "lemmarium-node",
+                "--home",
+                home.to_str().unwrap(),
+                "--network",
+                net,
+            ])
+            .unwrap();
             let cfg_net = resolve_runtime_config(&cli_net).unwrap();
             assert_eq!(
                 cfg_net.round_timeout_ms, 8_000,
@@ -605,11 +457,11 @@ mod tests {
             },
             ..Default::default()
         };
-        let cfg_override = merge_cli_and_file_config(&Cli::default_empty(), file_override);
+        let cfg_override =
+            merge_cli_and_file_config(layout.clone(), &Cli::default_empty(), file_override);
         assert_eq!(cfg_override.round_timeout_ms, 12_000);
         assert!(validate_early_config(&cfg_override).is_ok());
 
-        // Out-of-range round_timeout_ms must fail closed
         for bad in [50u64, 60_001u64] {
             let file_bad = NodeConfigFile {
                 runtime: NodeRuntimeTuningConfig {
@@ -618,71 +470,106 @@ mod tests {
                 },
                 ..Default::default()
             };
-            let cfg_bad = merge_cli_and_file_config(&Cli::default_empty(), file_bad);
+            let cfg_bad =
+                merge_cli_and_file_config(layout.clone(), &Cli::default_empty(), file_bad);
             assert!(validate_early_config(&cfg_bad).is_err());
         }
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
-    fn node_json_rejects_unknown_fields_including_genesis_locked_block_interval() {
-        let dir = temp_cfg_dir("deny_unknown");
-        let bad_path = dir.join("bad.json");
-        std::fs::write(
-            &bad_path,
-            r#"{ "runtime": { "block_interval_ms": 1000 } }"#,
-        )
-        .unwrap();
-        let err = load_node_config_file(&bad_path)
-            .expect_err("block_interval_ms is genesis-locked and must be rejected in node.json");
-        assert!(err.contains("unknown field"));
+    fn home_layout_auto_discovers_config_files_and_strips_verbose_cli_flags() {
+        let home = temp_home_dir("autodiscover");
+        let layout = NodeHomeLayout::from_home(&home);
+        std::fs::create_dir_all(&layout.config_dir).unwrap();
 
-        let good_path = dir.join("node.json");
-        let tmpl = NodeConfigFile::starter_template(NetworkArg::Devnet, true);
-        save_node_config_file(&good_path, &tmpl).unwrap();
-        let loaded = load_node_config_file(&good_path).unwrap();
-        assert_eq!(loaded, tmpl);
+        // Populate structured `<home>/config/`
+        let tmpl = NodeConfigFile::starter_template(NetworkArg::Devnet, false);
+        save_node_config_file(&layout.node_config_path(), &tmpl).unwrap();
+        assert_eq!(load_node_config_file(&layout.node_config_path()).unwrap(), tmpl);
+        std::fs::write(layout.config_dir.join("genesis.json"), "{}").unwrap();
+        std::fs::write(layout.config_dir.join("genesis-goals.cbor.zst"), b"stub").unwrap();
+        std::fs::write(layout.config_dir.join("bootstrap.toml"), "").unwrap();
 
-        // CLI explicit flags override node.json
+        // Unknown / genesis-locked fields still fail closed
+        let bad_path = home.join("bad.json");
+        std::fs::write(&bad_path, r#"{ "runtime": { "block_interval_ms": 1000 } }"#).unwrap();
+        assert!(load_node_config_file(&bad_path).is_err());
+
+        // Single `--home` discovers everything automatically and `--archive` / `--network` override
         let cli = Cli::try_parse_from([
             "lemmarium-node",
-            "--config",
-            good_path.to_str().unwrap(),
+            "--home",
+            home.to_str().unwrap(),
             "--network",
             "testnet",
-            "--rpc-listen",
-            "127.0.0.1:39999",
+            "--archive",
         ])
         .unwrap();
         let merged = resolve_runtime_config(&cli).unwrap();
         assert_eq!(merged.network, NetworkArg::Testnet);
+        assert!(merged.is_archive());
         assert_eq!(
-            merged.rpc_listen,
-            Some("127.0.0.1:39999".parse::<SocketAddr>().unwrap())
+            merged.genesis.as_deref(),
+            Some(layout.config_dir.join("genesis.json").as_path())
         );
+        assert_eq!(
+            merged.genesis_goals.as_deref(),
+            Some(layout.config_dir.join("genesis-goals.cbor.zst").as_path())
+        );
+        assert_eq!(
+            merged.bootstrap.as_deref(),
+            Some(layout.config_dir.join("bootstrap.toml").as_path())
+        );
+        assert_eq!(merged.status_out, Some(layout.status_out_path()));
         assert_eq!(merged.hot_cache_mib, Some(512));
 
-        // Stripped numeric/tuning flags must no longer parse on CLI
+        // All legacy path/listen/tuning/cluster flags must no longer exist at top level
         for removed in [
+            "--config",
+            "--data-dir",
+            "--genesis",
+            "--genesis-goals",
+            "--bootstrap",
+            "--recovery",
+            "--recovery-bundle",
+            "--bind",
+            "--rpc-listen",
+            "--admin-listen",
+            "--metrics-listen",
+            "--storage-mode",
+            "--reward-wallet",
+            "--verifier",
+            "--harness-dir",
+            "--foundation-dir",
+            "--status-out",
+            "--cluster",
             "--block-interval-ms",
             "--round-timeout-ms",
             "--verify-lanes",
-            "--bundle-interval",
-            "--bundle-chunk-bytes",
-            "--hot-cache-mib",
             "--use-bwrap",
-            "--use-cgroup",
-            "--python-bin",
-            "--export-profile",
-            "--max-height",
-            "--max-run-secs",
-            "--worker-threads",
         ] {
             assert!(
                 Cli::try_parse_from(["lemmarium-node", removed, "1"]).is_err(),
-                "removed flag '{removed}' must no longer be accepted on CLI"
+                "removed flag '{removed}' must no longer be accepted on top-level CLI"
             );
         }
 
-        let _ = std::fs::remove_dir_all(&dir);
+        // Hidden `cluster` subcommand still parses cleanly for WAN stress scripts
+        assert!(
+            Cli::try_parse_from([
+                "lemmarium-node",
+                "cluster",
+                "--spec",
+                "cluster.json",
+                "--index",
+                "0",
+                "--home",
+                home.to_str().unwrap(),
+            ])
+            .is_ok()
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

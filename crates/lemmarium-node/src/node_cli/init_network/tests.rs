@@ -33,7 +33,7 @@ fn external_pubkey_ceremony_and_generate_keys_roundtrip() {
     // 1. Simulate 4 independent operators running `lemmarium-node keygen` on separate machines
     for i in 0..4usize {
         let kg = KeygenArgs {
-            data_dir: ops_dir.join(format!("op-{i}-data")),
+            home: Some(ops_dir.join(format!("op-{i}-home"))),
             alg: KeyAlgArg::Mldsa44,
             name: Some(format!("val-{i}")),
             reward_wallet: None,
@@ -254,7 +254,7 @@ fn single_domain_entrypoint_ceremony_decouples_identity_from_peer_addrs() {
             Vec::new()
         };
         let kg = KeygenArgs {
-            data_dir: ops_dir.join(format!("seed-{i}-data")),
+            home: Some(ops_dir.join(format!("seed-{i}-home"))),
             alg: KeyAlgArg::Mldsa44,
             name: Some(format!("seed-{i}")),
             reward_wallet: None,

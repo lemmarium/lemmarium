@@ -1695,24 +1695,12 @@ async fn test_m3_rpc_03_standalone_lemmarium_node_binary_startup_flags_and_cli_e
     assert!(help_out.status.success(), "lemmarium-node --help failed");
     let help_txt = String::from_utf8_lossy(&help_out.stdout);
     for flag in [
-        "--config",
-        "--data-dir",
+        "--home",
         "--network",
-        "--bind",
-        "--storage-mode",
         "--archive",
-        "--reward-wallet",
+        "--devnet-single-node",
         "--sync-mode",
         "--trusted-checkpoint",
-        "--rpc-listen",
-        "--admin-listen",
-        "--serve-snapshots",
-        "--serve-catalog",
-        "--export-bundles-on-start",
-        "--devnet-single-node",
-        "--verifier",
-        "--harness-dir",
-        "--cluster",
     ] {
         assert!(
             help_txt.contains(flag),
@@ -1720,6 +1708,13 @@ async fn test_m3_rpc_03_standalone_lemmarium_node_binary_startup_flags_and_cli_e
         );
     }
     for removed_flag in [
+        "--config",
+        "--data-dir",
+        "--genesis",
+        "--bootstrap",
+        "--bind",
+        "--rpc-listen",
+        "--admin-listen",
         "--block-interval-ms",
         "--round-timeout-ms",
         "--bundle-interval",
@@ -1730,16 +1725,28 @@ async fn test_m3_rpc_03_standalone_lemmarium_node_binary_startup_flags_and_cli_e
         "--hot-cache-mib",
         "--max-run-secs",
         "--worker-threads",
+        "--cluster",
     ] {
         assert!(
             !help_txt.contains(removed_flag),
-            "lemmarium-node --help must no longer expose removed tuning flag '{removed_flag}'"
+            "lemmarium-node --help must no longer expose removed flag '{removed_flag}'"
         );
     }
 
     // 2. Security & validation fail-fast guards BEFORE booting P2P
+    let bad_admin_home = root_dir.join("bad_admin_home");
+    std::fs::create_dir_all(bad_admin_home.join("config")).unwrap();
+    std::fs::write(
+        bad_admin_home.join("config").join("node.json"),
+        r#"{ "listen": { "admin": "0.0.0.0:18546" } }"#,
+    )
+    .unwrap();
     let bad_admin_out = tokio::process::Command::new(&node_bin)
-        .args(["--devnet-single-node", "--admin-listen", "0.0.0.0:18546"])
+        .args([
+            "--home",
+            &bad_admin_home.to_string_lossy(),
+            "--devnet-single-node",
+        ])
         .output()
         .await
         .expect("run non-loopback admin check");
@@ -1764,7 +1771,7 @@ async fn test_m3_rpc_03_standalone_lemmarium_node_binary_startup_flags_and_cli_e
         .expect("run checkpoint missing anchor check");
     assert!(!bad_cp_out.status.success());
 
-    // 3. Reserve 2 free loopback TCP ports and boot a real standalone `lemmarium-node` process!
+    // 3. Reserve 2 free loopback TCP ports and boot a real standalone `lemmarium-node --home` process!
     let rpc_port = {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap().port()
@@ -1773,45 +1780,44 @@ async fn test_m3_rpc_03_standalone_lemmarium_node_binary_startup_flags_and_cli_e
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap().port()
     };
-    let data_dir = root_dir.join("node_data");
+    let node_home = root_dir.join("node_home");
+    let data_dir = node_home.join("data");
+    std::fs::create_dir_all(node_home.join("config")).unwrap();
+    std::fs::write(
+        node_home.join("config").join("node.json"),
+        format!(
+            r#"{{
+  "storage_mode": "archive",
+  "listen": {{
+    "p2p_udp": "127.0.0.1:0",
+    "rpc": "127.0.0.1:{rpc_port}",
+    "admin": "127.0.0.1:{admin_port}"
+  }},
+  "bundles": {{
+    "serve_catalog": true,
+    "serve_snapshots": true,
+    "export_on_start": true,
+    "interval_blocks": 2
+  }},
+  "runtime": {{
+    "round_timeout_ms": 2000,
+    "max_run_secs": 45
+  }}
+}}
+"#
+        ),
+    )
+    .unwrap();
     let stdout_log = root_dir.join("node_stdout.log");
     let stderr_log = root_dir.join("node_stderr.log");
     let stdout_file = std::fs::File::create(&stdout_log).unwrap();
     let stderr_file = std::fs::File::create(&stderr_log).unwrap();
 
-    let node_cfg_path = root_dir.join("node.json");
-    std::fs::write(
-        &node_cfg_path,
-        r#"{
-  "bundles": {
-    "interval_blocks": 2
-  },
-  "runtime": {
-    "round_timeout_ms": 2000,
-    "max_run_secs": 45
-  }
-}
-"#,
-    )
-    .unwrap();
-
     let mut child = tokio::process::Command::new(&node_bin)
         .args([
-            "--config",
-            &node_cfg_path.to_string_lossy(),
+            "--home",
+            &node_home.to_string_lossy(),
             "--devnet-single-node",
-            "--data-dir",
-            &data_dir.to_string_lossy(),
-            "--bind",
-            "127.0.0.1:0",
-            "--rpc-listen",
-            &format!("127.0.0.1:{rpc_port}"),
-            "--admin-listen",
-            &format!("127.0.0.1:{admin_port}"),
-            "--archive",
-            "--serve-catalog",
-            "--serve-snapshots",
-            "--export-bundles-on-start",
         ])
         .stdout(std::process::Stdio::from(stdout_file))
         .stderr(std::process::Stdio::from(stderr_file))
@@ -1823,7 +1829,7 @@ async fn test_m3_rpc_03_standalone_lemmarium_node_binary_startup_flags_and_cli_e
     let rpc_url = format!("http://127.0.0.1:{rpc_port}");
     let admin_url = format!("http://127.0.0.1:{admin_port}");
     let token_path = data_dir.join("webui.token");
-    let key_file_path = data_dir.join("keys").join("node.key.json");
+    let key_file_path = node_home.join("keys").join("node.key.json");
 
     // Wait for `GET /health` 200 OK AND height >= 2 (so initial bundles are exported!)
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -1948,7 +1954,11 @@ async fn test_m3_rpc_03_standalone_lemmarium_node_binary_startup_flags_and_cli_e
     );
     let cat_dir = root_dir.join("cat_out");
     let cat_dir_str = cat_dir.to_string_lossy().to_string();
-    let genesis_cbor_str = data_dir.join("genesis.cbor").to_string_lossy().to_string();
+    let genesis_cbor_str = node_home
+        .join("config")
+        .join("genesis.cbor")
+        .to_string_lossy()
+        .to_string();
     let cat_sync = run_cli(
         &cli_bin,
         &[

@@ -18,8 +18,8 @@
 
 **专属端口规划（`31415` π 系列，避开以太坊 `8545/8546/9000` 与 Prometheus `9100`）**：
 - **必须放行入站**：**UDP `31415`**（`iroh` QUIC BBRv3 P2P 网络；节点内核已强制禁止经 Relay 传输业务数据，公共 Relay 仅用于 STUN/NAT 打洞信令）；
-- **严禁公网暴露**：`--admin-listen 127.0.0.1:31417`（本地管理接口）与 `--metrics-listen 127.0.0.1:31418`；
-- **按需经反代暴露**：`--rpc-listen 127.0.0.1:31416`（若需对外提供 RPC，建议前置 Caddy/Nginx 限流）。
+- **严禁公网暴露**：`config/node.json` 中的 `listen.admin`（`127.0.0.1:31417` 本地管理接口）与 `listen.metrics`（`127.0.0.1:31418`）；
+- **按需经反代暴露**：`listen.rpc`（`127.0.0.1:31416`，若需对外提供 RPC，建议前置 Caddy/Nginx 限流）。
 
 ---
 
@@ -39,7 +39,7 @@ curl -sSfL https://r2.lemmarium.org/install-node.sh | sh
 ```
 
 > **安全边界**：`install-node.sh` 只完成本地环境准备、私钥生成（绝不出本机）与全套离线 `doctor --bench` 自检（须看到 **`Result: READY`** 且单核速度 **`≤ 2,449 ms/CU`**），**不会自动并网或启动服务**。
-> - 如果你是**创世阶段 Core Dev**，此时即可把导出的公开身份文件 `/etc/lemmarium/node.pub.json`（零私钥）发给协调方参与创世。
+> - 如果你是**创世阶段 Core Dev**，此时即可把导出的公开身份文件 `/var/lib/lemmarium/config/node.pub.json`（零私钥）发给协调方参与创世。
 > - 如果是从源码编译的开发者，可运行 `cargo build --release --locked --bin lemmarium-node --bin lemmarium-cli` 后执行 `sudo bash deploy/scripts/install-node.sh --from-source .`。
 
 ---
@@ -63,7 +63,7 @@ sudo lemmarium-node join --genesis-dir ./genesis --daemon
 
 ```bash
 sudo journalctl -u lemmarium-node -f
-python3 /opt/lemmarium/harness/tools/install_foundation.py --verify-only --dest /var/lib/lemmarium/foundation
+python3 /var/lib/lemmarium/harness/tools/install_foundation.py --verify-only --dest /var/lib/lemmarium/foundation
 ```
 
 ### 日常健康巡检

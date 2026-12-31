@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use clap::Args;
 use iroh::address_lookup::memory::MemoryLookup;
 use iroh::{EndpointAddr, EndpointId, SecretKey, TransportAddr};
 use lemmarium_crypto::{
@@ -18,12 +19,48 @@ use lemmarium_protocol::executor::LipRegistry;
 use lemmarium_protocol::merkle::merkle_root;
 use lemmarium_protocol::params::{GenesisConfig, GenesisSeed, ProtocolParams};
 use lemmarium_protocol::types::{BlockBody, Network, TxHeader, TxPayloadHead};
-use lemmarium_verifier::ProofVerifier;
+use lemmarium_verifier::{MockVerifier, ProofVerifier};
 use serde::{Deserialize, Serialize};
 
 use crate::{attach_services, run_event_loop};
 
-use super::config::NodeRuntimeConfig;
+use super::Cli;
+use super::config::{NodeConfigFile, NodeHomeLayout, merge_cli_and_file_config, resolve_home_dir};
+
+/// Hidden internal subcommand arguments for `lemmarium-node cluster` (`scripts/wsl_netns_*wan_stress.sh`).
+#[derive(Args, Debug, Clone)]
+pub(crate) struct ClusterArgs {
+    /// Path to deterministic `cluster.json` topology file
+    #[arg(long)]
+    pub(crate) spec: PathBuf,
+    /// Structured home directory for this cluster node (`<home>/data/...`)
+    #[arg(long)]
+    pub(crate) home: Option<PathBuf>,
+    /// Node index inside `--spec` JSON (required unless `--gen-heavy-body` is set)
+    #[arg(long)]
+    pub(crate) index: Option<usize>,
+    /// Override Archive DA mode for this cluster node
+    #[arg(long)]
+    pub(crate) archive: bool,
+    /// Optional explicit status output path (defaults to `<home>/data/status.json`)
+    #[arg(long)]
+    pub(crate) status_out: Option<PathBuf>,
+    /// Pre-generated canonical CBOR heavy `BlockBody` file
+    #[arg(long)]
+    pub(crate) heavy_body_file: Option<PathBuf>,
+    /// Pre-generate shared heavy ML-DSA-44 `BlockBody` CBOR once from `--spec` and exit
+    #[arg(long)]
+    pub(crate) gen_heavy_body: Option<PathBuf>,
+    /// Disable full-cluster directory pre-seeding (only seed sparse `gossip_bootstrap ∪ peers`, `#32`)
+    #[arg(long)]
+    pub(crate) cold_discovery: bool,
+    /// Override Tokio async worker thread count (useful for 64+ process benchmarks)
+    #[arg(long)]
+    pub(crate) worker_threads: Option<usize>,
+    /// Auto-shutdown deadline in seconds (`0` = run until Ctrl-C; defaults to `120`)
+    #[arg(long)]
+    pub(crate) max_run_secs: Option<u64>,
+}
 
 fn default_true() -> bool {
     true
@@ -192,15 +229,53 @@ pub(crate) fn build_cluster_genesis_and_peers_scoped(
     (genesis, peer_infos, lookup)
 }
 
+pub(crate) fn run_cluster_command(args: ClusterArgs) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(out_path) = &args.gen_heavy_body {
+        let cluster: ClusterConfig = serde_json::from_slice(&fs::read(&args.spec)?)?;
+        let (genesis, _, _) = build_cluster_genesis_and_peers(&cluster);
+        let gh = genesis.genesis_hash();
+        let body = build_heavy_mldsa_airdrop_body(
+            Network::Devnet,
+            gh,
+            cluster.heavy_block_height.saturating_sub(1),
+            cluster.heavy_block_tx_count,
+        );
+        let raw = body.encode_canonical();
+        fs::write(out_path, &raw)?;
+        println!(
+            "Generated heavy ML-DSA-44 BlockBody: h={} txs={} bytes={} -> {}",
+            cluster.heavy_block_height,
+            body.ledger_txs.len(),
+            raw.len(),
+            out_path.display()
+        );
+        return Ok(());
+    }
+
+    let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
+    rt_builder.enable_all();
+    if let Some(wt) = args.worker_threads {
+        rt_builder.worker_threads(wt.max(1));
+        rt_builder.max_blocking_threads((wt * 4).clamp(4, 16));
+    }
+    let rt = rt_builder.build()?;
+    let verifier: Arc<dyn ProofVerifier> = Arc::new(MockVerifier::new());
+    rt.block_on(run_cluster_node(args, verifier))
+}
+
 pub(crate) async fn run_cluster_node(
-    cfg: NodeRuntimeConfig,
-    cluster_path: PathBuf,
+    args: ClusterArgs,
     verifier: Arc<dyn ProofVerifier>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let cluster: ClusterConfig = serde_json::from_slice(&fs::read(&cluster_path)?)?;
-    let my_idx = cfg.index.ok_or("missing --index for --cluster mode")?;
-    let max_run_secs = cfg.max_run_secs.unwrap_or(120);
-    let preseed_dir = cluster.preseed_directory && !cfg.cold_discovery;
+    let cluster: ClusterConfig = serde_json::from_slice(&fs::read(&args.spec)?)?;
+    let my_idx = args.index.ok_or("missing --index for `cluster` mode")?;
+    let max_run_secs = args.max_run_secs.unwrap_or(120);
+    let preseed_dir = cluster.preseed_directory && !args.cold_discovery;
+    let layout = NodeHomeLayout::from_home(resolve_home_dir(args.home.as_deref()));
+    let mut cli_overlay = Cli::default_empty();
+    cli_overlay.archive = args.archive;
+    let runtime_cfg = merge_cli_and_file_config(layout.clone(), &cli_overlay, NodeConfigFile::default());
+    let status_out = args.status_out.unwrap_or_else(|| layout.status_out_path());
 
     let my_spec = cluster
         .nodes
@@ -247,8 +322,8 @@ pub(crate) async fn run_cluster_node(
                 auth_keypair: my_auth,
                 bls_secret: my_bls,
                 iroh_secret: my_iroh_sk,
-                is_archive: my_spec.is_archive || cfg.is_archive(),
-                data_dir: Some(cfg.data_dir.clone()),
+                is_archive: my_spec.is_archive || runtime_cfg.is_archive(),
+                data_dir: Some(layout.data_dir.clone()),
                 round_timeout: Duration::from_millis(cluster.round_timeout_ms),
                 block_interval: Duration::from_millis(cluster.block_interval_ms),
                 auto_produce_blocks: true,
@@ -265,7 +340,7 @@ pub(crate) async fn run_cluster_node(
         .await?,
     );
 
-    let services = attach_services(&node, &cfg, &cfg.data_dir).await?;
+    let services = attach_services(&node, &runtime_cfg, &layout.data_dir).await?;
 
     // Register known endpoints: full cluster when `preseed_dir == true` (pre-seeded propagation
     // benchmark), or ONLY sparse `gossip_bootstrap ∪ peers` when `preseed_dir == false` (`#32` cold discovery)!
@@ -292,7 +367,7 @@ pub(crate) async fn run_cluster_node(
         && cluster.heavy_block_tx_count > 0
         && node.latest_height() < cluster.heavy_block_height
     {
-        let heavy_body = if let Some(path) = &cfg.heavy_body_file {
+        let heavy_body = if let Some(path) = &args.heavy_body_file {
             let raw = fs::read(path)?;
             BlockBody::decode_canonical(&raw).map_err(|e| format!("decode heavy body: {e:?}"))?
         } else {
@@ -359,7 +434,7 @@ pub(crate) async fn run_cluster_node(
         Some(Instant::now() + Duration::from_secs(max_run_secs))
     };
 
-    run_event_loop(&node, cfg.status_out.as_deref(), deadline).await;
+    run_event_loop(&node, Some(status_out.as_path()), deadline).await;
 
     dial_task.abort();
     services.shutdown().await;

@@ -132,7 +132,7 @@ fi
 
 # Detect optional binary CLI support for cold discovery without breaking older binaries.
 BINARY_SUPPORTS_COLD_FLAG=0
-if "$BIN" --help 2>&1 | grep -q -- '--cold-discovery'; then
+if "$BIN" cluster --help 2>&1 | grep -q -- '--cold-discovery'; then
     BINARY_SUPPORTS_COLD_FLAG=1
 fi
 
@@ -380,7 +380,7 @@ print(
 PY
 
 echo "[NETNS-64] Pre-generating shared ~1.54 MiB (${HEAVY_BLOCK_TX_COUNT} ML-DSA-44 txs) BlockBody CBOR once..."
-"$BIN" --cluster "$WORK_DIR/cluster.json" --gen-heavy-body "$WORK_DIR/heavy_body.cbor"
+"$BIN" cluster --spec "$WORK_DIR/cluster.json" --gen-heavy-body "$WORK_DIR/heavy_body.cbor"
 
 now_epoch_sec() {
     python3 -c 'import time; print(f"{time.time():.6f}")'
@@ -397,25 +397,16 @@ launch_node() {
         extra_args+=(--cold-discovery)
     fi
 
-    local cfg_file="$WORK_DIR/node_cfg_${idx}_g${gen}.json"
-    cat > "$cfg_file" <<EOF
-{
-  "runtime": {
-    "worker_threads": 2,
-    "max_run_secs": ${max_run_secs}
-  }
-}
-EOF
-
     LAUNCH_TS[$idx]="$(now_epoch_sec)"
     GENERATIONS[$idx]="$gen"
-    ip netns exec "lmr64_n${idx}" "$BIN" \
-        --config "$cfg_file" \
+    ip netns exec "lmr64_n${idx}" "$BIN" cluster \
+        --spec "$WORK_DIR/cluster.json" \
         --index "$idx" \
-        --cluster "$WORK_DIR/cluster.json" \
-        --data-dir "$WORK_DIR/data/n${idx}" \
+        --home "$WORK_DIR/home/n${idx}" \
         --status-out "$WORK_DIR/status/n${idx}.json" \
         --heavy-body-file "$WORK_DIR/heavy_body.cbor" \
+        --worker-threads 2 \
+        --max-run-secs "$max_run_secs" \
         "${extra_args[@]}" > "$WORK_DIR/logs/n${idx}${log_suffix}.log" 2>&1 &
     PIDS[$idx]="$!"
 }

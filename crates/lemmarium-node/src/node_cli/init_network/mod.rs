@@ -41,9 +41,10 @@ pub(crate) const OFFICIAL_MATHLIB_V4_36_0_MANIFEST_SHA256: &str =
 /// CLI arguments for `lemmarium-node keygen`.
 #[derive(Args, Debug, Clone)]
 pub(crate) struct KeygenArgs {
-    /// Node data directory where `0600` `<data_dir>/keys/node.key.json` is stored or loaded
-    #[arg(long, default_value = "./lemmarium-data")]
-    pub(crate) data_dir: PathBuf,
+    /// Structured node home directory where `0600` `<home>/keys/node.key.json` is stored or loaded
+    /// (defaults to `$LEMMARIUM_HOME` or `./lemmarium-home`)
+    #[arg(long)]
+    pub(crate) home: Option<PathBuf>,
 
     /// Signature algorithm for newly generated keys (`mldsa44` default, or `ed25519`)
     #[arg(long, value_enum, default_value_t = KeyAlgArg::Mldsa44)]

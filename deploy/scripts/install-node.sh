@@ -130,12 +130,13 @@ if [[ "$MODE" == "system" ]]; then
     exit 1
   fi
   BIN_DIR="/usr/local/bin"
-  BASE_DIR="/var/lib/lemmarium"
-  DATA_DIR="/var/lib/lemmarium/data"
-  FOUNDATION_DIR="/var/lib/lemmarium/foundation"
-  HARNESS_DST="/opt/lemmarium/harness"
+  HOME_DIR="/var/lib/lemmarium"
+  CFG_DIR="${HOME_DIR}/config"
+  KEYS_DIR="${HOME_DIR}/keys"
+  DATA_DIR="${HOME_DIR}/data"
+  FOUNDATION_DIR="${HOME_DIR}/foundation"
+  HARNESS_DST="${HOME_DIR}/harness"
   LEAN_DIR="/opt/lemmarium/lean-v4.36.0"
-  CFG_DIR="/etc/lemmarium"
   UNIT_DST="/etc/systemd/system/lemmarium-node.service"
   UNIT_FILE="lemmarium-node.service"
   if ! id -u lemmarium >/dev/null 2>&1; then
@@ -143,12 +144,13 @@ if [[ "$MODE" == "system" ]]; then
   fi
 elif [[ "$MODE" == "user" ]]; then
   BIN_DIR="${HOME}/.local/bin"
-  BASE_DIR="${HOME}/.local/share/lemmarium"
-  DATA_DIR="${BASE_DIR}/data"
-  FOUNDATION_DIR="${BASE_DIR}/foundation"
-  HARNESS_DST="${BASE_DIR}/harness"
-  LEAN_DIR="${BASE_DIR}/lean-v4.36.0"
-  CFG_DIR="${HOME}/.config/lemmarium"
+  HOME_DIR="${HOME}/.local/share/lemmarium"
+  CFG_DIR="${HOME_DIR}/config"
+  KEYS_DIR="${HOME_DIR}/keys"
+  DATA_DIR="${HOME_DIR}/data"
+  FOUNDATION_DIR="${HOME_DIR}/foundation"
+  HARNESS_DST="${HOME_DIR}/harness"
+  LEAN_DIR="${HOME_DIR}/lean-v4.36.0"
   UNIT_DST="${HOME}/.config/systemd/user/lemmarium-node.service"
   UNIT_FILE="lemmarium-node-user.service"
 else
@@ -156,8 +158,8 @@ else
   exit 2
 fi
 
-mkdir -p "$BIN_DIR" "$DATA_DIR" "$CFG_DIR" "$(dirname "$UNIT_DST")" "$(dirname "$HARNESS_DST")"
-chmod 0700 "$DATA_DIR"
+mkdir -p "$BIN_DIR" "$CFG_DIR" "$KEYS_DIR" "$DATA_DIR" "$(dirname "$UNIT_DST")"
+chmod 0700 "$KEYS_DIR" "$DATA_DIR"
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
@@ -254,31 +256,13 @@ fi
 
 cp -f "${DEPLOY_SRC}/systemd/${UNIT_FILE}" "$UNIT_DST"
 if [[ ! -f "${CFG_DIR}/node.json" ]]; then
-  CFG_INIT_ARGS=(config init --out "${CFG_DIR}/node.json" --network "$NETWORK")
+  CFG_INIT_ARGS=(config init --home "$HOME_DIR" --network "$NETWORK")
   [[ "$ARCHIVE" -eq 1 ]] && CFG_INIT_ARGS+=(--archive)
   "${BIN_DIR}/lemmarium-node" "${CFG_INIT_ARGS[@]}" >/dev/null
-  python3 - "${CFG_DIR}/node.json" "$DATA_DIR" "$CFG_DIR" "$HARNESS_DST" "$FOUNDATION_DIR" <<'PY'
-import json, pathlib, sys
-p, data_dir, cfg_dir, harness_dir, foundation_dir = sys.argv[1:]
-path = pathlib.Path(p)
-cfg = json.loads(path.read_text(encoding="utf-8"))
-cfg["data_dir"] = data_dir
-cfg["genesis"] = str(pathlib.Path(cfg_dir) / "genesis.cbor")
-cfg["genesis_goals"] = str(pathlib.Path(cfg_dir) / "genesis-goals.cbor.zst")
-cfg["bootstrap"] = str(pathlib.Path(cfg_dir) / "bootstrap.toml")
-cfg["status_out"] = str(pathlib.Path(data_dir) / "status.json")
-cfg.setdefault("verifier", {})["harness_dir"] = harness_dir
-cfg["verifier"]["foundation_dir"] = foundation_dir
-path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
-PY
 fi
 if [[ ! -f "${CFG_DIR}/node.env" ]]; then
   cp -f "${DEPLOY_SRC}/systemd/node.env.example" "${CFG_DIR}/node.env"
-  sed -i "s|^LEMMARIUM_CONFIG=.*|LEMMARIUM_CONFIG=${CFG_DIR}/node.json|" "${CFG_DIR}/node.env"
-  sed -i "s|^LEMMARIUM_NETWORK=.*|LEMMARIUM_NETWORK=${NETWORK}|" "${CFG_DIR}/node.env"
-  sed -i "s|^LEMMARIUM_DATA_DIR=.*|LEMMARIUM_DATA_DIR=${DATA_DIR}|" "${CFG_DIR}/node.env"
-  sed -i "s|^LEMMARIUM_HARNESS_DIR=.*|LEMMARIUM_HARNESS_DIR=${HARNESS_DST}|" "${CFG_DIR}/node.env"
-  sed -i "s|^LEMMARIUM_FOUNDATION_DIR=.*|LEMMARIUM_FOUNDATION_DIR=${FOUNDATION_DIR}|" "${CFG_DIR}/node.env"
+  sed -i "s|^LEMMARIUM_HOME=.*|LEMMARIUM_HOME=${HOME_DIR}|" "${CFG_DIR}/node.env"
 fi
 
 # 5. Install official Lean 4.36.0 toolchain
@@ -318,13 +302,13 @@ fi
 
 # 7. Generate/inspect persistent 0600 node identity & export public ceremony JSON
 echo "[install-node] 6/7 Ensuring persistent 0600 node identity..."
-KEYGEN_ARGS=(keygen --data-dir "$DATA_DIR" --out-pub "${CFG_DIR}/node.pub.json")
+KEYGEN_ARGS=(keygen --home "$HOME_DIR" --out-pub "${CFG_DIR}/node.pub.json")
 [[ "$ARCHIVE" -eq 1 ]] && KEYGEN_ARGS+=(--archive)
 [[ -n "$DIRECT_ADDR" ]] && KEYGEN_ARGS+=(--direct-addr "$DIRECT_ADDR")
 "${BIN_DIR}/lemmarium-node" "${KEYGEN_ARGS[@]}" >/dev/null
 
 if [[ "$MODE" == "system" ]]; then
-  chown -R lemmarium:lemmarium "$BASE_DIR" "$CFG_DIR"
+  chown -R lemmarium:lemmarium "$HOME_DIR"
   systemctl daemon-reload || true
 else
   systemctl --user daemon-reload || true
@@ -334,10 +318,8 @@ fi
 echo "[install-node] 7/7 Running full offline self-check (lemmarium-node doctor)..."
 DOC_ARGS=(
   doctor
+  --home "$HOME_DIR"
   --network "$NETWORK"
-  --data-dir "$DATA_DIR"
-  --harness-dir "$HARNESS_DST"
-  --foundation-dir "$FOUNDATION_DIR"
   --lean-bin "$LEAN_BIN"
 )
 [[ "$ARCHIVE" -eq 1 ]] && DOC_ARGS+=(--archive)

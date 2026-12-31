@@ -14,21 +14,11 @@ flowchart LR
 
 ## 1. 在 `lemmarium-node` 开启 Prometheus 监控
 
-任意验证节点或归档节点均可开启 `--metrics-listen`（建议仅绑定回环地址 `127.0.0.1:31418`）：
+通过 `lemmarium-node config init` 或 `install-node.sh` 生成的 `<home>/config/node.json` 默认已在回环地址绑定 `listen.metrics = "127.0.0.1:31418"`、`listen.rpc = "127.0.0.1:31416"` 与 `listen.admin = "127.0.0.1:31417"`。创世文件放入 `/var/lib/lemmarium/config/`（或运行 `lemmarium-node join --archive`）后，一条命令即可启动归档节点并暴露指标：
 
 ```bash
-lemmarium-node \
-  --network devnet \
-  --archive \
-  --serve-catalog \
-  --serve-snapshots \
-  --bind 0.0.0.0:31415 \
-  --rpc-listen 127.0.0.1:31416 \
-  --admin-listen 127.0.0.1:31417 \
-  --metrics-listen 127.0.0.1:31418 \
-  --genesis /etc/lemmarium/genesis.cbor \
-  --genesis-goals /etc/lemmarium/genesis-goals.cbor.zst \
-  --bootstrap /etc/lemmarium/bootstrap.toml
+lemmarium-node config init --home /var/lib/lemmarium --network devnet --archive
+lemmarium-node --home /var/lib/lemmarium
 ```
 
 本地验证指标输出：

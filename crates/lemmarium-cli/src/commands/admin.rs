@@ -23,7 +23,13 @@ pub(super) fn resolve_admin_token_file(opt: Option<PathBuf>) -> Result<PathBuf, 
     {
         return Ok(PathBuf::from(env_p.trim()));
     }
-    let mut candidates = vec![PathBuf::from("/var/lib/lemmarium/data/webui.token")];
+    let mut candidates = Vec::new();
+    if let Ok(env_home) = std::env::var("LEMMARIUM_HOME")
+        && !env_home.trim().is_empty()
+    {
+        candidates.push(PathBuf::from(env_home.trim()).join("data").join("webui.token"));
+    }
+    candidates.push(PathBuf::from("/var/lib/lemmarium/data/webui.token"));
     if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
         candidates.push(
             PathBuf::from(home)
@@ -34,6 +40,7 @@ pub(super) fn resolve_admin_token_file(opt: Option<PathBuf>) -> Result<PathBuf, 
                 .join("webui.token"),
         );
     }
+    candidates.push(PathBuf::from("./lemmarium-home/data/webui.token"));
     candidates.push(PathBuf::from("./lemmarium-data/webui.token"));
     for cand in &candidates {
         if fs::symlink_metadata(cand).is_ok() {
