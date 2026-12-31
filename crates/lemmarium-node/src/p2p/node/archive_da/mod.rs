@@ -42,7 +42,7 @@ use super::{LiveP2pNode, NodeCore};
 
 // Exact re-exports preserving the original `archive_da` module surface:
 pub(in crate::p2p) use self::backfill_seal::{
-    maybe_seal_new_sectors_and_heartbeat, seal_pending_sectors_inner,
+    maybe_seal_new_sectors_and_heartbeat, seal_pending_sectors_off_mutex,
 };
 pub(super) use self::backfill_seal::run_archive_da_convergence_retry_tick;
 pub(super) use self::ingest_audit::{
@@ -379,35 +379,6 @@ impl LiveP2pNode {
         let _ = core
             .store
             .set_hot_storage_policy(self.inner.is_archive, max_bytes);
-    }
-
-    pub fn evictable_hot_storage_bytes(&self) -> u64 {
-        self.inner
-            .core
-            .lock()
-            .unwrap()
-            .store
-            .evictable_hot_bytes()
-            .unwrap_or(0)
-    }
-
-    pub fn earliest_block_body_height(&self) -> Option<u64> {
-        self.inner
-            .core
-            .lock()
-            .unwrap()
-            .store
-            .earliest_block_body_height()
-    }
-
-    pub fn historical_roster_storage_stats(&self) -> (usize, usize, u64) {
-        self.inner
-            .core
-            .lock()
-            .unwrap()
-            .store
-            .historical_roster_storage_stats()
-            .unwrap_or((0, 0, 0))
     }
 
     pub fn sealed_sector_count(&self) -> u64 {

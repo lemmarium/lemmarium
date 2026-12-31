@@ -449,13 +449,10 @@ fn verify_tx_json_serialization_for_0x22_and_0x03_and_patched_deps() {
     assert_eq!(p1["goal_close"]["goal_id"], "g-7");
     assert_eq!(p1["goal_close"]["target_decl"], "solve_g");
     assert_eq!(
-        p1["goal_close"]["statement_lean"],
-        "def GoalStatement : Prop := True\n"
-    );
-    assert_eq!(
         p1["goal_close"]["statement_utf8"],
         "def GoalStatement : Prop := True\n"
     );
+    assert!(p1["goal_close"].get("statement_lean").is_none());
 }
 
 #[test]
@@ -1223,7 +1220,7 @@ fn r2d03b_patch_root_dep_stubs_serialized_into_root_deps_json() {
         }])
     );
 
-    // 2. 0x03 without `root_dep_stubs` omits `"root_deps"` for backwards compatibility
+    // 2. 0x03 without `root_dep_stubs` emits empty `"root_deps": []`
     let req_without_root_deps = VerifyRequest::from_tx(
         Network::Devnet,
         [0x44; 32],
@@ -1239,7 +1236,7 @@ fn r2d03b_patch_root_dep_stubs_serialized_into_root_deps_json() {
     else {
         panic!("expected Ready for 0x03 without root_deps");
     };
-    assert!(p_empty.get("root_deps").is_none());
+    assert_eq!(p_empty["root_deps"], json!([]));
 
     // 3. Invalid `root_dep` module name -> deterministic pre-spawn REJECT(4)
     let bad_root_dep = DepStubInput {
@@ -1294,7 +1291,7 @@ fn r2d03b_patch_root_dep_stubs_serialized_into_root_deps_json() {
     else {
         panic!("expected Ready for 0x01");
     };
-    assert!(p_0x01.get("root_deps").is_none());
+    assert_eq!(p_0x01["root_deps"], json!([]));
 }
 
 #[test]
@@ -1694,7 +1691,7 @@ fn r3d03_goal_dep_stubs_serialized_into_goal_deps_json() {
     assert_eq!(p1["goal_deps"], expected_goal_deps_json);
     assert_eq!(p1["deps"][0]["mod_name"], "Demo.TxDep");
 
-    // 1b. 0x01 without `goal_dep_stubs` omits `"goal_deps"` for backwards compatibility
+    // 1b. 0x01 without `goal_dep_stubs` emits empty `"goal_deps": []`
     let req_0x01_no_gd = VerifyRequest::from_tx(
         Network::Devnet,
         [0x44; 32],
@@ -1713,7 +1710,7 @@ fn r3d03_goal_dep_stubs_serialized_into_goal_deps_json() {
     else {
         panic!("expected Ready for 0x01 without goal_deps");
     };
-    assert!(p1_empty.get("goal_deps").is_none());
+    assert_eq!(p1_empty["goal_deps"], json!([]));
 
     // 2. 0x22 GOAL_DECOMPOSE with `with_goal_deps(...)` serializes `"goal_deps"`
     let bridge_src = "public theorem bridge : True := trivial\n";
@@ -1800,7 +1797,7 @@ fn r3d03_goal_dep_stubs_serialized_into_goal_deps_json() {
     else {
         panic!("expected Ready for 0x22 without goal_deps");
     };
-    assert!(p22_empty.get("goal_deps").is_none());
+    assert_eq!(p22_empty["goal_deps"], json!([]));
 
     // 3. Invalid `goal_dep` module_name on both 0x01 and 0x22 -> pre-spawn paid REJECT(4)
     let bad_goal_dep = DepStubInput {
@@ -1891,5 +1888,5 @@ fn r3d03_goal_dep_stubs_serialized_into_goal_deps_json() {
     else {
         panic!("expected Ready for 0x03");
     };
-    assert!(p3.get("goal_deps").is_none());
+    assert_eq!(p3["goal_deps"], json!([]));
 }

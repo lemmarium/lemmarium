@@ -418,10 +418,6 @@ pub(crate) fn resolve_cli_harness_dir(cli_opt: Option<&Path>) -> PathBuf {
             }
         }
     }
-    let legacy = PathBuf::from("../lemmarium-harness");
-    if legacy.join("verifier").join("cli.py").is_file() {
-        return legacy;
-    }
     cwd_harness
 }
 
@@ -520,11 +516,7 @@ async fn resolve_goal_statement(
         let resp = client
             .call("lmr_getGoal", json!({ "goal_id": goal_id }))
             .await?;
-        if let Some(stmt) = resp
-            .get("statement_utf8_opt")
-            .and_then(Value::as_str)
-            .or_else(|| resp.get("statement_utf8").and_then(Value::as_str))
-        {
+        if let Some(stmt) = resp.get("statement_utf8_opt").and_then(Value::as_str) {
             return Ok(stmt.to_string());
         }
     }
@@ -711,7 +703,6 @@ pub(crate) async fn run_check_cli(args: CheckArgs) -> Result<Value, String> {
             Some(json!({
                 "goal_id": gid,
                 "target_decl": tdecl,
-                "statement_lean": stmt,
                 "statement_utf8": stmt,
             }))
         }

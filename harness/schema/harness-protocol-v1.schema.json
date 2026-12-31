@@ -312,12 +312,11 @@
           "oneOf": [
             {
               "type": "object",
-              "required": ["target_decl"],
+              "required": ["target_decl", "statement_utf8"],
               "properties": {
                 "goal_id": { "type": "string" },
                 "target_decl": { "type": "string", "minLength": 1, "maxLength": 256 },
-                "statement_utf8": { "type": "string" },
-                "statement_lean": { "type": "string" }
+                "statement_utf8": { "type": "string" }
               }
             },
             { "type": "null" }

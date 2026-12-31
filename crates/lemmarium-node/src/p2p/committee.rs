@@ -378,30 +378,6 @@ impl CommitteeManager {
             .unwrap_or_default()
     }
 
-    pub fn get_or_create(
-        &mut self,
-        tx_cid: Hash32,
-        attempt: u8,
-        block_ref: u64,
-        pool: Vec<NodeId>,
-        required_votes: usize,
-    ) -> Option<&mut CommitteeSession> {
-        if self.sealed_txs.contains(&tx_cid) {
-            return None;
-        }
-        let key = (tx_cid, attempt);
-        if !self.sessions.contains_key(&key) {
-            if self.sessions.len() >= MAX_ACTIVE_COMMITTEE_SESSIONS {
-                return None;
-            }
-            self.sessions.insert(
-                key,
-                CommitteeSession::new(tx_cid, attempt, block_ref, pool, required_votes),
-            );
-        }
-        self.sessions.get_mut(&key)
-    }
-
     pub fn get_mut(&mut self, tx_cid: &Hash32, attempt: u8) -> Option<&mut CommitteeSession> {
         self.sessions.get_mut(&(*tx_cid, attempt))
     }

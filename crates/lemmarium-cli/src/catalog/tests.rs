@@ -865,26 +865,6 @@ fn r2c03_blocks_reinjection_censorship_omission_and_prunes_tainted_revoked_and_c
     assert_eq!(goal_cnt, 0, "closed goal MUST be pruned from open_goal_statements");
 }
 
-#[test]
-fn r2d08_legacy_active_stubs_table_migrates_transitive_axioms_column() {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(
-        "CREATE TABLE active_stubs (tx_cid TEXT PRIMARY KEY, stub_lean_utf8 TEXT NOT NULL);
-         INSERT INTO active_stubs (tx_cid, stub_lean_utf8) VALUES ('aa', '-- legacy');",
-    )
-    .unwrap();
-    init_catalog_schema(&conn).unwrap();
-    let row: (String, Option<String>) = conn
-        .query_row(
-            "SELECT stub_lean_utf8, transitive_axioms_json FROM active_stubs WHERE tx_cid = 'aa'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap();
-    assert_eq!(row.0, "-- legacy");
-    assert_eq!(row.1, None);
-}
-
 #[tokio::test]
 async fn r2c01_and_r2d08_trusted_checkpoint_cold_boot_populates_roster_history_and_axioms() {
     let dir = temp_cat_dir("checkpoint");
@@ -1614,10 +1594,6 @@ async fn r2c01_genesis_cold_boot_replays_block_one_with_quorum_and_jmt_and_rejec
     let mut s_map = BTreeMap::new();
     let mut ax_map = BTreeMap::new();
     let mut arch_s_map = BTreeMap::new();
-    let mut t2_map = BTreeMap::new();
-    let mut t2_jmt = JmtTree::new();
-    let mut g_map = BTreeMap::new();
-    let mut arch_g_map = BTreeMap::new();
     let mut b_hdrs = Vec::new();
     let err = bridge_lagging_bundle_tree(
         &client2,
@@ -1631,16 +1607,11 @@ async fn r2c01_genesis_cold_boot_replays_block_one_with_quorum_and_jmt_and_rejec
         mem0.trees()[0].clone(),
         1,
         hdr1.header_hash(),
-        true,
         &mut t1_map,
         &mut t1_jmt,
         &mut s_map,
         &mut ax_map,
         &mut arch_s_map,
-        &mut t2_map,
-        &mut t2_jmt,
-        &mut g_map,
-        &mut arch_g_map,
         &mut b_hdrs,
     )
     .await
@@ -2659,10 +2630,6 @@ async fn r3c02_bridge_lagging_bundle_tree_archives_and_restores_untainted_stub()
     let mut s_map = BTreeMap::from([(tx_cid_hex.clone(), stub_text.to_string())]);
     let mut ax_map = BTreeMap::from([(tx_cid_hex.clone(), axioms.clone())]);
     let mut arch_s_map = BTreeMap::new();
-    let mut t2_map = BTreeMap::new();
-    let mut t2_jmt = JmtTree::new();
-    let mut g_map = BTreeMap::new();
-    let mut arch_g_map = BTreeMap::new();
     let mut b_hdrs = Vec::new();
     bridge_lagging_bundle_tree(
         &client,
@@ -2676,16 +2643,11 @@ async fn r3c02_bridge_lagging_bundle_tree_archives_and_restores_untainted_stub()
         roster_leaves,
         2,
         hdr2.header_hash(),
-        true,
         &mut t1_map,
         &mut t1_jmt,
         &mut s_map,
         &mut ax_map,
         &mut arch_s_map,
-        &mut t2_map,
-        &mut t2_jmt,
-        &mut g_map,
-        &mut arch_g_map,
         &mut b_hdrs,
     )
     .await

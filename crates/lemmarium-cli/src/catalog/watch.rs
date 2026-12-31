@@ -386,7 +386,7 @@ pub async fn run_catalog_sync(
                 tree2_jmt.insert_raw(&k, &v);
                 tree2_map.insert(k, v);
             }
-            let mut goals_map: BTreeMap<String, String> = snap_payload
+            let goals_map: BTreeMap<String, String> = snap_payload
                 .active_auxiliary_payloads
                 .open_goal_statements
                 .into_iter()
@@ -425,7 +425,7 @@ pub async fn run_catalog_sync(
             let mut stubs_map: BTreeMap<String, String> = BTreeMap::new();
             let mut stub_axioms_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
             let mut archived_stubs_map: ArchivedStubMap = BTreeMap::new();
-            let mut archived_goals_map: BTreeMap<String, String> = BTreeMap::new();
+            let archived_goals_map: BTreeMap<String, String> = BTreeMap::new();
             let mut extra_bridged_headers: Vec<(u64, Hash32, Value)> = Vec::new();
 
             let exact_stub_man_res = client
@@ -534,16 +534,11 @@ pub async fn run_catalog_sync(
                         s_roster_leaves.clone(),
                         cp_height,
                         cp_hh,
-                        true,
                         &mut bridge_t1_map,
                         &mut bridge_t1_jmt,
                         &mut stubs_map,
                         &mut stub_axioms_map,
                         &mut archived_stubs_map,
-                        &mut tree2_map,
-                        &mut tree2_jmt,
-                        &mut goals_map,
-                        &mut archived_goals_map,
                         &mut extra_bridged_headers,
                     )
                     .await?;

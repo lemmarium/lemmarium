@@ -780,9 +780,13 @@ impl SimNet {
                 &block.body,
                 &self.tx_records,
             )?;
-            node.store
-                .commit_block_and_clean_wal(&mut node.wal, &block, &self.tx_records, &res)
+            let commit_out = node
+                .store
+                .commit_block_then_clean_wal(&mut node.wal, &block, &self.tx_records, &res)
                 .map_err(|_| BlockError::ProtocolRule("sqlite atomic commit failed"))?;
+            if commit_out.wal_cleanup_err.is_some() {
+                return Err(BlockError::ProtocolRule("post-commit wal cleanup failed"));
+            }
             // Verify global 1-lemma asset conservation inside SQLite directly
             let db_assets = compute_total_assets(&node.store);
             let db_gas = node.get_gas();

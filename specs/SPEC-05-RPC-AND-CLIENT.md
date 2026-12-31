@@ -255,7 +255,7 @@
      - `admin_getNodeInfo`（本机 `NodeId`、`iroh::EndpointId`、花名册/租约/底仓与退网锁仓状态、磁盘/缓存水位、Archive 段与已保留 Bundle 检查点列表）
      - `admin_getPeers`（已连接对端 RTT、地区档、握手/分片健康度，以及经 `/lemmarium/peerdir/1` 签名宣告的提示性软件版本 `software_version_opt` 与花名册版本聚合 `roster_peer_versions`）
      - `admin_exportBundle({ kind: "state" | "goals" | "stubs" })`（手动触发按当前链头导出指定分片包）
-     - `admin_sealSectors({})`（触发单副本 `pack_*.sealed` DRG+Sloth-256 扇区封装与 `tail.zst` 回收，对应 `1.0.0-rc.17` 归档引擎；兼容保留 `admin_compactArchive` 别名）
+     - `admin_sealSectors({})`（触发单副本 `pack_*.sealed` DRG+Sloth-256 扇区封装与 `tail_<gen>.zst` 回收，对应 `1.0.0-rc.17` 归档引擎）
      - `admin_signNodeRegister({ funder_wallet, reward_wallet, is_archive?, kernel_stack?, supported_foundations?, supported_features? })`（由本机节点私钥与 BLS 密钥离线签发 `0x11 NODE_BOND` 所需 `NodeRegisterSpec` 公开注册凭证，实现 `L04` 热节点密钥不出机、冷钱包独立出资并网）
      - `admin_nodeLeave({})`（由本机节点签发并广播 `0x31 NODE_LEAVE` 优雅退网请求并置位 `local_leave_intended`）
      - `admin_nodeHeartbeat({ is_archive? })`（由本机节点签发并广播 `0x32 NODE_HEARTBEAT`，支持在线切换归档开关、主动续租或撤销 `leave_deferred` 退出意向）

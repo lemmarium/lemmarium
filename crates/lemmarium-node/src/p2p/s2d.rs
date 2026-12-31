@@ -173,7 +173,7 @@ struct BlockAssembly {
     /// Permanently blacklisted poisoned `shard_set_id`s that failed RS decode / `body_hash` (`F-10`).
     blacklisted_ssids: BTreeSet<Hash32>,
     peer_have: BTreeMap<NodeId, u32>,
-    completed: Option<(Block, Option<BlockFinalizedAnnounce>, Vec<Vec<u8>>)>,
+    completed: Option<Vec<Vec<u8>>>,
     last_fallback_at: Option<Instant>,
 }
 
@@ -200,10 +200,7 @@ pub enum AnnounceOutcome {
         block: Box<Block>,
         all_shards: Vec<Vec<u8>>,
     },
-    Registered {
-        shard_set_id: Hash32,
-        fec: FecParams,
-    },
+    Registered,
     /// Rejected because 2 distinct witness shard sets are already buffered (`f = 1` cap).
     ShardSetCapReached,
 }
@@ -214,12 +211,9 @@ pub enum ShardIngestOutcome {
     StoredNew {
         shard_index: u8,
         have_bitmask: u32,
-        received_count: usize,
     },
     Reconstructed {
         block: Box<Block>,
-        announce: Box<BlockFinalizedAnnounce>,
-        all_shards: Vec<Vec<u8>>,
         have_bitmask: u32,
     },
 }
@@ -277,10 +271,6 @@ impl S2dAssembler {
         let bitmask = full_shard_bitmask(all_shards.len());
         let fec = s2d_fec_params(announce.body_cbor_len as usize).expect("valid local block");
         let ssid = announce.shard_set_id();
-        let mut shards_map = BTreeMap::new();
-        for (i, s) in all_shards.iter().enumerate() {
-            shards_map.insert(i as u8, s.clone());
-        }
         let mut endorsers = BTreeSet::new();
         endorsers.insert(announce.announce_signer_id);
         let mut shard_sets = BTreeMap::new();
@@ -290,7 +280,7 @@ impl S2dAssembler {
                 announce: announce.clone(),
                 fec,
                 endorsers,
-                shards: shards_map,
+                shards: BTreeMap::new(),
                 have_bitmask: bitmask,
             },
         );
@@ -306,7 +296,7 @@ impl S2dAssembler {
                 signer_to_ssid,
                 blacklisted_ssids: BTreeSet::new(),
                 peer_have: BTreeMap::new(),
-                completed: Some((block, Some(announce), all_shards)),
+                completed: Some(all_shards),
                 last_fallback_at: None,
             },
         );
@@ -368,7 +358,7 @@ impl S2dAssembler {
                 body,
                 finality_cert: ann.finality_cert.clone(),
             };
-            entry.completed = Some((blk.clone(), Some(ann), all_shards.clone()));
+            entry.completed = Some(all_shards.clone());
             entry.last_fallback_at = None;
             self.inflight_pulls
                 .retain(|(h, hh, _), _| !(*h == key.0 && *hh == key.1));
@@ -395,10 +385,7 @@ impl S2dAssembler {
         if let Some(existing) = entry.shard_sets.get_mut(&ssid) {
             existing.endorsers.insert(ann.announce_signer_id);
             entry.signer_to_ssid.insert(ann.announce_signer_id, ssid);
-            return Ok(AnnounceOutcome::Registered {
-                shard_set_id: ssid,
-                fec,
-            });
+            return Ok(AnnounceOutcome::Registered);
         }
         if entry.shard_sets.len() >= MAX_SHARD_SETS_PER_BLOCK {
             // F-10: Allow a distinct-witness (especially orig_proposer) set to evict a
@@ -433,10 +420,7 @@ impl S2dAssembler {
                 have_bitmask: 0,
             },
         );
-        Ok(AnnounceOutcome::Registered {
-            shard_set_id: ssid,
-            fec,
-        })
+        Ok(AnnounceOutcome::Registered)
     }
 
     /// Ingest an incoming `0x79 BLOCK_SHARD_PUSH` (after caller verified optional `announce_opt`).
@@ -547,8 +531,8 @@ impl S2dAssembler {
             }
         }
 
-        if let Some((blk, ann, all_shards, full_mask)) = reconstructed {
-            entry.completed = Some((blk.clone(), Some(ann.clone()), all_shards.clone()));
+        if let Some((blk, _ann, all_shards, full_mask)) = reconstructed {
+            entry.completed = Some(all_shards);
             entry.last_fallback_at = None;
             self.inflight_pulls
                 .retain(|(h, hh, _), _| !(*h == key.0 && *hh == key.1));
@@ -556,8 +540,6 @@ impl S2dAssembler {
             self.track_completed(key);
             return Ok(ShardIngestOutcome::Reconstructed {
                 block: Box::new(blk),
-                announce: Box::new(ann),
-                all_shards,
                 have_bitmask: full_mask,
             });
         }
@@ -567,13 +549,12 @@ impl S2dAssembler {
                 .retain(|(h, hh, _), _| !(*h == key.0 && *hh == key.1));
         }
 
-        if let Some((bitmask, received_count)) = stored_new {
+        if let Some((bitmask, _received_count)) = stored_new {
             self.inflight_pulls
                 .remove(&(push.block_height, push.header_hash, push.shard_index));
             return Ok(ShardIngestOutcome::StoredNew {
                 shard_index: push.shard_index,
                 have_bitmask: bitmask,
-                received_count,
             });
         }
 
@@ -673,24 +654,6 @@ impl S2dAssembler {
         let computed_hashes: Vec<Hash32> = all_shards.iter().map(|s| sha256(s)).collect();
         let full_mask = full_shard_bitmask(all_shards.len());
 
-        let matching_ann = entry
-            .shard_sets
-            .iter()
-            .filter(|(ssid, ss)| {
-                !entry.blacklisted_ssids.contains(*ssid)
-                    && ss.announce.body_cbor_len == computed_len
-                    && ss.announce.fec_scheme == fec.fec_scheme
-                    && ss.announce.shard_hashes == computed_hashes
-            })
-            .max_by_key(|(_, ss)| {
-                (
-                    ss.endorsers.len() >= 2,
-                    ss.endorsers.contains(&ss.announce.header.orig_proposer_id),
-                    ss.shards.len(),
-                )
-            })
-            .map(|(_, ss)| ss.announce.clone());
-
         let mismatched_ssids: Vec<Hash32> = entry
             .shard_sets
             .iter()
@@ -710,7 +673,7 @@ impl S2dAssembler {
             ss.have_bitmask = full_mask;
         }
 
-        entry.completed = Some((block.clone(), matching_ann, all_shards));
+        entry.completed = Some(all_shards);
         entry.last_fallback_at = None;
         self.inflight_pulls.retain(|(h, _, _), _| *h != height);
         self.fallback_in_flight.remove(&height);
@@ -722,27 +685,10 @@ impl S2dAssembler {
         })
     }
 
-    /// Mark an in-flight block as completed after receiving the full `Block` via `0x74 WANT_BLOCK`
-    /// fallback, re-encoding all `k + r` shards so this node immediately stops pulling and begins
-    /// serving shards to lagging peers! Returns `(header_hash, full_have_bitmask)` if an existing
-    /// announce was upgraded to completed.
-    ///
-    /// Backward-compatible wrapper around [`Self::mark_completed_before_prune`]. Call BEFORE
-    /// [`Self::prune_committed_through`] so the tracked announcement is upgraded and retained for
-    /// serving downstream `0x7A(WANT_SHARD)` requests.
-    pub fn mark_completed_from_block(&mut self, block: &Block) -> Option<(Hash32, u32)> {
-        let notify = self.mark_completed_before_prune(
-            block.header.block_height,
-            block.header.header_hash(),
-            block,
-        )?;
-        Some((notify.header_hash, notify.have_bitmask))
-    }
-
     /// Fetch a verified shard from either completed blocks or active assembly for `0x7A(WANT_SHARD)`.
     pub fn get_shard(&self, height: u64, hh: &Hash32, shard_index: u8) -> Option<Vec<u8>> {
         let entry = self.blocks.get(&(height, *hh))?;
-        if let Some((_, _, all_shards)) = &entry.completed {
+        if let Some(all_shards) = &entry.completed {
             return all_shards.get(shard_index as usize).cloned();
         }
         for ss in entry.shard_sets.values() {
@@ -997,7 +943,7 @@ impl S2dAssembler {
     pub fn debug_summary(&self) -> String {
         let mut parts = Vec::new();
         for ((h, _), entry) in &self.blocks {
-            let uniq = if let Some((_, _, all_shards)) = &entry.completed {
+            let uniq = if let Some(all_shards) = &entry.completed {
                 let total = all_shards.len();
                 let k = entry
                     .preferred_shard_set()
@@ -1226,7 +1172,7 @@ mod tests {
         // Register poisoned set first
         assert!(matches!(
             asm.on_verified_announce(poison_ann.clone(), fec),
-            Ok(AnnounceOutcome::Registered { .. })
+            Ok(AnnounceOutcome::Registered)
         ));
         // Same Byzantine witness attempting a 2nd distinct shard_set_id MUST be rejected (F-10)
         let mut byz_second = honest_ann.clone();
@@ -1236,7 +1182,7 @@ mod tests {
         // Honest proposer registers honest shard set alongside poisoned set
         assert!(matches!(
             asm.on_verified_announce(honest_ann, fec),
-            Ok(AnnounceOutcome::Registered { .. })
+            Ok(AnnounceOutcome::Registered)
         ));
 
         // Feed k poisoned shards -> RS decode produces bogus_raw != body_hash -> poisoned set blacklisted!
@@ -1389,7 +1335,7 @@ mod tests {
         let mut asm = S2dAssembler::new(16);
         assert!(matches!(
             asm.on_verified_announce(ann, fec),
-            Ok(AnnounceOutcome::Registered { .. })
+            Ok(AnnounceOutcome::Registered)
         ));
         // Feed only 2 partial shards (< k) so block remains incomplete and triggers fallback.
         for (idx, shard) in all_shards.iter().enumerate().take(2) {
@@ -1438,7 +1384,7 @@ mod tests {
             }
         );
         // Second call is idempotent (returns None so we never double-broadcast HAVE).
-        assert!(asm.mark_completed_from_block(&blk).is_none());
+        assert!(asm.mark_completed_before_prune(20, hh, &blk).is_none());
         assert!(!asm.is_fallback_in_flight(20, t_fb));
         assert!(asm.inflight_pulls.is_empty());
 
@@ -1481,7 +1427,7 @@ mod tests {
 
         // Untracked block (e.g. historical 0x74 catch-up sync) returns None without spamming HAVE.
         let mut asm = S2dAssembler::new(16);
-        assert!(asm.mark_completed_from_block(&blk).is_none());
+        assert!(asm.mark_completed_before_prune(25, hh, &blk).is_none());
 
         // Register poisoned set first (with 2 poisoned shards so it would beat honest in preferred_shard_set),
         // then honest set alongside it.
@@ -1514,13 +1460,13 @@ mod tests {
         assert!(asm.mark_completed_before_prune(26, hh, &blk).is_none());
         assert!(asm.mark_completed_before_prune(25, [0xEE; 32], &blk).is_none());
 
-        // Backward-compatible `mark_completed_from_block` upgrades with honest shards, blacklists
+        // `mark_completed_before_prune` upgrades with honest shards, blacklists
         // the poisoned shard set, and survives `prune_committed_through(25)`.
-        let (out_hh, out_mask) = asm
-            .mark_completed_from_block(&blk)
+        let notify = asm
+            .mark_completed_before_prune(25, hh, &blk)
             .expect("must upgrade tracked block");
-        assert_eq!(out_hh, hh);
-        assert_eq!(out_mask, expected_full_mask);
+        assert_eq!(notify.header_hash, hh);
+        assert_eq!(notify.have_bitmask, expected_full_mask);
         asm.prune_committed_through(25);
         for (i, expected) in honest_shards.iter().enumerate() {
             assert_eq!(asm.get_shard(25, &hh, i as u8).unwrap(), *expected);

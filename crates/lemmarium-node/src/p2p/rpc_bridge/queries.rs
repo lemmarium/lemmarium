@@ -24,8 +24,8 @@ use lemmarium_protocol::types::{
 use crate::archive::{SourceLookupOutcome, decode_wire_zstd};
 use crate::bundles::{BundleKind, BundleLookupError, BundleManifest};
 use crate::p2p::node::{
-    NodeCore, RpcTrackedTx, emit_node_control_now, maybe_seal_new_sectors_and_heartbeat,
-    seal_pending_sectors_inner,
+    NodeCore, RpcTrackedTx, emit_node_control_now, maybe_emit_auto_heartbeat,
+    seal_pending_sectors_off_mutex,
 };
 use crate::storage::StateLeafMutation;
 
@@ -910,8 +910,8 @@ impl LiveNodeHandle {
         if !self.inner.is_archive {
             return Err("node is not an archive node".into());
         }
-        let res = seal_pending_sectors_inner(&self.inner)?;
-        maybe_seal_new_sectors_and_heartbeat(self.inner.clone()).await;
+        let res = seal_pending_sectors_off_mutex(&self.inner, true).await?;
+        maybe_emit_auto_heartbeat(self.inner.clone()).await;
         Ok(res)
     }
 

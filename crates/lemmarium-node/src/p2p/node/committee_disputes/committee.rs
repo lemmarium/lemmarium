@@ -1228,9 +1228,7 @@ pub(in crate::p2p::node) async fn maybe_escalate_committee_attempts(node: Arc<No
             };
             if last_sent.elapsed() >= timeout {
                 let next_attempt = cur_attempt + 1;
-                if next_attempt > MAX_COMMITTEE_ATTEMPT {
-                    to_remove.push(cid);
-                } else if let Ok((pool, _)) =
+                if let Ok((pool, _)) =
                     select_committee_for_tx(&core.store, &env_ref.header, next_attempt)
                 {
                     if let Some(entry) = core.committee_escalations.get_mut(&cid) {

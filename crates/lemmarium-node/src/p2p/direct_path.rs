@@ -78,19 +78,6 @@ impl DirectPathOnlyHook {
             relay_only_rejected,
         }
     }
-
-    #[cfg(test)]
-    pub fn with_timeouts(
-        direct_upgrade_timeout: Duration,
-        direct_recover_grace: Duration,
-        relay_only_rejected: Arc<AtomicU64>,
-    ) -> Self {
-        Self {
-            direct_upgrade_timeout,
-            direct_recover_grace,
-            relay_only_rejected,
-        }
-    }
 }
 
 impl EndpointHooks for DirectPathOnlyHook {

@@ -1191,7 +1191,7 @@ def _dispatch_verify_tx(verifier: ProofVerifier, payload: dict[str, Any]) -> dic
             # Optional `0x01 GOAL_CLOSE` kernel `isDefEq` check (`Lemmarium.GoalCheck`)
             if action_tag == 0x01 and out.verdict_kind == VERDICT_PASS and goal_close is not None:
                 target_decl = goal_close["target_decl"]
-                stmt_utf8 = goal_close.get("statement_utf8") or goal_close.get("statement_lean")
+                stmt_utf8 = goal_close.get("statement_utf8")
                 if not stmt_utf8:
                     raise VerifierInfraError(
                         f"Missing goal statement for goal_close '{goal_close.get('goal_id')}'"

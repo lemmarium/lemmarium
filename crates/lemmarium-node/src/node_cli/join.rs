@@ -15,7 +15,8 @@ use std::process::Command;
 
 use clap::Args;
 use lemmarium_crypto::sha256;
-use lemmarium_node::bundles::{DEFAULT_BUNDLE_INTERVAL_BLOCKS, DEFAULT_RETAINED_CHECKPOINTS};
+use lemmarium_node::bundles::DEFAULT_BUNDLE_INTERVAL_BLOCKS;
+use lemmarium_node::rpc::codec::network_to_str;
 use lemmarium_node::rpc::strict_json::parse_hash32_str;
 use lemmarium_protocol::snapshot::MAX_SNAPSHOT_CHUNK_BYTES;
 use lemmarium_protocol::types::Network;
@@ -123,10 +124,16 @@ pub(crate) enum JoinExecution {
 }
 
 fn network_arg_str(n: NetworkArg) -> &'static str {
-    match n {
-        NetworkArg::Devnet => "devnet",
-        NetworkArg::Testnet => "testnet",
-        NetworkArg::Mainnet => "mainnet",
+    network_to_str(n.into())
+}
+
+fn find_local_genesis(cfg_dir: &Path) -> Option<PathBuf> {
+    if cfg_dir.join("genesis.cbor").is_file() {
+        Some(cfg_dir.join("genesis.cbor"))
+    } else if cfg_dir.join("genesis.json").is_file() {
+        Some(cfg_dir.join("genesis.json"))
+    } else {
+        None
     }
 }
 
@@ -387,31 +394,79 @@ fn copy_local_genesis_dir(src_dir: &Path, dst_dir: &Path) -> Result<(), String> 
 
 pub(crate) fn update_node_env_file(
     env_path: &Path,
-    network: NetworkArg,
-    archive: bool,
+    args: &JoinArgs,
+    layout: &ResolvedNodeLayout,
     genesis_path: &Path,
+    genesis_goals_path: Option<&Path>,
+    bootstrap_path: &Path,
 ) -> Result<(), String> {
+    if let Some(ref rw) = args.reward_wallet {
+        let _ = parse_hash32_str(rw.trim(), "--reward-wallet")?;
+    }
     let existing = fs::read_to_string(env_path).unwrap_or_default();
     let mut lines: Vec<String> = if existing.is_empty() {
-        vec![
-            "# Managed by `lemmarium-node join`".into(),
-            "LEMMARIUM_BIND=0.0.0.0:31415".into(),
-            "LEMMARIUM_RPC_LISTEN=127.0.0.1:31416".into(),
-            "LEMMARIUM_ADMIN_LISTEN=127.0.0.1:31417".into(),
-            "LEMMARIUM_EXTRA_ARGS=--serve-catalog".into(),
-        ]
+        vec!["# Managed by `lemmarium-node join`".into()]
     } else {
         existing.lines().map(ToString::to_string).collect()
     };
 
-    let updates = [
-        ("LEMMARIUM_NETWORK", network_arg_str(network).to_string()),
+    let mut extra_args = vec!["--serve-catalog".to_string()];
+    if args.archive {
+        extra_args.push("--serve-snapshots".to_string());
+    }
+    if let Some(ml) = args.metrics_listen {
+        extra_args.push("--metrics-listen".to_string());
+        extra_args.push(ml.to_string());
+    }
+    if let Some(ref rw) = args.reward_wallet {
+        extra_args.push("--reward-wallet".to_string());
+        extra_args.push(rw.trim().to_string());
+    }
+    if args.skip_preflight {
+        extra_args.push("--preflight=false".to_string());
+    }
+
+    let mut updates: Vec<(&str, String)> = vec![
+        ("LEMMARIUM_NETWORK", network_arg_str(args.network).to_string()),
         (
             "LEMMARIUM_STORAGE_MODE",
-            if archive { "archive" } else { "hot" }.to_string(),
+            if args.archive { "archive" } else { "hot" }.to_string(),
+        ),
+        ("LEMMARIUM_DATA_DIR", layout.data_dir.display().to_string()),
+        (
+            "LEMMARIUM_FOUNDATION_DIR",
+            layout.foundation_dir.display().to_string(),
+        ),
+        (
+            "LEMMARIUM_HARNESS_DIR",
+            layout.harness_dir.display().to_string(),
         ),
         ("LEMMARIUM_GENESIS", genesis_path.display().to_string()),
+        ("LEMMARIUM_BOOTSTRAP", bootstrap_path.display().to_string()),
+        ("LEMMARIUM_EXTRA_ARGS", extra_args.join(" ")),
     ];
+    if let Some(gg) = genesis_goals_path {
+        updates.push(("LEMMARIUM_GENESIS_GOALS", gg.display().to_string()));
+    }
+    if let Some(bind) = args.bind {
+        updates.push(("LEMMARIUM_BIND", bind.to_string()));
+    } else if !lines.iter().any(|l| l.starts_with("LEMMARIUM_BIND=")) {
+        updates.push(("LEMMARIUM_BIND", "0.0.0.0:31415".to_string()));
+    }
+    if let Some(rpc) = args.rpc_listen {
+        updates.push(("LEMMARIUM_RPC_LISTEN", rpc.to_string()));
+    } else if !lines.iter().any(|l| l.starts_with("LEMMARIUM_RPC_LISTEN=")) {
+        updates.push(("LEMMARIUM_RPC_LISTEN", "127.0.0.1:31416".to_string()));
+    }
+    if let Some(admin) = args.admin_listen {
+        updates.push(("LEMMARIUM_ADMIN_LISTEN", admin.to_string()));
+    } else if !lines
+        .iter()
+        .any(|l| l.starts_with("LEMMARIUM_ADMIN_LISTEN="))
+    {
+        updates.push(("LEMMARIUM_ADMIN_LISTEN", "127.0.0.1:31417".to_string()));
+    }
+
     for (key, val) in updates {
         let prefix = format!("{key}=");
         if let Some(slot) = lines.iter_mut().find(|l| l.starts_with(&prefix)) {
@@ -438,13 +493,7 @@ pub(crate) fn prepare_join_execution(args: &JoinArgs) -> Result<JoinExecution, S
         copy_local_genesis_dir(src_dir, cfg_dir)?;
     }
 
-    let local_genesis = if cfg_dir.join("genesis.cbor").is_file() {
-        Some(cfg_dir.join("genesis.cbor"))
-    } else if cfg_dir.join("genesis.json").is_file() {
-        Some(cfg_dir.join("genesis.json"))
-    } else {
-        None
-    };
+    let local_genesis = find_local_genesis(cfg_dir);
     let local_bootstrap = cfg_dir.join("bootstrap.toml");
 
     if args.refresh_genesis || local_genesis.is_none() || !local_bootstrap.is_file() {
@@ -457,16 +506,12 @@ pub(crate) fn prepare_join_execution(args: &JoinArgs) -> Result<JoinExecution, S
         }
     }
 
-    let genesis_path = if cfg_dir.join("genesis.cbor").is_file() {
-        cfg_dir.join("genesis.cbor")
-    } else if cfg_dir.join("genesis.json").is_file() {
-        cfg_dir.join("genesis.json")
-    } else {
-        return Err(format!(
+    let genesis_path = find_local_genesis(cfg_dir).ok_or_else(|| {
+        format!(
             "missing genesis.cbor / genesis.json in '{}' (pass --genesis-dir <DIR> or --genesis-url <URL>)",
             cfg_dir.display()
-        ));
-    };
+        )
+    })?;
     if !local_bootstrap.is_file() {
         return Err(format!(
             "missing bootstrap.toml in '{}' (pass --genesis-dir <DIR> or --genesis-url <URL>)",
@@ -503,7 +548,14 @@ pub(crate) fn prepare_join_execution(args: &JoinArgs) -> Result<JoinExecution, S
 
     if args.daemon {
         let env_path = cfg_dir.join("node.env");
-        update_node_env_file(&env_path, args.network, args.archive, &genesis_path)?;
+        update_node_env_file(
+            &env_path,
+            args,
+            &layout,
+            &genesis_path,
+            genesis_goals_path.as_deref(),
+            &local_bootstrap,
+        )?;
         #[cfg(unix)]
         if layout.is_system && is_effective_root() {
             let _ = Command::new("chown")
@@ -607,9 +659,6 @@ pub(crate) fn prepare_join_execution(args: &JoinArgs) -> Result<JoinExecution, S
         cold_discovery: false,
     };
 
-    // Keep bundle retention constant referenced cleanly
-    let _ = DEFAULT_RETAINED_CHECKPOINTS;
-
     Ok(JoinExecution::Foreground(Box::new(cli)))
 }
 
@@ -711,6 +760,34 @@ mod tests {
         .unwrap();
         assert_eq!(sums.get("genesis.cbor").unwrap(), &"aa".repeat(32));
         assert_eq!(sums.get("bootstrap.toml").unwrap(), &"bb".repeat(32));
+
+        // Verify `update_node_env_file` persists all custom daemon overrides (`--daemon`)
+        let mut daemon_args = join_args.clone();
+        daemon_args.bind = Some("0.0.0.0:31515".parse().unwrap());
+        daemon_args.rpc_listen = Some("127.0.0.1:31516".parse().unwrap());
+        daemon_args.admin_listen = Some("127.0.0.1:31517".parse().unwrap());
+        daemon_args.metrics_listen = Some("127.0.0.1:31518".parse().unwrap());
+        daemon_args.reward_wallet = Some("11".repeat(32));
+        daemon_args.skip_preflight = true;
+        let layout = resolve_node_layout(&daemon_args);
+        let env_path = cfg_dir.join("node.env");
+        update_node_env_file(
+            &env_path,
+            &daemon_args,
+            &layout,
+            &cfg_dir.join("genesis.cbor"),
+            Some(&cfg_dir.join("genesis-goals.cbor.zst")),
+            &cfg_dir.join("bootstrap.toml"),
+        )
+        .unwrap();
+        let env_txt = fs::read_to_string(&env_path).unwrap();
+        assert!(env_txt.contains("LEMMARIUM_BIND=0.0.0.0:31515"));
+        assert!(env_txt.contains("LEMMARIUM_RPC_LISTEN=127.0.0.1:31516"));
+        assert!(env_txt.contains("LEMMARIUM_ADMIN_LISTEN=127.0.0.1:31517"));
+        assert!(env_txt.contains("--serve-snapshots"));
+        assert!(env_txt.contains("--metrics-listen 127.0.0.1:31518"));
+        assert!(env_txt.contains(&format!("--reward-wallet {}", "11".repeat(32))));
+        assert!(env_txt.contains("--preflight=false"));
 
         let _ = fs::remove_dir_all(&dir);
     }

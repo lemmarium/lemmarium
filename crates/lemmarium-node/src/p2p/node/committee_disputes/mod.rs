@@ -45,20 +45,19 @@ pub(super) use self::committee::{
     handle_committee_commit_stream, handle_committee_propose_stream,
     handle_committee_reveal_stream, maybe_escalate_committee_attempts,
 };
+pub(in crate::p2p) use self::disputes_control::{
+    emit_node_control_now, maybe_emit_auto_heartbeat,
+};
 pub(super) use self::disputes_control::{
     handle_node_control, handle_review_cert_stream, handle_review_vote_stream,
-    maybe_emit_auto_heartbeat,
 };
 #[cfg(test)]
 pub(super) use self::disputes_control::insert_pending_node_control;
-pub(in crate::p2p) use self::disputes_control::emit_node_control_now;
 pub(super) use self::peer_dir_sync::{
-    active_protected_witnesses, current_unix_ms, dir_seq_meta_key, ingest_peer_dir_batch,
-    record_observed_direct_addr, refresh_roster_lookup_from_directory,
+    active_protected_witnesses, current_unix_ms, dir_seq_meta_key, encode_rotated_peer_dir_batch,
+    ingest_peer_dir_batch, record_observed_direct_addr, refresh_roster_lookup_from_directory,
     sync_peer_directory_with_peers, sync_peer_directory_with_single_peer,
 };
-#[cfg(test)]
-pub(super) use self::peer_dir_sync::encode_rotated_peer_dir_batch;
 pub(super) use self::tx_inputs::verify_tx_header_signature_only;
 
 use self::committee::{handle_committee_propose, select_committee_for_tx};
@@ -162,33 +161,11 @@ pub(in crate::p2p) struct PendingLocalHeartbeat {
 }
 
 impl LiveP2pNode {
-    /// Inspect the local operator's desired `0x32 NODE_HEARTBEAT` capability & LIP signal target (`#30`).
-    pub fn local_heartbeat_target(&self) -> LocalHeartbeatTarget {
-        self.inner
-            .core
-            .lock()
-            .unwrap()
-            .local_heartbeat_target
-            .clone()
-    }
-
-    /// Update the local desired `0x32 NODE_HEARTBEAT` capability & LIP signal target (`#30`).
-    pub fn set_local_heartbeat_target(&self, target: LocalHeartbeatTarget) {
-        let mut core = self.inner.core.lock().unwrap();
-        core.local_heartbeat_target = target;
-    }
-
     /// Toggle local archive capability intent at runtime (`#30`: auto-heartbeat will promptly
     /// emit `0x32(is_archive = false, seal_commitment_opt = None)` even under steady block production!).
     pub fn set_local_archive_intent(&self, is_archive: bool) {
         let mut core = self.inner.core.lock().unwrap();
         core.local_heartbeat_target.is_archive = is_archive;
-    }
-
-    /// Update local verified foundations advertised in `0x32 NODE_HEARTBEAT` (`#30`).
-    pub fn set_local_supported_foundations(&self, foundations: Vec<String>) {
-        let mut core = self.inner.core.lock().unwrap();
-        core.local_heartbeat_target.supported_foundations = foundations;
     }
 
     /// Update local LIP voting-window signaling policies (`#30`, `SPEC-01:291`).

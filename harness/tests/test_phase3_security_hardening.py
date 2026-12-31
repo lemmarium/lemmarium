@@ -115,7 +115,7 @@ def main() -> int:
                 "goal_close": {
                     "goal_id": "g_s01",
                     "target_decl": bad_td,
-                    "statement_lean": goal_src,
+                    "statement_utf8": goal_src,
                 },
             })
             if not (resp["verify"]["verdict_kind"] == VERDICT_REJECT and resp["verify"]["reject_kind"] == REJECT_SYNTAX_OR_CANONICAL):
@@ -124,7 +124,7 @@ def main() -> int:
             if not (gc_direct is not None and gc_direct["verdict_kind"] == VERDICT_REJECT and gc_direct["reject_kind"] == REJECT_SYNTAX_OR_CANONICAL):
                 runner_inj_ok = False
 
-        # Valid dotted target_decl passes via String-parsed `parseDottedName` + `statement_lean`
+        # Valid dotted target_decl passes via String-parsed `parseDottedName` + `statement_utf8`
         good_gc_resp = dispatch_json_request(v_sandbox, {
             "schema_version": SCHEMA_VERSION,
             "op": "verify_tx",
@@ -136,7 +136,7 @@ def main() -> int:
             "goal_close": {
                 "goal_id": "g_s01",
                 "target_decl": "MyNs.ok_sol",
-                "statement_lean": goal_src,
+                "statement_utf8": goal_src,
             },
         })
         rec(
@@ -362,7 +362,7 @@ def main() -> int:
             "mod_name": "U_s04.MathlibTheft",
             "source": dummy_sub,
             "export_profile": PROFILE_PROP_ONLY,
-            "goal_close": {"goal_id": "g_comm", "target_decl": "Nat.add_comm", "statement_lean": g_comm},
+            "goal_close": {"goal_id": "g_comm", "target_decl": "Nat.add_comm", "statement_utf8": g_comm},
         })
         c_gc_m = runner.compile_module(td, "S04GoalComm", g_comm, emit_olean=True)
         c_sub_d = runner.compile_module(td, "S04SubDummy", dummy_sub, emit_olean=True)

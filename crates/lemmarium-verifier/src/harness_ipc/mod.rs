@@ -18,6 +18,7 @@ use lemmarium_protocol::bundles::{is_reserved_lean_root, validate_module_namespa
 use lemmarium_protocol::types::{
     CommitteeOutcome, ExportedDecl, Network, TAG_TX_GOAL_CREATE, TAG_TX_GOAL_DECOMPOSE,
     TAG_TX_PROOF_PATCH, TAG_TX_PROOF_SUBMIT, TxPayloadHead, is_valid_lean_ident,
+    is_valid_lean_module_name,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -49,95 +50,24 @@ const HARD_TIMEOUT_GRACE_SECS: u64 = 15;
 /// Poll interval for non-blocking `child.try_wait()` under `hard_deadline`.
 const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
-/// Reserved root module namespace prefixes that user modules and dependencies MUST NOT claim (`P3D-01`).
-const RESERVED_MODULE_ROOTS: &[&str] = &[
-    "Lean",
-    "Lake",
-    "Init",
-    "Std",
-    "Mathlib",
-    "Lemmarium",
-    "LeanExport",
-    "_LmrWrap",
-];
-
 /// Validate a strict Lean module name (`1..=128` ASCII bytes, dot-separated `[A-Za-z][A-Za-z0-9_]*`,
-/// rejecting reserved root prefixes `Lean`, `Lake`, `Init`, `Std`, `Mathlib`, `Lemmarium`,
-/// `LeanExport`, `_LmrWrap`) (`P3D-01`).
+/// rejecting all reserved protocol root prefixes via `lemmarium_protocol::types::is_valid_lean_module_name`).
 pub fn validate_strict_module_name(name: &str) -> Result<(), String> {
-    if name.is_empty() || name.len() > 128 {
-        return Err(format!(
-            "module name length {} outside 1..=128 bytes",
-            name.len()
-        ));
+    if is_valid_lean_module_name(name) {
+        Ok(())
+    } else {
+        Err(format!("invalid or reserved Lean module name '{name}'"))
     }
-    if !name.is_ascii() {
-        return Err("module name must be pure ASCII".into());
-    }
-    let mut segments = name.split('.');
-    let first = segments
-        .next()
-        .ok_or_else(|| "empty module name".to_string())?;
-    if RESERVED_MODULE_ROOTS
-        .iter()
-        .any(|reserved| first.eq_ignore_ascii_case(reserved))
-    {
-        return Err(format!("module name uses reserved root prefix '{first}'"));
-    }
-    for seg in std::iter::once(first).chain(segments) {
-        let bytes = seg.as_bytes();
-        let Some(&head) = bytes.first() else {
-            return Err("module name contains empty dot-separated segment".into());
-        };
-        if !head.is_ascii_alphabetic() {
-            return Err(format!(
-                "module name segment '{seg}' must start with ASCII letter [A-Za-z]"
-            ));
-        }
-        if !bytes[1..]
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
-        {
-            return Err(format!(
-                "module name segment '{seg}' contains forbidden characters"
-            ));
-        }
-    }
-    Ok(())
 }
 
 /// Validate a strict Lean declaration identifier (`1..=256` ASCII bytes, dot-separated
-/// `[A-Za-z_][A-Za-z0-9_']*`, forbidding whitespace/quotes/newlines/slashes/`..`) (`P3D-02`).
+/// `[A-Za-z_][A-Za-z0-9_']*`) via `lemmarium_protocol::types::is_valid_lean_ident`.
 pub fn validate_strict_lean_ident(ident: &str) -> Result<(), String> {
-    if ident.is_empty() || ident.len() > 256 {
-        return Err(format!(
-            "identifier length {} outside 1..=256 bytes",
-            ident.len()
-        ));
+    if is_valid_lean_ident(ident) {
+        Ok(())
+    } else {
+        Err(format!("invalid Lean identifier '{ident}'"))
     }
-    if !ident.is_ascii() {
-        return Err("identifier must be pure ASCII".into());
-    }
-    for seg in ident.split('.') {
-        let bytes = seg.as_bytes();
-        let Some(&head) = bytes.first() else {
-            return Err("identifier contains empty dot-separated segment".into());
-        };
-        if !(head.is_ascii_alphabetic() || head == b'_') {
-            return Err(format!(
-                "identifier segment '{seg}' must start with [A-Za-z_]"
-            ));
-        }
-        if !bytes[1..]
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'\'')
-        {
-            return Err(format!(
-                "identifier segment '{seg}' contains forbidden characters"
-            ));
-        }
-    }
-    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -474,7 +404,6 @@ fn prepare_verify_tx(
                     Some(json!({
                         "goal_id": gc.goal_id,
                         "target_decl": gc.target_decl,
-                        "statement_lean": stmt,
                         "statement_utf8": stmt,
                     }))
                 }
@@ -608,7 +537,25 @@ fn prepare_verify_tx(
         .collect();
     let patch_target_tx_cid_hex = req.patch_target_tx_cid.map(hex::encode);
 
-    let mut payload = json!({
+    let root_deps_json: Vec<serde_json::Value> = if action_tag == TAG_TX_PROOF_PATCH {
+        req.root_dep_stubs
+            .iter()
+            .map(serialize_dep_stub_json)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let goal_deps_json: Vec<serde_json::Value> =
+        if matches!(action_tag, TAG_TX_PROOF_SUBMIT | TAG_TX_GOAL_DECOMPOSE) {
+            req.goal_dep_stubs
+                .iter()
+                .map(serialize_dep_stub_json)
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+    let payload = json!({
         "schema_version": HARNESS_SCHEMA_VERSION,
         "op": "verify_tx",
         "action_tag": action_tag,
@@ -625,40 +572,14 @@ fn prepare_verify_tx(
         "use_cgroup": cfg.use_cgroup,
         "wall_timeout_sec": req.wall_timeout_sec,
         "deps": deps_json,
+        "root_deps": root_deps_json,
+        "goal_deps": goal_deps_json,
         "goal_close": goal_close_json,
         "subgoals_utf8": req.subgoal_sources_utf8,
         "parent_goal_statement_utf8": req.parent_goal_statement_utf8,
         "patch_target_tx_cid": patch_target_tx_cid_hex,
         "root_stub_lean": req.root_stub_lean_utf8,
     });
-    if action_tag == TAG_TX_PROOF_PATCH && !req.root_dep_stubs.is_empty() {
-        let root_deps_json: Vec<serde_json::Value> = req
-            .root_dep_stubs
-            .iter()
-            .map(serialize_dep_stub_json)
-            .collect();
-        if let Some(obj) = payload.as_object_mut() {
-            obj.insert(
-                "root_deps".to_string(),
-                serde_json::Value::Array(root_deps_json),
-            );
-        }
-    }
-    if matches!(action_tag, TAG_TX_PROOF_SUBMIT | TAG_TX_GOAL_DECOMPOSE)
-        && !req.goal_dep_stubs.is_empty()
-    {
-        let goal_deps_json: Vec<serde_json::Value> = req
-            .goal_dep_stubs
-            .iter()
-            .map(serialize_dep_stub_json)
-            .collect();
-        if let Some(obj) = payload.as_object_mut() {
-            obj.insert(
-                "goal_deps".to_string(),
-                serde_json::Value::Array(goal_deps_json),
-            );
-        }
-    }
 
     Ok(PreSpawnDecision::Ready {
         payload,

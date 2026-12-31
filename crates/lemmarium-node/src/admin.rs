@@ -14,7 +14,7 @@
 //! - `admin_getNodeInfo`
 //! - `admin_getPeers`
 //! - `admin_exportBundle({ kind: "state" | "goals" | "stubs" })`
-//! - `admin_sealSectors({})` (`rc17` DRG+Sloth-256 Pack Sector sealing; `admin_compactArchive` accepted as alias)
+//! - `admin_sealSectors({})` (`1.0.0-rc.17` DRG+Sloth-256 Pack Sector sealing)
 //! - `admin_signNodeRegister({ funder_wallet, reward_wallet, ... })` (hot-cold `0x11 NODE_BOND` registration proof)
 //! - `admin_nodeLeave({})` (broadcast local node-signed `0x31 NODE_LEAVE` graceful exit)
 //! - `admin_nodeHeartbeat({ is_archive? })` (broadcast local node-signed `0x32 NODE_HEARTBEAT`)
@@ -638,9 +638,7 @@ async fn handle_admin_rpc(
         "admin_getNodeInfo" => admin_get_node_info(&state.node, &params).await,
         "admin_getPeers" => admin_get_peers(&state.node, &params).await,
         "admin_exportBundle" => admin_export_bundle(&state.node, &params),
-        "admin_sealSectors" | "admin_compactArchive" => {
-            admin_seal_sectors(&state.node, &params).await
-        }
+        "admin_sealSectors" => admin_seal_sectors(&state.node, &params).await,
         "admin_signNodeRegister" => admin_sign_node_register(&state.node, &params),
         "admin_nodeLeave" => admin_node_leave(&state.node, &params).await,
         "admin_nodeHeartbeat" => admin_node_heartbeat(&state.node, &params).await,

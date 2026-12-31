@@ -234,7 +234,6 @@ impl From<RpcTxError> for RpcError {
                 message,
                 details: json!({}),
             },
-            RpcTxError::Internal(message) => Self::internal_error(message),
         }
     }
 }

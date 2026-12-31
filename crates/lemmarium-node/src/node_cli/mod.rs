@@ -109,7 +109,7 @@ pub(crate) struct Cli {
     #[arg(long)]
     pub(crate) genesis_goals: Option<PathBuf>,
 
-    /// Optional path to `bootstrap.toml` (`SPEC-01 §5.3`, multi-address + relay signaling) or legacy JSON peer array
+    /// Optional path to `bootstrap.toml` (`SPEC-01 §5.3`, multi-address + relay signaling)
     #[arg(long)]
     pub(crate) bootstrap: Option<PathBuf>,
 
@@ -375,10 +375,6 @@ pub(crate) fn resolve_harness_dir(cli_opt: Option<&Path>) -> PathBuf {
                 return cand;
             }
         }
-    }
-    let legacy = PathBuf::from("../lemmarium-harness");
-    if legacy.join("verifier").join("cli.py").is_file() {
-        return legacy;
     }
     cwd_harness
 }

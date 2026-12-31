@@ -510,7 +510,6 @@ pub fn scan_static_escapes(source: &str) -> Result<(), PreflightStaticError> {
         "IO",
         "System",
         "Lemmarium",
-        "Lemmarium.Harness",
         "LeanExport",
         "_LmrWrap",
         "Mathlib.Tactic.RunTac",

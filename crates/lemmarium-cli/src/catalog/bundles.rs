@@ -10,9 +10,7 @@ use lemmarium_protocol::cbor::{CanonicalCbor, decode_strict_cbor};
 use lemmarium_protocol::merkle::JmtTree;
 use lemmarium_protocol::params::ProtocolParams;
 use lemmarium_protocol::snapshot::MAX_SNAPSHOT_CHUNK_BYTES;
-use lemmarium_protocol::state_leaves::{
-    GoalLeaf, PREFIX_GOAL, PREFIX_STUB, StubLeaf, key_hash32, key_str,
-};
+use lemmarium_protocol::state_leaves::{PREFIX_STUB, StubLeaf, key_hash32};
 use lemmarium_protocol::types::Network;
 use serde_json::{Value, json};
 
@@ -24,7 +22,7 @@ use crate::verify_helpers::{
 
 use super::delta::{
     parse_leaf_changes, verify_and_extract_block_records,
-    verify_tree1_completeness_and_compute_prunes, verify_tree2_completeness_and_compute_prunes,
+    verify_tree1_completeness_and_compute_prunes,
 };
 use super::{ArchivedStubMap, MAX_BUNDLE_BRIDGE_GAP, MAX_BUNDLE_TOTAL_PAYLOAD_BYTES};
 
@@ -158,16 +156,11 @@ pub(super) async fn bridge_lagging_bundle_tree(
     from_roster_leaves: BTreeMap<Vec<u8>, Vec<u8>>,
     target_h: u64,
     target_hh: Hash32,
-    bridge_tree1: bool,
     tree1_map: &mut BTreeMap<Vec<u8>, Vec<u8>>,
     tree1_jmt: &mut JmtTree,
     stubs_map: &mut BTreeMap<String, String>,
     stub_axioms_map: &mut BTreeMap<String, Vec<String>>,
     archived_stubs_map: &mut ArchivedStubMap,
-    tree2_map: &mut BTreeMap<Vec<u8>, Vec<u8>>,
-    tree2_jmt: &mut JmtTree,
-    goals_map: &mut BTreeMap<String, String>,
-    archived_goals_map: &mut BTreeMap<String, String>,
     bridged_headers: &mut Vec<(u64, Hash32, Value)>,
 ) -> Result<(), String> {
     if target_h <= from_h {
@@ -290,19 +283,18 @@ pub(super) async fn bridge_lagging_bundle_tree(
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
 
-            if bridge_tree1 {
-                let changes = match deltas
-                    .and_then(|d| d.get("tree1_stub_and_name_changes"))
-                    .and_then(Value::as_array)
-                {
-                    Some(arr) => parse_leaf_changes(arr)?,
-                    None => Vec::new(),
-                };
-                let prev_tree1_snapshot = tree1_map.clone();
-                for (k, v_opt) in &changes {
-                    match v_opt {
-                        Some(v) => {
-                            tree1_map.insert(k.clone(), v.clone());
+            let changes = match deltas
+                .and_then(|d| d.get("tree1_stub_and_name_changes"))
+                .and_then(Value::as_array)
+            {
+                Some(arr) => parse_leaf_changes(arr)?,
+                None => Vec::new(),
+            };
+            let prev_tree1_snapshot = tree1_map.clone();
+            for (k, v_opt) in &changes {
+                match v_opt {
+                    Some(v) => {
+                        tree1_map.insert(k.clone(), v.clone());
                             tree1_jmt.insert_raw(k, v);
                         }
                         None => {
@@ -375,80 +367,6 @@ pub(super) async fn bridge_lagging_bundle_tree(
                         stub_axioms_map.remove(cid_hex);
                     }
                 }
-            } else {
-                let changes = match deltas
-                    .and_then(|d| d.get("tree2_goal_changes"))
-                    .and_then(Value::as_array)
-                {
-                    Some(arr) => parse_leaf_changes(arr)?,
-                    None => Vec::new(),
-                };
-                let prev_tree2_snapshot = tree2_map.clone();
-                for (k, v_opt) in &changes {
-                    match v_opt {
-                        Some(v) => {
-                            tree2_map.insert(k.clone(), v.clone());
-                            tree2_jmt.insert_raw(k, v);
-                        }
-                        None => {
-                            tree2_map.remove(k);
-                            tree2_jmt.remove_raw(k);
-                        }
-                    }
-                }
-                if tree2_jmt.root() != hdr.goals_state_merkle_root {
-                    return Err(format!(
-                        "SECURITY VIOLATION: bridged Tree 2 JMT root mismatch at Block #{h}"
-                    ));
-                }
-                let lookup_cur_goal = |gid: &str| -> Result<Option<GoalLeaf>, String> {
-                    match tree2_map.get(&key_str(PREFIX_GOAL, gid)) {
-                        None => Ok(None),
-                        Some(raw) => {
-                            let cv = decode_strict_cbor(raw).map_err(|e| e.to_string())?;
-                            Ok(Some(GoalLeaf::from_cbor(&cv).map_err(|e| e.to_string())?))
-                        }
-                    }
-                };
-                let lookup_prev_goal = |gid: &str| -> Result<Option<GoalLeaf>, String> {
-                    match prev_tree2_snapshot.get(&key_str(PREFIX_GOAL, gid)) {
-                        None => Ok(None),
-                        Some(raw) => {
-                            let cv = decode_strict_cbor(raw).map_err(|e| e.to_string())?;
-                            Ok(Some(GoalLeaf::from_cbor(&cv).map_err(|e| e.to_string())?))
-                        }
-                    }
-                };
-                let extracted = verify_and_extract_block_records(
-                    recs,
-                    false,
-                    true,
-                    |_| Ok(None),
-                    lookup_cur_goal,
-                    lookup_prev_goal,
-                )?;
-                let t2_plan = verify_tree2_completeness_and_compute_prunes(
-                    &changes,
-                    &extracted.open_goals,
-                    |gid| Ok(goals_map.get(gid).cloned()),
-                    |gid| Ok(archived_goals_map.get(gid).cloned()),
-                )?;
-                // INSERTs/restores first, then archive BEFORE DELETE (`R2C-03`, `R3C-02`)
-                for (gid, stmt) in extracted.open_goals {
-                    goals_map.insert(gid, stmt);
-                }
-                for (gid, stmt) in t2_plan.restored_goals {
-                    goals_map.insert(gid, stmt);
-                }
-                for (gid, stmt) in extracted.archived_goals {
-                    archived_goals_map.insert(gid, stmt);
-                }
-                for gid in &t2_plan.pruned_gids {
-                    if let Some(stmt) = goals_map.remove(gid) {
-                        archived_goals_map.insert(gid.clone(), stmt);
-                    }
-                }
-            }
 
             bridged_headers.push((h, hh, hdr_json.clone()));
             cur_h = h;

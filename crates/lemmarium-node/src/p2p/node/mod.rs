@@ -9,8 +9,10 @@ mod committee_disputes;
 mod s2d_sync;
 mod wire_server;
 
-pub(super) use archive_da::{maybe_seal_new_sectors_and_heartbeat, seal_pending_sectors_inner};
-pub(super) use committee_disputes::{emit_node_control_now, submit_tx_envelope_inner};
+pub(super) use archive_da::seal_pending_sectors_off_mutex;
+pub(super) use committee_disputes::{
+    emit_node_control_now, maybe_emit_auto_heartbeat, submit_tx_envelope_inner,
+};
 pub use committee_disputes::{LocalHeartbeatTarget, LocalLipSignal};
 pub use s2d_sync::SyncOutcome;
 
@@ -29,9 +31,8 @@ use iroh_gossip::{Gossip, GossipSender, JoinOptions, TopicId};
 use lemmarium_crypto::{
     AuthKeypair, AuthSig, BlsSecretKey, Hash32, NodeId, WalletId, validate_seed_pubkey,
 };
-use lemmarium_protocol::cbor::{CanonicalCbor, CborValue, encode_cbor};
+use lemmarium_protocol::cbor::CanonicalCbor;
 use lemmarium_protocol::executor::{BlockHistoryView, LipRegistry};
-use lemmarium_protocol::merkle::merkle_root;
 use lemmarium_protocol::params::{GenesisConfig, GenesisGoalEntry, ProtocolParams};
 use lemmarium_protocol::state_leaves::{
     CaseLeaf, PREFIX_CASE, PREFIX_REJECT, PREFIX_REVOKED, PREFIX_STUB, StubLeaf, key_hash32,
@@ -46,7 +47,7 @@ use lemmarium_protocol::types::{
 use lemmarium_verifier::{MockVerifier, ProofVerifier, VerifyResult};
 use tokio::sync::{Notify, RwLock, Semaphore, broadcast, watch};
 
-use crate::archive::{ArchiveDaStore, DEFAULT_HOT_CACHE_MAX_BYTES, encode_genesis_goals_zstd};
+use crate::archive::{ArchiveDaStore, DEFAULT_HOT_CACHE_MAX_BYTES};
 use crate::bft::BftEngine;
 use crate::bundles::{BundleConfig, BundleStore};
 use crate::dir_lock::DataDirLock;
@@ -600,24 +601,10 @@ impl LiveP2pNode {
             (None, store, wal, archive, planned)
         };
 
-        // #24: Derive `genesis_goals_zstd` strictly from the immutable validated copy persisted
-        // in SQLite `meta` so restarts omitting `--genesis-goals` never serve empty broken pages!
-        let genesis_goals_zstd = match store.genesis_goals_zstd() {
-            Some(z) => z,
-            None => {
-                if cfg.genesis.genesis_goals_merkle_root == merkle_root(&[]) {
-                    let empty_cbor = encode_cbor(&CborValue::Array(Vec::new()));
-                    encode_genesis_goals_zstd(&empty_cbor)
-                        .map_err(|e| format!("empty genesis goals zstd encode failed: {e}"))?
-                } else {
-                    return Err(
-                        "existing SQLite DB is missing persisted genesis_goals_zstd for non-empty \
-                         genesis_goals_merkle_root; pass --genesis-goals <path> once to verify and backfill"
-                            .into(),
-                    );
-                }
-            }
-        };
+        // #24: Derive `genesis_goals_zstd` strictly from the immutable validated copy persisted in SQLite `meta`.
+        let genesis_goals_zstd = store.genesis_goals_zstd().ok_or_else(|| {
+            "SQLite DB is missing persisted meta['genesis_goals_zstd']".to_string()
+        })?;
 
         let next_h = store.latest_height() + 1;
         let bft_cfg = bft_driver::make_bft_config_for_height(&store, next_h);

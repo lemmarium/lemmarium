@@ -573,12 +573,8 @@ impl ProtocolHandler for PeerDirHandler {
             };
             committee_disputes::ingest_peer_dir_batch(&node, &raw).await;
             let roster_ids = snapshot_active_roster_ids(&node);
-            let reply = node
-                .core
-                .lock()
-                .unwrap()
-                .peer_dir
-                .encode_batch_prioritized(MAX_PEER_DIR_FRAME_BYTES, &roster_ids);
+            let (reply, _) =
+                committee_disputes::encode_rotated_peer_dir_batch(&node, &roster_ids);
             let _ = tokio::time::timeout(Duration::from_secs(3), send.write_all(&reply)).await;
             let _ = send.finish();
         }

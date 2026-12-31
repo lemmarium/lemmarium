@@ -76,7 +76,7 @@ impl ArchiveDaStore {
         self.evict_hot_cache_to_budget();
     }
 
-    /// Check whether `(tx_cid, blob_index)` is permanently persisted (either in `tail.zst` or `pack_*.sealed`).
+    /// Check whether `(tx_cid, blob_index)` is permanently persisted (either in `tail_<gen>.zst` or `pack_*.sealed`).
     pub fn has_archived_blob(&self, tx_cid: &Hash32, blob_index: u16) -> bool {
         self.lookup_index(tx_cid, blob_index).ok().flatten().is_some()
     }
@@ -86,16 +86,6 @@ impl ArchiveDaStore {
         if let Some(staged) = self.staging.remove(tx_cid) {
             self.staging_bytes = self.staging_bytes.saturating_sub(staged.raw_bytes_total);
             self.staging_order.retain(|cid| cid != tx_cid);
-        }
-    }
-
-    /// Explicitly evict a resolved `0x02 PROOF_CHALLENGE` entry from `challenge_pool` and disk.
-    pub fn prune_resolved_challenge(&mut self, tx_cid: &Hash32) {
-        if let Some(removed) = self.challenge_pool.remove(tx_cid) {
-            self.challenge_pool_bytes = self
-                .challenge_pool_bytes
-                .saturating_sub(removed.raw_bytes_total);
-            self.remove_challenge_staged_from_disk(tx_cid);
         }
     }
 

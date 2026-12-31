@@ -1101,10 +1101,10 @@ pub(in crate::p2p::node) async fn ensure_missing_tx_records(
         }
         remaining.retain(|(cid, ch_opt)| {
             let core = node.core.lock().unwrap();
-            match ch_opt {
-                Some(ch) => !has_record_for_cert(&core, cid, ch),
-                None => !core.pending_records.contains_key(cid),
-            }
+            let Some(ch) = ch_opt else {
+                return false;
+            };
+            !has_record_for_cert(&core, cid, ch)
         });
     }
 }

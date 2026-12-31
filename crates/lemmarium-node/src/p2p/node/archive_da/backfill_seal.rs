@@ -55,7 +55,7 @@ pub(super) async fn sync_archive_backfill(node: &Arc<NodeInner>, peers: &[NodeId
     }
     if node.is_archive {
         let _ = seal_pending_sectors_off_mutex(node, true).await;
-        maybe_send_seal_heartbeat(node.clone()).await;
+        super::committee_disputes::maybe_emit_auto_heartbeat(node.clone()).await;
     }
     Ok(fetched)
 }
@@ -174,58 +174,13 @@ pub(in crate::p2p::node) async fn run_archive_da_convergence_retry_tick(node: Ar
     }
 }
 
-pub(in crate::p2p) fn seal_pending_sectors_inner(
-    node: &NodeInner,
-) -> Result<(u64, Option<ArchiveSealCommitment>), String> {
-    if !node.is_archive {
-        return Ok((0, None));
-    }
-    if node
-        .archive_seal_in_flight
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return Err("archive sector sealing already in flight".into());
-    }
-    let _seal_guard = AtomicFlagGuard(&node.archive_seal_in_flight);
-
-    let mut core = node.core.lock().unwrap();
-    let h = core.store.latest_height();
-    let params = core.store.params_at(h.max(1));
-    core.archive
-        .set_chain_tip_params(h, params.tx_inclusion_window_blocks);
-    let sector_chunks = params.seal_sector_chunks;
-    if sector_chunks == 0 {
-        return Ok((0, core.archive.seal_commitment()));
-    }
-    let total_chunks = core.store.archivable_total_chunks(h);
-    let completed_sectors = total_chunks / (sector_chunks as u64);
-    if completed_sectors <= core.archive.sealed_sector_count()
-        && !core.archive.needs_tail_compaction_check()
-        && !core.archive.has_expired_tail_orphans(h)
-    {
-        return Ok((0, core.archive.seal_commitment()));
-    }
-    let NodeCore { store, archive, .. } = &mut *core;
-    archive
-        .seal_available_sectors(
-            node.node_id,
-            sector_chunks,
-            params.seal_sloth_rounds,
-            completed_sectors,
-            |gc| store.archivable_item_by_global_chunk(h, gc),
-            |cid, bi| store.get_archivable_chunk_span(cid, bi),
-        )
-        .map_err(|e| e.to_string())
-}
-
 /// R2D-05: Split-lock async sector sealing & expired-orphan tail compaction (`R2D-09`):
 /// 1. Acquires single-flight `node.archive_seal_in_flight` CAS guard.
 /// 2. Briefly locks `node.core` ONLY to snapshot immutable inputs for the next unsealed sector.
 /// 3. Drops `node.core` and runs heavy DRG + Sloth-256 sealing + Merkle tree + `pack_*.sealed`
 ///    disk write inside `tokio::task::spawn_blocking`.
 /// 4. Re-locks `node.core` ONLY to commit sealed sector metadata into SQLite and compact tail.
-pub(super) async fn seal_pending_sectors_off_mutex(
+pub(in crate::p2p) async fn seal_pending_sectors_off_mutex(
     node: &Arc<NodeInner>,
     wait_if_in_flight: bool,
 ) -> Result<(u64, Option<ArchiveSealCommitment>), String> {
@@ -317,10 +272,6 @@ pub(super) async fn seal_pending_sectors_off_mutex(
     Ok((sealed_now, comm))
 }
 
-pub(super) async fn maybe_send_seal_heartbeat(node: Arc<NodeInner>) {
-    super::committee_disputes::maybe_emit_auto_heartbeat(node).await;
-}
-
 /// Classify the trailing `0x78 DA_RECEIPT` read after an `0x00 OK` status on `0x77 DA_PUSH_SOURCE`:
 /// - `Ok(Some(receipt))`: valid `TAG_DA_RECEIPT` frame from an Archive peer.
 /// - `Ok(None)`: clean stream EOF immediately after single-byte `0x00` ack (non-archive peer).
@@ -357,5 +308,5 @@ pub(in crate::p2p) async fn maybe_seal_new_sectors_and_heartbeat(node: Arc<NodeI
         return;
     }
     let _ = seal_pending_sectors_off_mutex(&node, false).await;
-    maybe_send_seal_heartbeat(node).await;
+    super::committee_disputes::maybe_emit_auto_heartbeat(node).await;
 }

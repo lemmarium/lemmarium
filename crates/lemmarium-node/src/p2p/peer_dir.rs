@@ -197,17 +197,6 @@ impl SignedEndpointRecord {
         rec
     }
 
-    pub fn to_endpoint_addr(&self) -> Option<EndpointAddr> {
-        let ep_id = EndpointId::from_bytes(&self.iroh_endpoint_id).ok()?;
-        let mut addrs = Vec::new();
-        for s in &self.direct_addrs {
-            if let Ok(sa) = s.parse::<SocketAddr>() {
-                addrs.push(TransportAddr::Ip(sa));
-            }
-        }
-        Some(EndpointAddr::from_parts(ep_id, addrs))
-    }
-
     pub fn verify<F>(
         &self,
         network: Network,
@@ -490,31 +479,6 @@ impl PeerDirectory {
         out
     }
 
-    pub fn encode_batch(&self, max_bytes: usize) -> Vec<u8> {
-        self.encode_batch_prioritized(max_bytes, &BTreeSet::new())
-    }
-
-    /// Encode a peer-directory sync batch prioritizing on-chain `Roster[h]` nodes FIRST (`F-15`),
-    /// then remaining non-roster records up to `max_bytes`.
-    pub fn encode_batch_prioritized(&self, max_bytes: usize, roster: &BTreeSet<NodeId>) -> Vec<u8> {
-        let mut items = Vec::new();
-        let mut est = 8usize;
-        for rec in self
-            .entries
-            .values()
-            .filter(|r| roster.contains(&r.node_id))
-            .chain(self.entries.values().filter(|r| !roster.contains(&r.node_id)))
-        {
-            let encoded_len = rec.encode_canonical().len();
-            if est + encoded_len > max_bytes {
-                continue;
-            }
-            est += encoded_len;
-            items.push(rec.to_cbor());
-        }
-        lemmarium_protocol::cbor::encode_cbor(&CborValue::Array(items))
-    }
-
     /// Select a rotated peer-directory batch fitting within `max_bytes` of canonical CBOR (`#11`):
     ///
     /// 1. Pack verified records for `priority_ids` (deduped, preserving order — e.g. self plus
@@ -750,7 +714,9 @@ mod tests {
 
         // Tight budget that fits exactly 2 records
         let two_rec_budget = 8 + r1.encode_canonical().len() + r2.encode_canonical().len();
-        let raw = dir.encode_batch_prioritized(two_rec_budget, &roster);
+        let mut r_cur = 0usize;
+        let mut o_cur = 0usize;
+        let raw = dir.encode_batch_rotated(&roster, &[], &mut r_cur, &mut o_cur, two_rec_budget);
         let decoded = PeerDirectory::decode_batch(&raw).unwrap();
         assert_eq!(decoded.len(), 2);
         let ids: BTreeSet<NodeId> = decoded.into_iter().map(|r| r.node_id).collect();
@@ -787,22 +753,7 @@ mod tests {
             assert!(dir.insert_verified_with_roster(rec, &roster).0);
         }
 
-        // Control: legacy fixed-prefix `encode_batch_prioritized` gets stuck at ~68 IDs forever
-        let mut legacy_seen = BTreeSet::new();
-        for _ in 0..3 {
-            let raw = dir.encode_batch_prioritized(MAX_PEER_DIR_FRAME_BYTES, &roster);
-            assert!(raw.len() <= MAX_PEER_DIR_FRAME_BYTES);
-            for r in PeerDirectory::decode_batch(&raw).unwrap() {
-                legacy_seen.insert(r.node_id);
-            }
-        }
-        assert!(
-            legacy_seen.len() < 80,
-            "expected legacy prefix encoding to saturate around 68, got {}",
-            legacy_seen.len()
-        );
-
-        // #11 Fix: `encode_batch_rotated` with self + 5 active witnesses in `priority_ids`
+        // #11: `encode_batch_rotated` with self + 5 active witnesses in `priority_ids`
         // (plus a duplicate priority ID to test deduping) covers 160/160 unique roster IDs in 3 rounds!
         let priority_ids = vec![
             all_ids[0],

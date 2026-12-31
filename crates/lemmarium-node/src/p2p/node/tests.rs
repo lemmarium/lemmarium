@@ -890,7 +890,14 @@ async fn audit_12_clock_rewind_persisted_dir_seq_and_incoming_higher_seq_self_bu
     .unwrap();
     let mut pre_dir = PeerDirectory::new();
     pre_dir.insert_verified(pre_restart_a_rec.clone());
-    let pre_batch = pre_dir.encode_batch(64 * 1024);
+    let (mut rc, mut oc) = (0usize, 0usize);
+    let pre_batch = pre_dir.encode_batch_rotated(
+        &std::collections::BTreeSet::new(),
+        &[],
+        &mut rc,
+        &mut oc,
+        64 * 1024,
+    );
     committee_disputes::ingest_peer_dir_batch(&node_b.inner, &pre_batch).await;
     assert_eq!(
         lookup_b
@@ -923,7 +930,14 @@ async fn audit_12_clock_rewind_persisted_dir_seq_and_incoming_higher_seq_self_bu
         let core = node_a2.inner.core.lock().unwrap();
         let s = core.self_dir_seq;
         let p = core.store.get_meta_u64(&seq_key).unwrap();
-        let b = core.peer_dir.encode_batch(64 * 1024);
+        let (mut rc, mut oc) = (0usize, 0usize);
+        let b = core.peer_dir.encode_batch_rotated(
+            &std::collections::BTreeSet::new(),
+            &[],
+            &mut rc,
+            &mut oc,
+            64 * 1024,
+        );
         (s, p, b)
     };
     assert_eq!(a2_seq, future_seq + 1);

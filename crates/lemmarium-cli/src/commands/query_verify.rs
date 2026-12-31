@@ -555,7 +555,7 @@ pub(crate) fn verify_stub_payload_zero_trust(
         "HEALED" => StubStateStatus::Healed,
         "FINALIZED" => StubStateStatus::Finalized,
         "PRECONFIRMED" => StubStateStatus::Preconfirmed,
-        "UNKNOWN" | "NOT_FOUND" => StubStateStatus::Unknown,
+        "UNKNOWN" => StubStateStatus::Unknown,
         other => return Err(format!("unknown state_status '{other}'")),
     };
 

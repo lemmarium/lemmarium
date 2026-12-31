@@ -391,13 +391,6 @@ fn build_stub_bundle(
     for (active_cid, _) in &active_stubs_sorted {
         let mut axioms = store
             .get_active_stub_axioms(active_cid)
-            .or_else(|| {
-                store
-                    .get_tx_record(active_cid)
-                    .ok()
-                    .flatten()
-                    .map(|rec| rec.outcome_cert.outcome.transitive_axioms)
-            })
             .unwrap_or_default();
         axioms.retain(|a| !a.is_empty() && a.len() <= 128);
         axioms.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));

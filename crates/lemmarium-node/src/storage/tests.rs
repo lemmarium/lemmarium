@@ -657,17 +657,9 @@ fn commit_block_then_clean_wal_distinguishes_sqlite_commit_from_wal_cleanup_err(
         "failed WAL truncate must keep in-memory WAL entries intact"
     );
 
-    // 4. Backward-compatible `commit_block_and_clean_wal` still surfaces `Err(StorageError::Wal(_))`
-    let (blk3, res3) = build_single_node_block(&store, &kp, &bls, &lips, BlockBody::default());
-    assert!(matches!(
-        store.commit_block_and_clean_wal(&mut wal, &blk3, &empty_recs, &res3),
-        Err(StorageError::Wal(WalError::Io(_)))
-    ));
-    assert_eq!(store.latest_height(), 3);
-
-    // Unblock `.tmp` and confirm WAL cleanly truncates through height 3
+    // Unblock `.tmp` and confirm WAL cleanly truncates through height 2
     std::fs::remove_dir_all(&blocking_tmp_dir).unwrap();
-    wal.truncate_committed_through(3).unwrap();
+    wal.truncate_committed_through(2).unwrap();
     assert!(wal.get_vote(2, 0, WAL_STEP_PREVOTE).is_none());
 
     drop(store);
@@ -1540,9 +1532,10 @@ fn audit_25_hot_node_prunes_block_bodies_and_deduplicates_historical_rosters_whi
             &BTreeMap::new(),
         )
         .unwrap();
-        store
-            .commit_block_and_clean_wal(wal, &blk, &BTreeMap::new(), &apply_res)
+        let outcome = store
+            .commit_block_then_clean_wal(wal, &blk, &BTreeMap::new(), &apply_res)
             .unwrap();
+        assert!(outcome.wal_cleanup_err.is_none());
     };
 
     for h in 1..=40 {

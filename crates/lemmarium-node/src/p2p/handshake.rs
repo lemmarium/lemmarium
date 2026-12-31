@@ -56,10 +56,7 @@ impl From<WireIoError> for HandshakeError {
 pub struct VerifiedPeer {
     pub node_id: NodeId,
     pub endpoint_id: EndpointId,
-    pub auth_pubkey: AuthPubKey,
     pub latest_block: u64,
-    pub latest_block_hash: Hash32,
-    pub is_archive: bool,
     pub initial_rtt: Duration,
 }
 
@@ -159,39 +156,12 @@ pub fn verify_peer_hello(
     Ok(VerifiedPeer {
         node_id: hello.node_id,
         endpoint_id: remote_endpoint_id,
-        auth_pubkey: pk,
         latest_block: hello.latest_block,
-        latest_block_hash: hello.latest_block_hash,
-        is_archive: hello.is_archive,
         initial_rtt,
     })
 }
 
-/// Outbound dialer: opens Stream 0, sends our `0x40`, reads and verifies peer's `0x40`.
-pub async fn perform_outbound_handshake<F>(
-    conn: &Connection,
-    local_hello: &PeerHello,
-    expected_network: Network,
-    expected_genesis_hash: &Hash32,
-    enabled_sig_algs: &[u8],
-    lookup_roster_pk: F,
-) -> Result<VerifiedPeer, HandshakeError>
-where
-    F: Fn(&NodeId) -> Option<AuthPubKey>,
-{
-    perform_outbound_handshake_checked(
-        conn,
-        local_hello,
-        expected_network,
-        expected_genesis_hash,
-        enabled_sig_algs,
-        lookup_roster_pk,
-        |_| false,
-    )
-    .await
-}
-
-/// Outbound dialer with unified `3s` handshake timeout, self-connection rejection, and
+/// Outbound dialer with unified handshake timeout, self-connection rejection, and
 /// `PREFIX_REVOKED` enforcement (`F-06`/`F-24`).
 pub async fn perform_outbound_handshake_checked<F, R>(
     conn: &Connection,
@@ -248,62 +218,9 @@ where
     .map_err(|_| HandshakeError::Io(WireIoError::Timeout))?
 }
 
-/// Inbound listener: accepts Stream 0 FIRST, verifies peer's `0x40` BEFORE replying with our `0x40`.
-/// Any non-`0x40` stream or bad signature rejects and closes the connection immediately.
-pub async fn perform_inbound_handshake<F>(
-    conn: &Connection,
-    local_hello: &PeerHello,
-    expected_network: Network,
-    expected_genesis_hash: &Hash32,
-    enabled_sig_algs: &[u8],
-    lookup_roster_pk: F,
-) -> Result<VerifiedPeer, HandshakeError>
-where
-    F: Fn(&NodeId) -> Option<AuthPubKey>,
-{
-    perform_inbound_handshake_checked(
-        conn,
-        local_hello,
-        expected_network,
-        expected_genesis_hash,
-        enabled_sig_algs,
-        lookup_roster_pk,
-        |_| false,
-    )
-    .await
-}
-
-/// Inbound listener with unified handshake timeout, self-connection rejection, and
-/// `PREFIX_REVOKED` rejection BEFORE replying (`F-06`/`F-24`/`R3A-01`).
-pub async fn perform_inbound_handshake_checked<F, R>(
-    conn: &Connection,
-    local_hello: &PeerHello,
-    expected_network: Network,
-    expected_genesis_hash: &Hash32,
-    enabled_sig_algs: &[u8],
-    lookup_roster_pk: F,
-    is_revoked: R,
-) -> Result<VerifiedPeer, HandshakeError>
-where
-    F: Fn(&NodeId) -> Option<AuthPubKey>,
-    R: Fn(&NodeId) -> bool,
-{
-    perform_inbound_handshake_inner(
-        conn,
-        local_hello,
-        expected_network,
-        expected_genesis_hash,
-        enabled_sig_algs,
-        lookup_roster_pk,
-        is_revoked,
-        None,
-    )
-    .await
-}
-
 /// Inbound listener enforcing BOTH 5-byte header `TAG_PEER_HELLO` filtering AND upfront inbound
 /// byte-budget reservation from `inbound_budget_kib` before allocating/reading payload bytes,
-/// releasing the byte-budget guard immediately after `PeerHello` decode (`R3A-01`).
+/// releasing the byte-budget guard immediately after `PeerHello` decode (`F-06`/`F-24`/`R3A-01`).
 #[allow(clippy::too_many_arguments)]
 pub async fn perform_inbound_handshake_checked_budgeted<F, R>(
     conn: &Connection,
@@ -319,34 +236,6 @@ where
     F: Fn(&NodeId) -> Option<AuthPubKey>,
     R: Fn(&NodeId) -> bool,
 {
-    perform_inbound_handshake_inner(
-        conn,
-        local_hello,
-        expected_network,
-        expected_genesis_hash,
-        enabled_sig_algs,
-        lookup_roster_pk,
-        is_revoked,
-        Some(inbound_budget_kib),
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn perform_inbound_handshake_inner<F, R>(
-    conn: &Connection,
-    local_hello: &PeerHello,
-    expected_network: Network,
-    expected_genesis_hash: &Hash32,
-    enabled_sig_algs: &[u8],
-    lookup_roster_pk: F,
-    is_revoked: R,
-    inbound_budget_kib: Option<&Arc<Semaphore>>,
-) -> Result<VerifiedPeer, HandshakeError>
-where
-    F: Fn(&NodeId) -> Option<AuthPubKey>,
-    R: Fn(&NodeId) -> bool,
-{
     tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
         let (mut send, mut recv) = conn
             .accept_bi()
@@ -354,36 +243,21 @@ where
             .map_err(|e| HandshakeError::Connection(e.to_string()))?;
 
         let t0 = Instant::now();
-        let peer_hello = if let Some(budget_sem) = inbound_budget_kib {
-            let (frame, val, byte_guard) = read_frame_expected_tag_budgeted(
-                &mut recv,
-                TAG_PEER_HELLO,
-                HANDSHAKE_TIMEOUT,
-                budget_sem,
-            )
-            .await
-            .map_err(|e| match e {
-                WireIoError::UnexpectedTag { actual, .. } => HandshakeError::WrongTag(actual),
-                other => HandshakeError::Io(other),
-            })?;
-            drop(frame);
-            let hello = PeerHello::from_cbor(&val).map_err(WireIoError::Cbor)?;
-            drop(val);
-            drop(byte_guard);
-            hello
-        } else {
-            let (frame, val) =
-                read_frame_expected_tag(&mut recv, TAG_PEER_HELLO, HANDSHAKE_TIMEOUT)
-                    .await
-                    .map_err(|e| match e {
-                        WireIoError::UnexpectedTag { actual, .. } => {
-                            HandshakeError::WrongTag(actual)
-                        }
-                        other => HandshakeError::Io(other),
-                    })?;
-            drop(frame);
-            PeerHello::from_cbor(&val).map_err(WireIoError::Cbor)?
-        };
+        let (frame, val, byte_guard) = read_frame_expected_tag_budgeted(
+            &mut recv,
+            TAG_PEER_HELLO,
+            HANDSHAKE_TIMEOUT,
+            inbound_budget_kib,
+        )
+        .await
+        .map_err(|e| match e {
+            WireIoError::UnexpectedTag { actual, .. } => HandshakeError::WrongTag(actual),
+            other => HandshakeError::Io(other),
+        })?;
+        drop(frame);
+        let peer_hello = PeerHello::from_cbor(&val).map_err(WireIoError::Cbor)?;
+        drop(val);
+        drop(byte_guard);
         if peer_hello.node_id == local_hello.node_id {
             return Err(HandshakeError::SelfConnection);
         }

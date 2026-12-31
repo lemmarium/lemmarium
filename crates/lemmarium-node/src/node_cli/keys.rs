@@ -1,5 +1,5 @@
 //! Persistent node key loading/generation, `genesis.json` / `genesis.cbor` loading (`#10`, `#27`, `#40`),
-//! `genesis-goals.cbor.zst` decoding, `bootstrap.toml` / legacy JSON loading (`#10`), and
+//! `genesis-goals.cbor.zst` decoding, `bootstrap.toml` loading (`#10`), and
 //! `recovery.toml` / `recovery_bundle.cbor` social-recovery loading (`#09`).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -91,20 +91,9 @@ impl BootstrapConfig {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LegacyBootstrapPeerEntry {
-    node_id: String,
-    endpoint_id: String,
-    #[serde(default)]
-    addr: Option<String>,
-    #[serde(default)]
-    direct_addrs: Vec<String>,
-}
-
 /// Validate a bootstrap `direct_addrs` entry: accepts either a literal `SocketAddr`
-/// (`1.2.3.4:9000` / `[2001:db8::1]:9000`) or an ASCII DNS `hostname:port`
-/// (e.g. `seed0.devnet.lemmarium.org:9000`, port `1..=65535`).
+/// (`1.2.3.4:31415` / `[2001:db8::1]:31415`) or an ASCII DNS `hostname:port`
+/// (e.g. `seed0.devnet.lemmarium.org:31415`, port `1..=65535`).
 ///
 /// Returns the canonical normalized address string (lowercase DNS hostname or normalized `SocketAddr`).
 pub(crate) fn validate_bootstrap_addr_str(raw: &str, field: &str) -> Result<String, String> {
@@ -679,14 +668,14 @@ pub(crate) fn load_genesis_goals_file(path: &Path) -> Result<Vec<GenesisGoalEntr
         .collect()
 }
 
-/// Load bootstrap configuration from EITHER `SPEC-01 §5.3` `bootstrap.toml` (multi-address
+/// Load bootstrap configuration from canonical `SPEC-01 §5.3` `bootstrap.toml` (multi-address
 /// `bootstrap_peers[].direct_addrs` accepting `IP:PORT` or DNS `hostname:PORT`, `iroh_relays`,
-/// `allow_public_iroh_relays`) OR legacy JSON peer array (`[{ node_id, endpoint_id, addr | direct_addrs }]`) (`#10`).
+/// `allow_public_iroh_relays`) (`#10`).
 pub(crate) fn load_bootstrap_config(path: &Path) -> Result<BootstrapConfig, String> {
     load_bootstrap_config_with_options(path, true)
 }
 
-/// Validate a `bootstrap.toml` / legacy JSON file strictly for schema and address syntax without
+/// Validate a `bootstrap.toml` file strictly for schema and address syntax without
 /// requiring live external DNS resolution (used by `lemmarium-node init-network` offline self-check).
 pub(crate) fn load_bootstrap_config_syntax_only(path: &Path) -> Result<BootstrapConfig, String> {
     load_bootstrap_config_with_options(path, false)
@@ -699,84 +688,7 @@ fn load_bootstrap_config_with_options(
     let raw_bytes = read_file_bounded(path, MAX_BOOTSTRAP_FILE_BYTES, "bootstrap")?;
     let raw = std::str::from_utf8(&raw_bytes)
         .map_err(|e| format!("bootstrap file {} is not valid UTF-8: {e}", path.display()))?;
-    let is_json_ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("json"));
-    let first_non_ws = raw.bytes().find(|b| !b.is_ascii_whitespace());
-    if is_json_ext || matches!(first_non_ws, Some(b'[') | Some(b'{')) {
-        return parse_bootstrap_json_with_options(raw, resolve_dns);
-    }
     parse_bootstrap_toml_with_options(raw, resolve_dns)
-}
-
-fn parse_bootstrap_json_with_options(
-    raw: &str,
-    resolve_dns: bool,
-) -> Result<BootstrapConfig, String> {
-    let entries: Vec<LegacyBootstrapPeerEntry> =
-        serde_json::from_str(raw).map_err(|e| format!("invalid bootstrap JSON: {e}"))?;
-    let lookup = MemoryLookup::new();
-    let mut peers = Vec::with_capacity(entries.len());
-    for (idx, entry) in entries.into_iter().enumerate() {
-        let nid = parse_hash32_str(entry.node_id.trim(), "bootstrap.node_id")?;
-        let ep_id: EndpointId = entry
-            .endpoint_id
-            .trim()
-            .parse()
-            .map_err(|e| format!("invalid bootstrap[{idx}] endpoint_id '{}': {e}", entry.endpoint_id))?;
-        let mut raw_addrs: Vec<String> = Vec::new();
-        if let Some(a) = entry.addr {
-            raw_addrs.push(validate_bootstrap_addr_str(
-                &a,
-                &format!("bootstrap[{idx}].addr"),
-            )?);
-        }
-        for (j, a) in entry.direct_addrs.iter().enumerate() {
-            let norm =
-                validate_bootstrap_addr_str(a, &format!("bootstrap[{idx}].direct_addrs[{j}]"))?;
-            if !raw_addrs.contains(&norm) {
-                raw_addrs.push(norm);
-            }
-        }
-        if raw_addrs.is_empty() {
-            return Err(format!(
-                "bootstrap[{idx}] must specify 'addr' or non-empty 'direct_addrs'"
-            ));
-        }
-        let mut resolved_addrs: Vec<SocketAddr> = Vec::new();
-        for (j, norm) in raw_addrs.iter().enumerate() {
-            if let Ok(sa) = norm.parse::<SocketAddr>() {
-                if !resolved_addrs.contains(&sa) {
-                    resolved_addrs.push(sa);
-                }
-            } else if resolve_dns {
-                let resolved = resolve_bootstrap_addr_str(
-                    norm,
-                    &format!("bootstrap[{idx}].direct_addrs[{j}]"),
-                )?;
-                for sa in resolved {
-                    if !resolved_addrs.contains(&sa) {
-                        resolved_addrs.push(sa);
-                    }
-                }
-            }
-        }
-        resolved_addrs.truncate(MAX_DIRECT_ADDRS);
-        if !resolved_addrs.is_empty() {
-            lookup.add_endpoint_info(EndpointAddr::from_parts(
-                ep_id,
-                resolved_addrs.into_iter().map(TransportAddr::Ip),
-            ));
-        }
-        peers.push((nid, ep_id));
-    }
-    Ok(BootstrapConfig {
-        peers,
-        lookup,
-        iroh_relays: Vec::new(),
-        allow_public_iroh_relays: false,
-    })
 }
 
 #[cfg(test)]

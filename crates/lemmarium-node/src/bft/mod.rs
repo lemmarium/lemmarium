@@ -390,10 +390,6 @@ impl BftEngine {
         Self::proposer_for_round_cfg(&self.cfg, round)
     }
 
-    pub fn proposer_for_round(&self, round: u32) -> NodeId {
-        self.proposer_for_round_opt(round).unwrap_or([0u8; 32])
-    }
-
     /// Clear pull deduplication for the active `pending_finality` hash so subsequent precommit
     /// arrivals or driver retries can re-pull from all signers (`#37`).
     pub fn reset_pending_finality_pull(&mut self) {
@@ -683,28 +679,12 @@ impl BftEngine {
                 return Ok(Vec::new());
             }
 
-            // #35: If we already prevoted in `self.round` (without a persisted proposal), never build
-            // a conflicting candidate for a different hash!
-            if let Some(pv) = wal.get_vote(self.cfg.height, self.round, WAL_STEP_PREVOTE) {
-                if let Some(voted_hash) = pv.voted_hash_opt
-                    && voted_hash != lock.locked_hash
-                {
-                    if let Some(prop) = self.proposals.get(&voted_hash).cloned()
-                        && prop.round == self.round
-                        && prop.sender_id == self.node_id
-                        && self.validate_propose_precheck(&prop)
-                    {
-                        let _ = wal.record_proposal(&prop)?;
-                        let mut actions = vec![BftAction::BroadcastPropose(prop.clone())];
-                        let mut self_actions = self.on_propose(prop, keypair, wal, |_, _| true)?;
-                        actions.append(&mut self_actions);
-                        return Ok(actions);
-                    }
-                    return Ok(Vec::new());
-                }
-                if pv.voted_hash_opt.is_none() {
-                    return Ok(Vec::new());
-                }
+            // #35: If we already prevoted in `self.round` (e.g. `PREVOTE(NIL)` on round timeout),
+            // never build a conflicting candidate in `self.round`.
+            if let Some(pv) = wal.get_vote(self.cfg.height, self.round, WAL_STEP_PREVOTE)
+                && pv.voted_hash_opt != Some(lock.locked_hash)
+            {
+                return Ok(Vec::new());
             }
 
             let orig = lock
@@ -738,21 +718,12 @@ impl BftEngine {
             return Ok(actions);
         }
 
-        // #35: No WAL lock — check if we ALREADY prevoted in `self.round` (e.g. crash/legacy WAL):
-        // NEVER build a fresh conflicting candidate after prevoting in `self.round`!
-        if let Some(pv) = wal.get_vote(self.cfg.height, self.round, WAL_STEP_PREVOTE) {
-            if let Some(voted_hash) = pv.voted_hash_opt
-                && let Some(prop) = self.proposals.get(&voted_hash).cloned()
-                && prop.round == self.round
-                && prop.sender_id == self.node_id
-                && self.validate_propose_precheck(&prop)
-            {
-                let _ = wal.record_proposal(&prop)?;
-                let mut actions = vec![BftAction::BroadcastPropose(prop.clone())];
-                let mut self_actions = self.on_propose(prop, keypair, wal, |_, _| true)?;
-                actions.append(&mut self_actions);
-                return Ok(actions);
-            }
+        // #35: No WAL lock — if we ALREADY prevoted in `self.round` (e.g. timeout `PREVOTE(NIL)`),
+        // NEVER build a fresh conflicting candidate!
+        if wal
+            .get_vote(self.cfg.height, self.round, WAL_STEP_PREVOTE)
+            .is_some()
+        {
             return Ok(Vec::new());
         }
 
@@ -1723,12 +1694,11 @@ impl BftEngine {
                 None => {
                     self.pending_finality = Some((r, hh, fc));
                 }
-                Some((pf_r, pf_h, pf_fc)) if *pf_h == hh => {
+                Some((pf_r, _, pf_fc)) => {
                     if r == *pf_r && fc.precommits.len() > pf_fc.precommits.len() {
                         *pf_fc = fc;
                     }
                 }
-                Some(_) => {}
             }
             self.step = BftStep::Precommit;
 

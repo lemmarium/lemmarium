@@ -27,7 +27,7 @@ impl SqliteChainStore {
         if height == 0 {
             return Ok(None);
         }
-        type BlockRow = (Vec<u8>, Option<Vec<u8>>, Vec<u8>, i64);
+        type BlockRow = (Vec<u8>, Vec<u8>, Vec<u8>, i64);
         let row: Option<BlockRow> = self
             .conn
             .query_row(
@@ -36,10 +36,7 @@ impl SqliteChainStore {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        let Some((h_raw, b_raw_opt, fc_raw, has_body)) = row else {
-            return Ok(None);
-        };
-        let Some(b_raw) = b_raw_opt else {
+        let Some((h_raw, b_raw, fc_raw, has_body)) = row else {
             return Ok(None);
         };
         if has_body == 0 || h_raw.is_empty() || b_raw.is_empty() || fc_raw.is_empty() {
@@ -557,11 +554,10 @@ impl SqliteChainStore {
         let key = format!("ignited_{}", hex::encode(chain_ctx_hash));
         self.conn
             .query_row("SELECT v FROM meta WHERE k = ?1", params![key], |r| {
-                Ok(match r.get_ref(0)? {
-                    rusqlite::types::ValueRef::Blob(b) => b == b"1",
-                    rusqlite::types::ValueRef::Text(t) => t == b"1",
-                    _ => false,
-                })
+                Ok(matches!(
+                    r.get_ref(0)?,
+                    rusqlite::types::ValueRef::Blob(b"1")
+                ))
             })
             .optional()
             .ok()

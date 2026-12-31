@@ -36,30 +36,6 @@ pub(super) fn open_catalog_db(out_dir: &Path) -> Result<Connection, String> {
     Ok(conn)
 }
 
-fn ensure_column_exists(
-    conn: &Connection,
-    table: &str,
-    column: &str,
-    col_def: &str,
-) -> Result<(), String> {
-    let mut stmt = conn
-        .prepare(&format!("PRAGMA table_info({table})"))
-        .map_err(|e| e.to_string())?;
-    let cols: Vec<String> = stmt
-        .query_map([], |r| r.get::<_, String>(1))
-        .map_err(|e| e.to_string())?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?;
-    if !cols.iter().any(|c| c == column) {
-        conn.execute(
-            &format!("ALTER TABLE {table} ADD COLUMN {column} {col_def}"),
-            [],
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    Ok(())
-}
-
 pub(super) fn init_catalog_schema(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
         "
@@ -109,9 +85,6 @@ pub(super) fn init_catalog_schema(conn: &Connection) -> Result<(), String> {
         ",
     )
     .map_err(|e| e.to_string())?;
-
-    // Backward-compatible migration for existing catalog.sqlite databases (`R2D-08`)
-    ensure_column_exists(conn, "active_stubs", "transitive_axioms_json", "TEXT")?;
     Ok(())
 }
 
@@ -145,18 +118,6 @@ pub(super) fn load_persisted_base_params(
         .derive_protocol_params()
         .map_err(|e| format!("invalid protocol params in meta['genesis_cbor_hex']: {e}"))?;
     Ok(Some(bp))
-}
-
-pub(super) fn table_exists(conn: &Connection, table_name: &str) -> Result<bool, String> {
-    let found: Option<i64> = conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
-            params![table_name],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?;
-    Ok(found.is_some())
 }
 
 pub(super) fn encode_roster_leaves_json(leaves: &BTreeMap<Vec<u8>, Vec<u8>>) -> String {
@@ -212,12 +173,8 @@ pub(super) fn persist_roster_history_entry(
 
 pub(super) fn load_roster_history_row(
     conn: &Connection,
-    has_table: bool,
     height: u64,
 ) -> Result<Option<RosterHistoryLookup>, String> {
-    if !has_table {
-        return Ok(None);
-    }
     let row_opt: Option<(String, String, String)> = conn
         .query_row(
             "SELECT roster_leaves_json, next_block_seed_hex, header_hash_hex FROM roster_history WHERE height = ?1",
@@ -288,8 +245,6 @@ pub(crate) fn load_catalog_trust_context(
         ));
     }
 
-    let has_roster_history = table_exists(&conn, "roster_history")?;
-
     let (mut header_hash_at_target, header_at_target) = match conn
         .query_row(
             "SELECT header_hash, header_json FROM headers WHERE height = ?1",
@@ -314,7 +269,7 @@ pub(crate) fn load_catalog_trust_context(
         None => (None, None),
     };
     if header_hash_at_target.is_none()
-        && let Some((_, _, hh)) = load_roster_history_row(&conn, has_roster_history, target_height)?
+        && let Some((_, _, hh)) = load_roster_history_row(&conn, target_height)?
         && hh != [0u8; 32]
     {
         header_hash_at_target = Some(hh);
@@ -336,27 +291,10 @@ pub(crate) fn load_catalog_trust_context(
     // window AND at height 1 using `roster_history[0]`!)
     let (prev_roster_for_target, prev_seed_at_target) = if target_height >= 1 {
         let prev_h = target_height - 1;
-        if let Some((rmap, seed, _)) = load_roster_history_row(&conn, has_roster_history, prev_h)? {
+        if let Some((rmap, seed, _)) = load_roster_history_row(&conn, prev_h)? {
             (Some(rmap), Some(seed))
         } else if synced_height == prev_h {
-            let fallback_seed = synced_seed_opt.or_else(|| {
-                if prev_h >= 1 {
-                    conn.query_row(
-                        "SELECT header_json FROM headers WHERE height = ?1",
-                        params![prev_h as i64],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .optional()
-                    .ok()
-                    .flatten()
-                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-                    .and_then(|v| parse_block_header(&v).ok())
-                    .map(|h| h.next_block_seed)
-                } else {
-                    None
-                }
-            });
-            (synced_roster_map.clone(), fallback_seed)
+            (synced_roster_map.clone(), synced_seed_opt)
         } else {
             (None, None)
         }
@@ -366,7 +304,7 @@ pub(crate) fn load_catalog_trust_context(
 
     // Resolve `(roster_at_ref, seed_at_ref)` at `block_ref` for `PRECONFIRMED` `PreconfirmAnchor`!
     let roster_and_seed_at_ref = if let Some(ref_h) = block_ref_opt {
-        if let Some((rmap, seed, _)) = load_roster_history_row(&conn, has_roster_history, ref_h)? {
+        if let Some((rmap, seed, _)) = load_roster_history_row(&conn, ref_h)? {
             Some((rmap, seed))
         } else if ref_h == synced_height
             && let (Some(rmap), Some(seed)) = (synced_roster_map, synced_seed_opt)
@@ -519,51 +457,27 @@ pub(super) fn load_and_verify_tip_state(
     };
 
     if has_verified_trees {
-        let hh_hex = match get_meta_str(conn, "synced_header_hash")? {
-            Some(s) => s,
-            None => conn
-                .query_row(
-                    "SELECT header_hash FROM headers WHERE height = ?1",
-                    params![stored_height as i64],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| {
-                    format!(
-                        "SECURITY VIOLATION: catalog.sqlite missing trusted header_hash for synced_height={stored_height}"
-                    )
-                })?,
-        };
+        let hh_hex = get_meta_str(conn, "synced_header_hash")?.ok_or_else(|| {
+            format!(
+                "SECURITY VIOLATION: catalog.sqlite missing trusted meta['synced_header_hash'] for synced_height={stored_height}"
+            )
+        })?;
         let header_hash = parse_hash32_str(&hh_hex, "meta.synced_header_hash")?;
         if header_hash == [0u8; 32] {
             return Err(format!(
                 "SECURITY VIOLATION: catalog.sqlite has zero synced_header_hash at synced_height={stored_height}"
             ));
         }
-        let next_block_seed = match get_meta_str(conn, "synced_next_block_seed")? {
-            Some(s) => parse_hash32_str(&s, "meta.synced_next_block_seed")?,
-            None => match conn
-                .query_row(
-                    "SELECT header_json FROM headers WHERE height = ?1",
-                    params![stored_height as i64],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()
-                .map_err(|e| e.to_string())?
-            {
-                Some(raw) => {
-                    let v: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-                    parse_block_header(&v)
-                        .map_err(|e| e.message)?
-                        .next_block_seed
-                }
-                None => [0u8; 32],
-            },
-        };
+        let next_block_seed_hex = get_meta_str(conn, "synced_next_block_seed")?.ok_or_else(|| {
+            format!(
+                "SECURITY VIOLATION: catalog.sqlite missing anchored meta['synced_next_block_seed'] at synced_height={stored_height}"
+            )
+        })?;
+        let next_block_seed =
+            parse_hash32_str(&next_block_seed_hex, "meta.synced_next_block_seed")?;
         if next_block_seed == [0u8; 32] {
             return Err(format!(
-                "SECURITY VIOLATION: catalog.sqlite missing anchored synced_next_block_seed at synced_height={stored_height}"
+                "SECURITY VIOLATION: catalog.sqlite has zero synced_next_block_seed at synced_height={stored_height}"
             ));
         }
         if roster_leaves.is_none() {

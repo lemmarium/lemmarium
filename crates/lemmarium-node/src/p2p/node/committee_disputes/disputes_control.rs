@@ -219,7 +219,7 @@ pub(in crate::p2p::node) async fn handle_review_cert_stream(
 /// Tracks unfinalized attempts in `core.pending_local_hb`: clears once on-chain `0x01` matches
 /// target, and re-anchors + retries after `>= 2` blocks if still unconfirmed (or immediately on a
 /// newer height when high-priority lease/withdrawal/archive/clear-deferred intent changed!).
-pub(in crate::p2p::node) async fn maybe_emit_auto_heartbeat(node: Arc<NodeInner>) {
+pub(in crate::p2p) async fn maybe_emit_auto_heartbeat(node: Arc<NodeInner>) {
     let should_send = {
         let mut core = node.core.lock().unwrap();
         let h = core.store.latest_height();

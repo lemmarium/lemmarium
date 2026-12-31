@@ -227,7 +227,7 @@ pub(in crate::p2p::node) fn local_genesis_ready_for_peer(
     }
     if let Some(h_prev) = h_next.checked_sub(1)
         && h_prev >= 1
-        && (h_next <= 2 || is_ignition_height(&core.store, h_prev))
+        && is_ignition_height(&core.store, h_prev)
     {
         return build_local_genesis_ready_for_height(node, core, h_prev, peer_nid);
     }
@@ -281,7 +281,7 @@ pub(in crate::p2p::node) async fn handle_genesis_ready(
                     .filter(|m| m.chain_context_hash == gr.chain_context_hash)
             } else if let Some(h_prev) = h_now.checked_sub(1)
                 && h_prev >= 1
-                && (h_now <= 2 || is_ignition_height(&core.store, h_prev))
+                && is_ignition_height(&core.store, h_prev)
                 && gr.chain_context_hash == core.store.active_chain_hash(h_prev)
                 && gr.seed_node_id == peer_node_id
                 && let Some(seeds) = ignition_seed_pubkeys(&core.store, h_prev)

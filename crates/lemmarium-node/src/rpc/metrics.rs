@@ -36,10 +36,6 @@ pub struct MetricsServerHandle {
 }
 
 impl MetricsServerHandle {
-    pub fn local_addr(&self) -> SocketAddr {
-        self.addr
-    }
-
     pub fn base_url(&self) -> String {
         format!("http://{}", self.addr)
     }
@@ -313,7 +309,7 @@ pub fn render_prometheus_metrics(s: &PrometheusMetricsSnapshot) -> String {
     push_gauge(
         &mut out,
         "lemmarium_archive_tail_zst_bytes",
-        "Current unsealed tail.zst size in bytes",
+        "Current unsealed tail_<gen>.zst size in bytes",
         s.tail_zst_bytes,
     );
     push_gauge(

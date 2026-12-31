@@ -532,36 +532,6 @@ impl SqliteChainStore {
         })
     }
 
-    /// Strict `SPEC-03 §3.2` two-step commit: SQLite atomic commit FIRST, WAL purge SECOND!
-    ///
-    /// Backward-compatible wrapper returning `Err(StorageError::Wal(_))` if post-commit WAL
-    /// cleanup fails after SQLite has already committed. Prefer [`Self::commit_block_then_clean_wal`]
-    /// in consensus drivers so SQLite commit failure is never conflated with post-commit WAL cleanup failure.
-    pub fn commit_block_and_clean_wal(
-        &mut self,
-        wal: &mut ConsensusWal,
-        block: &Block,
-        records: &BTreeMap<Hash32, TxExecutionRecord>,
-        apply_res: &BlockApplyResult,
-    ) -> Result<(), StorageError> {
-        let outcome = self.commit_block_then_clean_wal(wal, block, records, apply_res)?;
-        if let Some(err) = outcome.wal_cleanup_err {
-            return Err(StorageError::Wal(err));
-        }
-        Ok(())
-    }
-
-    /// Atomically import an ALREADY-VERIFIED `StateSnapshotPayload` into SQLite in a single
-    /// `BEGIN IMMEDIATE ... COMMIT` transaction and rebuild all 4 JMT caches (`SPEC-03 §4.1`),
-    /// enforcing monotonic height against `self.latest_height()` (`min_floor_height = 0`).
-    pub fn import_verified_snapshot(
-        &mut self,
-        manifest: &StateSnapshotManifest,
-        payload: &StateSnapshotPayload,
-    ) -> Result<(), StorageError> {
-        self.import_verified_snapshot_with_floor(manifest, payload, 0)
-    }
-
     /// Atomically import an ALREADY-VERIFIED `StateSnapshotPayload` into SQLite with an explicit
     /// monotonic height floor (`effective_floor = self.latest_height().max(min_floor_height)`):
     /// - Rejects any downgrade (`manifest.height < effective_floor`).

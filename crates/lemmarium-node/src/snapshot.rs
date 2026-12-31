@@ -172,10 +172,9 @@ pub fn export_checkpoint_snapshot(
     }
 
     // 4. `active_auxiliary_payloads`: MUST cover EVERY `OPEN | REOPENED | PENDING_SUPERSEDE` goal
-    //    in Tree 2 (`P3D-19`), checking `open_goal_statements` first and falling back per-goal to
-    //    `ArchiveDaStore` if needed!
+    // 4. Collect raw goal statement bytes for all open/reopened/pending-supersede goals in Tree 2 (`P3D-19`)
+    let _ = archive_store;
     let mut open_goal_statements: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut archivable_cache: Option<Vec<lemmarium_protocol::types::ArchivableItem>> = None;
     for (k, raw) in &state_trees.trees[2] {
         if k.len() <= 1 || k[0] != PREFIX_GOAL {
             continue;
@@ -189,33 +188,12 @@ pub fn export_checkpoint_snapshot(
             continue;
         }
         let gid = String::from_utf8_lossy(&k[1..]).into_owned();
-        let mut found_stmt: Option<Vec<u8>> = store
+        let stmt_bytes = store
             .get_goal_statement_raw(&gid)?
-            .filter(|raw_stmt| sha256(raw_stmt) == gl.statement_cid);
-        if found_stmt.is_none()
-            && let Some(arch) = archive_store
-        {
-            if archivable_cache.is_none() {
-                archivable_cache = Some(store.get_archivable_items_through(h_cp)?);
-            }
-            if let Some(ref archivable) = archivable_cache {
-                for item in archivable
-                    .iter()
-                    .filter(|it| it.content_role == 2 || it.content_role == 4)
-                {
-                    if let Ok(Some(stmt_raw)) =
-                        arch.read_raw_blob_any_tier(&item.tx_cid, item.blob_index)
-                        && sha256(&stmt_raw) == gl.statement_cid
-                    {
-                        found_stmt = Some(stmt_raw);
-                        break;
-                    }
-                }
-            }
-        }
-        let stmt_bytes = found_stmt.ok_or_else(|| {
-            StorageError::Protocol(format!("missing statement bytes for open goal '{gid}'"))
-        })?;
+            .filter(|raw_stmt| sha256(raw_stmt) == gl.statement_cid)
+            .ok_or_else(|| {
+                StorageError::Protocol(format!("missing statement bytes for open goal '{gid}'"))
+            })?;
         open_goal_statements.push((gid, stmt_bytes));
     }
     open_goal_statements.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));

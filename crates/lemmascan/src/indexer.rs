@@ -179,7 +179,7 @@ impl IndexerRuntime {
             }
             let mut missing_stmt_goals: Vec<String> = Vec::new();
             for blk_val in blocks {
-                let (batch, enrich_goals) = decode_block_page_item(blk_val)?;
+                let (batch, enrich_goals) = decode_block_page_item(blk_val, network)?;
                 let bh = batch.block.height;
                 {
                     let mut db = self.db.lock().unwrap();
@@ -229,10 +229,12 @@ impl IndexerRuntime {
             && let Ok(cfg) = load_genesis_config(gpath)
         {
             bundle_or_file_loaded = true;
-            let init_params = match cfg.network {
-                Network::Devnet => ProtocolParams::devnet_v1(),
-                Network::Testnet | Network::Mainnet => ProtocolParams::mainnet_v1(),
-            };
+            let init_params = cfg
+                .derive_protocol_params()
+                .unwrap_or_else(|_| match cfg.network {
+                    Network::Devnet => ProtocolParams::devnet_v1(),
+                    Network::Testnet | Network::Mainnet => ProtocolParams::mainnet_v1(),
+                });
             for seed in &cfg.genesis_seeds {
                 let nid = seed.auth_pubkey.derive_node_id();
                 let mut foundations = vec![cfg.initial_foundation.clone()];
@@ -243,7 +245,7 @@ impl IndexerRuntime {
                     is_archive: seed.is_archive,
                     joined_block: 0,
                     lease_until_block: init_params.lease_expiry_blocks,
-                    kernel_stack: "lean-4.36.0".to_string(),
+                    kernel_stack: "lean-cpp-4.36.0".to_string(),
                     foundations_json: serde_json::to_string(&foundations)
                         .unwrap_or_else(|_| "[]".into()),
                     leave_deferred: false,
@@ -545,7 +547,9 @@ fn parse_upstream_status(
     let chain = val
         .get("chain")
         .ok_or_else(|| "lmr_getStatus missing chain".to_string())?;
-    let fees = val.get("fees").unwrap_or(chain);
+    let fees = val
+        .get("fees")
+        .ok_or_else(|| "lmr_getStatus missing fees".to_string())?;
     let network = parse_network(
         chain
             .get("network")
@@ -615,6 +619,7 @@ fn parse_upstream_status(
 
 pub(crate) fn decode_block_page_item(
     blk_val: &Value,
+    network: Network,
 ) -> Result<(BlockMutationBatch, Vec<String>), String> {
     let height = parse_u64_dec_str(
         blk_val
@@ -689,19 +694,16 @@ pub(crate) fn decode_block_page_item(
                 .and_then(|o| o.get("verdict_kind"))
                 .and_then(Value::as_u64)
                 .map(|v| v as u8);
-            let billed_cu = outcome
-                .and_then(|o| o.get("billed_cu"))
-                .and_then(Value::as_u64)
-                .map(|v| v as u16);
+            let billed_cu = hdr.payload_head.compute_units_opt().map(|c| c as u16);
             let stub_lean = rec_val
-                .get("stub_lean_utf8")
+                .get("stub_lean_utf8_opt")
                 .and_then(Value::as_str)
                 .map(str::to_string);
             let exported_decls = outcome
-                .and_then(|o| o.get("exported_decls_sorted"))
+                .and_then(|o| o.get("exported_decls"))
                 .map(|v| v.to_string());
             let axioms = outcome
-                .and_then(|o| o.get("used_axioms_sorted"))
+                .and_then(|o| o.get("transitive_axioms"))
                 .map(|v| v.to_string());
 
             match &hdr.payload_head {
@@ -867,8 +869,14 @@ pub(crate) fn decode_block_page_item(
                 {
                     base_rate_lemma = g.base_rate;
                     ema_base_rate_lemma = g.ema_base_rate;
+                    let base_transfer_fee = match network {
+                        Network::Devnet => ProtocolParams::devnet_v1().transfer_base_fee_lemma,
+                        Network::Testnet | Network::Mainnet => {
+                            ProtocolParams::mainnet_v1().transfer_base_fee_lemma
+                        }
+                    };
                     transfer_fee_lemma = lemmarium_protocol::economics::calc_transfer_fee_lemma(
-                        ProtocolParams::mainnet_v1().transfer_base_fee_lemma,
+                        base_transfer_fee,
                         g.transfer_mult_bps,
                     );
                     total_supply_lemma = g.total_supply;

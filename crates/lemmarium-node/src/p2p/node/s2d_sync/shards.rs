@@ -407,7 +407,7 @@ pub(in crate::p2p::node) async fn handle_block_announce_0x82(node: Arc<NodeInner
                 spawn_post_commit_archive_tasks(&node, next_h);
             }
         }
-        Ok(AnnounceOutcome::Registered { .. }) => {
+        Ok(AnnounceOutcome::Registered) => {
             let mut core = node.core.lock().unwrap();
             core.max_seen_peer_height = core.max_seen_peer_height.max(h);
         }
@@ -582,12 +582,10 @@ pub(super) fn ingest_shard_push_verified(
                 let have_bitmask = full_shard_bitmask(all_shards.len());
                 return Ok(ShardIngestOutcome::Reconstructed {
                     block,
-                    announce: Box::new(ann.clone()),
-                    all_shards,
                     have_bitmask,
                 });
             }
-            Ok(AnnounceOutcome::Registered { .. }) => {
+            Ok(AnnounceOutcome::Registered) => {
                 let mut core = node.core.lock().unwrap();
                 core.max_seen_peer_height = core.max_seen_peer_height.max(ann.header.block_height);
             }
@@ -707,7 +705,6 @@ pub(super) async fn post_process_shard_ingest(
         ShardIngestOutcome::Reconstructed {
             block,
             have_bitmask,
-            ..
         } => {
             if !block.body.executed_tx_refs.is_empty() {
                 let mut pull_peers = vec![from_peer];

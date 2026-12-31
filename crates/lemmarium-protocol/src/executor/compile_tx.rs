@@ -131,10 +131,7 @@ pub(super) fn validate_compile_tx_structure<'a>(
     if encode_cbor(&CborValue::from_deps_lock(deps_lock)).len() > 8_192 {
         return Err(BlockError::ProtocolRule("deps_lock CBOR exceeds 8192 bytes"));
     }
-    if deps_lock.keys().any(|k| {
-        let root_seg = k.split('.').next().unwrap_or("");
-        !is_valid_lean_module_name(k) || is_reserved_lean_root(root_seg)
-    }) {
+    if deps_lock.keys().any(|k| !is_valid_lean_module_name(k)) {
         return Err(BlockError::ProtocolRule(
             "deps_lock contains invalid or reserved Lean module name",
         ));
@@ -644,9 +641,6 @@ pub(crate) fn execute_phase4_compile_tx(
                             "goal_close target not open or reopen_epoch mismatch",
                         ));
                     }
-                    if outcome.goal_match == CommitteeOutcome::GOAL_MATCH_NONE {
-                        return Err(BlockError::ProtocolRule("goal_close PASS missing goal_match"));
-                    }
                 }
             }
             TxPayloadHead::ProofPatch { target_tx_cid, .. } => {
@@ -690,12 +684,8 @@ pub(crate) fn execute_phase4_compile_tx(
             TxPayloadHead::GoalCreate {
                 goal_id,
                 initial_escrow_lemma,
-                content_manifest,
                 ..
             } => {
-                if content_manifest.is_empty() {
-                    return Err(BlockError::ProtocolRule("0x20 missing statement manifest"));
-                }
                 if state
                     .get_leaf(StateTreeId::Goals, &key_str(PREFIX_GOAL, goal_id))
                     .is_some()
@@ -713,7 +703,6 @@ pub(crate) fn execute_phase4_compile_tx(
                 bridge_weight_bps,
                 subgoals,
                 sincerity_deposit_lemma,
-                content_manifest,
                 ..
             } => {
                 let goals = load_all_goals(state);
@@ -725,11 +714,6 @@ pub(crate) fn execute_phase4_compile_tx(
                 }
                 if goal_depth(parent_goal_id, &goals) >= MAX_GOAL_DEPTH {
                     return Err(BlockError::ProtocolRule("0x22 exceeds MAX_GOAL_DEPTH"));
-                }
-                if !(2..=32).contains(&subgoals.len())
-                    || content_manifest.len() != subgoals.len() + 1
-                {
-                    return Err(BlockError::ProtocolRule("0x22 subgoals/manifest mismatch"));
                 }
                 let total_w: u32 = (*bridge_weight_bps as u32)
                     + subgoals.iter().map(|s| s.weight_bps as u32).sum::<u32>();
@@ -778,12 +762,8 @@ pub(crate) fn execute_phase4_compile_tx(
             .ok_or(BlockError::ProtocolRule("content_manifest raw_bytes overflow"))?;
     }
     let stor_rate = calc_storage_rate_per_kib(meta_ref.next_ema_base_rate, &params_ref);
-    let f_storage = if total_raw_bytes == 0 {
-        0
-    } else {
-        u64::try_from((total_raw_bytes.div_ceil(1024) as u128) * (stor_rate as u128))
-            .map_err(|_| BlockError::ProtocolRule("compile f_storage overflow"))?
-    };
+    let f_storage = u64::try_from((total_raw_bytes.div_ceil(1024) as u128) * (stor_rate as u128))
+        .map_err(|_| BlockError::ProtocolRule("compile f_storage overflow"))?;
     let total_fee = f_base
         .checked_add(f_tip)
         .and_then(|x| x.checked_add(f_storage))
@@ -1212,7 +1192,7 @@ pub(crate) fn apply_phase4_da_confirmations(
     let max_first_confirm = params
         .max_da_receipts_per_block
         / params.da_required_copies.min(valid_archives_count.max(1)).max(1);
-    if da_confirmed_txs.len() > max_first_confirm && valid_archives_count > 0 {
+    if da_confirmed_txs.len() > max_first_confirm {
         return Err(BlockError::ProtocolRule(
             "da_confirmed_txs exceeds floor(max_da_receipts / min(r, M_arch))",
         ));

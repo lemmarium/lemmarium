@@ -1435,51 +1435,6 @@ mod tests {
     }
 
     #[test]
-    fn legacy_tail_zst_migrates_to_tail_000000_on_open() {
-        let tmp = std::env::temp_dir().join(format!(
-            "lemmarium_archive_legacy_tail_{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let arch_dir = tmp.join("archive");
-        fs::create_dir_all(&arch_dir).unwrap();
-
-        let raw = b"theorem legacy_tail_ok : True := trivial\n";
-        let item = ArchivableItem {
-            tx_cid: sha256(b"legacy-tx"),
-            blob_index: 0,
-            content_role: 1,
-            raw_bytes: raw.len() as u32,
-            chunk_root: chunk_root(raw).unwrap(),
-        };
-        let mut store = ArchiveDaStore::open(&tmp, true, DEFAULT_HOT_CACHE_MAX_BYTES).unwrap();
-        store.store_verified_archivable_blob(&item, raw).unwrap();
-        drop(store);
-
-        // Move `tail_000000.zst` back to legacy `tail.zst` and delete `archive_meta` row to emulate pre-P3D-11 DB
-        fs::rename(arch_dir.join("tail_000000.zst"), arch_dir.join("tail.zst")).unwrap();
-        let conn = rusqlite::Connection::open(arch_dir.join("archive_index.sqlite")).unwrap();
-        conn.execute("DELETE FROM archive_meta", []).unwrap();
-        drop(conn);
-
-        let reopened = ArchiveDaStore::open(&tmp, true, DEFAULT_HOT_CACHE_MAX_BYTES).unwrap();
-        assert_eq!(reopened.tail_gen(), 0);
-        assert!(!arch_dir.join("tail.zst").exists());
-        assert!(arch_dir.join("tail_000000.zst").exists());
-        assert_eq!(
-            reopened
-                .read_archived_blob(&item.tx_cid, 0)
-                .unwrap()
-                .unwrap(),
-            raw
-        );
-        drop(reopened);
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
     fn compact_tail_reclaims_expired_unincluded_orphans_while_preserving_committed_blobs() {
         use std::collections::BTreeMap;
         use std::time::Instant;

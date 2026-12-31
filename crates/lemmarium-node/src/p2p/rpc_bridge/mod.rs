@@ -225,7 +225,6 @@ pub enum RpcTxError {
     PayloadTooLarge(String),
     RateLimited(String),
     ChainHalted(String),
-    Internal(String),
 }
 
 /// Result of `lmr_preflightTx` (`SPEC-05 §3.2`).

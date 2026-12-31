@@ -571,12 +571,7 @@ fn validate_rpc_tx_common(
             stderr_preview: None,
         });
     }
-    let expected_ctx = if is_compile {
-        chain_ctx_ref
-    } else {
-        chain_ctx_next
-    };
-    if header.chain_context_hash != expected_ctx {
+    if header.chain_context_hash != chain_ctx_next {
         return Err(RpcTxError::BadTxOrSource {
             message: "TxHeader chain_context_hash mismatch".into(),
             stderr_preview: None,

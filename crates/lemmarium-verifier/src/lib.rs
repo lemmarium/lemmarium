@@ -16,7 +16,7 @@ pub use harness_ipc::{
     validate_strict_lean_ident, validate_strict_module_name,
 };
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::sync::Mutex;
 
@@ -243,6 +243,8 @@ impl MockRule {
     }
 }
 
+const MAX_MOCK_HISTORY: usize = 1_024;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MockCallRecord {
     pub tx_cid: Hash32,
@@ -345,7 +347,7 @@ pub struct MockVerifier {
     pub default_hb_per_cu: u64,
     pub default_ms_per_cu: u64,
     rules: Mutex<BTreeMap<MockRuleKey, MockRule>>,
-    history: Mutex<Vec<MockCallRecord>>,
+    history: Mutex<VecDeque<MockCallRecord>>,
 }
 
 impl Default for MockVerifier {
@@ -361,13 +363,8 @@ impl MockVerifier {
             default_hb_per_cu: 1_000_000, // well within 20_000_000 raw HB / CU
             default_ms_per_cu: 10,
             rules: Mutex::new(BTreeMap::new()),
-            history: Mutex::new(Vec::new()),
+            history: Mutex::new(VecDeque::new()),
         }
-    }
-
-    pub fn with_canonical_check(mut self, enabled: bool) -> Self {
-        self.enforce_canonical = enabled;
-        self
     }
 
     /// Inject a fault/override rule matching `(node_id_opt, tx_cid_opt)`.
@@ -375,12 +372,9 @@ impl MockVerifier {
         self.rules.lock().unwrap().insert((node_id, tx_cid), rule);
     }
 
-    pub fn clear_rules(&self) {
-        self.rules.lock().unwrap().clear();
-    }
-
+    /// Return recent mock invocation records (bounded ring buffer capped at `MAX_MOCK_HISTORY`).
     pub fn history(&self) -> Vec<MockCallRecord> {
-        self.history.lock().unwrap().clone()
+        self.history.lock().unwrap().iter().cloned().collect()
     }
 
     fn resolve_rule(&self, node_id: NodeId, tx_cid: Hash32, source: &str) -> MockRule {
@@ -748,14 +742,20 @@ impl ProofVerifier for MockVerifier {
             hb_raw
         };
 
-        self.history.lock().unwrap().push(MockCallRecord {
-            tx_cid,
-            node_id: req.node_id,
-            verdict_kind: final_outcome.verdict_kind,
-            reject_kind: final_outcome.reject_kind,
-            heartbeats_raw: final_hb,
-            simulated_delay_ms: delay_ms,
-        });
+        {
+            let mut h = self.history.lock().unwrap();
+            if h.len() >= MAX_MOCK_HISTORY {
+                h.pop_front();
+            }
+            h.push_back(MockCallRecord {
+                tx_cid,
+                node_id: req.node_id,
+                verdict_kind: final_outcome.verdict_kind,
+                reject_kind: final_outcome.reject_kind,
+                heartbeats_raw: final_hb,
+                simulated_delay_ms: delay_ms,
+            });
+        }
 
         Ok(VerifyResult {
             schema_version: HARNESS_SCHEMA_VERSION,

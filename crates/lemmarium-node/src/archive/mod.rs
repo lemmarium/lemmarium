@@ -390,8 +390,6 @@ impl ArchiveDaStore {
             ",
         )?;
 
-        ensure_archive_column_exists(&conn, "archive_blobs", "expire_after_height", "INTEGER")?;
-
         let tail_gen_opt: Option<Vec<u8>> = conn
             .query_row(
                 "SELECT v FROM archive_meta WHERE k = 'tail_gen'",
@@ -449,19 +447,12 @@ impl ArchiveDaStore {
     }
 
     /// Deterministic crash recovery on startup (`P3D-11`):
-    /// 1. Gracefully migrate legacy `tail.zst` -> `tail_000000.zst` when `tail_gen == 0`.
-    /// 2. Delete all `*.tmp` files and stale `tail_<g>.zst` where `g != tail_gen`.
-    /// 3. Truncate every `pack_<P>.sealed` file to its exact SQLite-committed byte end
+    /// 1. Delete all `*.tmp` files and stale `tail_<g>.zst` where `g != tail_gen`.
+    /// 2. Truncate every `pack_<P>.sealed` file to its exact SQLite-committed byte end
     ///    `MAX(pack_offset + sector_chunks * 4096)` (deleting empty 0-byte orphan pack files).
-    /// 4. Truncate active `tail_<tail_gen:06>.zst` to its exact SQLite-committed byte end
+    /// 3. Truncate active `tail_<tail_gen:06>.zst` to its exact SQLite-committed byte end
     ///    `MAX(tail_offset + comp_len)` across `storage_kind = 0` rows.
     fn recover_disk_state(dir: &Path, conn: &Connection, tail_gen: u64) -> Result<(), ArchiveError> {
-        let legacy_tail = dir.join("tail.zst");
-        let gen0_tail = Self::tail_path_for_gen(dir, 0);
-        if tail_gen == 0 && legacy_tail.exists() && !gen0_tail.exists() {
-            fs::rename(&legacy_tail, &gen0_tail)?;
-        }
-
         for entry_res in fs::read_dir(dir)? {
             let entry = entry_res?;
             let path = entry.path();
@@ -471,7 +462,7 @@ impl ArchiveDaStore {
             let Some(fname) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
-            if fname.ends_with(".tmp") || fname == "tail.zst" {
+            if fname.ends_with(".tmp") {
                 let _ = fs::remove_file(&path);
                 continue;
             }
@@ -867,25 +858,6 @@ impl ArchiveDaStore {
             Ok(self.mem_tail[start..end].to_vec())
         }
     }
-}
-
-fn ensure_archive_column_exists(
-    conn: &Connection,
-    table: &str,
-    column: &str,
-    col_def: &str,
-) -> Result<(), ArchiveError> {
-    let pragma_sql = format!("PRAGMA table_info({table})");
-    let exists = {
-        let mut stmt = conn.prepare(&pragma_sql)?;
-        let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
-        cols.filter_map(Result::ok).any(|name| name == column)
-    };
-    if !exists {
-        let alter_sql = format!("ALTER TABLE {table} ADD COLUMN {column} {col_def}");
-        conn.execute(&alter_sql, [])?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

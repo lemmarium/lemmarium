@@ -29,7 +29,7 @@ use super::super::wire_server::{
     get_or_connect_peer, is_on_chain_roster_peer, remove_peer_if_matching,
 };
 use super::super::NodeInner;
-use super::shards::{broadcast_have_bitmask, detect_and_halt_on_conflicting_committed_finality};
+use super::shards::detect_and_halt_on_conflicting_committed_finality;
 use super::{
     DEFAULT_BLOCK_SYNC_RESPONSE_TIMEOUT, is_already_accounted_connect_err, is_roster_peer_locked,
     rank_peers_for_pull_locked, record_peer_io_error, record_peer_violation,
@@ -593,29 +593,11 @@ pub(super) async fn pull_blocks_via_0x74_with_options(
 
                     // F-02 + F-03 + #18: Single-pass `on_finalized_block` + `apply_block` + atomic commit!
                     // `finalize_and_commit_block` upgrades any matching S2d assembly via
-                    // `mark_completed_before_prune` BEFORE `prune_committed_through` and broadcasts
-                    // `HAVE`; calling `mark_completed_from_block` below is strictly idempotent (`None`
-                    // if already upgraded) and only broadcasts if an assembly was not yet upgraded.
+                    // `mark_completed_before_prune` BEFORE `prune_committed_through` and broadcasts `HAVE`.
                     if finalize_and_commit_block(&node, &blk) {
                         committed_any = true;
                         expected_h = expected_h.saturating_add(1);
                         spawn_post_commit_archive_tasks(&node, blk.header.block_height + 1);
-                        let completed_have = node
-                            .core
-                            .lock()
-                            .unwrap()
-                            .s2d
-                            .mark_completed_from_block(&blk);
-                        if let Some((hh, full_mask)) = completed_have {
-                            broadcast_have_bitmask(
-                                node.clone(),
-                                &ordered_peers,
-                                blk.header.block_height,
-                                hh,
-                                full_mask,
-                            )
-                            .await;
-                        }
                     } else {
                         let should_penalize = {
                             let core = node.core.lock().unwrap();

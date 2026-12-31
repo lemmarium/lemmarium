@@ -19,13 +19,12 @@ use std::path::Path;
 use lemmarium_crypto::{Hash32, NodeId, sha256};
 use lemmarium_protocol::cbor::{CanonicalCbor, CborValue, decode_strict_cbor, encode_cbor};
 use lemmarium_protocol::executor::{BlockHistoryView, HistoricalBlockMeta, LipRegistry};
-use lemmarium_protocol::merkle::{JmtTree, SmtProof, merkle_root};
+use lemmarium_protocol::merkle::{JmtTree, SmtProof};
 use lemmarium_protocol::params::{
     GenesisConfig, GenesisGoalEntry, MIN_BASE_RATE_LEMMA, ProtocolParams, validate_genesis_goals,
 };
 use lemmarium_protocol::state_leaves::{
     CaseLeaf, LipStateLeaf, PREFIX_CASE, PREFIX_LIP_STATE, PREFIX_ROSTER_NODE, RosterNodeLeaf,
-    key_hash32,
 };
 use lemmarium_protocol::state_view::{StateTreeId, StateView};
 use lemmarium_protocol::types::{ArchivableItem, BlockHeader, Network, RecoveryTuple};
@@ -34,7 +33,6 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use crate::archive::{
     DEFAULT_HOT_CACHE_MAX_BYTES, decode_genesis_goals_zstd, encode_genesis_goals_zstd,
 };
-use crate::wal::WalError;
 
 /// Prefix byte marking a 33-byte content-addressed pointer `[0xFF || sha256(roster_cbor)]`
 /// stored in `historical_rosters.roster_cbor` pointing into `roster_blobs` (`#25`).
@@ -50,7 +48,6 @@ const MAX_ROSTER_DELTA_DEPTH: usize = 64;
 pub enum StorageError {
     Sqlite(String),
     Protocol(String),
-    Wal(WalError),
 }
 
 impl fmt::Display for StorageError {
@@ -64,12 +61,6 @@ impl std::error::Error for StorageError {}
 impl From<rusqlite::Error> for StorageError {
     fn from(e: rusqlite::Error) -> Self {
         Self::Sqlite(e.to_string())
-    }
-}
-
-impl From<WalError> for StorageError {
-    fn from(e: WalError) -> Self {
-        Self::Wal(e)
     }
 }
 
@@ -197,7 +188,7 @@ impl SqliteChainStore {
             CREATE TABLE IF NOT EXISTS active_stubs (
                 tx_cid BLOB PRIMARY KEY,
                 stub_lean_zstd BLOB NOT NULL,
-                transitive_axioms_json TEXT
+                transitive_axioms_json TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS open_goal_statements (
                 goal_id TEXT PRIMARY KEY,
@@ -211,10 +202,6 @@ impl SqliteChainStore {
             ",
         )?;
 
-        // Backward-compatible schema migrations for pre-existing SQLite databases
-        ensure_column_exists(&conn, "blocks", "has_body", "INTEGER NOT NULL DEFAULT 1")?;
-        ensure_column_exists(&conn, "active_stubs", "transitive_axioms_json", "TEXT")?;
-
         let genesis_hash = genesis.genesis_hash();
         let existing_gh: Option<Vec<u8>> = conn
             .query_row("SELECT v FROM meta WHERE k = 'genesis_hash'", [], |r| r.get(0))
@@ -224,68 +211,42 @@ impl SqliteChainStore {
             if gh.as_slice() != genesis_hash.as_slice() {
                 return Err(StorageError::Protocol("SQLite DB genesis_hash mismatch".into()));
             }
-            // #24: Validate/backfill immutable persisted `genesis_goals_zstd` on DB reopen!
-            // If `--genesis-goals` is passed on reopen, always verify its Merkle root matches
-            // `genesis.genesis_goals_merkle_root`; if omitted on reopen, verify the persisted copy
-            // from `meta['genesis_goals_zstd']` so the node never degrades to serving empty goals!
-            let existing_gg_zstd: Option<Vec<u8>> = conn
+            // #24: Verify immutable persisted `genesis_goals_zstd` on DB reopen (fail closed if missing).
+            let stored_zstd: Vec<u8> = conn
                 .query_row(
                     "SELECT v FROM meta WHERE k = 'genesis_goals_zstd'",
                     [],
                     |r| r.get(0),
                 )
-                .optional()?;
-            if !goals.is_empty() {
-                validate_genesis_goals(goals, &genesis.genesis_goals_merkle_root)
-                    .map_err(|e| StorageError::Protocol(format!("genesis goals mismatch on reopen: {e}")))?;
-                if existing_gg_zstd.is_none() {
-                    let goals_cbor = encode_cbor(&CborValue::Array(
-                        goals.iter().map(CanonicalCbor::to_cbor).collect(),
-                    ));
-                    let goals_zstd = encode_genesis_goals_zstd(&goals_cbor).map_err(|e| {
-                        StorageError::Protocol(format!("genesis goals zstd encode failed: {e}"))
-                    })?;
-                    conn.execute(
-                        "INSERT OR REPLACE INTO meta (k, v) VALUES ('genesis_goals_zstd', ?1)",
-                        params![goals_zstd.as_slice()],
-                    )?;
-                }
-            } else if let Some(ref stored_zstd) = existing_gg_zstd {
-                verify_persisted_genesis_goals_zstd(stored_zstd, &genesis.genesis_goals_merkle_root)?;
-            } else if genesis.genesis_goals_merkle_root == merkle_root(&[]) {
-                let empty_cbor = encode_cbor(&CborValue::Array(Vec::new()));
-                let empty_zstd = encode_genesis_goals_zstd(&empty_cbor).map_err(|e| {
-                    StorageError::Protocol(format!("empty genesis goals zstd encode failed: {e}"))
+                .optional()?
+                .ok_or_else(|| {
+                    StorageError::Protocol(
+                        "CORRUPT_DB_INTEGRITY: missing meta['genesis_goals_zstd'] on reopen".into(),
+                    )
                 })?;
-                conn.execute(
-                    "INSERT OR REPLACE INTO meta (k, v) VALUES ('genesis_goals_zstd', ?1)",
-                    params![empty_zstd.as_slice()],
-                )?;
+            verify_persisted_genesis_goals_zstd(&stored_zstd, &genesis.genesis_goals_merkle_root)?;
+            if !goals.is_empty() {
+                validate_genesis_goals(goals, &genesis.genesis_goals_merkle_root).map_err(|e| {
+                    StorageError::Protocol(format!("genesis goals mismatch on reopen: {e}"))
+                })?;
             }
-            let existing_grr: Option<Vec<u8>> = conn
+            let grr_bytes: Vec<u8> = conn
                 .query_row(
                     "SELECT v FROM meta WHERE k = 'genesis_roster_root'",
                     [],
                     |r| r.get(0),
                 )
-                .optional()?;
-            if let Some(grr_bytes) = existing_grr {
-                grr_bytes.try_into().map_err(|_| {
+                .optional()?
+                .ok_or_else(|| {
                     StorageError::Protocol(
-                        "CORRUPT_DB_INTEGRITY: genesis_roster_root in meta is not 32 bytes".into(),
+                        "CORRUPT_DB_INTEGRITY: missing meta['genesis_roster_root'] on reopen".into(),
                     )
-                })?
-            } else {
-                // Legacy DB without persisted `genesis_roster_root`: derive from height-0 roster
-                // snapshot if present, else recompute deterministically from genesis seeds!
-                let derived = compute_roster_root_at(&conn, 0)
-                    .unwrap_or_else(|| compute_genesis_roster_root(genesis, &base_params));
-                conn.execute(
-                    "INSERT OR REPLACE INTO meta (k, v) VALUES ('genesis_roster_root', ?1)",
-                    params![derived.as_slice()],
-                )?;
-                derived
-            }
+                })?;
+            grr_bytes.try_into().map_err(|_| {
+                StorageError::Protocol(
+                    "CORRUPT_DB_INTEGRITY: genesis_roster_root in meta is not 32 bytes".into(),
+                )
+            })?
         } else {
             // Initialize State[0] inside a single BEGIN IMMEDIATE transaction
             let (mem0, roots0) =
@@ -795,25 +756,6 @@ impl SqliteChainStore {
     }
 }
 
-fn ensure_column_exists(
-    conn: &Connection,
-    table: &str,
-    column: &str,
-    col_def: &str,
-) -> Result<(), StorageError> {
-    let pragma_sql = format!("PRAGMA table_info({table})");
-    let exists = {
-        let mut stmt = conn.prepare(&pragma_sql)?;
-        let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
-        cols.filter_map(Result::ok).any(|name| name == column)
-    };
-    if !exists {
-        let alter_sql = format!("ALTER TABLE {table} ADD COLUMN {column} {col_def}");
-        conn.execute(&alter_sql, [])?;
-    }
-    Ok(())
-}
-
 fn compute_genesis_state_hash(genesis_hash: &Hash32, roots: &[Hash32; 4]) -> Hash32 {
     sha256(&encode_cbor(&CborValue::Array(vec![
         CborValue::text("LMR_GENESIS_STATE_V1"),
@@ -1264,9 +1206,8 @@ fn decode_raw_roster_entries(raw: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
     Some(out)
 }
 
-/// Resolve the full sorted Tree 0 `(key_bytes, val_cbor)` entries at `height`, transparently
-/// supporting `[0xFF || blob_hash]` content-addressed checkpoints, `[0xFE || base_h || delta]`
-/// chains, and legacy raw CBOR rows (`#25`).
+/// Resolve the full sorted Tree 0 `(key_bytes, val_cbor)` entries at `height` from
+/// `[0xFF || blob_hash]` content-addressed checkpoints and `[0xFE || base_h || delta]` chains (`#25`).
 pub(super) fn resolve_roster_entries(
     conn: &Connection,
     height: u64,
@@ -1317,7 +1258,7 @@ pub(super) fn resolve_roster_entries(
             deltas.push(muts);
             cur_h = base_h;
         } else {
-            break decode_raw_roster_entries(&raw)?;
+            return None;
         }
     };
 
@@ -1347,27 +1288,6 @@ fn compute_roster_root_at(conn: &Connection, height: u64) -> Option<Hash32> {
         jmt.insert_raw(k, v);
     }
     Some(jmt.root())
-}
-
-fn compute_genesis_roster_root(genesis: &GenesisConfig, base_params: &ProtocolParams) -> Hash32 {
-    let mut jmt = JmtTree::new();
-    for s in &genesis.genesis_seeds {
-        let nid = s.node_id();
-        let leaf = RosterNodeLeaf {
-            auth_pubkey: s.auth_pubkey.clone(),
-            seed_pubkey: s.seed_pubkey.clone(),
-            reward_wallet: s.reward_wallet,
-            is_archive: s.is_archive,
-            joined_block: 0,
-            lease_until_block: base_params.lease_expiry_blocks,
-            kernel_stack: "lean-cpp-4.36.0".to_string(),
-            supported_foundations_sorted: vec![genesis.initial_foundation.clone()],
-            supported_features_sorted: Vec::new(),
-            leave_deferred: false,
-        };
-        jmt.insert_raw(&key_hash32(PREFIX_ROSTER_NODE, &nid), &leaf.encode_canonical());
-    }
-    jmt.root()
 }
 
 fn encode_roster_snapshot(entries: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {

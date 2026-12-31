@@ -175,19 +175,6 @@ impl BlsSecretKey {
         }
     }
 
-    /// Construct from canonical 32-byte big-endian scalar bytes (must be in `1..r`).
-    pub fn from_be_bytes(be: &[u8; 32]) -> Result<Self, CryptoError> {
-        let opt = Scalar::from_be_bytes(be);
-        if bool::from(opt.is_none()) {
-            return Err(CryptoError::InvalidKeyMaterial("scalar >= r"));
-        }
-        let scalar = opt.unwrap();
-        if bool::from(scalar.is_zero()) {
-            return Err(CryptoError::InvalidKeyMaterial("zero BLS scalar"));
-        }
-        Ok(Self { scalar })
-    }
-
     /// Export canonical 32-byte big-endian scalar bytes.
     pub fn to_be_bytes(&self) -> [u8; 32] {
         self.scalar.to_be_bytes()

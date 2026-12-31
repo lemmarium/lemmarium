@@ -26,8 +26,6 @@ pub enum CanonicalSourceError {
     UnclosedInterpBrace,
     InterpDepthExceeded,
     UnclosedRawString,
-    UnclosedCharLiteral,
-    InvalidCharEscape,
     UnclosedGuillemet,
     UnclosedBlockComment,
 }

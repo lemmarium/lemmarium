@@ -164,7 +164,6 @@ pub struct PeerHealth {
     pub hard_ban_until: Option<Instant>,
     pub ban_strikes: u32,
     pub last_updated: Instant,
-    pub last_success: Option<Instant>,
     pub last_soft_failure_at: Option<Instant>,
 }
 
@@ -186,7 +185,6 @@ impl PeerHealth {
             hard_ban_until: None,
             ban_strikes: 0,
             last_updated: now,
-            last_success: None,
             last_soft_failure_at: None,
         }
     }
@@ -676,7 +674,6 @@ impl PeerScoreTable {
             health.dial_cooldown_until = None;
         }
         update_ewma_rtt(&mut health.ewma_rtt_ms, rtt_ms);
-        health.last_success = Some(now);
         health.last_updated = now;
     }
 

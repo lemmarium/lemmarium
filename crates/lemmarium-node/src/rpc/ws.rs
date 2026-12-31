@@ -175,16 +175,6 @@ async fn run_ws_session(socket: WebSocket, state: RpcAppState, peer_ip: IpAddr) 
                 last_activity = Instant::now();
                 match msg {
                     Message::Text(txt) => {
-                        if txt.len() > MAX_WS_TEXT_FRAME_BYTES {
-                            let err = RpcError::payload_too_large(
-                                "WebSocket text frame exceeds 16 KiB limit",
-                            )
-                            .to_rpc_envelope(Value::Null);
-                            if !send_ws_json(&mut ws_tx, &err).await {
-                                break;
-                            }
-                            continue;
-                        }
                         if !state.rate_limiter.allow(peer_ip, 1) {
                             let err = RpcError::rate_limited("WebSocket rate limit exceeded")
                                 .to_rpc_envelope(Value::Null);

@@ -355,12 +355,8 @@ impl LiveP2pNode {
             }
             match report.status {
                 PullBlocksStatus::Committed | PullBlocksStatus::AlreadyCommitted => {
-                    busy_retries = 0;
                     saw_up_to_date = false;
                     last_error = None;
-                    if after > before {
-                        continue;
-                    }
                     break;
                 }
                 PullBlocksStatus::UpToDate => {
@@ -459,9 +455,12 @@ impl LiveP2pNode {
                 )
                 .map_err(|e| e.to_string())?;
                 let NodeCore { store, wal, .. } = &mut *core;
-                store
-                    .commit_block_and_clean_wal(wal, &block, &block_recs, &res)
+                let commit_out = store
+                    .commit_block_then_clean_wal(wal, &block, &block_recs, &res)
                     .map_err(|e| e.to_string())?;
+                if let Some(wal_err) = commit_out.wal_cleanup_err {
+                    return Err(wal_err.to_string());
+                }
                 let next_cfg = make_bft_config_for_height(&core.store, h + 1);
                 core.bft = BftEngine::new(self.inner.node_id, next_cfg, &core.wal);
                 core.last_block_committed_at = Instant::now();
