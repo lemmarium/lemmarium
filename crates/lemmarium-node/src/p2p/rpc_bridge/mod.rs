@@ -264,6 +264,21 @@ pub struct AdminNodeInfo {
     pub unbond_amount_lemma: Option<Lemma>,
 }
 
+/// Default and hard maximum peer count returned by public `lmr_getPeers` (`SPEC-05 §3.1`).
+pub const DEFAULT_PUBLIC_PEERS_LIMIT: usize = 256;
+pub const MAX_PUBLIC_PEERS_LIMIT: usize = 512;
+
+/// Minimal public peer summary returned by `lmr_getPeers` (`SPEC-05 §3.1`).
+/// Deliberately omits direct IP addresses, `EndpointId`, and RTT to avoid public DDoS recon.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublicPeerInfo {
+    pub node_id: NodeId,
+    pub role: &'static str, // "archive" | "validator" | "observer"
+    pub software_version: Option<String>,
+    pub connected: bool,
+    pub last_seen_unix_ms: u64,
+}
+
 /// Per-peer summary returned by `admin_getPeers` (`SPEC-05 §6`).
 #[derive(Clone, Debug)]
 pub struct AdminPeerInfo {

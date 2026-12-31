@@ -58,10 +58,10 @@ pub(in crate::p2p::node) async fn remove_peer_if_matching(
         remove_peer_if_matching_in_map(&node.peers, peer_nid, dead_conn_stable_id).await;
     if removed && !node.stopped.load(Ordering::Acquire) {
         let is_roster = is_on_chain_roster_peer(node, peer_nid);
-        node.core
-            .lock()
-            .unwrap()
-            .peer_scores
+        let now_ms = committee_disputes::current_unix_ms();
+        let mut core = node.core.lock().unwrap();
+        core.peer_dir.touch_last_seen(peer_nid, now_ms);
+        core.peer_scores
             .record_disconnect_or_dead(*peer_nid, is_roster, Instant::now());
     }
 }

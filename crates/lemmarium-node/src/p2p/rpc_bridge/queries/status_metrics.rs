@@ -1,8 +1,8 @@
 //! Node status, Prometheus telemetry, peer roster version distribution, and LIP alert queries.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use lemmarium_crypto::NodeId;
 use lemmarium_protocol::cbor::{CanonicalCbor, decode_strict_cbor};
@@ -14,9 +14,11 @@ use lemmarium_protocol::state_view::{StateTreeId, StateView};
 use lemmarium_protocol::types::{BlockHeader, FinalityCert};
 
 use crate::p2p::node::NodeCore;
+use crate::p2p::peer_dir::is_valid_software_version;
 
 use super::super::{
-    LiveNodeHandle, NodeStatusSnapshot, PrometheusMetricsSnapshot, UnknownLipAlert,
+    LiveNodeHandle, MAX_PUBLIC_PEERS_LIMIT, NodeStatusSnapshot, PrometheusMetricsSnapshot,
+    PublicPeerInfo, UnknownLipAlert,
 };
 
 impl LiveNodeHandle {
@@ -196,8 +198,84 @@ impl LiveNodeHandle {
         let core = self.inner.core.lock().unwrap();
         let h = core.store.latest_height();
         let roster = core.store.roster_at(h).unwrap_or_default();
-        let roster_ids: std::collections::BTreeSet<NodeId> = roster.keys().copied().collect();
+        let roster_ids: BTreeSet<NodeId> = roster.keys().copied().collect();
         core.peer_dir.roster_version_distribution(&roster_ids)
+    }
+
+    /// Bounded public peer directory snapshot for `lmr_getPeers` (`SPEC-05 §3.1`).
+    /// Exposes ONLY `node_id`, `role`, cryptographically verified `software_version`,
+    /// `connected`, and locally observed `last_seen_unix_ms` (zero IP / `EndpointId` leakage).
+    pub async fn public_peers_snapshot(
+        &self,
+        roster_only: bool,
+        limit: usize,
+    ) -> Vec<PublicPeerInfo> {
+        let capped_limit = limit.clamp(1, MAX_PUBLIC_PEERS_LIMIT);
+        let connected_ids: BTreeSet<NodeId> =
+            self.inner.peers.read().await.keys().copied().collect();
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+            .unwrap_or(1)
+            .max(1);
+
+        let core = self.inner.core.lock().unwrap();
+        let h = core.store.latest_height();
+        let roster = core.store.roster_at(h).unwrap_or_default();
+
+        let mut candidate_ids: BTreeSet<NodeId> = BTreeSet::new();
+        candidate_ids.insert(self.inner.node_id);
+        candidate_ids.extend(connected_ids.iter().copied());
+        for (&nid, _) in core.peer_dir.iter() {
+            candidate_ids.insert(nid);
+        }
+
+        let mut out = Vec::with_capacity(candidate_ids.len());
+        for nid in candidate_ids {
+            let (is_roster, role) = match roster.get(&nid) {
+                Some(leaf) if leaf.is_archive => (true, "archive"),
+                Some(_) => (true, "validator"),
+                None => (false, "observer"),
+            };
+            if roster_only && !is_roster {
+                continue;
+            }
+            let connected = nid == self.inner.node_id || connected_ids.contains(&nid);
+            let software_version = core
+                .peer_dir
+                .get(&nid)
+                .filter(|rec| is_valid_software_version(&rec.software_version))
+                .map(|rec| rec.software_version.clone())
+                .or_else(|| {
+                    (nid == self.inner.node_id).then(|| env!("CARGO_PKG_VERSION").to_string())
+                });
+            let last_seen_unix_ms = if connected {
+                now_ms
+            } else {
+                core.peer_dir.last_seen_unix_ms(&nid).unwrap_or(0)
+            };
+            out.push(PublicPeerInfo {
+                node_id: nid,
+                role,
+                software_version,
+                connected,
+                last_seen_unix_ms,
+            });
+        }
+
+        // Anti-Sybil deterministic ordering: bonded roster peers first, then connected peers,
+        // then most recently seen observers, then ascending `node_id`.
+        out.sort_by(|a, b| {
+            let a_obs = a.role == "observer";
+            let b_obs = b.role == "observer";
+            a_obs
+                .cmp(&b_obs)
+                .then_with(|| b.connected.cmp(&a.connected))
+                .then_with(|| b.last_seen_unix_ms.cmp(&a.last_seen_unix_ms))
+                .then_with(|| a.node_id.cmp(&b.node_id))
+        });
+        out.truncate(capped_limit);
+        out
     }
 }
 

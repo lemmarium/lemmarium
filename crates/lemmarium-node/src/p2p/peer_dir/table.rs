@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use iroh::{EndpointAddr, EndpointId, TransportAddr};
 use lemmarium_crypto::{Hash32, NodeId};
@@ -12,10 +13,21 @@ use super::{
     is_valid_software_version,
 };
 
+fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(1)
+        .max(1)
+}
+
 /// Bounded off-chain peer directory storing cryptographically verified `NodeId -> EndpointAddr`.
 #[derive(Clone, Debug, Default)]
 pub struct PeerDirectory {
     entries: BTreeMap<NodeId, SignedEndpointRecord>,
+    /// Local wall-clock Unix ms when each verified peer record (or active session) was last observed.
+    /// Strictly bounded to keys present in `entries` (never trusts unverified remote clocks).
+    observed_unix_ms: BTreeMap<NodeId, u64>,
 }
 
 impl PeerDirectory {
@@ -58,12 +70,16 @@ impl PeerDirectory {
                 return (false, Vec::new());
             };
             if let Some(evicted) = self.entries.remove(&victim) {
+                self.observed_unix_ms.remove(&victim);
                 candidate_stale.push(evicted.iroh_endpoint_id);
             }
         }
-        if let Some(replaced) = self.entries.insert(rec.node_id, rec) {
+        let inserted_nid = rec.node_id;
+        if let Some(replaced) = self.entries.insert(inserted_nid, rec) {
             candidate_stale.push(replaced.iroh_endpoint_id);
         }
+        self.observed_unix_ms
+            .insert(inserted_nid, current_unix_ms());
         let mut stale_eps = Vec::new();
         for old_ep_bytes in candidate_stale {
             if !self
@@ -89,6 +105,23 @@ impl PeerDirectory {
 
     pub fn get(&self, node_id: &NodeId) -> Option<&SignedEndpointRecord> {
         self.entries.get(node_id)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&NodeId, &SignedEndpointRecord)> {
+        self.entries.iter()
+    }
+
+    pub fn last_seen_unix_ms(&self, node_id: &NodeId) -> Option<u64> {
+        self.observed_unix_ms.get(node_id).copied()
+    }
+
+    pub fn touch_last_seen(&mut self, node_id: &NodeId, unix_ms: u64) {
+        if self.entries.contains_key(node_id) {
+            let entry = self.observed_unix_ms.entry(*node_id).or_insert(0);
+            if unix_ms > *entry {
+                *entry = unix_ms;
+            }
+        }
     }
 
     pub fn len(&self) -> usize {

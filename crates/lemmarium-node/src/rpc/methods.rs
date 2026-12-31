@@ -1,4 +1,4 @@
-//! All 10 Public `O(1)` / Bounded JSON-RPC 2.0 Methods (`SPEC-05 §3.1..§3.4`).
+//! All 11 Public `O(1)` / Bounded JSON-RPC 2.0 Methods (`SPEC-05 §3.1..§3.4`).
 
 use lemmarium_protocol::cbor::CanonicalCbor;
 use lemmarium_protocol::types::{MAX_BLOB_RAW_BYTES, TxEnvelope, TxHeader};
@@ -7,8 +7,8 @@ use serde_json::{Map, Value, json};
 use crate::archive::encode_wire_zstd;
 use crate::bundles::BundleKind;
 use crate::p2p::rpc_bridge::{
-    BlockDetailMode, BlockPageItem, BlocksRangeSnapshot, LiveNodeHandle, SourceInfoOutcome,
-    StubLookupKey,
+    BlockDetailMode, BlockPageItem, BlocksRangeSnapshot, DEFAULT_PUBLIC_PEERS_LIMIT,
+    LiveNodeHandle, MAX_PUBLIC_PEERS_LIMIT, SourceInfoOutcome, StubLookupKey,
 };
 use crate::rpc::codec::{
     auth_pubkey_to_json, block_body_to_json, block_header_to_json, bundle_manifest_to_json,
@@ -35,6 +35,7 @@ pub(super) async fn dispatch_single_http_rpc(node: &LiveNodeHandle, obj: Map<Str
     };
     let res = match method.as_str() {
         "lmr_getStatus" => rpc_get_status(node, &params).await,
+        "lmr_getPeers" => rpc_get_peers(node, &params).await,
         "lmr_preflightTx" => rpc_preflight_tx(node, &params),
         "lmr_sendTx" => rpc_send_tx(node, &params).await,
         "lmr_getTx" => rpc_get_tx(node, &params),
@@ -53,7 +54,7 @@ pub(super) async fn dispatch_single_http_rpc(node: &LiveNodeHandle, obj: Map<Str
 }
 
 // ---------------------------------------------------------------------------
-// All 10 Public `O(1)` / Bounded JSON-RPC 2.0 Methods (`SPEC-05 §3.1..§3.4`)
+// All 11 Public `O(1)` / Bounded JSON-RPC 2.0 Methods (`SPEC-05 §3.1..§3.4`)
 // ---------------------------------------------------------------------------
 
 async fn rpc_get_status(
@@ -96,6 +97,40 @@ async fn rpc_get_status(
             "support_bps": a.support_bps,
             "activate_at_epoch_opt": a.activate_at_epoch_opt.map(u64_str),
             "blocks_remaining_opt": a.blocks_remaining_opt.map(u64_str),
+        })).collect::<Vec<_>>(),
+    }))
+}
+
+async fn rpc_get_peers(
+    node: &LiveNodeHandle,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcError> {
+    deny_unknown_keys(params, &["roster_only", "limit"])?;
+    let roster_only = opt_bool(params, "roster_only", false)?;
+    let limit = match params.get("limit") {
+        None | Some(Value::Null) => DEFAULT_PUBLIC_PEERS_LIMIT,
+        Some(v) => {
+            let raw_n = v
+                .as_u64()
+                .ok_or_else(|| RpcError::invalid_params("field 'limit' must be an integer"))?;
+            let n = usize::try_from(raw_n)
+                .map_err(|_| RpcError::invalid_params("field 'limit' out of range"))?;
+            if n == 0 || n > MAX_PUBLIC_PEERS_LIMIT {
+                return Err(RpcError::invalid_params(format!(
+                    "limit must be 1..={MAX_PUBLIC_PEERS_LIMIT}"
+                )));
+            }
+            n
+        }
+    };
+    let peers = node.public_peers_snapshot(roster_only, limit).await;
+    Ok(json!({
+        "peers": peers.into_iter().map(|p| json!({
+            "node_id": hex32(&p.node_id),
+            "role": p.role,
+            "software_version": p.software_version,
+            "connected": p.connected,
+            "last_seen_unix_ms": u64_str(p.last_seen_unix_ms),
         })).collect::<Vec<_>>(),
     }))
 }

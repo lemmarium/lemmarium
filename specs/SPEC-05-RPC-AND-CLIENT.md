@@ -23,7 +23,7 @@
    - 对外 HTTP / WebSocket RPC **全部采用人类可读的具名 JSON-RPC 2.0**（彻底废除旧版难读的位置数组 JSON 形态，且不再要求外部脚本构造 `application/cbor` HTTP 请求）；
    - 唯一使用二进制流的 HTTP 路由是明确标示的 `application/octet-stream` 大分片静态下载（`GET /bundles/{kind}/{height}/chunk/{index}`），避免 `1 MiB` 压缩块经 JSON Base64 产生 `+33%` 膨胀与内存峰值。
 2. **公网节点 RPC 严禁承载搜索、多条件筛选、排序或派生索引表**：
-   - 所有 10 个公网 JSON-RPC 2.0 方法均严格限制为 **`O(1)` 单主键 KV 点查**、**单笔无状态预检/广播**或**严格字节与数量封顶的按块范围拉取**（`count ≤ 64 / 128`、`≤ 4 MiB` 软顶），且**全部只读方法严格本地直出、绝不向 P2P 网络发起 `0x72 / 0x74` 代理拉取（Never Proxy-Pull）**；
+   - 所有 11 个公网 JSON-RPC 2.0 方法均严格限制为 **`O(1)` 单主键 KV 点查**、**单笔无状态预检/广播**、**有界内存目录直出（`lmr_getPeers` ≤ 512）**或**严格字节与数量封顶的按块范围拉取**（`count ≤ 64 / 128`、`≤ 4 MiB` 软顶），且**全部只读方法严格本地直出、绝不向 P2P 网络发起 `0x72 / 0x74` 代理拉取（Never Proxy-Pull）**；
    - **共识节点绝不提供**全文搜索、Loogle 类型匹配、语义向量检索、Open Goal 赏金区间/叶子题/临门一脚排序或跨全表分页扫描，杜绝热门公共节点被 AI 集群轮询搜题打穿。
 3. **节点只做权威水龙头，发现与索引彻底交由本地目录或独立索引器（八仙过海）**：
    - 所有全节点均常驻压缩后的全量活跃 `Stub.lean`（百万条仅 `~250–400 MB`）与全部开放题面（万题仅 `~2–5 MB`）；
@@ -42,7 +42,7 @@
 
 | HTTP 路由 | Content-Type / 协议 | 职责与限制 |
 | :--- | :--- | :--- |
-| **`POST /`** | `application/json`（JSON-RPC 2.0） | 承载 §3 全部 **10 个**业务方法；支持单对象请求与批量数组 Batch（**单批硬顶 `1 ..= 20` 条**，单条请求体硬顶 `256 KiB`，Batch 整包硬顶 `1 MiB`）；天然绕过代理默认 GET 缓存 |
+| **`POST /`** | `application/json`（JSON-RPC 2.0） | 承载 §3 全部 **11 个**业务方法；支持单对象请求与批量数组 Batch（**单批硬顶 `1 ..= 20` 条**，单条请求体硬顶 `256 KiB`，Batch 整包硬顶 `1 MiB`）；天然绕过代理默认 GET 缓存 |
 | **`GET /ws`** | WebSocket（同构 JSON-RPC 2.0 帧） | 承载 §3.5 的 **3 个**实时订阅方法与块头/交易状态推送通知；文本帧硬顶 `16 KiB` |
 | **`GET /health`** | `application/json` | 极简存活探针（给 Docker / systemd / 负载均衡 `curl`），仅返 `{ ok, chain_halted, latest_height }`；正常返 `200 OK`，链停等（`< 4` 独立席或无活跃底座）返 `503 Service Unavailable` |
 | **`GET /bundles/{kind}/{height}/chunk/{index}`** | `application/octet-stream` | 统一静态下载 `≤ 1 MiB` 冷启动分片，其中 `kind ∈ { "state", "goals", "stubs" }`（`state` 需开启 `--serve-snapshots`；`goals / stubs` 需开启 `--serve-catalog` 或 `--serve-snapshots`）。**节点仅按本地周期（如 `--bundle-interval 360` 每 6 小时或每 1 Epoch `1,440` 块）滚动导出并保留最近 `1 ..= 2` 个检查点高度（不支持查询任意历史高度，未保留高度直返 `404`）**；URL 显式带精确 `{height}`（从清单读取）专门防止下载中途跨周期换代导致分片撕裂，并兼容 `--trusted-checkpoint <H_cp>:<sha256>` 精确锚定 |
@@ -109,13 +109,14 @@
 
 ---
 
-## 3. 公网 10 个 JSON-RPC 2.0 方法与 3 个 WebSocket 订阅完整规范
+## 3. 公网 11 个 JSON-RPC 2.0 方法与 3 个 WebSocket 订阅完整规范
 
-### 3.1 节点状态、告警与发单上下文（1 个方法）
+### 3.1 节点状态、告警、在网目录与发单上下文（2 个方法）
 
 | 方法名 | 复杂度 | `params` 对象 | 返回 `result` 分组结构 |
 | :--- | :---: | :--- | :--- |
 | **`lmr_getStatus`** | `O(1)` | `{}` | 1 次调用拿全节点健康、链头上下文、费率与未知 LIP 预警（约 `600 B` JSON）：<br>• `node`: `{ ok, chain_halted, is_archive, serve_snapshots, serve_catalog, connected_peers, supported_foundations }`；<br>• `chain`: `{ network, genesis_hash, chain_context_hash, latest_height, latest_header_hash, recommended_block_ref, tx_inclusion_window_blocks, active_roster_count, active_archive_count, enabled_sig_algs, active_foundations }`；<br>• `fees`: `{ base_rate, ema_base_rate, transfer_fee }`；<br>• `unknown_lip_alerts`: 遵循 `SPEC-04 §2.2` 三级渐进预警：`Vec<{ lip_id, stage: "ADVISORY" \| "LOCKED_IN" \| "UPGRADE_REQUIRED", support_bps, activate_at_epoch_opt, blocks_remaining_opt }>`（未知 LIP 达 `≥ 25%` 挂 `ADVISORY` 黄灯，`≥ 80%` 锁存挂 `LOCKED_IN` 红灯 72h 倒计时） |
+| **`lmr_getPeers`** | 有界 `O(N)`（`≤ 512`） | `{ roster_only?, limit? }` | 本地直出已知在网/目录节点最小只读视图（默认 `limit = 256`，硬顶 `512`；按质押花名册优先、在线优先、最近观测优先排序防 Sybil 刷屏），**严禁暴露直连 IP、`EndpointId` 或 RTT**：<br>• `peers`: `Vec<{ node_id, role: "archive" \| "validator" \| "observer", software_version: string \| null, connected: bool, last_seen_unix_ms: u64_str }>`（其中 `software_version` 仅取自通过 `SignedEndpointRecord::verify` 签名校验的 `PeerDirectory` 记录） |
 
 ### 3.2 交易预检、提交与生命周期查询（3 个方法）
 

@@ -46,6 +46,15 @@ use crate::rpc_upstream::UpstreamRpcClient;
 const BLOCK_SYNC_BATCH_SIZE: u64 = 32;
 const MAX_DECOMPRESSED_SEED_BUNDLE_BYTES: usize = 64 * 1024 * 1024;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PeerTelemetryRow {
+    pub node_id: String,
+    pub role: String,
+    pub software_version: Option<String>,
+    pub connected: bool,
+    pub last_seen_unix_ms: String,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct UpstreamStatusCache {
     pub reachable: bool,
@@ -60,6 +69,8 @@ pub(crate) struct UpstreamStatusCache {
     pub base_rate_lemma: String,
     pub ema_base_rate_lemma: String,
     pub transfer_fee_lemma: String,
+    pub peers: Vec<PeerTelemetryRow>,
+    pub peers_by_node: BTreeMap<String, PeerTelemetryRow>,
     pub last_error: Option<String>,
     pub last_sync_ok_unix: u64,
     pub warned_non_archive: bool,
@@ -205,10 +216,31 @@ impl IndexerRuntime {
             }
         }
 
+        let fetched_peers_opt = match self
+            .upstream
+            .call("lmr_getPeers", json!({ "limit": 512 }))
+            .await
+        {
+            Ok(peers_val) => parse_upstream_peers(&peers_val).ok(),
+            Err(_) => None,
+        };
+
         {
             let mut st = self.status.lock().unwrap();
             let prev_warned = st.warned_non_archive;
+            let prev_peers = std::mem::take(&mut st.peers);
+            let prev_peers_by_node = std::mem::take(&mut st.peers_by_node);
             *st = status_snap;
+            if let Some(peers) = fetched_peers_opt {
+                st.peers_by_node = peers
+                    .iter()
+                    .map(|p| (p.node_id.clone(), p.clone()))
+                    .collect();
+                st.peers = peers;
+            } else {
+                st.peers = prev_peers;
+                st.peers_by_node = prev_peers_by_node;
+            }
             st.warned_non_archive = prev_warned;
             st.reachable = true;
             st.last_error = None;
@@ -609,11 +641,55 @@ fn parse_upstream_status(
             .and_then(Value::as_str)
             .unwrap_or("0")
             .to_string(),
+        peers: Vec::new(),
+        peers_by_node: BTreeMap::new(),
         last_error: None,
         last_sync_ok_unix: unix_now_secs(),
         warned_non_archive: false,
     };
     Ok((network, genesis_hash, latest_height, snap))
+}
+
+fn parse_upstream_peers(val: &Value) -> Result<Vec<PeerTelemetryRow>, String> {
+    let arr = val
+        .get("peers")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "lmr_getPeers missing peers array".to_string())?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(node_id_raw) = item.get("node_id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Ok(nid) = parse_hash32_str(node_id_raw, "node_id") else {
+            continue;
+        };
+        let role = item
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("observer")
+            .to_string();
+        let software_version = item
+            .get("software_version")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let connected = item
+            .get("connected")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let last_seen_unix_ms = item
+            .get("last_seen_unix_ms")
+            .and_then(|v| parse_u64_dec_str(v, "last_seen_unix_ms").ok())
+            .unwrap_or(0)
+            .to_string();
+        out.push(PeerTelemetryRow {
+            node_id: hex::encode(nid),
+            role,
+            software_version,
+            connected,
+            last_seen_unix_ms,
+        });
+    }
+    Ok(out)
 }
 
 pub(crate) fn decode_block_page_item(

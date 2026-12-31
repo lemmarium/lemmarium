@@ -375,4 +375,15 @@ fn signed_endpoint_record_carries_signed_semver_and_aggregates_roster_versions()
         !dist.contains_key("9.9.9-spam"),
         "unbonded Sybil nodes MUST NOT pollute bonded roster version telemetry: {dist:?}"
     );
+
+    // Every inserted verified peer records a local `last_seen_unix_ms`, and `touch_last_seen`
+    // monotonically advances only existing entries (never creating unbounded keys).
+    let first_nid = *roster.iter().next().unwrap();
+    let seen0 = dir.last_seen_unix_ms(&first_nid).expect("recorded last_seen");
+    assert!(seen0 > 0);
+    dir.touch_last_seen(&first_nid, seen0 + 5000);
+    assert_eq!(dir.last_seen_unix_ms(&first_nid), Some(seen0 + 5000));
+    let ghost = [0xEE; 32];
+    dir.touch_last_seen(&ghost, seen0 + 9999);
+    assert_eq!(dir.last_seen_unix_ms(&ghost), None);
 }

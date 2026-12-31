@@ -432,6 +432,67 @@ async fn sidecar_e2e_indexes_live_archive_node_serves_cors_api_source_lru_and_de
     assert_eq!(src2["cache_hit"], true);
     assert_eq!(src2["source_utf8"], lean_src);
 
+    // 4b. Verify public `lmr_getPeers` RPC + `/api/v1/peers` + `/api/v1/roster` semver/online enrichment
+    let raw_peers = upstream.call("lmr_getPeers", json!({})).await.unwrap();
+    let raw_peers_arr = raw_peers["peers"].as_array().unwrap();
+    assert_eq!(raw_peers_arr.len(), 1);
+    let self_peer = raw_peers_arr[0].as_object().unwrap();
+    assert_eq!(
+        self_peer.len(),
+        5,
+        "lmr_getPeers must expose ONLY the 5 minimal fields (zero IP/endpoint_id leak): {self_peer:?}"
+    );
+    assert_eq!(self_peer["node_id"], hex::encode(node.node_id()));
+    assert_eq!(self_peer["role"], "archive");
+    assert_eq!(self_peer["software_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(self_peer["connected"], true);
+    assert!(
+        self_peer["last_seen_unix_ms"]
+            .as_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            > 0
+    );
+
+    let api_peers: Value = http
+        .get(format!("{base}/api/v1/peers"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(api_peers["peers"].as_array().unwrap().len(), 1);
+    assert_eq!(api_peers["peers"][0]["role"], "archive");
+    assert_eq!(
+        api_peers["peers"][0]["software_version"],
+        env!("CARGO_PKG_VERSION")
+    );
+    assert_eq!(api_peers["peers"][0]["connected"], true);
+    assert_eq!(
+        api_peers["version_counts"][env!("CARGO_PKG_VERSION")],
+        1
+    );
+
+    let api_roster: Value = http
+        .get(format!("{base}/api/v1/roster"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let roster_arr = api_roster["roster"].as_array().unwrap();
+    assert_eq!(roster_arr.len(), 1);
+    assert_eq!(roster_arr[0]["node_id"], hex::encode(node.node_id()));
+    assert_eq!(
+        roster_arr[0]["software_version"],
+        env!("CARGO_PKG_VERSION")
+    );
+    assert_eq!(roster_arr[0]["connected"], true);
+    assert!(roster_arr[0]["last_seen_unix_ms"].as_str().is_some());
+
     // 5. Verify Devnet faucet grants once then enforces 429 cooldown
     let target_wallet = hex::encode(sha256(b"fresh-faucet-wallet"));
     let f1 = http

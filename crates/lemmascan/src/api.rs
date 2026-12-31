@@ -6,7 +6,7 @@
 //! - Per-IP token-bucket rate limiter protecting the sidecar and upstream Archive DA node
 //! - Strict pagination caps (`limit <= 100`) and immutable `lmr_getSource` LRU cache proxy
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -91,6 +91,7 @@ pub(crate) fn build_router(state: ApiState) -> Router {
         .route("/api/v1/stubs", get(handle_list_stubs))
         .route("/api/v1/stubs/{key}", get(handle_get_stub))
         .route("/api/v1/roster", get(handle_list_roster))
+        .route("/api/v1/peers", get(handle_list_peers))
         .route("/api/v1/account/{wallet_id}", get(handle_get_account))
         .route("/api/v1/source/{tx_cid}", get(handle_get_source_default))
         .route(
@@ -466,15 +467,77 @@ async fn handle_list_roster(
     if let Some(r) = check_rate(&state, peer, 1.0) {
         return r;
     }
-    match state
+    let nodes = match state
         .db
         .lock()
         .unwrap()
         .list_roster(q.archive_only.unwrap_or(false))
     {
-        Ok(nodes) => axum::Json(json!({ "roster": nodes })).into_response(),
-        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Ok(nodes) => nodes,
+        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let peers_by_node = state.status.lock().unwrap().peers_by_node.clone();
+    let enriched: Vec<serde_json::Value> = nodes
+        .into_iter()
+        .map(|mut row| {
+            if let Some(obj) = row.as_object_mut() {
+                let live = obj
+                    .get("node_id")
+                    .and_then(|v| v.as_str())
+                    .and_then(|nid| peers_by_node.get(nid));
+                obj.insert(
+                    "software_version".into(),
+                    json!(live.and_then(|p| p.software_version.clone())),
+                );
+                obj.insert("connected".into(), json!(live.is_some_and(|p| p.connected)));
+                obj.insert(
+                    "last_seen_unix_ms".into(),
+                    json!(live.map(|p| p.last_seen_unix_ms.clone())),
+                );
+            }
+            row
+        })
+        .collect();
+    axum::Json(json!({ "roster": enriched })).into_response()
+}
+
+#[derive(Deserialize)]
+struct PeersQuery {
+    roster_only: Option<bool>,
+}
+
+async fn handle_list_peers(
+    State(state): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Query(q): Query<PeersQuery>,
+) -> Response {
+    if let Some(r) = check_rate(&state, peer, 1.0) {
+        return r;
     }
+    let roster_only = q.roster_only.unwrap_or(false);
+    let peers = state.status.lock().unwrap().peers.clone();
+    let mut version_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut items = Vec::with_capacity(peers.len());
+    for p in peers {
+        if roster_only && p.role == "observer" {
+            continue;
+        }
+        if let Some(ref v) = p.software_version {
+            *version_counts.entry(v.clone()).or_insert(0) += 1;
+        }
+        items.push(json!({
+            "node_id": p.node_id,
+            "role": p.role,
+            "software_version": p.software_version,
+            "connected": p.connected,
+            "last_seen_unix_ms": p.last_seen_unix_ms,
+        }));
+    }
+    axum::Json(json!({
+        "peers": items,
+        "version_counts": version_counts,
+    }))
+    .into_response()
 }
 
 async fn handle_get_account(
