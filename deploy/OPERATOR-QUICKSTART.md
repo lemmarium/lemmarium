@@ -1,6 +1,6 @@
 # Lemmarium Node Operator Quickstart (`x86_64` Linux / WSL2)
 
-> **认证运行环境 (`SPEC-02 §2.2.1`)**：所有参与共识判题（Checker）的验证节点必须运行在 **`x86_64-unknown-linux-gnu`**（推荐 Ubuntu 22.04/24.04 LTS、Debian 12/13，或 Windows 上的 WSL2 x86_64 Linux + `systemd=true`）。
+> **认证运行环境 (`SPEC-02 §2.2.1`)**：所有参与共识判题（Checker）的验证节点必须运行在 **`x86_64-unknown-linux-gnu`**（推荐 **Ubuntu 26.04 LTS KVM 虚拟机或 WSL2 x86_64 Linux + `systemd=true`**）。
 
 ---
 
@@ -24,14 +24,10 @@ sudo apt-get update && sudo apt-get install -y bubblewrap zstd python3 curl
 
 ## 1. 安装 Stripped Mathlib v4.36.0 底座包（零信任原子校验）
 
-发布方通过 `tools/package_foundation.py` 打包 Stripped Mathlib（零 `.olean.private`）与 `Lemmarium.*.olean`；节点运营者只需下载 `.tar.zst` 并校验安装：
+发布方已将 Stripped Mathlib v4.36.0（零 `.olean.private`）与 `Lemmarium.*.olean` 托管至官方 R2 镜像 `https://r2.lemmarium.org/mathlib/v4.36.0/`；节点运营者只需一行命令即可自动下载并完成双 SHA-256 + 36,583 文件 Merkle 根零信任原子安装（离线安装可加 `--source /local/file.tar.zst`）：
 
 ```bash
-python3 /opt/lemmarium/harness/tools/install_foundation.py \
-  --source /path/or/https/lemmarium-foundation-mathlib-v4.36.0-x86_64-linux.tar.zst \
-  --expected-sha256 <TARBALL_SHA256> \
-  --expected-manifest-sha256 <MATHLIB_MANIFEST_SHA256> \
-  --dest /var/lib/lemmarium/foundation
+python3 /opt/lemmarium/harness/tools/install_foundation.py --dest /var/lib/lemmarium/foundation
 ```
 
 后续随时可复验完整性：
@@ -69,27 +65,27 @@ lemmarium-node keygen \
   --data-dir /var/lib/lemmarium/data \
   --alg mldsa44 \
   --archive \
-  --direct-addr <YOUR_PUBLIC_IP>:9000 \
+  --direct-addr <YOUR_DOMAIN_OR_IP>:31415 \
   --out-pub ./my-node.pub.json
 ```
 
 私钥仅保存在本地 `<data_dir>/keys/node.key.json`（权限 `0600`），`my-node.pub.json` **不含任何私钥种子**，可安全发给创世协调方。
 
-### 3.2 协调方编译创世包 (`init-network`)
+### 3.2 协调方编译创世包 (`init-devnet` / `init-network`)
 
-将各运营者的 `*.pub.json` 与 `foundation-manifest.json` 写入网络配置 TOML（模板见 [devnet-4node-template.toml](./devnet/devnet-4node-template.toml)），运行：
+快速起网（1 行生成 4 节点创世、`bootstrap.toml` 单域名入口 + `r2.lemmarium.org` 镜像 + `devnet.lemmarium.org` RPC 与分离的 `keys/` 私钥，无需手写 TOML 或传 `--manifest`）：
 
 ```bash
-# 多方零私钥仪式（Devnet / Testnet / Mainnet 通用）
-lemmarium-node init-network \
-  --spec ./network-spec.toml \
-  --out ./network-bundle
+lemmarium-node init-devnet \
+  --entrypoint seed0.devnet.lemmarium.org \
+  --goals-dir ./deploy/devnet/goals
+```
 
-# 本地快速拉起 4 节点 Devnet（自动生成 CSPRNG 0600 密钥；Mainnet 强制禁用 --generate-keys）
-lemmarium-node init-network \
-  --spec deploy/devnet/devnet-4node-template.toml \
-  --out ./devnet-bundle \
-  --generate-keys
+多方零私钥仪式（Testnet / Mainnet 通用，读取 `./network-spec.toml` 输出 `./genesis`）：
+
+```bash
+lemmarium-node init-network
+# 若在 Devnet 用 TOML 并自动生密钥：lemmarium-node init-network -g
 ```
 
 产物包含：`genesis.cbor`、`genesis.json`、`genesis-goals.cbor.zst`、`bootstrap.toml`、`network-manifest.json`（含全量 SHA-256 摘要，并自动反向通过解码器复验一致性）。
@@ -101,22 +97,20 @@ lemmarium-node init-network \
 ### 一键脚本部署
 
 ```bash
-# 非 root / WSL2 用户模式（默认）
+# 非 root / WSL2 用户模式（默认；省略 --foundation-tarball 自动从 https://r2.lemmarium.org/mathlib/v4.36.0/ 拉取校验）
 bash deploy/scripts/install_node.sh \
   --mode user \
   --network devnet \
   --node-bin ./target/release/lemmarium-node \
   --harness-dir ./harness \
-  --foundation-tarball ./lemmarium-foundation-mathlib-v4.36.0-x86_64-linux.tar.zst \
   --bench
 
-# 生产服务器 root 系统服务模式（自动创建 lemmarium 系统用户 + /etc/lemmarium/node.env）
+# 生产服务器 root 系统服务模式（自动创建 lemmarium 系统用户 + /etc/lemmarium/node.env + 自动校验安装 R2 底座）
 sudo bash deploy/scripts/install_node.sh \
   --mode system \
   --network devnet \
   --node-bin ./target/release/lemmarium-node \
   --harness-dir ./harness \
-  --foundation-tarball ./lemmarium-foundation-mathlib-v4.36.0-x86_64-linux.tar.zst \
   --archive
 ```
 
@@ -136,7 +130,7 @@ journalctl --user -u lemmarium-node -f
 
 ```bash
 bash deploy/scripts/healthcheck.sh \
-  --rpc-url http://127.0.0.1:8545 \
+  --rpc-url http://127.0.0.1:31416 \
   --data-dir /var/lib/lemmarium/data \
   --min-peers 1 \
   --min-height 1
@@ -144,4 +138,4 @@ bash deploy/scripts/healthcheck.sh \
 
 ### 同步追平后的非创世节点注册
 
-非创世新节点需待区块高度追平（`healthcheck.sh` 高度同步至网络最新高度）后，通过 `lemmarium-cli` 提交链上质押注册（`0x10 NODE_REGISTER` / `node-bond`），系统在下一个 Epoch 自动将其编入共识与判题委员会。
+非创世新节点待区块高度追平后，执行一步入席命令 `sudo lemmarium-cli bond`（归档节点加 `--archive`；`lemmarium-cli` 默认连当前激活网络 RPC——Devnet 默认 `https://devnet.lemmarium.org`，如连本机节点可执行 `lemmarium-cli network local` 或传 `--rpc http://127.0.0.1:31416`），系统将在下一个 Epoch 自动将其编入共识与判题委员会。

@@ -139,6 +139,7 @@ impl LiveP2pNode {
         push: DaPushSource,
     ) -> Result<Result<Option<DaReceipt>, StreamStatus>, String> {
         let conn = get_or_connect_peer(self.inner.clone(), peer_node_id, None).await?;
+        crate::p2p::direct_path::ensure_direct_path_before_send(&conn)?;
         let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
         write_typed_frame_timeout(&mut send, TAG_DA_PUSH_SOURCE, &push, Duration::from_secs(8))
             .await

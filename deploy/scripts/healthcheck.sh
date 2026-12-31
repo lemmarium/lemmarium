@@ -10,7 +10,7 @@ set -euo pipefail
 #
 # Exits 0 if healthy, 1 if any check fails. Zero external dependencies beyond `curl`, `df`, `ps`, `python3`.
 
-RPC_URL="http://127.0.0.1:8545"
+RPC_URL="${LEMMARIUM_RPC:-http://127.0.0.1:31416}"
 DATA_DIR="${LEMMARIUM_DATA_DIR:-./lemmarium-data}"
 MIN_PEERS=0
 MIN_HEIGHT=1
@@ -21,7 +21,7 @@ EMIT_JSON=0
 usage() {
   cat <<'EOF'
 Usage: healthcheck.sh [OPTIONS]
-  --rpc-url <URL>              Public RPC endpoint (default: http://127.0.0.1:8545)
+  --rpc-url <URL>              Public RPC endpoint (default: http://127.0.0.1:31416)
   --data-dir <PATH>            Node data directory for disk check (default: ./lemmarium-data)
   --min-peers <N>              Minimum connected peers (default: 0; set >= 1 for multi-node)
   --min-height <N>             Minimum finalized block height (default: 1)

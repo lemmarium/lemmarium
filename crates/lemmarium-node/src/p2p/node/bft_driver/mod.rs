@@ -738,6 +738,11 @@ pub(super) fn dispatch_bft_actions(
                                     continue;
                                 }
                             };
+                            if crate::p2p::direct_path::ensure_direct_path_before_send(&conn)
+                                .is_err()
+                            {
+                                continue;
+                            }
                             let remote_ep = conn.remote_id();
                             let Ok((mut send, mut recv)) = conn.open_bi().await else {
                                 if conn.close_reason().is_some() {

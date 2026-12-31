@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use lemmarium_crypto::{
     AuthKeypair, AuthSig, Hash32, SIG_ALG_ED25519, SIG_ALG_ML_DSA_44, WalletId,
@@ -18,6 +18,28 @@ use serde::{Deserialize, Serialize};
 pub(crate) fn zeroize_string(s: &mut String) {
     let mut bytes = std::mem::take(s).into_bytes();
     zeroize_bytes(&mut bytes);
+}
+
+/// Default operator/user wallet keystore location:
+/// `$LEMMARIUM_WALLET` -> `$HOME/.lemmarium/wallet.json` (or `%USERPROFILE%\.lemmarium\wallet.json`).
+pub(crate) fn default_wallet_path() -> PathBuf {
+    if let Ok(env_p) = std::env::var("LEMMARIUM_WALLET")
+        && !env_p.trim().is_empty()
+    {
+        return PathBuf::from(env_p.trim());
+    }
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    match home {
+        Some(h) => h.join(".lemmarium").join("wallet.json"),
+        None => PathBuf::from("wallet.json"),
+    }
+}
+
+/// Resolve an explicit `--key` / `--out` path or fall back to `default_wallet_path()`.
+pub(crate) fn resolve_wallet_path(opt: Option<PathBuf>) -> PathBuf {
+    opt.unwrap_or_else(default_wallet_path)
 }
 
 #[derive(Clone, Serialize, Deserialize)]

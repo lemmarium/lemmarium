@@ -58,6 +58,47 @@ def _rewrite_bwrap_map_to_host(bwrap_map: dict, mount_prefix: str, host_root: Pa
 
 HOST_DERIVED_FILES = frozenset({"harness-build/harness_arts_host.json"})
 
+# Official Cloudflare R2 zero-trust foundation mirrors (`SPEC-04 §3.2`).
+# Every download is still strictly verified against both tarball SHA-256 and 36,583-file Merkle root.
+DEFAULT_FOUNDATION_ID = "mathlib-v4.36.0"
+OFFICIAL_FOUNDATIONS: dict[str, dict[str, str]] = {
+    "mathlib-v4.36.0": {
+        "url": "https://r2.lemmarium.org/mathlib/v4.36.0/lemmarium-foundation-mathlib-v4.36.0-x86_64-linux.tar.zst",
+        "manifest_url": "https://r2.lemmarium.org/mathlib/v4.36.0/foundation-manifest-mathlib-v4.36.0.json",
+        "tarball_sha256": "dce0392cfefadc7ce6628ebacd2fa1f76627392d8972ef89c87dd2565ac800c3",
+        "manifest_sha256": "d6eb8e7211d2fe816e2fda3b84ad374cdcf4b90827a6a6829cf46e39619d5c8e",
+    },
+}
+
+
+def _download_foundation(url: str, dst: Path) -> None:
+    """Download a foundation archive using a Cloudflare-compatible User-Agent with retries."""
+    curl = shutil.which("curl")
+    if curl:
+        cmd = [
+            curl,
+            "-fL",
+            "--retry",
+            "3",
+            "--retry-delay",
+            "2",
+            "-A",
+            "lemmarium-installer/1.0",
+            "-o",
+            str(dst),
+        ]
+        if sys.stderr.isatty():
+            cmd.append("--progress-bar")
+        else:
+            cmd.append("-sS")
+        cmd.append(url)
+        subprocess.run(cmd, check=True)
+        return
+
+    req = urllib.request.Request(url, headers={"User-Agent": "lemmarium-installer/1.0"})
+    with urllib.request.urlopen(req, timeout=120) as resp, dst.open("wb") as out_f:
+        shutil.copyfileobj(resp, out_f, length=1024 * 1024)
+
 
 def verify_installed_foundation(install_dir: Path, expected_manifest_sha256: str | None = None) -> dict:
     """Verify an already-installed foundation directory against its `foundation-manifest.json`."""
@@ -197,7 +238,8 @@ def install_foundation(
         with tempfile.TemporaryDirectory(prefix="lmr_inst_found_") as dl_tmp:
             if source.startswith(("http://", "https://")):
                 tar_zst = Path(dl_tmp) / "foundation.tar.zst"
-                urllib.request.urlretrieve(source, str(tar_zst))
+                print(f"[foundation] Downloading {source} ...", file=sys.stderr, flush=True)
+                _download_foundation(source, tar_zst)
             else:
                 tar_zst = Path(source).resolve()
                 if not tar_zst.is_file():
@@ -287,10 +329,15 @@ def install_foundation(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Zero-Trust Atomic Lemmarium Foundation Installer & Verifier")
-    ap.add_argument("--source", help="Local .tar.zst path or HTTPS URL")
+    ap.add_argument(
+        "--foundation",
+        default=DEFAULT_FOUNDATION_ID,
+        help=f"Official foundation ID used when --source is omitted (default: {DEFAULT_FOUNDATION_ID} from https://r2.lemmarium.org)",
+    )
+    ap.add_argument("--source", default=None, help="Local .tar.zst path or HTTPS URL (defaults to official R2 mirror for --foundation)")
     ap.add_argument("--dest", required=True, help="Target foundation installation directory (e.g. /var/lib/lemmarium/foundation)")
-    ap.add_argument("--expected-sha256", default=None, help="Pinned SHA-256 of the .tar.zst archive")
-    ap.add_argument("--expected-manifest-sha256", default=None, help="Pinned SPEC-04 mathlib_manifest_sha256")
+    ap.add_argument("--expected-sha256", default=None, help="Pinned SHA-256 of the .tar.zst archive (auto-pinned for official R2 mirror)")
+    ap.add_argument("--expected-manifest-sha256", default=None, help="Pinned SPEC-04 mathlib_manifest_sha256 (auto-pinned for official R2 mirror)")
     ap.add_argument("--lean-bin", default=None)
     ap.add_argument("--verify-only", action="store_true", help="Verify an already-installed --dest directory")
     ap.add_argument("--no-readonly", action="store_true", help="Do not chmod a-w on ro_mathlib")
@@ -300,14 +347,24 @@ def main(argv: list[str] | None = None) -> int:
         res = verify_installed_foundation(Path(args.dest), expected_manifest_sha256=args.expected_manifest_sha256)
         print(json.dumps(res, indent=2), flush=True)
         return 0
-    if not args.source:
-        ap.error("--source is required unless --verify-only is set")
+    source = args.source
+    expected_sha256 = args.expected_sha256
+    expected_manifest_sha256 = args.expected_manifest_sha256
+    if not source:
+        official = OFFICIAL_FOUNDATIONS.get(args.foundation)
+        if official is None:
+            ap.error(
+                f"unknown --foundation {args.foundation!r} (known: {', '.join(sorted(OFFICIAL_FOUNDATIONS))}); pass --source explicitly"
+            )
+        source = official["url"]
+        expected_sha256 = expected_sha256 or official["tarball_sha256"]
+        expected_manifest_sha256 = expected_manifest_sha256 or official["manifest_sha256"]
     install_foundation(
-        source=args.source,
+        source=source,
         dest_dir=Path(args.dest),
         lean_bin=Path(args.lean_bin) if args.lean_bin else None,
-        expected_tarball_sha256=args.expected_sha256,
-        expected_manifest_sha256=args.expected_manifest_sha256,
+        expected_tarball_sha256=expected_sha256,
+        expected_manifest_sha256=expected_manifest_sha256,
         lock_readonly=not args.no_readonly,
     )
     return 0

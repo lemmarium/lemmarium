@@ -31,6 +31,7 @@ use crate::verify_helpers::{
     parse_finality_cert, parse_trusted_checkpoint, parse_tx_execution_record, validate_chain_pin,
     verify_finality_cert_quorum, verify_finality_cert_structure,
 };
+use crate::wallet::{WalletKeystore, resolve_wallet_path};
 use crate::Commands;
 
 use super::{StubQueryKey, parse_optional_chain_pins};
@@ -46,10 +47,22 @@ pub(super) async fn execute_query_command(command: Commands) -> Result<Value, St
             let client = RpcClient::new(&rpc);
             client.call("lmr_getStatus", json!({})).await
         }
-        Commands::Account { rpc, wallet_hex } => {
+        Commands::Account {
+            rpc,
+            wallet_hex,
+            key,
+        } => {
+            let addr = match wallet_hex {
+                Some(h) => h,
+                None => {
+                    let key_path = resolve_wallet_path(key);
+                    let (ks, _) = WalletKeystore::load(&key_path)?;
+                    ks.wallet_id.clone()
+                }
+            };
             let client = RpcClient::new(&rpc);
             client
-                .call("lmr_getAccount", json!({ "wallet": wallet_hex }))
+                .call("lmr_getAccount", json!({ "wallet": addr }))
                 .await
         }
         Commands::Tx { rpc, tx_cid } => {
@@ -125,7 +138,7 @@ pub(super) async fn execute_query_command(command: Commands) -> Result<Value, St
             allow_unanchored_devnet,
         } => {
             let (exp_net, exp_gh) =
-                parse_optional_chain_pins(network.as_deref(), genesis_hash.as_deref())?;
+                parse_optional_chain_pins(&rpc, network.as_deref(), genesis_hash.as_deref())?;
             let client = RpcClient::new(&rpc);
             let mut params = serde_json::Map::new();
             if let Some(ref c) = tx_cid {
@@ -179,7 +192,7 @@ pub(super) async fn execute_query_command(command: Commands) -> Result<Value, St
             trusted_checkpoint,
         } => {
             let (exp_net, exp_gh) =
-                parse_optional_chain_pins(network.as_deref(), genesis_hash.as_deref())?;
+                parse_optional_chain_pins(&rpc, network.as_deref(), genesis_hash.as_deref())?;
             let cp_opt = trusted_checkpoint
                 .as_deref()
                 .map(parse_trusted_checkpoint)

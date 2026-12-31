@@ -579,7 +579,7 @@ fn stub_verify_preconfirmed_requires_reject_non_existence_and_valid_anchor() {
 async fn admin_command_rejects_non_loopback_before_reading_token_file() {
     let err = execute(Commands::Admin {
         admin_rpc: "http://evil.example:8546".into(),
-        token_file: std::path::PathBuf::from("this_token_file_does_not_exist.token"),
+        token_file: Some(std::path::PathBuf::from("this_token_file_does_not_exist.token")),
         action: AdminAction::Info,
     })
     .await
@@ -599,7 +599,7 @@ async fn r2c10_admin_command_enforces_token_file_permissions_before_calling_rpc(
     let _ = fs::remove_file(&missing);
     let err = execute(Commands::Admin {
         admin_rpc: "http://127.0.0.1:1".into(),
-        token_file: missing,
+        token_file: Some(missing),
         action: AdminAction::Info,
     })
     .await
@@ -611,7 +611,7 @@ async fn r2c10_admin_command_enforces_token_file_permissions_before_calling_rpc(
 
     let dir_err = execute(Commands::Admin {
         admin_rpc: "http://127.0.0.1:1".into(),
-        token_file: std::env::temp_dir(),
+        token_file: Some(std::env::temp_dir()),
         action: AdminAction::Info,
     })
     .await
@@ -632,7 +632,7 @@ async fn r2c10_admin_command_enforces_token_file_permissions_before_calling_rpc(
         fs::set_permissions(&perm_tok, fs::Permissions::from_mode(0o644)).unwrap();
         let err = execute(Commands::Admin {
             admin_rpc: "http://127.0.0.1:1".into(),
-            token_file: perm_tok.clone(),
+            token_file: Some(perm_tok.clone()),
             action: AdminAction::Info,
         })
         .await
@@ -1396,4 +1396,83 @@ fn block2_cli_parsers_for_challenge_kind_subgoal_and_all_new_subcommands() {
     assert!(crate::Cli::try_parse_from([
         "lemmarium-cli", "shake", "--file", "raw.lean", "--local", "--out", "out.lean"
     ]).is_ok());
+
+    // Verify built-in official network RPC defaults (`devnet` default = https://devnet.lemmarium.org,
+    // `mainnet` = https://mainnet.lemmarium.org), `network` switching subcommands, human-friendly aliases,
+    // optional `--key` / `--out` / `--token-file`, and loopback Admin RPC `31417`!
+    assert_eq!(crate::DEFAULT_RPC_URL, "https://devnet.lemmarium.org");
+    assert_eq!(crate::config::MAINNET_RPC_URL, "https://mainnet.lemmarium.org");
+    assert_eq!(crate::config::LOCAL_RPC_URL, "http://127.0.0.1:31416");
+    let expected_rpc = crate::default_rpc_url();
+
+    assert!(crate::Cli::try_parse_from(["lemmarium-cli", "network"]).is_ok());
+    assert!(crate::Cli::try_parse_from(["lemmarium-cli", "network", "mainnet"]).is_ok());
+    assert!(crate::Cli::try_parse_from(["lemmarium-cli", "network", "use", "devnet"]).is_ok());
+    assert!(crate::Cli::try_parse_from(["lemmarium-cli", "net", "local"]).is_ok());
+    assert!(crate::Cli::try_parse_from([
+        "lemmarium-cli", "network", "devnet", "--rpc", "https://devnet.lemmarium.org"
+    ]).is_ok());
+
+    let status_cli = crate::Cli::try_parse_from(["lemmarium-cli", "status"]).unwrap();
+    match status_cli.command {
+        Commands::Status { rpc } => assert_eq!(rpc, expected_rpc),
+        _ => panic!("expected Status"),
+    }
+    assert!(crate::Cli::try_parse_from(["lemmarium-cli", "wallet", "new"]).is_ok());
+    assert!(crate::Cli::try_parse_from(["lemmarium-cli", "wallet", "info"]).is_ok());
+    assert!(crate::Cli::try_parse_from(["lemmarium-cli", "balance"]).is_ok());
+    assert!(crate::Cli::try_parse_from(["lemmarium-cli", "faucet", "--wait"]).is_ok());
+    assert!(crate::Cli::try_parse_from([
+        "lemmarium-cli", "send", "--to", &"cc".repeat(32), "--amount", "1000"
+    ]).is_ok());
+    let bond_cli = crate::Cli::try_parse_from(["lemmarium-cli", "bond", "--archive"]).unwrap();
+    match bond_cli.command {
+        Commands::Bond {
+            rpc,
+            admin_rpc,
+            token_file,
+            key,
+            archive,
+            no_wait,
+            ..
+        } => {
+            assert_eq!(rpc, expected_rpc);
+            assert_eq!(admin_rpc, crate::DEFAULT_ADMIN_RPC_URL);
+            assert!(token_file.is_none());
+            assert!(key.is_none());
+            assert!(archive);
+            assert!(!no_wait);
+        }
+        _ => panic!("expected Bond"),
+    }
+    let admin_cli = crate::Cli::try_parse_from(["lemmarium-cli", "admin", "info"]).unwrap();
+    match admin_cli.command {
+        Commands::Admin {
+            admin_rpc,
+            token_file,
+            ..
+        } => {
+            assert_eq!(admin_rpc, crate::DEFAULT_ADMIN_RPC_URL);
+            assert!(token_file.is_none());
+        }
+        _ => panic!("expected Admin"),
+    }
+}
+
+#[tokio::test]
+async fn faucet_refuses_mainnet_rpc_endpoint_before_touching_network() {
+    let err = execute(Commands::Airdrop {
+        rpc: crate::config::MAINNET_RPC_URL.into(),
+        key: None,
+        to: None,
+        wait: false,
+        network: None,
+        genesis_hash: None,
+    })
+    .await
+    .unwrap_err();
+    assert!(
+        err.contains("SECURITY VIOLATION") && err.contains("devnet"),
+        "expected fail-closed devnet-only error on mainnet RPC, got: {err}"
+    );
 }

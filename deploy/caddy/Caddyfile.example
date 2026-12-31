@@ -1,4 +1,11 @@
-# Example Caddyfile for LemmaScan API and optional same-origin static web hosting
+# Example Caddyfile for Public RPC, LemmaScan API, and optional same-origin static web hosting
+
+# Public JSON-RPC 2.0 + WebSocket (/ws) + Bundle endpoint for `lemmarium-cli`
+# (`devnet.lemmarium.org` is the built-in default in `lemmarium-cli`; `mainnet.lemmarium.org` for Mainnet)
+# devnet.lemmarium.org {
+#     encode zstd gzip
+#     reverse_proxy 127.0.0.1:31416
+# }
 
 # Pattern A (Recommended for public networks):
 # Static React frontend hosted on Cloudflare Pages / CDN with VITE_DEFAULT_API_HOST=https://api.devnet.lemmascan.org,

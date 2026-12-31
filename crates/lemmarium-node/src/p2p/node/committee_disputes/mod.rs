@@ -54,7 +54,8 @@ pub(super) use self::disputes_control::insert_pending_node_control;
 pub(in crate::p2p) use self::disputes_control::emit_node_control_now;
 pub(super) use self::peer_dir_sync::{
     active_protected_witnesses, current_unix_ms, dir_seq_meta_key, ingest_peer_dir_batch,
-    refresh_roster_lookup_from_directory, sync_peer_directory_with_peers,
+    record_observed_direct_addr, refresh_roster_lookup_from_directory,
+    sync_peer_directory_with_peers, sync_peer_directory_with_single_peer,
 };
 #[cfg(test)]
 pub(super) use self::peer_dir_sync::encode_rotated_peer_dir_batch;
@@ -351,7 +352,7 @@ impl LiveP2pNode {
 pub(super) async fn broadcast_genesis_ready_inner(
     node: &Arc<NodeInner>,
 ) -> Result<usize, String> {
-    let (msg, count) = {
+    let (all_msgs, seed_ids, count) = {
         let mut core = node.core.lock().unwrap();
         let h_next = core.store.latest_height() + 1;
         // F-23: Only allow `0x60` at ignition heights (or recovery heights), signed by an
@@ -375,28 +376,51 @@ pub(super) async fn broadcast_genesis_ready_inner(
             .auth_keypair
             .sign_deterministic(&dig)
             .map_err(|e| e.to_string())?;
-        let count = {
+        let (all_msgs, count) = {
             let entry = core.genesis_ready_sigs.entry(ctx).or_default();
-            entry.insert(node.node_id, msg.clone());
-            entry.len()
+            entry.insert(node.node_id, msg);
+            let msgs: Vec<GenesisReady> = entry.values().cloned().collect();
+            let len = entry.len();
+            (msgs, len)
         };
+        let seed_ids: BTreeSet<NodeId> = seeds.keys().copied().collect();
         // R2A-10: Persist ignition immediately once 100% of seeds have signed!
         let _ = ignition_barrier_satisfied(&core, h_next);
-        (msg, count)
+        (all_msgs, seed_ids, count)
     };
-    let peers: Vec<NodeId> = node.peers.read().await.keys().copied().collect();
-    for p in peers {
+    // Target union of currently connected peers AND any authorized ignition seeds discovered via
+    // `/lemmarium/peerdir/1` (`known_endpoints`), enabling single-entrypoint star topologies to
+    // converge into a full direct-UDP mesh and collect 100% `0x60 GENESIS_READY` automatically!
+    let mut targets: BTreeSet<NodeId> = node.peers.read().await.keys().copied().collect();
+    {
+        let known = node.known_endpoints.read().await;
+        for &sid in &seed_ids {
+            if sid != node.node_id && known.contains_key(&sid) {
+                targets.insert(sid);
+            }
+        }
+    }
+    for p in targets {
         let node_c = node.clone();
-        let mc = msg.clone();
+        let msgs_c: Vec<GenesisReady> = all_msgs
+            .iter()
+            .filter(|m| m.seed_node_id != p)
+            .cloned()
+            .collect();
+        if msgs_c.is_empty() {
+            continue;
+        }
         tokio::spawn(async move {
             if let Ok(conn) = get_or_connect_peer(node_c, p, None).await {
-                let _ = send_one_way_typed_timeout(
-                    &conn,
-                    TAG_GENESIS_READY,
-                    &mc,
-                    Duration::from_secs(3),
-                )
-                .await;
+                for mc in msgs_c {
+                    let _ = send_one_way_typed_timeout(
+                        &conn,
+                        TAG_GENESIS_READY,
+                        &mc,
+                        Duration::from_secs(3),
+                    )
+                    .await;
+                }
             }
         });
     }
@@ -597,6 +621,7 @@ pub(in crate::p2p) async fn submit_tx_envelope_inner(
                 let push_c = da_push.clone();
                 tokio::spawn(async move {
                     if let Ok(conn) = get_or_connect_peer(node_c, target, None).await
+                        && crate::p2p::direct_path::ensure_direct_path_before_send(&conn).is_ok()
                         && let Ok((mut send, mut recv)) = conn.open_bi().await
                         && write_typed_frame_timeout(
                             &mut send,
@@ -764,6 +789,7 @@ pub(in crate::p2p) async fn submit_tx_envelope_inner(
             let push_c = da_push.clone();
             tokio::spawn(async move {
                 if let Ok(conn) = get_or_connect_peer(node_c.clone(), arch, None).await
+                    && crate::p2p::direct_path::ensure_direct_path_before_send(&conn).is_ok()
                     && let Ok((mut send, mut recv)) = conn.open_bi().await
                     && write_typed_frame_timeout(
                         &mut send,

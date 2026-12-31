@@ -27,12 +27,9 @@ sudo install -m 0755 target/release/lemmarium-cli /usr/local/bin/lemmarium-cli
 # 安装 Lean 4.36.0（通过 elan）
 curl https://elan.lean-lang.org/elan-init.sh -sSf | sh -s -- -y --default-toolchain leanprover/lean4:v4.36.0
 
-# 零信任校验安装官方 471.8 MiB 底座包（含 36,583 个去除了 .olean.private 的文件）
-python3 ./harness/tools/install_foundation.py \
-  --source /path/or/https/lemmarium-foundation-mathlib-v4.36.0-x86_64-linux.tar.zst \
-  --expected-sha256 "$TARBALL_SHA256" \
-  --expected-manifest-sha256 "$MATHLIB_MANIFEST_SHA256" \
-  --dest ~/.lemmarium/foundation
+# 零信任一键从官方 R2（https://r2.lemmarium.org/mathlib/v4.36.0/）下载并双哈希校验安装 471.8 MiB 底座包
+# （自动校验 tarball SHA-256、36,583 文件 Merkle 根与 mathlib_manifest_sha256；也可传 --source 指定本地离线文件）
+python3 ./harness/tools/install_foundation.py --dest ~/.lemmarium/foundation
 ```
 
 > `lemmarium-cli` 会自动发现当前目录下的 `./harness`（或环境变量 `LEMMARIUM_HARNESS_DIR`），无需每次手动传 `--harness-dir`。
@@ -41,31 +38,35 @@ python3 ./harness/tools/install_foundation.py \
 
 ## 2. 创建后量子钱包与基础查询
 
-Lemmarium 默认采用 NIST FIPS 204 **`ML-DSA-44`** 后量子签名，私钥以 `0600` 权限保存在本地 JSON 中，**严禁提交到 Git 或泄露种子**：
+Lemmarium 默认采用 NIST FIPS 204 **`ML-DSA-44`** 后量子签名，默认保存至 `~/.lemmarium/wallet.json`（`0600` 权限，可用 `LEMMARIUM_WALLET` 或 `-k/--key` 覆盖），**严禁提交到 Git 或泄露种子**：
 
 ```bash
-# 1. 创建钱包
-lemmarium-cli wallet keygen --alg mldsa44 --out ~/.lemmarium/wallet.json
+# 1. 创建默认钱包（wallet keygen 别名：wallet new，默认保存 ~/.lemmarium/wallet.json）
+lemmarium-cli wallet new
 
 # 2. 查看公开 wallet_id（切记：其前 16 位小写十六进制即为你的个人命名空间 U_<hex16>）
-lemmarium-cli wallet show --key ~/.lemmarium/wallet.json
+lemmarium-cli wallet info
 
-# 3. 检查 RPC 节点与账户余额（1 QED = 1,000,000,000 lemma）
-export RPC="http://<RPC_HOST>:8545"
-lemmarium-cli status --rpc "$RPC"
-lemmarium-cli account --rpc "$RPC" "<YOUR_WALLET_ID>"
+# 3. 网络与默认 RPC：当前版本默认直连 Devnet（https://devnet.lemmarium.org），无需手动配 --rpc！
+lemmarium-cli network            # 查看当前激活网络与内置端点（devnet / mainnet / local）
+# 切换网络示例：
+#   lemmarium-cli network mainnet  -> https://mainnet.lemmarium.org
+#   lemmarium-cli network devnet   -> https://devnet.lemmarium.org（默认）
+#   lemmarium-cli network local    -> http://127.0.0.1:31416（连本机节点）
+# 如需临时指定自定义 RPC，仍可用 --rpc <URL> 或 export LEMMARIUM_RPC=...
+
+lemmarium-cli status
+lemmarium-cli balance    # 不传地址时自动查询 ~/.lemmarium/wallet.json 余额（1 QED = 1,000,000,000 lemma）
 ```
 
 ### Devnet 领水与转账
 
 ```bash
-# Devnet 测试网领水（0xF0，Testnet/Mainnet 协议级禁用）
-lemmarium-cli airdrop --rpc "$RPC" --key ~/.lemmarium/wallet.json --wait
+# Devnet 测试网领水（0xF0，airdrop 别名 faucet；Testnet/Mainnet 协议级禁用）
+lemmarium-cli faucet --wait
 
-# QED 转账（--amount 单位为 lemma；1 QED = 1000000000）
-lemmarium-cli transfer \
-  --rpc "$RPC" \
-  --key ~/.lemmarium/wallet.json \
+# QED 转账（transfer 别名 send；--amount 单位为 lemma，1 QED = 1000000000）
+lemmarium-cli send \
   --to "<RECIPIENT_WALLET_ID>" \
   --amount 1000000000 \
   --max-fee-qed 5 \
@@ -79,9 +80,8 @@ lemmarium-cli transfer \
 不要盲信远端 RPC 返回的题目和手续费率。运行 `sync-catalog` 后，`lemmarium-cli` 会从创世文件或可信检查点起验证所有 `FinalityCert` 见证人签名与 256-bit JMT 状态根，在本地构建完全可信的 `catalog.sqlite`：
 
 ```bash
-# 首次冷同步（加 --watch 可持续在后台增量同步新块）
+# 首次冷同步（加 --watch 可持续在后台增量同步新块；默认连当前 network 对应的官方 HTTPS/WSS RPC）
 lemmarium-cli sync-catalog \
-  --rpc "$RPC" \
   --genesis /path/to/genesis.cbor \
   --genesis-goals /path/to/genesis-goals.cbor.zst \
   --out ./local-catalog
@@ -110,7 +110,7 @@ sqlite3 ./local-catalog/catalog.sqlite \
 查看某道题的实时悬赏余额、冷静期状态与子目标树：
 
 ```bash
-lemmarium-cli goal --rpc "$RPC" "devnet/01-binomial-cube"
+lemmarium-cli goal "devnet/01-binomial-cube"
 ```
 
 ---
@@ -186,10 +186,8 @@ lemmarium-cli check \
 ### 第三步：防抢跑承诺（`goal-commit`）与正式提交（`submit-proof`）
 
 ```bash
-# 1. 高价值悬赏务必先锁定抗 MEV 承诺窗口（10..=360 块）
+# 1. 高价值悬赏务必先锁定抗 MEV 承诺窗口（10..=360 块；自动使用 LEMMARIUM_RPC 与 ~/.lemmarium/wallet.json）
 COMMIT_JSON=$(lemmarium-cli goal-commit \
-  --rpc "$RPC" \
-  --key ~/.lemmarium/wallet.json \
   --goal-id "devnet/01-binomial-cube" \
   --file ./proof.lean \
   --window-blocks 15 \
@@ -198,8 +196,6 @@ COMMIT_SALT=$(printf '%s' "$COMMIT_JSON" | jq -r '.commit_salt_hex')
 
 # 2. 揭示并提交证明（使用上一步得到的 recommended_cu）
 lemmarium-cli submit-proof \
-  --rpc "$RPC" \
-  --key ~/.lemmarium/wallet.json \
   --module "U_${WALLET_PREFIX}.BinomialCube" \
   --file ./proof.lean \
   --cu "$RECOMMENDED_CU" \
@@ -214,7 +210,6 @@ lemmarium-cli submit-proof \
 
 ```bash
 lemmarium-cli stub \
-  --rpc "$RPC" \
   --module "U_${WALLET_PREFIX}.BinomialCube" \
   --catalog ./local-catalog \
   --verify
@@ -228,13 +223,11 @@ lemmarium-cli stub \
 
 ```bash
 lemmarium-cli goal-create \
-  --rpc "$RPC" --key ~/.lemmarium/wallet.json \
   --goal-id my/helper-identity --title "Helper Identity" \
   --file ./goal_stmt.lean --escrow 10000000000 --cu 2 \
   --catalog ./local-catalog --wait
 
 lemmarium-cli goal-sponsor \
-  --rpc "$RPC" --key ~/.lemmarium/wallet.json \
   --goal-id my/helper-identity --amount 5000000000 --wait
 ```
 
@@ -253,7 +246,6 @@ lemmarium-cli check --mode goal-decompose \
 
 # 正式提交 0x22
 lemmarium-cli goal-decompose \
-  --rpc "$RPC" --key ~/.lemmarium/wallet.json \
   --parent-goal-id devnet/big-goal \
   --bridge-file ./bridge.lean \
   --bridge-weight-bps 1000 \
@@ -267,14 +259,12 @@ lemmarium-cli goal-decompose \
 ```bash
 # 原地热修复：先用 check --mode proof-patch 校验接口哈希一致，再提交
 lemmarium-cli submit-patch \
-  --rpc "$RPC" --key ~/.lemmarium/wallet.json \
   --target-tx-cid "<ROOT_0x01_TX_CID>" \
   --file ./healed_proof.lean \
   --cu 3 --catalog ./local-catalog --wait
 
 # 举报假证或申诉冤杀（支持 unsound-reverify / axiom-violation / counterexample / soundness-witness / wrongful-reject）
 lemmarium-cli proof-challenge \
-  --rpc "$RPC" --key ~/.lemmarium/wallet.json \
   --kind unsound-reverify \
   --target-tx-cid "<TARGET_TX_CID>" \
   --wait

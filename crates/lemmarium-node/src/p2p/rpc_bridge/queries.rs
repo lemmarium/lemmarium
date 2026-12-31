@@ -183,6 +183,7 @@ impl LiveNodeHandle {
             blocks_committed: m.blocks_committed.load(Ordering::Relaxed),
             handshakes_ok: m.handshakes_ok.load(Ordering::Relaxed),
             handshakes_rejected: m.handshakes_rejected.load(Ordering::Relaxed),
+            relay_only_rejected: m.relay_only_rejected.load(Ordering::Relaxed),
             shards_pushed_ok: m.shards_pushed_ok.load(Ordering::Relaxed),
             shards_rejected_invalid: m.shards_rejected_invalid.load(Ordering::Relaxed),
             shard_pulls_sent: m.shard_pulls_sent.load(Ordering::Relaxed),

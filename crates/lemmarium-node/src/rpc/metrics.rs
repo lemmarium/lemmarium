@@ -318,6 +318,12 @@ pub fn render_prometheus_metrics(s: &PrometheusMetricsSnapshot) -> String {
     );
     push_counter(
         &mut out,
+        "lemmarium_p2p_relay_only_rejected_total",
+        "Total P2P connections rejected or closed for failing direct-path-only enforcement",
+        s.relay_only_rejected,
+    );
+    push_counter(
+        &mut out,
         "lemmarium_s2d_shards_pushed_ok_total",
         "Total valid S2d RS-FEC shards ingested",
         s.shards_pushed_ok,

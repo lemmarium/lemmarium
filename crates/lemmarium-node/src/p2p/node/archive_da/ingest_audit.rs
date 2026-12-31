@@ -737,6 +737,7 @@ pub(super) async fn send_want_tx_records(
     conn: &Connection,
     req: &WantTxRecord,
 ) -> Result<Result<TxRecordResponse, StreamStatus>, String> {
+    crate::p2p::direct_path::ensure_direct_path_before_send(conn)?;
     node.metrics
         .tx_record_pulls_0x70
         .fetch_add(1, Ordering::Relaxed);
@@ -763,6 +764,7 @@ pub(super) async fn send_want_source(
     tx_cid: Hash32,
     blob_index: u16,
 ) -> Result<Result<SourceResponse, StreamStatus>, String> {
+    crate::p2p::direct_path::ensure_direct_path_before_send(conn)?;
     node.metrics
         .source_pulls_0x72
         .fetch_add(1, Ordering::Relaxed);

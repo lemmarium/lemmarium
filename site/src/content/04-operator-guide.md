@@ -8,7 +8,7 @@
 
 ## 1. 认证环境与硬件选型
 
-> **强制平台要求 (`SPEC-02 §2.2.1`)**：所有参与共识与验真的节点必须运行在 **`x86_64-unknown-linux-gnu`**（推荐 Ubuntu 22.04/24.04 LTS、Debian 12/13，或开启了 `[boot] systemd=true` 的 WSL2 x86_64 Linux）。
+> **强制平台要求 (`SPEC-02 §2.2.1`)**：所有参与共识与验真的节点必须运行在 **`x86_64-unknown-linux-gnu`**（推荐 **Ubuntu 26.04 LTS KVM 虚拟机或开启了 `[boot] systemd=true` 的 WSL2 `x86_64` Linux**）。
 
 | 节点角色 | CPU（`x86_64` 高单核 IPC） | 内存 (RAM) | 磁盘 (NVMe SSD) | 内存与通道配置说明 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -16,10 +16,10 @@
 | **生产热验证节点 (Hot)** | 4–8 核 | **8–16 GiB**（底线 8 GiB） | 100 GiB+ | 含 `bwrap + lmr-seccomp-v1 + cgroup v2`；仅在 `16+ GiB` 服务器上显式调高 `--verify-lanes` |
 | **生产归档节点 (Archive DA)** | 4–8 核 | **8–16 GiB**（推荐 16 GiB） | 250 GiB–1 TB+ | 永久保存源文本 Sector 与 PoRep 证明；若同机跑 `lemmascan` 建议 16 GiB |
 
-**网络端口规划**：
-- **必须放行入站**：**UDP `9000`**（`iroh` QUIC BBRv3 P2P 网络）；
-- **严禁公网暴露**：`--admin-listen 127.0.0.1:8546`（本地管理接口）与 `--metrics-listen 127.0.0.1:9100`；
-- **按需经反代暴露**：`--rpc-listen 127.0.0.1:8545`（若需对外提供 RPC，建议前置 Caddy/Nginx 限流）。
+**专属端口规划（`31415` π 系列，避开以太坊 `8545/8546/9000` 与 Prometheus `9100`）**：
+- **必须放行入站**：**UDP `31415`**（`iroh` QUIC BBRv3 P2P 网络；节点内核已强制禁止经 Relay 传输业务数据，公共 Relay 仅用于 STUN/NAT 打洞信令）；
+- **严禁公网暴露**：`--admin-listen 127.0.0.1:31417`（本地管理接口）与 `--metrics-listen 127.0.0.1:31418`；
+- **按需经反代暴露**：`--rpc-listen 127.0.0.1:31416`（若需对外提供 RPC，建议前置 Caddy/Nginx 限流）。
 
 ---
 
@@ -43,16 +43,12 @@ cargo build --release --locked --bin lemmarium-node --bin lemmarium-cli
 
 ## 3. 零信任安装 Stripped Mathlib v4.36.0 底座包
 
-官方发布物 `lemmarium-foundation-mathlib-v4.36.0-x86_64-linux.tar.zst`（经 `zstd --ultra -22` 压缩后仅 **`471.8 MiB`**，解压展开为 `2.14 GiB`、`36,583` 个不含 `.olean.private` 的只读文件，内含 `Lemmarium.*.olean` 验证器）。
+官方发布物已托管在 Cloudflare R2（`https://r2.lemmarium.org/mathlib/v4.36.0/lemmarium-foundation-mathlib-v4.36.0-x86_64-linux.tar.zst`，经 `zstd --ultra -22` 压缩后仅 **`471.8 MiB`**，解压展开为 `2.14 GiB`、`36,583` 个不含 `.olean.private` 的只读文件，内含 `Lemmarium.*.olean` 验证器）。
 
-使用内置原子安装脚本校验压缩包 SHA-256、逐文件哈希与 `files_merkle_root` 后再切换至目标目录：
+使用内置原子安装脚本即可**一行命令**从 `r2.lemmarium.org` 拉取并自动校验锁定压缩包 SHA-256（`dce0392c...`）、逐文件哈希与 `files_merkle_root`（`mathlib_manifest_sha256 = d6eb8e72...`）后原子切换至目标目录（如使用离线包可额外加 `--source /path/to/file.tar.zst`）：
 
 ```bash
-python3 ./harness/tools/install_foundation.py \
-  --source /path/or/https/lemmarium-foundation-mathlib-v4.36.0-x86_64-linux.tar.zst \
-  --expected-sha256 "$TARBALL_SHA256" \
-  --expected-manifest-sha256 "$MATHLIB_MANIFEST_SHA256" \
-  --dest /var/lib/lemmarium/foundation
+python3 ./harness/tools/install_foundation.py --dest /var/lib/lemmarium/foundation
 ```
 
 之后随时可以离线复验底座完整性：
@@ -81,20 +77,31 @@ python3 ./harness/tools/install_foundation.py \
 
 ---
 
-## 5. 使用 `systemd` 一键部署并启动守护进程
+## 5. 一键部署并启动守护进程
+
+### 方式 A：分发包极简一键安装（Devnet 推荐）
+
+如果协调方已通过 `lemmarium-node init-devnet` + `deploy/scripts/pack_devnet_kit.sh` 打包分发包（轻量包仅约 30 MiB，安装时自动从 `https://r2.lemmarium.org/mathlib/v4.36.0/` 拉取并双哈希校验底座；亦支持含本地底座的全离线大包），解压后只需一行命令：
 
 ```bash
-# 生产服务器系统模式（自动创建 lemmarium 系统用户、/etc/lemmarium/node.env 与加固 systemd unit）
+tar -xf lemmarium-devnet1-kit.tar && cd lemmarium-devnet1-kit
+sudo ./setup.sh --key ../seed-1.key.json --archive   # 普通热节点去掉 --archive
+```
+
+### 方式 B：从源码手动 `systemd` 部署
+
+```bash
+# 生产服务器系统模式（自动创建 lemmarium 用户、自动从 r2.lemmarium.org 拉取并验签底座、写入加固 systemd unit）
 sudo bash deploy/scripts/install_node.sh \
   --mode system \
   --network devnet \
   --node-bin ./target/release/lemmarium-node \
+  --cli-bin ./target/release/lemmarium-cli \
   --harness-dir ./harness \
-  --foundation-tarball ./lemmarium-foundation-mathlib-v4.36.0-x86_64-linux.tar.zst \
-  --archive   # 标准热节点请去掉 --archive
+  --archive   # 标准热节点请去掉 --archive；离线安装可加 --foundation-tarball ./file.tar.zst
 ```
 
-将目标网络的创世文件包（`genesis.cbor`、`genesis-goals.cbor.zst`、`bootstrap.toml`）复制到 `/etc/lemmarium/`，检查 `/etc/lemmarium/node.env`（确认 `--bind 0.0.0.0:9000`、`--verify-lanes 1`、`--use-bwrap --use-cgroup`），然后启动：
+将目标网络的创世文件包（`genesis.cbor`、`genesis.json`、`genesis-goals.cbor.zst`、`bootstrap.toml`，`bootstrap.toml` 支持直接写常驻入口域名如 `seed0.devnet.lemmarium.org:31415`）复制到 `/etc/lemmarium/`，检查 `/etc/lemmarium/node.env`（默认 `0.0.0.0:31415` / `127.0.0.1:31416` / `127.0.0.1:31417`），然后启动：
 
 ```bash
 sudo systemctl enable --now lemmarium-node
@@ -104,33 +111,37 @@ sudo journalctl -u lemmarium-node -f
 ### 日常健康巡检
 
 ```bash
-# 探针脚本（可接入 cron 或监控告警）
+# 探针脚本（默认连 http://127.0.0.1:31416，可接入 cron 或监控告警）
 bash deploy/scripts/healthcheck.sh \
-  --rpc-url http://127.0.0.1:8545 \
   --data-dir /var/lib/lemmarium/data \
   --min-peers 1 --min-height 1
 
-# 通过仅限回环的 Admin RPC 查看本机节点身份、同步高度与 Peer 状态
-lemmarium-cli admin \
-  --admin-rpc http://127.0.0.1:8546 \
-  --token-file /var/lib/lemmarium/data/webui.token \
-  info
+# 通过仅限回环的 Admin RPC 查看本机节点身份与 Peer（自动发现 127.0.0.1:31417 与 webui.token）
+sudo lemmarium-cli admin info
+sudo lemmarium-cli admin peers
+
+# 若要在节点服务器上让 lemmarium-cli 默认查询本机 Public RPC（127.0.0.1:31416），可切换：
+lemmarium-cli network local   # 切回官方公共 Devnet 入口：lemmarium-cli network devnet
 ```
 
 ---
 
-## 6. 免许可质押并网（冷热分离 `0x11 NODE_BOND`）
+## 6. 免许可质押并网（`0x11 NODE_BOND`）
 
-> **安全红线**：永远不要把存有 QED 的资金钱包私钥 `wallet.json` 上传到公网验证节点！
+> **生产安全红线（Testnet / Mainnet）**：永远不要把存有真实资产的 `wallet.json` 私钥上传到公网验证节点！
 
-等待节点同步追平至网络最新区块高度后，按以下三步完成冷热分离注册（创世底仓门槛为 **`25 QED`**）：
+等待节点同步追平至网络最新区块高度后：
+
+- **Devnet 单机快速一步入席**（使用默认 `~/.lemmarium/wallet.json` 与自动发现的本机 `webui.token`）：
+  ```bash
+  lemmarium-cli wallet new && lemmarium-cli faucet --wait
+  sudo lemmarium-cli bond            # 普通验证节点（Archive DA 加 --archive）
+  ```
+- **Testnet / Mainnet 生产冷热分离注册**（创世底仓门槛 **`25 QED`**）：
 
 ```bash
 # 步骤 1（在节点服务器上执行）：签发不含任何私钥的公开注册凭证 reg.json
-lemmarium-cli admin \
-  --admin-rpc http://127.0.0.1:8546 \
-  --token-file /var/lib/lemmarium/data/webui.token \
-  sign-register \
+sudo lemmarium-cli admin sign-register \
   --funder "<FUNDER_WALLET_ID>" \
   --reward-wallet "<REWARD_WALLET_ID>" \
   --archive false \
@@ -138,10 +149,9 @@ lemmarium-cli admin \
 
 # 步骤 2：把 /tmp/reg.json 传回你本地存有 wallet.json 的机器
 
-# 步骤 3（在本地钱包机器上执行）：提交 0x11 NODE_BOND（自动采用协议当前底仓门槛）
+# 步骤 3（在本地钱包机器上执行）：提交 0x11 NODE_BOND（自动按当前 network 默认 RPC 与底仓门槛执行）
+# 若为 Mainnet，先执行一次：lemmarium-cli network mainnet
 lemmarium-cli node-bond \
-  --rpc "$PUBLIC_RPC" \
-  --key ~/.lemmarium/wallet.json \
   --reg-spec ./reg.json \
   --wait
 ```
@@ -156,16 +166,10 @@ lemmarium-cli node-bond \
 
 ```bash
 # 发起优雅退网（停止后续排班，24 小时冷静锁仓结束后底仓自动退还至 reward_wallet）
-lemmarium-cli admin \
-  --admin-rpc http://127.0.0.1:8546 \
-  --token-file /var/lib/lemmarium/data/webui.token \
-  leave
+sudo lemmarium-cli admin leave
 
 # 若改变主意取消退网，或在线切换 Archive 归档声明，可发送心跳：
-lemmarium-cli admin \
-  --admin-rpc http://127.0.0.1:8546 \
-  --token-file /var/lib/lemmarium/data/webui.token \
-  heartbeat --archive true
+sudo lemmarium-cli admin heartbeat --archive true
 ```
 
 ---

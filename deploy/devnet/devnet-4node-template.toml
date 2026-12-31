@@ -1,24 +1,34 @@
 # Lemmarium Devnet 4-Node Ceremony Template (`SPEC-01 §5.1 / §5.3`)
 #
-# Quick local / LAN Devnet ignition (generates fresh CSPRNG 0600 keys under <out>/nodes/):
+# Tip: For a 1-line public Devnet 4-node ceremony with a single fixed DNS entrypoint
+# (no TOML editing required), use:
+#   lemmarium-node init-devnet \
+#     --entrypoint seed0.devnet.lemmarium.org \
+#     --manifest /var/lib/lemmarium/foundation/foundation-manifest.json \
+#     --goals-dir deploy/devnet/goals
+#
+# Quick local / LAN Devnet ignition from this TOML (generates fresh CSPRNG 0600 keys under <out>/nodes/):
 #   lemmarium-node init-network \
-#     --spec deploy/devnet/devnet-4node-template.toml \
-#     --out ./devnet-bundle \
-#     --generate-keys
+#     -s deploy/devnet/devnet-4node-template.toml \
+#     -o ./devnet-bundle \
+#     -g
 #
 # Multi-party operator ceremony (zero centralized private keys):
 #   1. Each operator runs locally:
 #        lemmarium-node keygen --data-dir /var/lib/lemmarium/data --archive \
-#          --direct-addr <PUBLIC_IP>:9000 --out-pub val-0.pub.json
+#          --direct-addr <PUBLIC_IP>:31415 --out-pub val-0.pub.json
 #   2. Replace each `[[nodes]]` entry below with `pubkey_file = "operators/val-0.pub.json"`,
 #      replace `mathlib_manifest_sha256` with the pinned value from `foundation-manifest.json`,
-#      and run `lemmarium-node init-network --spec ... --out ./devnet-bundle` (WITHOUT `--generate-keys`).
+#      and run `lemmarium-node init-network -s ... -o ./devnet-bundle` (WITHOUT `-g`).
 
 network = "devnet"
 initial_foundation = "mathlib-v4.36.0"
 
-# Replace with `mathlib_manifest_sha256` output by `tools/package_foundation.py` (or use `mathlib_manifest_file`)
-mathlib_manifest_sha256 = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+# Pinned `mathlib_manifest_sha256` for official Stripped Mathlib v4.36.0 on `https://r2.lemmarium.org/mathlib/v4.36.0/`
+mathlib_manifest_sha256 = "sha256:d6eb8e7211d2fe816e2fda3b84ad374cdcf4b90827a6a6829cf46e39619d5c8e"
+mathlib_mirrors = [
+  "https://r2.lemmarium.org/mathlib/v4.36.0/",
+]
 
 allow_public_iroh_relays = false
 iroh_relays = []

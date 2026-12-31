@@ -1029,6 +1029,7 @@ pub(super) async fn send_want_shard(
     header_hash: Hash32,
     shard_index: u8,
 ) -> Result<Result<BlockShardPush, StreamStatus>, String> {
+    crate::p2p::direct_path::ensure_direct_path_before_send(conn)?;
     // Split status-header timeout (3.0s: fast dead-peer detection without false positives on loaded
     // 1000ms links!) from 256 KiB payload read timeout (8.0s).
     let (mut send, mut recv) = tokio::time::timeout(Duration::from_secs(3), conn.open_bi())

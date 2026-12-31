@@ -2038,3 +2038,99 @@ async fn audit_09_social_recovery_halt_resume_fresh_replay_and_chained_second_re
     recovered.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn single_entrypoint_star_converges_to_direct_mesh_and_ignites_4_of_4_testnet() {
+    let keys: Vec<TestKeys> = (0..4).map(|i| make_keys(0xB0 + i)).collect();
+    let genesis = make_genesis(Network::Testnet, &keys, &[], 0x5A);
+    let params = ProtocolParams::mainnet_v1();
+
+    // 1. `seed-0` boots FIRST as the sole permanent public entrypoint:
+    //    empty `MemoryLookup` and empty `bootstrap_gossip_peers` (knows ZERO peers ahead of time!).
+    let seed0_lookup = MemoryLookup::new();
+    let seed0 = LiveP2pNode::start(
+        make_cfg(
+            genesis.clone(),
+            Vec::new(),
+            params.clone(),
+            &keys[0],
+            None,
+            seed0_lookup,
+            Some(3),
+        ),
+        vec![],
+    )
+    .await
+    .expect("seed-0 must start cleanly");
+    let seed0_nid = seed0.node_id();
+    let seed0_ep = seed0.endpoint_id();
+    let seed0_addr = seed0.endpoint_addr();
+
+    // 2. `seed-1..3` boot knowing ONLY `seed-0` (zero prior knowledge of each other's EndpointId or IP!).
+    let mut others = Vec::new();
+    for k in &keys[1..4] {
+        let lk = MemoryLookup::new();
+        lk.add_endpoint_info(seed0_addr.clone());
+        let n = LiveP2pNode::start(
+            make_cfg(
+                genesis.clone(),
+                Vec::new(),
+                params.clone(),
+                k,
+                None,
+                lk,
+                Some(3),
+            ),
+            vec![seed0_ep],
+        )
+        .await
+        .expect("seed-k must start cleanly");
+        n.connect_peer(seed0_nid, seed0_ep)
+            .await
+            .expect("seed-k must connect directly to seed-0");
+        others.push(n);
+    }
+
+    let mut all_nodes = vec![seed0];
+    all_nodes.extend(others);
+
+    // 3. Wait for star -> direct-UDP mesh discovery + automatic 4-of-4 `0x60 GENESIS_READY` ignition
+    //    + live BFT block commitment across all 4 nodes!
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let min_h = all_nodes.iter().map(LiveP2pNode::latest_height).min().unwrap_or(0);
+        if min_h >= 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "single-entrypoint star failed to converge & ignite 4-of-4 Testnet: heights={:?}, peers={:?}",
+            all_nodes.iter().map(LiveP2pNode::latest_height).collect::<Vec<_>>(),
+            futures_util::future::join_all(all_nodes.iter().map(|n| n.metrics_snapshot()))
+                .await
+                .into_iter()
+                .map(|m| (m.connected_peers, m.genesis_ready_received, m.peer_dir_records_learned))
+                .collect::<Vec<_>>()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let ref_roots = all_nodes[0].state_roots();
+    for (idx, n) in all_nodes.iter().enumerate() {
+        assert!(n.latest_height() >= 2, "node {idx} height < 2");
+        assert_eq!(n.state_roots(), ref_roots, "node {idx} state_roots diverged");
+        let snap = n.metrics_snapshot().await;
+        assert_eq!(
+            snap.relay_only_rejected, 0,
+            "node {idx} must have 0 relay-only rejections on direct UDP mesh"
+        );
+        assert_eq!(
+            snap.connected_peers, 3,
+            "node {idx} must have converged from 1-peer star to full 3-peer direct mesh"
+        );
+    }
+
+    for n in all_nodes {
+        n.shutdown().await;
+    }
+}

@@ -13,7 +13,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use clap::Args;
@@ -21,6 +20,7 @@ use iroh::{EndpointId, RelayUrl};
 use lemmarium_crypto::{
     AuthPubKey, Hash32, SIG_ALG_ED25519, SIG_ALG_ML_DSA_44, SeedPubKey, sha256,
 };
+use lemmarium_node::admin::{write_restricted_file, zeroize_bytes};
 use lemmarium_node::archive::encode_genesis_goals_zstd;
 use lemmarium_node::rpc::strict_json::parse_hash32_str;
 use lemmarium_node::wal::atomic_write_file;
@@ -38,14 +38,15 @@ use serde_json::Value as JsonValue;
 
 use super::KeyAlgArg;
 use super::keys::{
-    TomlValue, load_bootstrap_config, load_genesis_file, load_genesis_goals_file,
+    TomlValue, load_bootstrap_config_syntax_only, load_genesis_file, load_genesis_goals_file,
     load_or_create_node_keys, parse_hex_bytes, parse_network_str, parse_network_u64,
-    parse_prefixed_hash32, parse_toml_document, read_file_bounded,
+    parse_prefixed_hash32, parse_toml_document, read_file_bounded, validate_bootstrap_addr_str,
 };
 
 const MAX_NETWORK_SPEC_BYTES: usize = 512 * 1024;
 const MAX_GOAL_LEAN_FILE_BYTES: usize = 256 * 1024;
 const MAX_PUBKEY_JSON_BYTES: usize = 64 * 1024;
+pub(crate) const DEFAULT_P2P_PORT: u16 = 31415;
 
 /// CLI arguments for `lemmarium-node keygen`.
 #[derive(Args, Debug, Clone)]
@@ -70,9 +71,10 @@ pub(crate) struct KeygenArgs {
     #[arg(long)]
     pub(crate) archive: bool,
 
-    /// Repeatable public UDP `IP:PORT` addresses for `bootstrap.toml` `direct_addrs`
+    /// Repeatable public UDP `IP:PORT` or DNS `hostname:PORT` addresses for `bootstrap.toml` `direct_addrs`
+    /// (optional — only needed for permanent public bootstrap entrypoints; regular nodes can omit this!)
     #[arg(long = "direct-addr")]
-    pub(crate) direct_addrs: Vec<SocketAddr>,
+    pub(crate) direct_addrs: Vec<String>,
 
     /// Optional output path to write the public-only JSON descriptor (NEVER writes secret seeds)
     #[arg(long)]
@@ -83,21 +85,84 @@ pub(crate) struct KeygenArgs {
 #[derive(Args, Debug, Clone)]
 pub(crate) struct InitNetworkArgs {
     /// Path to the network ceremony TOML specification file
-    #[arg(long)]
+    #[arg(short = 's', long, default_value = "network-spec.toml")]
     pub(crate) spec: PathBuf,
 
     /// Output directory where `genesis.cbor`, `genesis.json`, `genesis-goals.cbor.zst`,
     /// `bootstrap.toml`, and `network-manifest.json` will be written
-    #[arg(long)]
+    #[arg(short = 'o', long, default_value = "./genesis")]
     pub(crate) out: PathBuf,
 
     /// Generate fresh CSPRNG `0600` `<out>/nodes/<name>/keys/node.key.json` for nodes without
     /// external `pubkey_file` / inline pubkeys (Devnet/Testnet staging ONLY; forbidden on Mainnet)
-    #[arg(long)]
+    #[arg(short = 'g', long)]
     pub(crate) generate_keys: bool,
 
     /// Allow overwriting existing genesis artifacts inside `--out`
+    #[arg(short = 'f', long)]
+    pub(crate) force: bool,
+}
+
+/// Human-friendly one-line CLI arguments for `lemmarium-node init-devnet`.
+///
+/// Eliminates hand-writing 40-line TOML specs: writes `<out>/network-spec.toml`, public-only
+/// `<out>/genesis/*` (zero private keys!), and separated `0600` `<out>/keys/seed-*.key.json`.
+#[derive(Args, Debug, Clone)]
+pub(crate) struct InitDevnetArgs {
+    /// Permanent public entrypoint (`HOST[:PORT]` or `IP[:PORT]`, default port `31415`) for `seed-0`
+    #[arg(short = 'e', long, default_value = "127.0.0.1:31415")]
+    pub(crate) entrypoint: String,
+
+    /// Path to `foundation-manifest-*.json` (auto-reads `mathlib_manifest_sha256`; auto-detected if in CWD)
+    #[arg(short = 'm', long)]
+    pub(crate) manifest: Option<PathBuf>,
+
+    /// Explicit 64-hex `mathlib_manifest_sha256` (alternative to `--manifest`)
     #[arg(long)]
+    pub(crate) manifest_sha256: Option<String>,
+
+    /// Initial Lean/Mathlib foundation ID
+    #[arg(long, default_value = "mathlib-v4.36.0")]
+    pub(crate) foundation: String,
+
+    /// Total genesis seed validators (default `4` for real 3/4 BFT; requires `--single-node` if `< 4`)
+    #[arg(short = 'n', long, default_value_t = 4)]
+    pub(crate) nodes: usize,
+
+    /// Number of initial Archive DA seeds (`seed-0 .. seed-(archives-1)`, default `2`)
+    #[arg(long, default_value_t = 2)]
+    pub(crate) archives: usize,
+
+    /// Allow single-node bootstrap (`allow_single_node_bootstrap = true`; default `false` = real 4-node BFT)
+    #[arg(long)]
+    pub(crate) single_node: bool,
+
+    /// Target block cadence in seconds (`devnet_overrides.block_duration_sec`, default `60`)
+    #[arg(long, default_value_t = 60)]
+    pub(crate) block_time: u64,
+
+    /// Optional directory containing starter `*.lean` goal files (`def GoalStatement`)
+    #[arg(long)]
+    pub(crate) goals_dir: Option<PathBuf>,
+
+    /// Optional public RPC URL recorded in `bootstrap.toml` `default_rpc_urls` (defaults to `https://devnet.lemmarium.org`)
+    #[arg(long)]
+    pub(crate) rpc_url: Option<String>,
+
+    /// Optional Mathlib foundation mirror recorded in `bootstrap.toml` `mathlib_mirrors` (defaults to `https://r2.lemmarium.org/mathlib/v4.36.0/`)
+    #[arg(long)]
+    pub(crate) mathlib_mirror: Option<String>,
+
+    /// Disable public iroh relays (default enabled strictly for STUN/NAT hole-punching signaling; relay data is always forbidden)
+    #[arg(long)]
+    pub(crate) no_public_relays: bool,
+
+    /// Output directory (`<out>/genesis/` public bundle + `<out>/keys/` private `0600` keystores)
+    #[arg(short = 'o', long, default_value = "./devnet-out")]
+    pub(crate) out: PathBuf,
+
+    /// Allow overwriting existing files inside `--out`
+    #[arg(short = 'f', long)]
     pub(crate) force: bool,
 }
 
@@ -117,7 +182,7 @@ pub(crate) struct PublicOperatorIdentity {
     pub(crate) reward_wallet: String,
     pub(crate) is_archive: bool,
     #[serde(default)]
-    pub(crate) direct_addrs: Vec<SocketAddr>,
+    pub(crate) direct_addrs: Vec<String>,
 }
 
 pub(crate) fn run_keygen_cli(args: &KeygenArgs) -> Result<PublicOperatorIdentity, String> {
@@ -138,9 +203,10 @@ pub(crate) fn run_keygen_cli(args: &KeygenArgs) -> Result<PublicOperatorIdentity
     };
 
     let mut direct_addrs = Vec::new();
-    for a in &args.direct_addrs {
-        if !direct_addrs.contains(a) {
-            direct_addrs.push(*a);
+    for (idx, raw) in args.direct_addrs.iter().enumerate() {
+        let norm = validate_bootstrap_addr_str(raw, &format!("--direct-addr[{idx}]"))?;
+        if !direct_addrs.contains(&norm) {
+            direct_addrs.push(norm);
         }
     }
 
@@ -360,7 +426,7 @@ pub(crate) struct ResolvedNodeSummary {
     node_id: String,
     endpoint_id: String,
     reward_wallet: String,
-    direct_addrs: Vec<SocketAddr>,
+    direct_addrs: Vec<String>,
     generated_local_key: bool,
 }
 
@@ -421,18 +487,26 @@ fn write_bootstrap_toml_file(
     }
     out.push('\n');
 
+    // Decouple permanent public bootstrap entrypoints from regular genesis seeds:
+    // if at least one node specifies `direct_addrs` (e.g. a single domain entrypoint like
+    // `seed0.devnet.lemmarium.org:9000`), emit ONLY those public entrypoints in `bootstrap.toml`
+    // while keeping ALL genesis seeds in `genesis.json` / `genesis.cbor`! Other nodes join via
+    // the entrypoint and automatically discover each other over `/lemmarium/peerdir/1`.
+    let has_any_direct_entrypoint = peers.iter().any(|p| !p.direct_addrs.is_empty());
     for p in peers {
-        if p.direct_addrs.is_empty() && iroh_relays.is_empty() && !allow_public_iroh_relays {
+        if p.direct_addrs.is_empty()
+            && (has_any_direct_entrypoint
+                || (iroh_relays.is_empty() && !allow_public_iroh_relays))
+        {
             continue;
         }
-        let addrs_str: Vec<String> = p.direct_addrs.iter().map(ToString::to_string).collect();
         out.push_str(&format!("# {}\n", p.name));
         out.push_str("[[bootstrap_peers]]\n");
         out.push_str(&format!("node_id = \"{}\"\n", p.node_id));
         out.push_str(&format!("endpoint_id = \"{}\"\n", p.endpoint_id));
         out.push_str(&format!(
             "direct_addrs = [{}]\n\n",
-            addrs_str
+            p.direct_addrs
                 .iter()
                 .map(|a| format!("\"{a}\""))
                 .collect::<Vec<_>>()
@@ -711,15 +785,14 @@ pub(crate) fn run_init_network_cli(args: &InitNetworkArgs) -> Result<InitNetwork
             None => true,
         };
 
-        let mut direct_addrs: Vec<SocketAddr> = Vec::new();
+        let mut direct_addrs: Vec<String> = Vec::new();
         if let Some(v) = tbl.get("direct_addrs") {
             for (j, a) in v.as_array(&format!("{ctx}.direct_addrs"))?.iter().enumerate() {
-                let s = a.as_str(&format!("{ctx}.direct_addrs[{j}]"))?;
-                let sa: SocketAddr = s.trim().parse().map_err(|e| {
-                    format!("invalid {ctx}.direct_addrs[{j}] '{s}': {e}")
-                })?;
-                if !direct_addrs.contains(&sa) {
-                    direct_addrs.push(sa);
+                let field = format!("{ctx}.direct_addrs[{j}]");
+                let s = a.as_str(&field)?;
+                let norm = validate_bootstrap_addr_str(s, &field)?;
+                if !direct_addrs.contains(&norm) {
+                    direct_addrs.push(norm);
                 }
             }
         }
@@ -785,7 +858,15 @@ pub(crate) fn run_init_network_cli(args: &InitNetworkArgs) -> Result<InitNetwork
                     None => desc.is_archive,
                 };
                 if direct_addrs.is_empty() {
-                    direct_addrs = desc.direct_addrs;
+                    for (j, raw_addr) in desc.direct_addrs.iter().enumerate() {
+                        let norm = validate_bootstrap_addr_str(
+                            raw_addr,
+                            &format!("{ctx} pubkey_file.direct_addrs[{j}]"),
+                        )?;
+                        if !direct_addrs.contains(&norm) {
+                            direct_addrs.push(norm);
+                        }
+                    }
                 }
                 (auth_pk, seed_pk, ep_id, rw, arch, false)
             } else if has_inline_keys {
@@ -1065,7 +1146,7 @@ pub(crate) fn run_init_network_cli(args: &InitNetworkArgs) -> Result<InitNetwork
     if reloaded_goals != goals {
         return Err("internal parity error: reloaded genesis-goals.cbor.zst mismatch".into());
     }
-    let _ = load_bootstrap_config(&bootstrap_path)?;
+    let _ = load_bootstrap_config_syntax_only(&bootstrap_path)?;
 
     let mut artifacts = BTreeMap::new();
     artifacts.insert("genesis.cbor".into(), hex::encode(sha256(&genesis_cbor)));
@@ -1122,6 +1203,235 @@ pub(crate) fn run_init_network_cli(args: &InitNetworkArgs) -> Result<InitNetwork
     Ok(manifest)
 }
 
+fn normalize_entrypoint_addr(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("--entrypoint cannot be empty".into());
+    }
+    if let Ok(valid) = validate_bootstrap_addr_str(trimmed, "--entrypoint") {
+        return Ok(valid);
+    }
+    let with_port = if let Ok(v6) = trimmed.parse::<std::net::Ipv6Addr>() {
+        format!("[{v6}]:{DEFAULT_P2P_PORT}")
+    } else if !trimmed.contains(':') {
+        format!("{trimmed}:{DEFAULT_P2P_PORT}")
+    } else {
+        trimmed.to_string()
+    };
+    validate_bootstrap_addr_str(&with_port, "--entrypoint")
+}
+
+fn resolve_devnet_manifest_hash(args: &InitDevnetArgs) -> Result<Hash32, String> {
+    if let Some(hex_str) = &args.manifest_sha256 {
+        return parse_prefixed_hash32(hex_str, "--manifest-sha256");
+    }
+    if let Some(path) = &args.manifest {
+        return read_mathlib_manifest_hash_from_file(path);
+    }
+    let default_name = format!("foundation-manifest-{}.json", args.foundation);
+    for cand in [
+        PathBuf::from(&default_name),
+        PathBuf::from("foundation").join(&default_name),
+        PathBuf::from("foundation-manifest.json"),
+    ] {
+        if cand.is_file() {
+            return read_mathlib_manifest_hash_from_file(&cand);
+        }
+    }
+    if args.foundation == "mathlib-v4.36.0" {
+        return parse_hash32_str(
+            OFFICIAL_MATHLIB_V4_36_0_MANIFEST_SHA256,
+            "OFFICIAL_MATHLIB_V4_36_0_MANIFEST_SHA256",
+        );
+    }
+    Err(format!(
+        "missing Mathlib manifest hash: pass --manifest <foundation-manifest.json> or --manifest-sha256 <64-hex> (also checked ./{default_name})"
+    ))
+}
+
+/// Official Cloudflare R2 mirror for Stripped Mathlib v4.36.0 (`SPEC-04 §3.2`).
+pub(crate) const DEFAULT_MATHLIB_MIRROR_URL: &str = "https://r2.lemmarium.org/mathlib/v4.36.0/";
+/// Official pinned `SPEC-04` `mathlib_manifest_sha256` for `mathlib-v4.36.0` on `r2.lemmarium.org`.
+pub(crate) const OFFICIAL_MATHLIB_V4_36_0_MANIFEST_SHA256: &str =
+    "d6eb8e7211d2fe816e2fda3b84ad374cdcf4b90827a6a6829cf46e39619d5c8e";
+
+fn toml_escape_str(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// Human-friendly one-line Devnet initializer (`lemmarium-node init-devnet`):
+/// generates `<out>/network-spec.toml`, public-only `<out>/genesis/*` (zero private keys),
+/// and separated `0600` `<out>/keys/seed-*.key.json`.
+pub(crate) fn run_init_devnet_cli(args: &InitDevnetArgs) -> Result<InitNetworkManifest, String> {
+    if args.nodes == 0 || args.nodes > 64 {
+        return Err(format!("--nodes must be 1..=64, got {}", args.nodes));
+    }
+    if !args.single_node && args.nodes < 4 {
+        return Err(format!(
+            "--nodes {} is below the 4-node BFT floor; pass --nodes 4 (recommended) or --single-node for solo devnet",
+            args.nodes
+        ));
+    }
+    if args.block_time == 0 {
+        return Err("--block-time must be >= 1 second".into());
+    }
+    let entrypoint = normalize_entrypoint_addr(&args.entrypoint)?;
+    let manifest_hash = resolve_devnet_manifest_hash(args)?;
+    let manifest_hex = hex::encode(manifest_hash);
+    let archive_count = args.archives.min(args.nodes);
+
+    let genesis_dir = args.out.join("genesis");
+    let keys_dir = args.out.join("keys");
+    if !args.force && (genesis_dir.join("genesis.json").exists() || keys_dir.exists()) {
+        return Err(format!(
+            "refusing to overwrite existing Devnet output in '{}' (pass -f / --force to overwrite)",
+            args.out.display()
+        ));
+    }
+    fs::create_dir_all(&args.out)
+        .map_err(|e| format!("failed to create {}: {e}", args.out.display()))?;
+
+    let mut spec = String::new();
+    spec.push_str("# Auto-generated by `lemmarium-node init-devnet`\n");
+    spec.push_str("network = \"devnet\"\n");
+    spec.push_str(&format!(
+        "initial_foundation = \"{}\"\n",
+        toml_escape_str(&args.foundation)
+    ));
+    spec.push_str(&format!("mathlib_manifest_sha256 = \"sha256:{manifest_hex}\"\n"));
+    spec.push_str(&format!(
+        "allow_public_iroh_relays = {}\n",
+        !args.no_public_relays
+    ));
+    spec.push_str("iroh_relays = []\n");
+    let rpc_url = args
+        .rpc_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("https://devnet.lemmarium.org");
+    spec.push_str(&format!(
+        "default_rpc_urls = [\"{}\"]\n",
+        toml_escape_str(rpc_url)
+    ));
+    let mathlib_mirror = args
+        .mathlib_mirror
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_MATHLIB_MIRROR_URL);
+    spec.push_str(&format!(
+        "mathlib_mirrors = [\"{}\"]\n",
+        toml_escape_str(mathlib_mirror)
+    ));
+    spec.push_str("\n[devnet_overrides]\n");
+    if args.single_node {
+        spec.push_str("allow_single_node_bootstrap = true\n");
+    }
+    spec.push_str(&format!("block_duration_sec = {}\n", args.block_time));
+    spec.push_str("blocks_per_epoch = 60\n");
+    spec.push_str("lease_expiry_blocks = 30\n");
+    spec.push_str("medium_goal_delay_blocks = 2\n");
+    spec.push_str("flagship_delay_blocks = 3\n");
+    spec.push_str("goal_commit_window_blocks = 5\n");
+    spec.push_str("earned_bond_floor_lemma = 500000000\n\n");
+
+    for i in 0..args.nodes {
+        spec.push_str("[[nodes]]\n");
+        spec.push_str(&format!("name = \"seed-{i}\"\n"));
+        spec.push_str("is_seed = true\n");
+        spec.push_str(&format!("is_archive = {}\n", i < archive_count));
+        if i == 0 {
+            spec.push_str(&format!(
+                "direct_addrs = [\"{}\"]\n",
+                toml_escape_str(&entrypoint)
+            ));
+        }
+        spec.push('\n');
+    }
+
+    if let Some(gdir) = &args.goals_dir {
+        let mut lean_files: Vec<PathBuf> = fs::read_dir(gdir)
+            .map_err(|e| format!("failed to read --goals-dir '{}': {e}", gdir.display()))?
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("lean"))
+            })
+            .collect();
+        lean_files.sort();
+        for path in lean_files {
+            let abs = fs::canonicalize(&path).unwrap_or(path);
+            let stem = abs
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("goal")
+                .replace('_', "-");
+            let title = stem.replace('-', " ");
+            spec.push_str("[[goals]]\n");
+            spec.push_str(&format!("goal_id = \"devnet/{}\"\n", toml_escape_str(&stem)));
+            spec.push_str(&format!("title = \"{}\"\n", toml_escape_str(&title)));
+            spec.push_str("escrow_qed = 10\n");
+            spec.push_str(&format!(
+                "statement_file = \"{}\"\n\n",
+                toml_escape_str(&abs.to_string_lossy())
+            ));
+        }
+    }
+
+    let spec_path = args.out.join("network-spec.toml");
+    atomic_write_file(&spec_path, spec.as_bytes())
+        .map_err(|e| format!("failed to write {}: {e}", spec_path.display()))?;
+
+    let manifest = run_init_network_cli(&InitNetworkArgs {
+        spec: spec_path.clone(),
+        out: genesis_dir.clone(),
+        generate_keys: true,
+        force: args.force,
+    })?;
+
+    // Separate private `0600` keystores out of `genesis/nodes/` into `<out>/keys/seed-*.key.json`
+    // so `<out>/genesis/` is 100% public and safe to copy directly into any shared offline kit!
+    fs::create_dir_all(&keys_dir)
+        .map_err(|e| format!("failed to create {}: {e}", keys_dir.display()))?;
+    for i in 0..args.nodes {
+        let src = genesis_dir
+            .join("nodes")
+            .join(format!("seed-{i}"))
+            .join("keys")
+            .join("node.key.json");
+        let dst = keys_dir.join(format!("seed-{i}.key.json"));
+        let mut raw = fs::read(&src)
+            .map_err(|e| format!("failed to read generated key {}: {e}", src.display()))?;
+        let write_res = write_restricted_file(&dst, &raw);
+        zeroize_bytes(&mut raw);
+        write_res?;
+    }
+    let tmp_nodes_dir = genesis_dir.join("nodes");
+    if tmp_nodes_dir.exists() {
+        fs::remove_dir_all(&tmp_nodes_dir).map_err(|e| {
+            format!(
+                "failed to clean temporary private key directory {}: {e}",
+                tmp_nodes_dir.display()
+            )
+        })?;
+    }
+
+    eprintln!(
+        "\n[init-devnet] Ready! genesis_hash={}\n  Public genesis (ZERO private keys): {}\n  Bootstrap entrypoint:               {}\n  Private 0600 node keys ({} seeds):  {} (seed-0..seed-{} Archive, rest Hot)\n  Next: pack public kit with `genesis/`, DM each seed-k.key.json privately, start seed-0 first.",
+        manifest.genesis_hash,
+        genesis_dir.display(),
+        entrypoint,
+        args.nodes,
+        keys_dir.display(),
+        archive_count.saturating_sub(1),
+    );
+    Ok(manifest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1155,7 +1465,7 @@ mod tests {
                 name: Some(format!("val-{i}")),
                 reward_wallet: None,
                 archive: i % 2 == 0,
-                direct_addrs: vec![format!("127.0.0.1:{}", 19200 + i).parse().unwrap()],
+                direct_addrs: vec![format!("127.0.0.1:{}", 19200 + i)],
                 out_pub: Some(ops_dir.join(format!("val-{i}.pub.json"))),
             };
             let pub_id = run_keygen_cli(&kg).expect("keygen must succeed");
@@ -1354,6 +1664,185 @@ statement = "module\n@[expose] public def GoalStatement : Prop := by sorry\n"
         })
         .expect_err("seed goal containing sorry must be rejected");
         assert!(err.contains("static escape"), "unexpected error: {err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_domain_entrypoint_ceremony_decouples_identity_from_peer_addrs() {
+        let dir = temp_ceremony_dir("single_domain_entrypoint");
+        let ops_dir = dir.join("operators");
+        fs::create_dir_all(&ops_dir).unwrap();
+
+        // seed-0 registers ONLY a DNS domain entrypoint; seed-1..3 run keygen with ZERO direct_addrs!
+        for i in 0..4usize {
+            let direct_addrs = if i == 0 {
+                vec!["Seed0.Devnet.Lemmarium.Invalid:9000".to_string()]
+            } else {
+                Vec::new()
+            };
+            let kg = KeygenArgs {
+                data_dir: ops_dir.join(format!("seed-{i}-data")),
+                alg: KeyAlgArg::Mldsa44,
+                name: Some(format!("seed-{i}")),
+                reward_wallet: None,
+                archive: i < 2,
+                direct_addrs,
+                out_pub: Some(ops_dir.join(format!("seed-{i}.pub.json"))),
+            };
+            let pub_id = run_keygen_cli(&kg).expect("keygen must succeed");
+            if i == 0 {
+                assert_eq!(
+                    pub_id.direct_addrs,
+                    vec!["seed0.devnet.lemmarium.invalid:9000".to_string()]
+                );
+            } else {
+                assert!(pub_id.direct_addrs.is_empty());
+            }
+        }
+
+        let manifest_hash = hex::encode(sha256(b"mathlib-v4.36.0"));
+        let spec_path = dir.join("devnet1-spec.toml");
+        let spec_toml = format!(
+            r#"
+network = "testnet"
+genesis_seed = "sha256:{seed}"
+initial_foundation = "mathlib-v4.36.0"
+mathlib_manifest_sha256 = "sha256:{manifest_hash}"
+allow_public_iroh_relays = true
+iroh_relays = []
+
+[[nodes]]
+name = "seed-0"
+pubkey_file = "operators/seed-0.pub.json"
+
+[[nodes]]
+name = "seed-1"
+pubkey_file = "operators/seed-1.pub.json"
+
+[[nodes]]
+name = "seed-2"
+pubkey_file = "operators/seed-2.pub.json"
+
+[[nodes]]
+name = "seed-3"
+pubkey_file = "operators/seed-3.pub.json"
+"#,
+            seed = hex::encode(sha256(b"devnet1-domain-entrypoint")),
+        );
+        fs::write(&spec_path, spec_toml).unwrap();
+
+        let out_dir = dir.join("dist-devnet1");
+        let manifest = run_init_network_cli(&InitNetworkArgs {
+            spec: spec_path,
+            out: out_dir.clone(),
+            generate_keys: false,
+            force: false,
+        })
+        .expect("single-domain-entrypoint ceremony must succeed offline");
+
+        // 1. Genesis MUST include all 4 seeds with ZERO IPs or domain names!
+        assert_eq!(manifest.seed_count, 4);
+        assert_eq!(manifest.archive_seed_count, 2);
+        let gen_text = fs::read_to_string(out_dir.join("genesis.json")).unwrap();
+        assert!(!gen_text.contains("seed0.devnet.lemmarium.invalid"));
+        let loaded_gen = load_genesis_file(&out_dir.join("genesis.json")).unwrap();
+        assert_eq!(loaded_gen.genesis_seeds.len(), 4);
+
+        // 2. bootstrap.toml MUST emit ONLY seed-0 (the single permanent domain entrypoint)!
+        let boot_text = fs::read_to_string(out_dir.join("bootstrap.toml")).unwrap();
+        assert_eq!(
+            boot_text.matches("[[bootstrap_peers]]").count(),
+            1,
+            "bootstrap.toml must list only permanent entrypoint(s), got:\n{boot_text}"
+        );
+        assert!(boot_text.contains("seed0.devnet.lemmarium.invalid:9000"));
+        assert!(boot_text.contains("allow_public_iroh_relays = true"));
+
+        let boot_cfg = load_bootstrap_config_syntax_only(&out_dir.join("bootstrap.toml")).unwrap();
+        assert_eq!(boot_cfg.peers.len(), 1);
+        assert_eq!(hex::encode(boot_cfg.peers[0].0), manifest.nodes[0].node_id);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn init_devnet_one_liner_separates_public_genesis_from_private_keys() {
+        let dir = temp_ceremony_dir("init_devnet_one_liner");
+        let manifest_hash = hex::encode(sha256(b"mathlib-v4.36.0-one-liner"));
+        let manifest_file = dir.join("foundation-manifest-mathlib-v4.36.0.json");
+        fs::write(
+            &manifest_file,
+            serde_json::json!({ "mathlib_manifest_sha256": manifest_hash }).to_string(),
+        )
+        .unwrap();
+
+        let out_dir = dir.join("devnet-out");
+        let manifest = run_init_devnet_cli(&InitDevnetArgs {
+            entrypoint: "seed0.devnet.lemmarium.invalid".into(), // bare hostname -> auto :31415!
+            manifest: Some(manifest_file),
+            manifest_sha256: None,
+            foundation: "mathlib-v4.36.0".into(),
+            nodes: 4,
+            archives: 2,
+            single_node: false,
+            block_time: 60,
+            goals_dir: None,
+            rpc_url: Some("https://rpc.devnet.lemmarium.invalid".into()),
+            mathlib_mirror: None,
+            no_public_relays: false,
+            out: out_dir.clone(),
+            force: false,
+        })
+        .expect("init-devnet one-liner must succeed");
+
+        assert_eq!(manifest.seed_count, 4);
+        assert_eq!(manifest.archive_seed_count, 2);
+        // Public genesis/ MUST contain zero private keys and zero nodes/ subdir!
+        assert!(out_dir.join("genesis/genesis.json").is_file());
+        assert!(out_dir.join("genesis/bootstrap.toml").is_file());
+        assert!(!out_dir.join("genesis/nodes").exists());
+        let boot = fs::read_to_string(out_dir.join("genesis/bootstrap.toml")).unwrap();
+        assert_eq!(boot.matches("[[bootstrap_peers]]").count(), 1);
+        assert!(boot.contains("seed0.devnet.lemmarium.invalid:31415"));
+        assert!(boot.contains(DEFAULT_MATHLIB_MIRROR_URL));
+
+        // Private keys MUST live cleanly under keys/seed-{0..3}.key.json!
+        for i in 0..4 {
+            assert!(out_dir.join(format!("keys/seed-{i}.key.json")).is_file());
+        }
+        // Default 4-node mode keeps allow_single_node_bootstrap = false (real 3/4 BFT)!
+        let loaded_gen = load_genesis_file(&out_dir.join("genesis/genesis.json")).unwrap();
+        assert!(!loaded_gen.derive_protocol_params().unwrap().allow_single_node_bootstrap);
+
+        // Calling init-devnet with NO --manifest falls back to the pinned official mathlib-v4.36.0 hash!
+        let out_dir_default = dir.join("devnet-default-manifest");
+        let manifest2 = run_init_devnet_cli(&InitDevnetArgs {
+            entrypoint: "seed0.devnet.lemmarium.invalid".into(),
+            manifest: None,
+            manifest_sha256: None,
+            foundation: "mathlib-v4.36.0".into(),
+            nodes: 4,
+            archives: 2,
+            single_node: false,
+            block_time: 60,
+            goals_dir: None,
+            rpc_url: None,
+            mathlib_mirror: None,
+            no_public_relays: false,
+            out: out_dir_default.clone(),
+            force: false,
+        })
+        .expect("init-devnet without --manifest must use official pinned mathlib-v4.36.0 hash");
+        assert_eq!(manifest2.seed_count, 4);
+        let gen2 = load_genesis_file(&out_dir_default.join("genesis/genesis.json")).unwrap();
+        assert_eq!(
+            hex::encode(gen2.mathlib_manifest_sha256),
+            OFFICIAL_MATHLIB_V4_36_0_MANIFEST_SHA256
+        );
+        let boot2 = fs::read_to_string(out_dir_default.join("genesis/bootstrap.toml")).unwrap();
+        assert!(boot2.contains("https://devnet.lemmarium.org"));
+        assert!(boot2.contains(DEFAULT_MATHLIB_MIRROR_URL));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

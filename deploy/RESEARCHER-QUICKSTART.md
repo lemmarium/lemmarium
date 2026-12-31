@@ -7,12 +7,17 @@
 ## 1. 创建钱包与领水（Devnet）
 
 ```bash
-# 生成后量子 ML-DSA-44 钱包（0600 权限，切勿提交到 Git）
-lemmarium-cli wallet keygen --alg mldsa44 --out ~/.lemmarium/wallet.json
-lemmarium-cli wallet show --key ~/.lemmarium/wallet.json
+# 生成后量子 ML-DSA-44 钱包（默认保存 ~/.lemmarium/wallet.json，0600 权限，切勿提交到 Git）
+lemmarium-cli wallet new
+lemmarium-cli wallet info
 
-# Devnet 领取测试 QED（Mainnet/Testnet 禁用）
-lemmarium-cli airdrop --rpc http://<RPC_HOST>:8545 --key ~/.lemmarium/wallet.json --wait
+# 默认网络为 Devnet（https://devnet.lemmarium.org），无需手动配 --rpc！
+lemmarium-cli network            # 查看当前激活网络
+# 切换网络：lemmarium-cli network mainnet (https://mainnet.lemmarium.org) / devnet / local (127.0.0.1:31416)
+
+# Devnet 领取测试 QED 并查余额（Mainnet/Testnet 禁用）
+lemmarium-cli faucet --wait
+lemmarium-cli balance
 ```
 
 记下你的 `wallet_id` 前 16 位十六进制字符 `<hex16>`——你的个人模块命名空间为 **`U_<hex16>.*`**，只有你本人能向该命名空间发布证明模块，避免命名冲突与抢注。
@@ -24,9 +29,8 @@ lemmarium-cli airdrop --rpc http://<RPC_HOST>:8545 --key ~/.lemmarium/wallet.jso
 在正式写证明前，把链上开放 Goal 与活跃 Stub 同步到本地 `catalog.sqlite`（全程校验 `FinalityCert` 法定人数与 256-bit JMT 状态根）：
 
 ```bash
-# 首次冷启动并追平至最新块高（追加 --watch 可常驻后台增量同步）
+# 首次冷启动并追平至最新块高（追加 --watch 可常驻后台增量同步；默认连当前 network 对应的官方 RPC）
 lemmarium-cli sync-catalog \
-  --rpc http://<RPC_HOST>:8545 \
   --genesis /path/to/genesis.cbor \
   --genesis-goals /path/to/genesis-goals.cbor.zst \
   --out ./local-catalog
@@ -92,14 +96,12 @@ lemmarium-cli check \
 > **高额悬赏防抢跑 (`0x23 GOAL_COMMIT`)**：对于大额悬赏题，先跑 `goal-commit` 锁定优先揭示窗口，拿到 `commit_salt_hex` 后再带 `--commit-salt` 提交 `submit-proof`。
 
 ```bash
-# （可选，大额悬赏防 MEV 抢跑）
+# （可选，大额悬赏防 MEV 抢跑；默认读 ~/.lemmarium/wallet.json 与当前 network 的 RPC）
 lemmarium-cli goal-commit \
-  --rpc http://<RPC_HOST>:8545 --key ~/.lemmarium/wallet.json \
   --goal-id devnet/01-binomial-cube --file ./proof.lean --window-blocks 10 --wait
 
 # 提交证明（可同时引用上游已确认模块 --dep ModName=<TX_CID>）
 lemmarium-cli submit-proof \
-  --rpc http://<RPC_HOST>:8545 --key ~/.lemmarium/wallet.json \
   --module U_<hex16>.BinomialCube \
   --file ./proof.lean \
   --cu 2 \
@@ -113,12 +115,10 @@ lemmarium-cli submit-proof \
 
 ```bash
 lemmarium-cli goal-create \
-  --rpc http://<RPC_HOST>:8545 --key ~/.lemmarium/wallet.json \
   --goal-id my/fermat-lemma --title "Helper Identity" \
   --file ./goal_stmt.lean --escrow 10000000000 --cu 2 --catalog ./local-catalog --wait
 
 lemmarium-cli goal-sponsor \
-  --rpc http://<RPC_HOST>:8545 --key ~/.lemmarium/wallet.json \
   --goal-id my/fermat-lemma --amount 5000000000 --wait
 ```
 
@@ -136,7 +136,6 @@ lemmarium-cli check --mode goal-decompose \
 
 # 正式上链提交 0x22
 lemmarium-cli goal-decompose \
-  --rpc http://<RPC_HOST>:8545 --key ~/.lemmarium/wallet.json \
   --parent-goal-id devnet/big-goal \
   --bridge-file ./bridge.lean \
   --bridge-weight-bps 1000 \
@@ -150,7 +149,6 @@ lemmarium-cli goal-decompose \
 
 ```bash
 lemmarium-cli submit-patch \
-  --rpc http://<RPC_HOST>:8545 --key ~/.lemmarium/wallet.json \
   --target-tx-cid <ROOT_0x01_TX_CID> \
   --file ./healed_proof.lean \
   --cu 3 --catalog ./local-catalog --wait
@@ -161,7 +159,6 @@ lemmarium-cli submit-patch \
 
 ```bash
 lemmarium-cli proof-challenge \
-  --rpc http://<RPC_HOST>:8545 --key ~/.lemmarium/wallet.json \
   --kind unsound-reverify \
   --target-tx-cid <TARGET_TX_CID> \
   --wait
@@ -171,7 +168,6 @@ lemmarium-cli proof-challenge \
 
 ```bash
 lemmarium-cli stub \
-  --rpc http://<RPC_HOST>:8545 \
   --module U_<hex16>.BinomialCube \
   --catalog ./local-catalog \
   --verify

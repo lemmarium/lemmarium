@@ -1,6 +1,6 @@
 ---
 name: lemmarium-cli
-description: Autonomous Lean 4.36.0 researcher, wallet, and AI prover workflow for Lemmarium networks via lemmarium-cli — manage ML-DSA-44 wallets, sync zero-trust catalog.sqlite, query open goals and stubs, adapt proofs with shake, verify locally & estimate CU with check --local --strict, protect bounties with goal-commit, and submit verified proofs on-chain.
+description: Autonomous Lean 4.36.0 researcher, wallet, and AI prover workflow for Lemmarium networks via lemmarium-cli — switch built-in network RPCs (devnet default https://devnet.lemmarium.org, mainnet https://mainnet.lemmarium.org, local), manage ML-DSA-44 wallets, sync zero-trust catalog.sqlite, query open goals and stubs, adapt proofs with shake, verify locally & estimate CU with check --local --strict, protect bounties with goal-commit, and submit verified proofs on-chain.
 ---
 
 # Lemmarium CLI Skill (`lemmarium-cli`)
@@ -11,7 +11,7 @@ Use this skill when acting as a **researcher, wallet user, or autonomous Lean 4.
 
 1. **NEVER submit unverified Lean code on-chain.** Always run `lemmarium-cli check --local --strict` before `submit-proof`, `submit-patch`, `goal-create`, or `goal-decompose`. Rejected txs still burn compute + storage fees.
 2. **NEVER read, print, commit, or transmit wallet secrets** from `wallet.json` (`0600` file).
-3. **Always use your own namespace `U_<hex16>.<ModName>`**, where `<hex16>` is the first 16 lowercase hex chars of your `wallet_id` (from `wallet show`).
+3. **Always use your own namespace `U_<hex16>.<ModName>`**, where `<hex16>` is the first 16 lowercase hex chars of your `wallet_id` (from `wallet info`).
 4. **Always anchor fees with `--catalog <DIR>`** (or `--peer-rpc`) on Testnet/Mainnet. Only use `--allow-unanchored-devnet` on local devnet smoke tests.
 5. **Protect non-trivial bounties against front-running**: submit `goal-commit` first, wait for inclusion, then reveal with `submit-proof --commit-salt <HEX64>`.
 6. **Units**: `1 QED = 1_000_000_000 lemma`. All CLI `--amount`, `--escrow`, and `--max-fee` flags take integer `lemma` (`--max-fee-qed` takes whole QED, default `5`).
@@ -20,22 +20,27 @@ Use this skill when acting as a **researcher, wallet user, or autonomous Lean 4.
 
 ## Hot Path 1: Wallet, Balance & Transfer
 
+> Defaults: current release defaults to **`devnet`** (`https://devnet.lemmarium.org`); switch persistently with `lemmarium-cli network mainnet` (`https://mainnet.lemmarium.org`), `lemmarium-cli network devnet`, or `lemmarium-cli network local` (`http://127.0.0.1:31416`). Precedence: `--rpc` > `LEMMARIUM_RPC` > `LEMMARIUM_NETWORK` > `~/.lemmarium/config.json` > `devnet`. Wallet defaults to `LEMMARIUM_WALLET` or `~/.lemmarium/wallet.json`.
+
 ```bash
-# 1. Create post-quantum ML-DSA-44 wallet (default) and inspect public IDs
-lemmarium-cli wallet keygen --alg mldsa44 --out ~/.lemmarium/wallet.json
-lemmarium-cli wallet show --key ~/.lemmarium/wallet.json
+# 1. Create post-quantum ML-DSA-44 wallet (default ~/.lemmarium/wallet.json) and inspect public IDs
+lemmarium-cli wallet new
+lemmarium-cli wallet info
 # -> record `wallet_id` and its first 16 lowercase hex chars as WALLET_PREFIX
 
-# 2. Check node health & account balance / seq
-lemmarium-cli status --rpc "$RPC"
-lemmarium-cli account --rpc "$RPC" "$WALLET_ID"
+# 2. Inspect or switch active network (defaults to devnet -> https://devnet.lemmarium.org)
+lemmarium-cli network
+# Switch to Mainnet (`https://mainnet.lemmarium.org`) or local node (`http://127.0.0.1:31416`):
+#   lemmarium-cli network mainnet
+#   lemmarium-cli network local
+lemmarium-cli status
+lemmarium-cli balance
 
-# 3. Devnet faucet (0xF0 — strictly devnet-only)
-lemmarium-cli airdrop --rpc "$RPC" --key ~/.lemmarium/wallet.json --wait
+# 3. Devnet faucet (0xF0 — alias for `airdrop`, strictly devnet-only)
+lemmarium-cli faucet --wait
 
-# 4. Transfer QED (amount in lemma; 1 QED = 1000000000)
-lemmarium-cli transfer \
-  --rpc "$RPC" --key ~/.lemmarium/wallet.json \
+# 4. Transfer QED (alias for `transfer`; amount in lemma, 1 QED = 1000000000)
+lemmarium-cli send \
   --to "$RECIPIENT_WALLET_ID" --amount 1000000000 --max-fee-qed 5 --wait
 ```
 
@@ -46,9 +51,8 @@ lemmarium-cli transfer \
 Syncs `BlockHeader` finality certs, 256-bit JMT state roots, open goal statements, and active `Stub.lean` interfaces into `$CATALOG/catalog.sqlite` with zero trust in the RPC server:
 
 ```bash
-# Cold sync (add --watch for continuous background incremental sync)
+# Cold sync (add --watch for continuous background incremental sync; uses active `lemmarium-cli network` HTTPS/WSS RPC by default)
 lemmarium-cli sync-catalog \
-  --rpc "$RPC" \
   --genesis "$GENESIS_CBOR" \
   --genesis-goals "$GENESIS_GOALS_ZST" \
   --out "$CATALOG"
@@ -77,7 +81,7 @@ sqlite3 "$CATALOG/catalog.sqlite" \
 For live bounty escrow / status / subgoals of a specific goal, query:
 
 ```bash
-lemmarium-cli goal --rpc "$RPC" "<GOAL_ID>"
+lemmarium-cli goal "<GOAL_ID>"
 ```
 
 ---
@@ -145,13 +149,11 @@ Inspect the JSON output before proceeding:
 ```bash
 # 1. Lock anti-front-run commit window (10..=360 blocks; skip only for zero/tiny bounties)
 COMMIT_JSON=$(lemmarium-cli goal-commit \
-  --rpc "$RPC" --key ~/.lemmarium/wallet.json \
   --goal-id "<GOAL_ID>" --file proof.lean --window-blocks 15 --wait)
 COMMIT_SALT=$(printf '%s' "$COMMIT_JSON" | jq -r '.commit_salt_hex')
 
 # 2. Submit verified proof on-chain
 lemmarium-cli submit-proof \
-  --rpc "$RPC" --key ~/.lemmarium/wallet.json \
   --module "U_${WALLET_PREFIX}.MyProof" \
   --file proof.lean \
   --cu "$RECOMMENDED_CU" \
@@ -165,7 +167,7 @@ lemmarium-cli submit-proof \
 Verify an on-chain stub zero-trust against local JMT headers:
 
 ```bash
-lemmarium-cli stub --rpc "$RPC" --module "U_${WALLET_PREFIX}.MyProof" --catalog "$CATALOG" --verify
+lemmarium-cli stub --module "U_${WALLET_PREFIX}.MyProof" --catalog "$CATALOG" --verify
 ```
 
 ---
@@ -188,5 +190,5 @@ lemmarium-cli stub --rpc "$RPC" --module "U_${WALLET_PREFIX}.MyProof" --catalog 
 - **Create / Sponsor / Decompose Goals (`0x20` / `0x21` / `0x22`)**: `lemmarium-cli goal-create --help`, `goal-sponsor --help`, `goal-decompose --help`, or see `deploy/RESEARCHER-QUICKSTART.md` §5.2–5.3.
 - **Heal Tainted / Revoked Upstream Lemma (`0x03 PROOF_PATCH`)**: `lemmarium-cli check --mode proof-patch --patch-target <ROOT_TX_CID> --local --strict` → `lemmarium-cli submit-patch`; see `deploy/RESEARCHER-QUICKSTART.md` §5.4 and `specs/SPEC-01-PROTOCOL.md` §4.3.
 - **Challenge Unsound Proof (`0x02 PROOF_CHALLENGE`)**: `lemmarium-cli proof-challenge --kind <unsound-reverify|axiom-violation|counterexample|soundness-witness|wrongful-reject> --target-tx-cid <TX_CID> --wait`; see `deploy/RESEARCHER-QUICKSTART.md` §5.5.
-- **Fetch Verified Archival Source (`lmr_getSource`)**: `lemmarium-cli source --rpc "$RPC" <TX_CID> <BLOB_IDX> --out source.lean`.
+- **Fetch Verified Archival Source (`lmr_getSource`)**: `lemmarium-cli source <TX_CID> <BLOB_IDX> --out source.lean`.
 - **Full CLI Flags & RPC Spec**: `crates/lemmarium-cli/src/main.rs` and `specs/SPEC-05-RPC-AND-CLIENT.md`.

@@ -51,6 +51,7 @@ pub(crate) async fn connect_hardened_ws(
     ws_url: &str,
     connect_timeout: Duration,
 ) -> Result<HardenedWsStream, String> {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let cfg = build_hardened_ws_config();
     let (ws, _) = timeout(
         connect_timeout,

@@ -51,6 +51,7 @@ use crate::bft::BftEngine;
 use crate::bundles::{BundleConfig, BundleStore};
 use crate::dir_lock::DataDirLock;
 use crate::p2p::committee::CommitteeManager;
+use crate::p2p::direct_path::DirectPathOnlyHook;
 use crate::p2p::peer_dir::{PEER_DIR_ALPN, PeerDirectory, SignedEndpointRecord};
 use crate::p2p::peer_score::{PeerScoreSummary, PeerScoreTable};
 use crate::p2p::s2d::{
@@ -165,6 +166,7 @@ pub struct LiveNodeConfig {
 pub struct NodeMetrics {
     pub handshakes_ok: AtomicU64,
     pub handshakes_rejected: AtomicU64,
+    pub relay_only_rejected: Arc<AtomicU64>,
     pub blocks_committed: AtomicU64,
     pub shards_pushed_ok: AtomicU64,
     pub shards_rejected_invalid: AtomicU64,
@@ -208,6 +210,7 @@ pub struct NodeMetricsSnapshot {
     pub state_roots_hex: [String; 4],
     pub handshakes_ok: u64,
     pub handshakes_rejected: u64,
+    pub relay_only_rejected: u64,
     pub blocks_committed: u64,
     pub shards_pushed_ok: u64,
     pub shards_rejected_invalid: u64,
@@ -620,6 +623,7 @@ impl LiveP2pNode {
         let bft_cfg = bft_driver::make_bft_config_for_height(&store, next_h);
         let bft = BftEngine::new(node_id, bft_cfg, &wal);
 
+        let relay_only_rejected = Arc::new(AtomicU64::new(0));
         let (endpoint, udp_lookup) = match cfg.transport {
             P2pTransportMode::Udp {
                 bind_addr,
@@ -629,6 +633,7 @@ impl LiveP2pNode {
                 let ep = Endpoint::builder(presets::Minimal)
                     .secret_key(cfg.iroh_secret)
                     .relay_mode(RelayMode::Disabled)
+                    .hooks(DirectPathOnlyHook::new(relay_only_rejected.clone()))
                     .transport_config(lemmarium_bbr3_quic_config())
                     .clear_ip_transports()
                     .bind_addr(bind_addr)
@@ -648,6 +653,7 @@ impl LiveP2pNode {
                 let ep = Endpoint::builder(presets::Minimal)
                     .secret_key(cfg.iroh_secret)
                     .relay_mode(relay_mode)
+                    .hooks(DirectPathOnlyHook::new(relay_only_rejected.clone()))
                     .transport_config(lemmarium_bbr3_quic_config())
                     .clear_ip_transports()
                     .bind_addr(bind_addr)
@@ -901,7 +907,10 @@ impl LiveP2pNode {
             archive_seal_in_flight: AtomicBool::new(false),
             archive_audit_in_flight: AtomicBool::new(false),
             confirm_notify: Arc::new(Notify::new()),
-            metrics: NodeMetrics::default(),
+            metrics: NodeMetrics {
+                relay_only_rejected,
+                ..NodeMetrics::default()
+            },
             stopped: AtomicBool::new(false),
             nonce_counter: AtomicU64::new(1),
             committee_attempt_timeout_override_ms: AtomicU64::new(0),
@@ -1003,7 +1012,9 @@ impl LiveP2pNode {
                         };
                         if !should_broadcast_ignition {
                             last_genesis_ready = Some(Instant::now());
-                        } else if !node.peers.read().await.is_empty() {
+                        } else if !node.peers.read().await.is_empty()
+                            || !node.known_endpoints.read().await.is_empty()
+                        {
                             last_genesis_ready = Some(Instant::now());
                             let node_ig = node.clone();
                             tokio::spawn(async move {
@@ -1384,6 +1395,7 @@ impl LiveP2pNode {
             state_roots_hex: roots.map(hex::encode),
             handshakes_ok: m.handshakes_ok.load(Ordering::Relaxed),
             handshakes_rejected: m.handshakes_rejected.load(Ordering::Relaxed),
+            relay_only_rejected: m.relay_only_rejected.load(Ordering::Relaxed),
             blocks_committed: m.blocks_committed.load(Ordering::Relaxed),
             shards_pushed_ok: m.shards_pushed_ok.load(Ordering::Relaxed),
             shards_rejected_invalid: m.shards_rejected_invalid.load(Ordering::Relaxed),

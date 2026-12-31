@@ -1,6 +1,7 @@
 //! Real `iroh 1.7.0` QUIC BBRv3 + `iroh-gossip 0.103.0` dual-topic S2d P2P networking layer.
 
 pub mod committee;
+pub mod direct_path;
 pub mod handshake;
 pub mod node;
 pub mod peer_dir;

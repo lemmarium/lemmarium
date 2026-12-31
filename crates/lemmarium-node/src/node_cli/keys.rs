@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::Path;
 
 use iroh::address_lookup::memory::MemoryLookup;
@@ -18,7 +18,7 @@ use lemmarium_node::admin::{
     verify_restricted_file_permissions, write_restricted_file, zeroize_bytes,
 };
 use lemmarium_node::archive::{MAX_GENESIS_GOALS_ZSTD_BYTES, decode_genesis_goals_zstd};
-use lemmarium_node::p2p::peer_dir::MAX_DIRECT_ADDRS;
+use lemmarium_node::p2p::peer_dir::{MAX_DIRECT_ADDRS, direct_ip_addr_priority};
 use lemmarium_node::rpc::strict_json::parse_hash32_str;
 use lemmarium_protocol::cbor::{CanonicalCbor, CborValue, decode_strict_cbor};
 use lemmarium_protocol::params::{
@@ -97,9 +97,122 @@ struct LegacyBootstrapPeerEntry {
     node_id: String,
     endpoint_id: String,
     #[serde(default)]
-    addr: Option<SocketAddr>,
+    addr: Option<String>,
     #[serde(default)]
-    direct_addrs: Vec<SocketAddr>,
+    direct_addrs: Vec<String>,
+}
+
+/// Validate a bootstrap `direct_addrs` entry: accepts either a literal `SocketAddr`
+/// (`1.2.3.4:9000` / `[2001:db8::1]:9000`) or an ASCII DNS `hostname:port`
+/// (e.g. `seed0.devnet.lemmarium.org:9000`, port `1..=65535`).
+///
+/// Returns the canonical normalized address string (lowercase DNS hostname or normalized `SocketAddr`).
+pub(crate) fn validate_bootstrap_addr_str(raw: &str, field: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 255 {
+        return Err(format!(
+            "invalid {field} '{raw}': address must be 1..=255 bytes"
+        ));
+    }
+    if let Ok(sa) = trimmed.parse::<SocketAddr>() {
+        if sa.port() == 0 {
+            return Err(format!("invalid {field} '{raw}': port must be 1..=65535"));
+        }
+        return Ok(sa.to_string());
+    }
+    if trimmed.contains("://")
+        || trimmed.contains('/')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains('@')
+        || trimmed.bytes().any(|b| b.is_ascii_whitespace())
+    {
+        return Err(format!(
+            "invalid {field} '{raw}': expected IP:PORT or hostname:PORT without scheme/path"
+        ));
+    }
+    let Some((host_raw, port_str)) = trimmed.rsplit_once(':') else {
+        return Err(format!(
+            "invalid {field} '{raw}': missing ':PORT' (expected IP:PORT or hostname:PORT)"
+        ));
+    };
+    if host_raw.starts_with('[') || host_raw.contains(':') {
+        return Err(format!(
+            "invalid {field} '{raw}': malformed IPv6 literal (expected [ipv6]:PORT)"
+        ));
+    }
+    let port: u16 = port_str
+        .parse()
+        .map_err(|e| format!("invalid {field} '{raw}': bad port '{port_str}': {e}"))?;
+    if port == 0 {
+        return Err(format!("invalid {field} '{raw}': port must be 1..=65535"));
+    }
+    let host = host_raw.strip_suffix('.').unwrap_or(host_raw);
+    if host.is_empty() || host.len() > 253 {
+        return Err(format!(
+            "invalid {field} '{raw}': hostname length must be 1..=253"
+        ));
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels
+        .iter()
+        .all(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(format!(
+            "invalid {field} '{raw}': malformed numeric IPv4 address"
+        ));
+    }
+    for label in &labels {
+        if label.is_empty() || label.len() > 63 {
+            return Err(format!(
+                "invalid {field} '{raw}': DNS label '{label}' length must be 1..=63"
+            ));
+        }
+        let bytes = label.as_bytes();
+        if !bytes[0].is_ascii_alphanumeric()
+            || !bytes[bytes.len() - 1].is_ascii_alphanumeric()
+            || !bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        {
+            return Err(format!(
+                "invalid {field} '{raw}': DNS label '{label}' contains illegal characters"
+            ));
+        }
+    }
+    Ok(format!("{}:{port}", host.to_ascii_lowercase()))
+}
+
+/// Validate and resolve a single bootstrap `IP:PORT` or DNS `hostname:PORT` entry.
+pub(crate) fn resolve_bootstrap_addr_str(
+    raw: &str,
+    field: &str,
+) -> Result<Vec<SocketAddr>, String> {
+    let canonical = validate_bootstrap_addr_str(raw, field)?;
+    if let Ok(sa) = canonical.parse::<SocketAddr>() {
+        return Ok(vec![sa]);
+    }
+    let resolved_iter = canonical
+        .as_str()
+        .to_socket_addrs()
+        .map_err(|e| format!("failed to resolve DNS {field} '{canonical}': {e}"))?;
+    let mut addrs: Vec<SocketAddr> = Vec::new();
+    for sa in resolved_iter {
+        if !addrs.contains(&sa) {
+            addrs.push(sa);
+        }
+    }
+    if addrs.is_empty() {
+        return Err(format!(
+            "DNS lookup for {field} '{canonical}' returned zero addresses"
+        ));
+    }
+    addrs.sort_by(|a, b| {
+        direct_ip_addr_priority(a)
+            .cmp(&direct_ip_addr_priority(b))
+            .then_with(|| a.to_string().cmp(&b.to_string()))
+    });
+    Ok(addrs)
 }
 
 pub(crate) fn load_or_create_node_keys(
@@ -567,9 +680,22 @@ pub(crate) fn load_genesis_goals_file(path: &Path) -> Result<Vec<GenesisGoalEntr
 }
 
 /// Load bootstrap configuration from EITHER `SPEC-01 §5.3` `bootstrap.toml` (multi-address
-/// `bootstrap_peers[].direct_addrs`, `iroh_relays`, `allow_public_iroh_relays`) OR legacy JSON
-/// peer array (`[{ node_id, endpoint_id, addr | direct_addrs }]`) (`#10`).
+/// `bootstrap_peers[].direct_addrs` accepting `IP:PORT` or DNS `hostname:PORT`, `iroh_relays`,
+/// `allow_public_iroh_relays`) OR legacy JSON peer array (`[{ node_id, endpoint_id, addr | direct_addrs }]`) (`#10`).
 pub(crate) fn load_bootstrap_config(path: &Path) -> Result<BootstrapConfig, String> {
+    load_bootstrap_config_with_options(path, true)
+}
+
+/// Validate a `bootstrap.toml` / legacy JSON file strictly for schema and address syntax without
+/// requiring live external DNS resolution (used by `lemmarium-node init-network` offline self-check).
+pub(crate) fn load_bootstrap_config_syntax_only(path: &Path) -> Result<BootstrapConfig, String> {
+    load_bootstrap_config_with_options(path, false)
+}
+
+fn load_bootstrap_config_with_options(
+    path: &Path,
+    resolve_dns: bool,
+) -> Result<BootstrapConfig, String> {
     let raw_bytes = read_file_bounded(path, MAX_BOOTSTRAP_FILE_BYTES, "bootstrap")?;
     let raw = std::str::from_utf8(&raw_bytes)
         .map_err(|e| format!("bootstrap file {} is not valid UTF-8: {e}", path.display()))?;
@@ -579,12 +705,15 @@ pub(crate) fn load_bootstrap_config(path: &Path) -> Result<BootstrapConfig, Stri
         .is_some_and(|e| e.eq_ignore_ascii_case("json"));
     let first_non_ws = raw.bytes().find(|b| !b.is_ascii_whitespace());
     if is_json_ext || matches!(first_non_ws, Some(b'[') | Some(b'{')) {
-        return parse_bootstrap_json(raw);
+        return parse_bootstrap_json_with_options(raw, resolve_dns);
     }
-    parse_bootstrap_toml(raw)
+    parse_bootstrap_toml_with_options(raw, resolve_dns)
 }
 
-fn parse_bootstrap_json(raw: &str) -> Result<BootstrapConfig, String> {
+fn parse_bootstrap_json_with_options(
+    raw: &str,
+    resolve_dns: bool,
+) -> Result<BootstrapConfig, String> {
     let entries: Vec<LegacyBootstrapPeerEntry> =
         serde_json::from_str(raw).map_err(|e| format!("invalid bootstrap JSON: {e}"))?;
     let lookup = MemoryLookup::new();
@@ -596,25 +725,50 @@ fn parse_bootstrap_json(raw: &str) -> Result<BootstrapConfig, String> {
             .trim()
             .parse()
             .map_err(|e| format!("invalid bootstrap[{idx}] endpoint_id '{}': {e}", entry.endpoint_id))?;
-        let mut addrs: Vec<SocketAddr> = Vec::new();
+        let mut raw_addrs: Vec<String> = Vec::new();
         if let Some(a) = entry.addr {
-            addrs.push(a);
+            raw_addrs.push(validate_bootstrap_addr_str(
+                &a,
+                &format!("bootstrap[{idx}].addr"),
+            )?);
         }
-        for a in entry.direct_addrs {
-            if !addrs.contains(&a) {
-                addrs.push(a);
+        for (j, a) in entry.direct_addrs.iter().enumerate() {
+            let norm =
+                validate_bootstrap_addr_str(a, &format!("bootstrap[{idx}].direct_addrs[{j}]"))?;
+            if !raw_addrs.contains(&norm) {
+                raw_addrs.push(norm);
             }
         }
-        if addrs.is_empty() {
+        if raw_addrs.is_empty() {
             return Err(format!(
                 "bootstrap[{idx}] must specify 'addr' or non-empty 'direct_addrs'"
             ));
         }
-        addrs.truncate(MAX_DIRECT_ADDRS);
-        lookup.add_endpoint_info(EndpointAddr::from_parts(
-            ep_id,
-            addrs.into_iter().map(TransportAddr::Ip),
-        ));
+        let mut resolved_addrs: Vec<SocketAddr> = Vec::new();
+        for (j, norm) in raw_addrs.iter().enumerate() {
+            if let Ok(sa) = norm.parse::<SocketAddr>() {
+                if !resolved_addrs.contains(&sa) {
+                    resolved_addrs.push(sa);
+                }
+            } else if resolve_dns {
+                let resolved = resolve_bootstrap_addr_str(
+                    norm,
+                    &format!("bootstrap[{idx}].direct_addrs[{j}]"),
+                )?;
+                for sa in resolved {
+                    if !resolved_addrs.contains(&sa) {
+                        resolved_addrs.push(sa);
+                    }
+                }
+            }
+        }
+        resolved_addrs.truncate(MAX_DIRECT_ADDRS);
+        if !resolved_addrs.is_empty() {
+            lookup.add_endpoint_info(EndpointAddr::from_parts(
+                ep_id,
+                resolved_addrs.into_iter().map(TransportAddr::Ip),
+            ));
+        }
         peers.push((nid, ep_id));
     }
     Ok(BootstrapConfig {
@@ -625,7 +779,15 @@ fn parse_bootstrap_json(raw: &str) -> Result<BootstrapConfig, String> {
     })
 }
 
+#[cfg(test)]
 pub(crate) fn parse_bootstrap_toml(raw: &str) -> Result<BootstrapConfig, String> {
+    parse_bootstrap_toml_with_options(raw, true)
+}
+
+pub(crate) fn parse_bootstrap_toml_with_options(
+    raw: &str,
+    resolve_dns: bool,
+) -> Result<BootstrapConfig, String> {
     let doc = parse_toml_document(raw)?;
     const ALLOWED: &[&str] = &[
         "iroh_relays",
@@ -701,21 +863,63 @@ pub(crate) fn parse_bootstrap_toml(raw: &str) -> Result<BootstrapConfig, String>
                 .get("direct_addrs")
                 .ok_or_else(|| format!("bootstrap_peers[{i}] missing 'direct_addrs'"))?
                 .as_array(&format!("bootstrap_peers[{i}].direct_addrs"))?;
-            let mut parsed_addrs = Vec::new();
+            let mut validated_addrs: Vec<String> = Vec::new();
+            let mut parsed_addrs: Vec<SocketAddr> = Vec::new();
+            let mut dns_errors: Vec<String> = Vec::new();
             for (j, a_val) in addrs_arr.iter().enumerate() {
-                let a_str = a_val.as_str(&format!("bootstrap_peers[{i}].direct_addrs[{j}]"))?;
-                let sa: SocketAddr = a_str.trim().parse().map_err(|e| {
-                    format!("invalid bootstrap_peers[{i}].direct_addrs[{j}] '{a_str}': {e}")
-                })?;
-                if !parsed_addrs.contains(&sa) {
-                    parsed_addrs.push(sa);
+                let field = format!("bootstrap_peers[{i}].direct_addrs[{j}]");
+                let a_str = a_val.as_str(&field)?;
+                let canonical = validate_bootstrap_addr_str(a_str, &field)?;
+                if !validated_addrs.contains(&canonical) {
+                    validated_addrs.push(canonical.clone());
+                }
+                if let Ok(sa) = canonical.parse::<SocketAddr>() {
+                    if !parsed_addrs.contains(&sa) {
+                        parsed_addrs.push(sa);
+                    }
+                } else if resolve_dns {
+                    match resolve_bootstrap_addr_str(&canonical, &field) {
+                        Ok(resolved) => {
+                            let preview: Vec<String> =
+                                resolved.iter().map(ToString::to_string).collect();
+                            eprintln!(
+                                "[lemmarium-node][bootstrap] Resolved DNS {canonical} -> [{}]",
+                                preview.join(", ")
+                            );
+                            for sa in resolved {
+                                if !parsed_addrs.contains(&sa) {
+                                    parsed_addrs.push(sa);
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("[WARN][bootstrap] {err}");
+                            dns_errors.push(err);
+                        }
+                    }
                 }
             }
-            if parsed_addrs.is_empty() && iroh_relays.is_empty() && !allow_public_iroh_relays {
+            if validated_addrs.is_empty() && iroh_relays.is_empty() && !allow_public_iroh_relays {
                 return Err(format!(
                     "bootstrap_peers[{i}] has empty direct_addrs with relays disabled"
                 ));
             }
+            if resolve_dns
+                && !validated_addrs.is_empty()
+                && parsed_addrs.is_empty()
+                && iroh_relays.is_empty()
+                && !allow_public_iroh_relays
+            {
+                return Err(format!(
+                    "bootstrap_peers[{i}] failed to resolve any direct_addrs with relays disabled: {}",
+                    dns_errors.join("; ")
+                ));
+            }
+            parsed_addrs.sort_by(|a, b| {
+                direct_ip_addr_priority(a)
+                    .cmp(&direct_ip_addr_priority(b))
+                    .then_with(|| a.to_string().cmp(&b.to_string()))
+            });
             parsed_addrs.truncate(MAX_DIRECT_ADDRS);
             let mut transport_addrs: Vec<TransportAddr> =
                 parsed_addrs.into_iter().map(TransportAddr::Ip).collect();
@@ -1650,5 +1854,94 @@ default_rpc_urls = ["https://rpc1.lemmarium.org"]
         assert_eq!(loaded_bundle, vec![expected, rec2]);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dns_bootstrap_addr_validation_and_resolution() {
+        // 1. Canonical normalization for IPv4, IPv6, and DNS hostnames
+        assert_eq!(
+            validate_bootstrap_addr_str("203.0.113.5:9000", "a").unwrap(),
+            "203.0.113.5:9000"
+        );
+        assert_eq!(
+            validate_bootstrap_addr_str("[::1]:9000", "a").unwrap(),
+            "[::1]:9000"
+        );
+        assert_eq!(
+            validate_bootstrap_addr_str("Seed0.Devnet.Lemmarium.Org:9000", "a").unwrap(),
+            "seed0.devnet.lemmarium.org:9000"
+        );
+        assert_eq!(
+            validate_bootstrap_addr_str("seed0.lemmarium.org.:9000", "a").unwrap(),
+            "seed0.lemmarium.org:9000"
+        );
+
+        // 2. Reject malformed addresses, schemes, paths, zero ports, and bad labels
+        for bad in [
+            "",
+            "127.0.0.1:0",
+            "localhost:0",
+            "seed0.lemmarium.org",
+            "https://seed0.lemmarium.org:9000",
+            "seed0.lemmarium.org:9000/path",
+            "999.999.999.999:9000",
+            "[::1:9000",
+            "-bad.lemmarium.org:9000",
+            "bad..lemmarium.org:9000",
+            "bad host:9000",
+        ] {
+            assert!(
+                validate_bootstrap_addr_str(bad, "test").is_err(),
+                "expected '{bad}' to be rejected"
+            );
+        }
+
+        // 3. Live OS DNS resolution for `localhost:19900` inside `parse_bootstrap_toml`
+        let ep1 = SecretKey::from_bytes(&[0x55; 32]).public();
+        let nid1 = hex::encode([0x77u8; 32]);
+        let live_toml = format!(
+            r#"
+allow_public_iroh_relays = false
+iroh_relays = []
+
+[[bootstrap_peers]]
+node_id = "{nid1}"
+endpoint_id = "{ep1}"
+direct_addrs = ["localhost:19900"]
+"#
+        );
+        let cfg = parse_bootstrap_toml(&live_toml).expect("localhost DNS bootstrap must resolve");
+        assert_eq!(cfg.peers.len(), 1);
+        let info = cfg
+            .lookup
+            .get_endpoint_info(ep1)
+            .expect("resolved localhost must populate MemoryLookup");
+        let ips: Vec<SocketAddr> = info.ip_addrs().copied().collect();
+        assert!(
+            !ips.is_empty() && ips.iter().all(|sa| sa.port() == 19900 && sa.ip().is_loopback()),
+            "expected loopback port 19900, got {ips:?}"
+        );
+
+        // 4. Offline syntax-only check accepts unpropagated domain, whereas live parse fails closed
+        //    when relays are disabled and DNS cannot resolve!
+        let unresolvable_toml = format!(
+            r#"
+allow_public_iroh_relays = false
+iroh_relays = []
+
+[[bootstrap_peers]]
+node_id = "{nid1}"
+endpoint_id = "{ep1}"
+direct_addrs = ["seed0.definitely-nonexistent.invalid:9000"]
+"#
+        );
+        let syntax_cfg = parse_bootstrap_toml_with_options(&unresolvable_toml, false)
+            .expect("syntax-only validation must accept valid DNS hostname offline");
+        assert_eq!(syntax_cfg.peers.len(), 1);
+
+        let err = parse_bootstrap_toml(&unresolvable_toml)
+            .err()
+            .expect("live bootstrap with relays disabled must fail closed on DNS failure");
+        assert!(err.contains("failed to resolve"), "unexpected error: {err}");
     }
 }

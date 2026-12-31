@@ -21,7 +21,7 @@ use lemmarium_protocol::types::{
 use serde_json::{Value, json};
 
 use crate::rpc_client::RpcClient;
-use crate::wallet::{WalletKeystore, build_signed_tx_header};
+use crate::wallet::{WalletKeystore, build_signed_tx_header, resolve_wallet_path};
 use crate::Commands;
 
 use super::tx_ledger::{
@@ -56,8 +56,9 @@ pub(super) async fn execute_proof_command(command: Commands) -> Result<Value, St
             allow_unanchored_devnet,
         } => {
             let (exp_net, exp_gh) =
-                parse_optional_chain_pins(network.as_deref(), genesis_hash.as_deref())?;
-            let (_, kp) = WalletKeystore::load(&key)?;
+                parse_optional_chain_pins(&rpc, network.as_deref(), genesis_hash.as_deref())?;
+            let key_path = resolve_wallet_path(key);
+            let (_, kp) = WalletKeystore::load(&key_path)?;
             let mut deps_lock = BTreeMap::new();
             for entry in deps {
                 let (m, cid_hex) = entry
@@ -195,8 +196,9 @@ pub(super) async fn execute_proof_command(command: Commands) -> Result<Value, St
             allow_unanchored_devnet,
         } => {
             let (exp_net, exp_gh) =
-                parse_optional_chain_pins(network.as_deref(), genesis_hash.as_deref())?;
-            let (_, kp) = WalletKeystore::load(&key)?;
+                parse_optional_chain_pins(&rpc, network.as_deref(), genesis_hash.as_deref())?;
+            let key_path = resolve_wallet_path(key);
+            let (_, kp) = WalletKeystore::load(&key_path)?;
             let target_cid = parse_hash32_str(target_tx_cid.trim(), "--target-tx-cid")?;
             let mut deps_lock = BTreeMap::new();
             for entry in deps {
@@ -321,8 +323,9 @@ pub(super) async fn execute_proof_command(command: Commands) -> Result<Value, St
             allow_unanchored_devnet,
         } => {
             let (exp_net, exp_gh) =
-                parse_optional_chain_pins(network.as_deref(), genesis_hash.as_deref())?;
-            let (_, kp) = WalletKeystore::load(&key)?;
+                parse_optional_chain_pins(&rpc, network.as_deref(), genesis_hash.as_deref())?;
+            let key_path = resolve_wallet_path(key);
+            let (_, kp) = WalletKeystore::load(&key_path)?;
             if !(2..=32).contains(&subgoals.len()) {
                 return Err(format!(
                     "0x22 GOAL_DECOMPOSE requires 2..=32 --subgoal entries, got {}",
@@ -510,10 +513,11 @@ pub(super) async fn execute_proof_command(command: Commands) -> Result<Value, St
             genesis_hash,
         } => {
             let (exp_net, exp_gh) =
-                parse_optional_chain_pins(network.as_deref(), genesis_hash.as_deref())?;
+                parse_optional_chain_pins(&rpc, network.as_deref(), genesis_hash.as_deref())?;
             let challenge_kind = parse_challenge_kind(&kind)?;
             let target_cid = parse_hash32_str(target_tx_cid.trim(), "--target-tx-cid")?;
-            let (_, kp) = WalletKeystore::load(&key)?;
+            let key_path = resolve_wallet_path(key);
+            let (_, kp) = WalletKeystore::load(&key_path)?;
 
             // Validate evidence blob count by challenge_kind (`SPEC-01 §1.2`)
             match challenge_kind {

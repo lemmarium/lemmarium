@@ -5,6 +5,7 @@
 
 mod catalog;
 mod commands;
+mod config;
 mod local_check;
 mod rpc_client;
 mod shake;
@@ -15,6 +16,23 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+
+/// Default Public JSON-RPC 2.0 / WebSocket URL for the current release (`devnet`).
+#[cfg(test)]
+pub(crate) const DEFAULT_RPC_URL: &str = config::DEVNET_RPC_URL;
+/// Default Loopback-Only Local Admin JSON-RPC URL (`31417/tcp`, zero conflict with Ethereum `8546`).
+pub(crate) const DEFAULT_ADMIN_RPC_URL: &str = "http://127.0.0.1:31417";
+
+pub(crate) fn default_rpc_url() -> String {
+    config::resolve_default_rpc_url()
+}
+
+fn default_admin_rpc_url() -> String {
+    std::env::var("LEMMARIUM_ADMIN_RPC")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_ADMIN_RPC_URL.to_string())
+}
 
 #[derive(Parser)]
 #[command(
@@ -29,6 +47,17 @@ struct Cli {
 
 #[derive(Subcommand)]
 pub(crate) enum Commands {
+    /// Show or switch active network & default RPC (`devnet` default: https://devnet.lemmarium.org, `mainnet`: https://mainnet.lemmarium.org, `local`: http://127.0.0.1:31416)
+    #[command(visible_alias = "net")]
+    Network {
+        /// Network name or action (`devnet` | `mainnet` | `testnet` | `local` | `show` | `use` | `reset`)
+        target: Option<String>,
+        /// Network name when using `network use <NAME>` / `network switch <NAME>`
+        name: Option<String>,
+        /// Optional custom RPC URL override saved in `~/.lemmarium/config.json` (omit to use built-in preset URL)
+        #[arg(long)]
+        rpc: Option<String>,
+    },
     /// Offline wallet keypair management (ML-DSA-44 default / Ed25519 compat)
     Wallet {
         #[command(subcommand)]
@@ -36,26 +65,33 @@ pub(crate) enum Commands {
     },
     /// Probe `GET /health`
     Health {
-        #[arg(long, default_value = "http://127.0.0.1:8545")]
+        #[arg(long, default_value_t = default_rpc_url())]
         rpc: String,
     },
     /// Query `lmr_getStatus`
     Status {
-        #[arg(long, default_value = "http://127.0.0.1:8545")]
+        #[arg(long, default_value_t = default_rpc_url())]
         rpc: String,
     },
-    /// Query `lmr_getAccount`
+    /// Query `lmr_getAccount` (alias: `balance`; omits wallet address to query `~/.lemmarium/wallet.json`)
+    #[command(visible_alias = "balance")]
     Account {
-        #[arg(long, default_value = "http://127.0.0.1:8545")]
+        #[arg(long, default_value_t = default_rpc_url())]
         rpc: String,
-        wallet_hex: String,
+        /// Optional 64-hex wallet address (defaults to `--key` / `~/.lemmarium/wallet.json`)
+        wallet_hex: Option<String>,
+        /// Wallet keystore used when `wallet_hex` is omitted (defaults to `~/.lemmarium/wallet.json`)
+        #[arg(short = 'k', long)]
+        key: Option<PathBuf>,
     },
-    /// Submit `0xF0 DEVNET_AIRDROP` (Devnet only)
+    /// Submit `0xF0 DEVNET_AIRDROP` (Devnet only; alias: `faucet`)
+    #[command(visible_alias = "faucet")]
     Airdrop {
-        #[arg(long, default_value = "http://127.0.0.1:8545")]
+        #[arg(long, default_value_t = default_rpc_url())]
         rpc: String,
-        #[arg(long)]
-        key: PathBuf,
+        /// Signing wallet keystore (defaults to `~/.lemmarium/wallet.json`)
+        #[arg(short = 'k', long)]
+        key: Option<PathBuf>,
         #[arg(long)]
         to: Option<String>,
         #[arg(long)]
@@ -67,12 +103,14 @@ pub(crate) enum Commands {
         #[arg(long)]
         genesis_hash: Option<String>,
     },
-    /// Sign offline & submit `0x10 QED_TRANSFER`
+    /// Sign offline & submit `0x10 QED_TRANSFER` (alias: `send`)
+    #[command(visible_alias = "send")]
     Transfer {
-        #[arg(long, default_value = "http://127.0.0.1:8545")]
+        #[arg(long, default_value_t = default_rpc_url())]
         rpc: String,
-        #[arg(long)]
-        key: PathBuf,
+        /// Signing wallet keystore (defaults to `~/.lemmarium/wallet.json`)
+        #[arg(short = 'k', long)]
+        key: Option<PathBuf>,
         #[arg(long)]
         to: String,
         #[arg(long)]
@@ -93,12 +131,47 @@ pub(crate) enum Commands {
         #[arg(long)]
         genesis_hash: Option<String>,
     },
+    /// One-shot validator onboarding: signs local node registration via loopback Admin RPC and submits `0x11 NODE_BOND`
+    Bond {
+        #[arg(long, default_value_t = default_rpc_url())]
+        rpc: String,
+        #[arg(long, default_value_t = default_admin_rpc_url())]
+        admin_rpc: String,
+        /// Path to local node `webui.token` (auto-detected from `/var/lib/lemmarium/data/webui.token` if omitted)
+        #[arg(long)]
+        token_file: Option<PathBuf>,
+        /// Funder wallet keystore (defaults to `~/.lemmarium/wallet.json`)
+        #[arg(short = 'k', long)]
+        key: Option<PathBuf>,
+        /// Optional 64-hex reward wallet (defaults to the funder wallet)
+        #[arg(long)]
+        reward_wallet: Option<String>,
+        /// Register this node in Archive DA mode (`is_archive = true`)
+        #[arg(long)]
+        archive: bool,
+        /// Optional explicit bond amount in lemma (defaults to chain `required_bond_lemma`)
+        #[arg(long)]
+        amount: Option<u64>,
+        #[arg(long)]
+        max_fee: Option<u64>,
+        /// Safety ceiling on signed transfer fee in whole QED (default: 5 QED)
+        #[arg(long)]
+        max_fee_qed: Option<u64>,
+        /// Return immediately after RPC acceptance without waiting for block confirmation
+        #[arg(long)]
+        no_wait: bool,
+        #[arg(long)]
+        network: Option<String>,
+        #[arg(long)]
+        genesis_hash: Option<String>,
+    },
     /// Sign offline & submit `0x11 NODE_BOND` (atomic validator onboarding via `--reg-spec` / `--node-key`, or in-seat bond top-up via `--node-id`)
     NodeBond {
-        #[arg(long, default_value = "http://127.0.0.1:8545")]
+        #[arg(long, default_value_t = default_rpc_url())]
         rpc: String,
-        #[arg(long)]
-        key: PathBuf,
+        /// Funder wallet keystore (defaults to `~/.lemmarium/wallet.json`)
+        #[arg(short = 'k', long)]
+        key: Option<PathBuf>,
         /// Pre-signed JSON output from `admin sign-register` (recommended hot-cold L04 onboarding)
         #[arg(long)]
         reg_spec: Option<PathBuf>,
@@ -137,10 +210,10 @@ pub(crate) enum Commands {
     },
     /// Canonicalize Lean GoalStatement, sign offline, and submit `0x20 GOAL_CREATE`
     GoalCreate {
-        #[arg(long, default_value = "http://127.0.0.1:8545")]
+        #[arg(long, default_value_t = default_rpc_url())]
         rpc: String,
-        #[arg(long)]
-        key: PathBuf,
+        #[arg(short = 'k', long)]
+        key: Option<PathBuf>,
         #[arg(long)]
         goal_id: String,
         #[arg(long)]
@@ -177,10 +250,10 @@ pub(crate) enum Commands {
     },
     /// Sign offline & submit `0x21 GOAL_SPONSOR` (top up an open goal's bounty escrow)
     GoalSponsor {
-        #[arg(long, default_value = "http://127.0.0.1:8545")]
+        #[arg(long, default_value_t = default_rpc_url())]
         rpc: String,
-        #[arg(long)]
-        key: PathBuf,
+        #[arg(short = 'k', long)]
+        key: Option<PathBuf>,
         #[arg(long)]
         goal_id: String,
         /// Additional bounty in lemma (minimum 1 QED = 1_000_000_000)
@@ -199,10 +272,10 @@ pub(crate) enum Commands {
     },
     /// Canonicalize final proof file, generate/use salt, and submit anti-MEV `0x23 GOAL_COMMIT`
     GoalCommit {
-        #[arg(long, default_value = "http://127.0.0.1:8545")]
+        #[arg(long, default_value_t = default_rpc_url())]
         rpc: String,
-        #[arg(long)]
-        key: PathBuf,
+        #[arg(short = 'k', long)]
+        key: Option<PathBuf>,
         #[arg(long)]
         goal_id: String,
         #[arg(long)]
@@ -229,10 +302,10 @@ pub(crate) enum Commands {
     },
     /// Canonicalize Lean source, sign offline, and preflight or submit `0x01 PROOF_SUBMIT`
     SubmitProof {
-        #[arg(long, default_value = "http://127.0.0.1:8545")]
+        #[arg(long, default_value_t = default_rpc_url())]
         rpc: String,
-        #[arg(long)]
-        key: PathBuf,
+        #[arg(short = 'k', long)]
+        key: Option<PathBuf>,
         #[arg(long)]
         module: String,
         #[arg(long)]
@@ -280,10 +353,10 @@ pub(crate) enum Commands {
     },
     /// Canonicalize Lean patch source, sign offline, and submit `0x03 PROOF_PATCH` (heals a tainted/revoked `0x01` root)
     SubmitPatch {
-        #[arg(long, default_value = "http://127.0.0.1:8545")]
+        #[arg(long, default_value_t = default_rpc_url())]
         rpc: String,
-        #[arg(long)]
-        key: PathBuf,
+        #[arg(short = 'k', long)]
+        key: Option<PathBuf>,
         /// Target `0x01` root `tx_cid` (64-hex) being healed
         #[arg(long)]
         target_tx_cid: String,
@@ -319,10 +392,10 @@ pub(crate) enum Commands {
     },
     /// Canonicalize bridge + 2..=32 subgoals, sign offline, and submit `0x22 GOAL_DECOMPOSE`
     GoalDecompose {
-        #[arg(long, default_value = "http://127.0.0.1:8545")]
+        #[arg(long, default_value_t = default_rpc_url())]
         rpc: String,
-        #[arg(long)]
-        key: PathBuf,
+        #[arg(short = 'k', long)]
+        key: Option<PathBuf>,
         /// Open parent `goal_id` to decompose
         #[arg(long)]
         parent_goal_id: String,
@@ -367,10 +440,10 @@ pub(crate) enum Commands {
     },
     /// File a bonded `0x02 PROOF_CHALLENGE` dispute (kinds 1..=5: unsound-reverify, axiom-violation, counterexample, soundness-witness, wrongful-reject)
     ProofChallenge {
-        #[arg(long, default_value = "http://127.0.0.1:8545")]
+        #[arg(long, default_value_t = default_rpc_url())]
         rpc: String,
-        #[arg(long)]
-        key: PathBuf,
+        #[arg(short = 'k', long)]
+        key: Option<PathBuf>,
         /// Challenge kind (`1`|`unsound-reverify`, `2`|`axiom-violation`, `3`|`counterexample`, `4`|`soundness-witness`, `5`|`wrongful-reject`)
         #[arg(long)]
         kind: String,
@@ -409,19 +482,19 @@ pub(crate) enum Commands {
     Shake(Box<shake::ShakeArgs>),
     /// Query `lmr_getTx`
     Tx {
-        #[arg(long, default_value = "http://127.0.0.1:8545")]
+        #[arg(long, default_value_t = default_rpc_url())]
         rpc: String,
         tx_cid: String,
     },
     /// Query `lmr_getGoal`
     Goal {
-        #[arg(long, default_value = "http://127.0.0.1:8545")]
+        #[arg(long, default_value_t = default_rpc_url())]
         rpc: String,
         goal_id: String,
     },
     /// Query `lmr_getSource` (unconditionally verifying `SHA256` & `chunk_root` content binding)
     Source {
-        #[arg(long, default_value = "http://127.0.0.1:8545")]
+        #[arg(long, default_value_t = default_rpc_url())]
         rpc: String,
         tx_cid: String,
         blob_index: u16,
@@ -433,7 +506,7 @@ pub(crate) enum Commands {
     },
     /// Query `lmr_getStub` with optional full `SPEC-05 §5` 256-bit JMT light-client verification
     Stub {
-        #[arg(long, default_value = "http://127.0.0.1:8545")]
+        #[arg(long, default_value_t = default_rpc_url())]
         rpc: String,
         #[arg(long)]
         tx_cid: Option<String>,
@@ -464,7 +537,7 @@ pub(crate) enum Commands {
     },
     /// Run `SPEC-05 §4.3` Zero-Trust Local Catalog Sync (`--genesis` / `--trusted-checkpoint` cold boot -> `results` catch-up -> optional WS watch)
     SyncCatalog {
-        #[arg(long, default_value = "http://127.0.0.1:8545")]
+        #[arg(long, default_value_t = default_rpc_url())]
         rpc: String,
         #[arg(long)]
         out: PathBuf,
@@ -488,10 +561,11 @@ pub(crate) enum Commands {
     },
     /// Talk to physically isolated `127.0.0.1` Admin RPC using `webui.token`
     Admin {
-        #[arg(long, default_value = "http://127.0.0.1:8546")]
+        #[arg(long, default_value_t = default_admin_rpc_url())]
         admin_rpc: String,
+        /// Path to `webui.token` (auto-detected from `/var/lib/lemmarium/data/webui.token` if omitted)
         #[arg(long)]
-        token_file: PathBuf,
+        token_file: Option<PathBuf>,
         #[command(subcommand)]
         action: AdminAction,
     },
@@ -499,17 +573,23 @@ pub(crate) enum Commands {
 
 #[derive(Subcommand)]
 pub(crate) enum WalletAction {
+    /// Generate a new `0600` wallet keystore (alias: `new`; defaults to `~/.lemmarium/wallet.json`)
+    #[command(visible_alias = "new")]
     Keygen {
         #[arg(long, default_value = "mldsa44")]
         alg: String,
-        #[arg(long)]
-        out: PathBuf,
+        /// Output keystore path (defaults to `~/.lemmarium/wallet.json`)
+        #[arg(short = 'o', long)]
+        out: Option<PathBuf>,
         #[arg(long)]
         seed_hex: Option<String>,
     },
+    /// Inspect an existing wallet keystore (alias: `info`; defaults to `~/.lemmarium/wallet.json`)
+    #[command(visible_alias = "info")]
     Show {
-        #[arg(long)]
-        key: PathBuf,
+        /// Wallet keystore path (defaults to `~/.lemmarium/wallet.json`)
+        #[arg(short = 'k', long)]
+        key: Option<PathBuf>,
     },
 }
 
@@ -543,17 +623,32 @@ pub(crate) enum AdminAction {
     },
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    let cli = Cli::parse();
-    match commands::execute(cli.command).await {
-        Ok(val) => {
-            println!("{}", serde_json::to_string_pretty(&val).unwrap());
-            ExitCode::SUCCESS
-        }
-        Err(e) => {
-            eprintln!("error: {e}");
-            ExitCode::FAILURE
-        }
-    }
+fn main() -> ExitCode {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    // Run CLI parsing & async command dispatch on an 8 MiB thread stack so unoptimized
+    // debug builds on Windows (where the default main-thread stack is 1 MiB) never overflow.
+    std::thread::Builder::new()
+        .name("lemmarium-cli".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let cli = Cli::parse();
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_stack_size(8 * 1024 * 1024)
+                .build()
+                .expect("tokio runtime");
+            match rt.block_on(commands::execute(cli.command)) {
+                Ok(val) => {
+                    println!("{}", serde_json::to_string_pretty(&val).unwrap());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        })
+        .expect("spawn cli thread")
+        .join()
+        .unwrap_or(ExitCode::FAILURE)
 }

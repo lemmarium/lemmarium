@@ -11,8 +11,10 @@ use iroh::{EndpointAddr, EndpointId, TransportAddr};
 use lemmarium_crypto::NodeId;
 use lemmarium_protocol::executor::BlockHistoryView;
 
+use crate::p2p::direct_path::ensure_direct_path_before_send;
 use crate::p2p::peer_dir::{
-    MAX_DIRECT_ADDRS, MAX_PEER_DIR_FRAME_BYTES, PEER_DIR_ALPN, PeerDirectory, SignedEndpointRecord,
+    MAX_DIRECT_ADDRS, MAX_PEER_DIR_FRAME_BYTES, PEER_DIR_ALPN, PeerDirectory,
+    SignedEndpointRecord, direct_ip_addr_priority, prioritize_direct_ip_addrs,
 };
 use crate::p2p::peer_score::PeerScoreTable;
 
@@ -95,8 +97,12 @@ pub(super) fn merge_static_and_dynamic_addr(
             }
         }
     }
-    let dyn_sorted: BTreeSet<SocketAddr> = dynamic_addrs.into_iter().collect();
-    for sa in dyn_sorted {
+    let mut dyn_ranked: Vec<(u8, SocketAddr)> = dynamic_addrs
+        .into_iter()
+        .map(|sa| (direct_ip_addr_priority(&sa), sa))
+        .collect();
+    dyn_ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, sa) in dyn_ranked {
         if merged.len() >= MAX_DIRECT_ADDRS {
             break;
         }
@@ -105,6 +111,33 @@ pub(super) fn merge_static_and_dynamic_addr(
         }
     }
     EndpointAddr::from_parts(ep_id, merged)
+}
+
+/// Record a direct UDP `SocketAddr` observed on an authenticated inbound Roster connection into
+/// `udp_lookup`, preserving any static bootstrap addresses and existing known direct addresses.
+pub(in crate::p2p::node) fn record_observed_direct_addr(
+    node: &NodeInner,
+    ep_id: EndpointId,
+    observed: SocketAddr,
+) {
+    if ep_id == node.endpoint_id {
+        return;
+    }
+    let Some(lk) = &node.udp_lookup else {
+        return;
+    };
+    let mut dynamic: Vec<SocketAddr> = vec![observed];
+    if let Some(existing) = lk.get_endpoint_info(ep_id) {
+        dynamic.extend(existing.ip_addrs().copied());
+    }
+    let static_addrs = node
+        .static_bootstrap_addrs
+        .lock()
+        .unwrap()
+        .get(&ep_id)
+        .cloned();
+    let merged = merge_static_and_dynamic_addr(ep_id, dynamic, static_addrs.as_ref());
+    lk.set_endpoint_info(merged);
 }
 
 fn prune_stale_endpoints_from_lookup(node: &NodeInner, stale_eps: &[EndpointId]) {
@@ -214,13 +247,7 @@ fn refresh_self_peer_dir_record_locked(
     force: bool,
 ) -> (bool, Vec<EndpointId>) {
     let self_addr = node.endpoint.addr();
-    let mut cur_addrs: Vec<String> = self_addr
-        .ip_addrs()
-        .take(MAX_DIRECT_ADDRS)
-        .map(|a| a.to_string())
-        .collect();
-    cur_addrs.sort();
-    cur_addrs.dedup();
+    let cur_addrs = prioritize_direct_ip_addrs(self_addr.ip_addrs().copied());
     let cur_ep_bytes = *self_addr.id.as_bytes();
     let needs_refresh = force
         || core.peer_dir.get(&node.node_id).is_none_or(|r| {
@@ -317,13 +344,7 @@ async fn ingest_peer_dir_batch_inner(node: &NodeInner, raw: &[u8]) -> bool {
     // our local `auth_keypair.public_key()` ONLY if `rec.seq > cur_self_dir_seq` or `rec.seq == cur_self_dir_seq`
     // with differing addresses/endpoint!
     let self_addr_now = node.endpoint.addr();
-    let mut cur_self_addrs: Vec<String> = self_addr_now
-        .ip_addrs()
-        .take(MAX_DIRECT_ADDRS)
-        .map(|a| a.to_string())
-        .collect();
-    cur_self_addrs.sort();
-    cur_self_addrs.dedup();
+    let cur_self_addrs = prioritize_direct_ip_addrs(self_addr_now.ip_addrs().copied());
     let cur_self_ep_bytes = *self_addr_now.id.as_bytes();
 
     let own_pk = node.auth_keypair.public_key();
@@ -556,12 +577,13 @@ async fn exchange_peer_dir_once(
     batch: &[u8],
 ) -> Option<Vec<u8>> {
     let conn = tokio::time::timeout(
-        Duration::from_secs(2),
+        Duration::from_secs(6),
         node.endpoint.connect(ep, PEER_DIR_ALPN),
     )
     .await
     .ok()?
     .ok()?;
+    ensure_direct_path_before_send(&conn).ok()?;
     let (mut send, mut recv) = tokio::time::timeout(Duration::from_secs(2), conn.open_bi())
         .await
         .ok()?
@@ -578,6 +600,36 @@ async fn exchange_peer_dir_once(
     .await
     .ok()?
     .ok()
+}
+
+/// Perform an immediate one-shot `/lemmarium/peerdir/1` exchange with a single newly-connected
+/// peer (e.g. a permanent public bootstrap entrypoint) so star topologies converge to a full
+/// direct-UDP mesh in < 1s without waiting for the periodic 4s directory tick.
+pub(in crate::p2p::node) async fn sync_peer_directory_with_single_peer(
+    node: Arc<NodeInner>,
+    ep: EndpointId,
+) {
+    if ep == node.endpoint_id
+        || node.stopped.load(Ordering::Acquire)
+        || node.core.lock().unwrap().s2d.has_active_inflight()
+    {
+        return;
+    }
+    let roster_ids = snapshot_active_roster_ids(&node);
+    let (batch, stale_self_eps) = encode_rotated_peer_dir_batch(&node, &roster_ids);
+    prune_stale_endpoints_from_lookup(&node, &stale_self_eps);
+    let Some(reply) = exchange_peer_dir_once(&node, ep, &batch).await else {
+        return;
+    };
+    let self_republished = ingest_peer_dir_batch_inner(&node, &reply).await;
+    if self_republished {
+        let roster_now = snapshot_active_roster_ids(&node);
+        let (fresh_batch, fresh_stale) = encode_rotated_peer_dir_batch(&node, &roster_now);
+        prune_stale_endpoints_from_lookup(&node, &fresh_stale);
+        if let Some(reply2) = exchange_peer_dir_once(&node, ep, &fresh_batch).await {
+            let _ = ingest_peer_dir_batch_inner(&node, &reply2).await;
+        }
+    }
 }
 
 pub(in crate::p2p::node) async fn sync_peer_directory_with_peers(node: Arc<NodeInner>, max_peers: usize) {

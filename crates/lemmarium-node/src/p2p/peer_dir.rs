@@ -7,7 +7,7 @@
 //! selected remote `NodeId`s on demand.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use iroh::{EndpointAddr, EndpointId, TransportAddr};
 use lemmarium_crypto::{AuthKeypair, AuthPubKey, AuthSig, Hash32, NodeId, verify_auth_sig};
@@ -28,6 +28,72 @@ pub const MAX_PEER_DIR_FRAME_BYTES: usize = 256 * 1024;
 
 /// Maximum direct socket addresses carried per node record.
 pub const MAX_DIRECT_ADDRS: usize = 8;
+
+/// Classify a `SocketAddr` by Internet reachability so globally-routable public IPs are always
+/// retained ahead of Docker bridges, RFC1918 LAN interfaces, loopback, and link-local addresses
+/// when truncating to `MAX_DIRECT_ADDRS` (`8`).
+///
+/// Priority order (lower = preferred):
+/// - `0`: Globally routable IPv4
+/// - `1`: Globally routable IPv6
+/// - `2`: Private / CGNAT / ULA IPv4 or IPv6 (keeps LAN / Linux `netns` nodes routable)
+/// - `3`: Loopback (`127.0.0.0/8`, `::1`, keeps local tests routable)
+/// - `4`: Link-local / unspecified / multicast / broadcast / other
+pub fn direct_ip_addr_priority(sa: &SocketAddr) -> u8 {
+    match sa.ip() {
+        IpAddr::V4(v4) => {
+            if v4.is_unspecified()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+            {
+                4
+            } else if v4.is_loopback() {
+                3
+            } else {
+                let o = v4.octets();
+                let is_cgnat = o[0] == 100 && (o[1] & 0b1100_0000) == 64;
+                let is_benchmark = o[0] == 198 && (o[1] == 18 || o[1] == 19);
+                if v4.is_private() || is_cgnat || is_benchmark {
+                    2
+                } else {
+                    0
+                }
+            }
+        }
+        IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            let is_ula = (seg0 & 0xfe00) == 0xfc00;
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            if v6.is_unspecified() || v6.is_multicast() || is_link_local {
+                4
+            } else if v6.is_loopback() {
+                3
+            } else if is_ula {
+                2
+            } else {
+                1
+            }
+        }
+    }
+}
+
+/// Select up to `MAX_DIRECT_ADDRS` direct socket addresses, strictly prioritizing globally-routable
+/// public IPs ahead of private/Docker/loopback interfaces, then canonicalizing into sorted order.
+pub fn prioritize_direct_ip_addrs(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<String> {
+    let mut ranked: Vec<(u8, String)> = addrs
+        .into_iter()
+        .map(|sa| (direct_ip_addr_priority(&sa), sa.to_string()))
+        .collect();
+    ranked.sort();
+    ranked.dedup();
+    ranked.truncate(MAX_DIRECT_ADDRS);
+    let mut selected: Vec<String> = ranked.into_iter().map(|(_, s)| s).collect();
+    selected.sort();
+    selected.dedup();
+    selected
+}
 
 /// Signed off-chain binding from consensus `NodeId` to transport `iroh::EndpointId`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,13 +137,7 @@ impl SignedEndpointRecord {
     ) -> Self {
         let node_id = keypair.public_key().derive_node_id();
         let iroh_endpoint_id: Hash32 = *endpoint_addr.id.as_bytes();
-        let mut direct_addrs: Vec<String> = endpoint_addr
-            .ip_addrs()
-            .take(MAX_DIRECT_ADDRS)
-            .map(ToString::to_string)
-            .collect();
-        direct_addrs.sort();
-        direct_addrs.dedup();
+        let direct_addrs = prioritize_direct_ip_addrs(endpoint_addr.ip_addrs().copied());
         let mut rec = Self {
             node_id,
             iroh_endpoint_id,
@@ -807,5 +867,47 @@ mod tests {
         let lookup_info = lookup.get_endpoint_info(ep_id).expect("stored in lookup");
         let lookup_ips: Vec<SocketAddr> = lookup_info.ip_addrs().copied().collect();
         assert_eq!(lookup_ips, final_ips);
+    }
+
+    #[test]
+    fn prioritize_direct_ip_addrs_preserves_public_ips_over_docker_and_rfc1918() {
+        let mut raw_addrs: Vec<SocketAddr> = vec![
+            "169.254.1.2:9000".parse().unwrap(),
+            "127.0.0.1:9000".parse().unwrap(),
+            "[fe80::1]:9000".parse().unwrap(),
+            "10.0.0.1:9000".parse().unwrap(),
+            "192.168.1.10:9000".parse().unwrap(),
+            "172.17.0.1:9000".parse().unwrap(),
+            "172.18.0.1:9000".parse().unwrap(),
+            "172.19.0.1:9000".parse().unwrap(),
+            "172.20.0.1:9000".parse().unwrap(),
+            "172.21.0.1:9000".parse().unwrap(),
+            "172.22.0.1:9000".parse().unwrap(),
+            // Globally routable IPv4 & IPv6 placed LAST in input:
+            "8.8.4.4:9000".parse().unwrap(),
+            "[2606:4700::1]:9000".parse().unwrap(),
+        ];
+        let prioritized = prioritize_direct_ip_addrs(raw_addrs.iter().copied());
+        assert_eq!(prioritized.len(), MAX_DIRECT_ADDRS);
+        assert!(
+            prioritized.contains(&"8.8.4.4:9000".to_string()),
+            "public IPv4 MUST survive MAX_DIRECT_ADDRS truncation: {prioritized:?}"
+        );
+        assert!(
+            prioritized.contains(&"[2606:4700::1]:9000".to_string()),
+            "public IPv6 MUST survive MAX_DIRECT_ADDRS truncation: {prioritized:?}"
+        );
+        assert!(
+            !prioritized.contains(&"169.254.1.2:9000".to_string()),
+            "link-local must be evicted before public/private addrs: {prioritized:?}"
+        );
+
+        // Local/LAN-only nodes still retain loopback & RFC1918 addresses cleanly!
+        raw_addrs.retain(|a| a.ip().is_loopback() || a.to_string().starts_with("10."));
+        let local_only = prioritize_direct_ip_addrs(raw_addrs);
+        assert_eq!(
+            local_only,
+            vec!["10.0.0.1:9000".to_string(), "127.0.0.1:9000".to_string()]
+        );
     }
 }

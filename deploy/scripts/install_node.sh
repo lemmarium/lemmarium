@@ -6,6 +6,11 @@ set -euo pipefail
 # Stripped Mathlib v4.36.0 Foundation Pack, 0600 node identity key, and systemd unit,
 # then runs `lemmarium-node doctor` to certify host readiness (`SPEC-02 §2.2`, `SPEC-04 §3.2`).
 
+# Official Cloudflare R2 Stripped Mathlib v4.36.0 mirror & pinned SHA-256 hashes (`SPEC-04 §3.2`)
+DEFAULT_FOUNDATION_URL="https://r2.lemmarium.org/mathlib/v4.36.0/lemmarium-foundation-mathlib-v4.36.0-x86_64-linux.tar.zst"
+DEFAULT_FOUNDATION_SHA256="dce0392cfefadc7ce6628ebacd2fa1f76627392d8972ef89c87dd2565ac800c3"
+DEFAULT_FOUNDATION_MANIFEST_SHA256="d6eb8e7211d2fe816e2fda3b84ad374cdcf4b90827a6a6829cf46e39619d5c8e"
+
 MODE="user"
 NETWORK="devnet"
 NODE_BIN=""
@@ -14,6 +19,7 @@ HARNESS_SRC=""
 FOUNDATION_SRC=""
 FOUNDATION_SHA256=""
 FOUNDATION_MANIFEST_SHA256=""
+SKIP_FOUNDATION=0
 LEAN_BIN=""
 DIRECT_ADDR=""
 ARCHIVE=0
@@ -30,10 +36,12 @@ Options:
   --cli-bin <PATH>                 Optional path to prebuilt x86_64 Linux lemmarium-cli binary
   --harness-dir <PATH>             Path to harness directory (defaults to bundled ../harness)
   --foundation-tarball <PATH|URL>  Path or HTTPS URL to lemmarium-foundation-*.tar.zst
+                                   (defaults to official R2 mirror https://r2.lemmarium.org/mathlib/v4.36.0/)
   --foundation-sha256 <HEX>        Expected SHA-256 of the foundation .tar.zst archive
   --foundation-manifest-sha256 <H> Expected SPEC-04 mathlib_manifest_sha256
+  --skip-foundation                Skip downloading/installing foundation (assumes already installed)
   --lean-bin <PATH>                Explicit path to Lean 4.36.0 binary
-  --direct-addr <IP:PORT>          Public UDP address recorded in generated public key descriptor
+  --direct-addr <HOST|IP:PORT>     Optional public UDP IP:PORT or hostname:PORT (only needed for bootstrap entrypoints)
   --archive                        Configure node in Archive DA mode
   --bench                          Run single-core ms/CU calibration during final doctor check
   -h, --help                       Show this help message
@@ -50,6 +58,7 @@ while [[ $# -gt 0 ]]; do
     --foundation-tarball) FOUNDATION_SRC="$2"; shift 2 ;;
     --foundation-sha256) FOUNDATION_SHA256="$2"; shift 2 ;;
     --foundation-manifest-sha256) FOUNDATION_MANIFEST_SHA256="$2"; shift 2 ;;
+    --skip-foundation) SKIP_FOUNDATION=1; shift ;;
     --lean-bin) LEAN_BIN="$2"; shift 2 ;;
     --direct-addr) DIRECT_ADDR="$2"; shift 2 ;;
     --archive) ARCHIVE=1; shift ;;
@@ -143,18 +152,37 @@ if [[ -n "$HARNESS_SRC" ]]; then
   echo "[install] Installed harness -> ${HARNESS_DST}"
 fi
 
-# 5. Zero-trust atomic foundation installation (if tarball/URL provided)
-if [[ -n "$FOUNDATION_SRC" ]]; then
+# 5. Zero-trust atomic foundation installation (defaults to official R2 mirror if omitted)
+if [[ "$SKIP_FOUNDATION" -eq 0 ]]; then
   if [[ ! -f "${HARNESS_DST}/tools/install_foundation.py" ]]; then
     echo "ERROR: ${HARNESS_DST}/tools/install_foundation.py missing (pass --harness-dir <PATH>)." >&2
     exit 1
   fi
-  INST_ARGS=(--source "$FOUNDATION_SRC" --dest "$FOUNDATION_DIR")
-  [[ -n "$FOUNDATION_SHA256" ]] && INST_ARGS+=(--expected-sha256 "$FOUNDATION_SHA256")
-  [[ -n "$FOUNDATION_MANIFEST_SHA256" ]] && INST_ARGS+=(--expected-manifest-sha256 "$FOUNDATION_MANIFEST_SHA256")
-  [[ -n "$LEAN_BIN" ]] && INST_ARGS+=(--lean-bin "$LEAN_BIN")
-  python3 "${HARNESS_DST}/tools/install_foundation.py" "${INST_ARGS[@]}"
-  echo "[install] Verified & installed foundation -> ${FOUNDATION_DIR}"
+  if [[ -z "$FOUNDATION_SRC" && -f "${FOUNDATION_DIR}/foundation-manifest.json" ]]; then
+    VERIFY_ARGS=(--verify-only --dest "$FOUNDATION_DIR")
+    VERIFY_MANIFEST="${FOUNDATION_MANIFEST_SHA256:-$DEFAULT_FOUNDATION_MANIFEST_SHA256}"
+    VERIFY_ARGS+=(--expected-manifest-sha256 "$VERIFY_MANIFEST")
+    if python3 "${HARNESS_DST}/tools/install_foundation.py" "${VERIFY_ARGS[@]}" >/dev/null 2>&1; then
+      echo "[install] Existing foundation at ${FOUNDATION_DIR} verified intact; skipping re-download."
+    else
+      echo "[install] Existing foundation verification failed; re-fetching from official R2 mirror..."
+      FOUNDATION_SRC="$DEFAULT_FOUNDATION_URL"
+      FOUNDATION_SHA256="${FOUNDATION_SHA256:-$DEFAULT_FOUNDATION_SHA256}"
+      FOUNDATION_MANIFEST_SHA256="${FOUNDATION_MANIFEST_SHA256:-$DEFAULT_FOUNDATION_MANIFEST_SHA256}"
+    fi
+  elif [[ -z "$FOUNDATION_SRC" ]]; then
+    FOUNDATION_SRC="$DEFAULT_FOUNDATION_URL"
+    FOUNDATION_SHA256="${FOUNDATION_SHA256:-$DEFAULT_FOUNDATION_SHA256}"
+    FOUNDATION_MANIFEST_SHA256="${FOUNDATION_MANIFEST_SHA256:-$DEFAULT_FOUNDATION_MANIFEST_SHA256}"
+  fi
+  if [[ -n "$FOUNDATION_SRC" ]]; then
+    INST_ARGS=(--source "$FOUNDATION_SRC" --dest "$FOUNDATION_DIR")
+    [[ -n "$FOUNDATION_SHA256" ]] && INST_ARGS+=(--expected-sha256 "$FOUNDATION_SHA256")
+    [[ -n "$FOUNDATION_MANIFEST_SHA256" ]] && INST_ARGS+=(--expected-manifest-sha256 "$FOUNDATION_MANIFEST_SHA256")
+    [[ -n "$LEAN_BIN" ]] && INST_ARGS+=(--lean-bin "$LEAN_BIN")
+    python3 "${HARNESS_DST}/tools/install_foundation.py" "${INST_ARGS[@]}"
+    echo "[install] Verified & installed foundation -> ${FOUNDATION_DIR}"
+  fi
 fi
 
 # 6. Install systemd unit + non-clobbering node.env

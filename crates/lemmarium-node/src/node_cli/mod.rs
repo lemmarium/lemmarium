@@ -72,6 +72,8 @@ pub(crate) enum NodeCommand {
     Keygen(init_network::KeygenArgs),
     /// Generate verified SPEC-01 genesis.cbor, genesis.json, genesis-goals.cbor.zst, and bootstrap.toml
     InitNetwork(init_network::InitNetworkArgs),
+    /// One-line Devnet ceremony: auto-generates 4-node genesis, single-entrypoint bootstrap.toml, and separated 0600 keys/
+    InitDevnet(init_network::InitDevnetArgs),
 }
 
 #[derive(Parser, Debug)]
@@ -81,7 +83,7 @@ pub(crate) enum NodeCommand {
     about = "Lemmarium consensus, Archive DA, Public JSON-RPC 2.0 / WS, and Local Admin node daemon"
 )]
 pub(crate) struct Cli {
-    /// Optional operator utility subcommand (`doctor`, `keygen`, `init-network`)
+    /// Optional operator utility subcommand (`doctor`, `keygen`, `init-network`, `init-devnet`)
     #[command(subcommand)]
     pub(crate) command: Option<NodeCommand>,
 
@@ -116,8 +118,8 @@ pub(crate) struct Cli {
     #[arg(long)]
     pub(crate) recovery_bundle: Option<PathBuf>,
 
-    /// Local UDP bind address for QUIC BBRv3 P2P transport (use `:0` for ephemeral port)
-    #[arg(long, default_value = "127.0.0.1:9000")]
+    /// Local UDP bind address for QUIC BBRv3 P2P transport (default `127.0.0.1:31415`; use `:0` for ephemeral port)
+    #[arg(long, default_value = "127.0.0.1:31415")]
     pub(crate) bind: SocketAddr,
 
     /// Historical source retention mode (`hot` bounded LRU cache vs `archive` permanent DA + Pack Sectors)
@@ -184,7 +186,7 @@ pub(crate) struct Cli {
     #[arg(long)]
     pub(crate) admin_listen: Option<SocketAddr>,
 
-    /// Optional bind address for Prometheus `/metrics` exporter (recommended loopback e.g. `127.0.0.1:9100`)
+    /// Optional bind address for Prometheus `/metrics` exporter (recommended loopback e.g. `127.0.0.1:31418`)
     #[arg(long)]
     pub(crate) metrics_listen: Option<SocketAddr>,
 

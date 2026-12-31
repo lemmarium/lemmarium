@@ -1,7 +1,7 @@
 //! Loopback Operator Admin RPC commands (`admin`) and restricted `node.key.json` loader.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use lemmarium_crypto::{AuthKeypair, BlsSecretKey, SIG_ALG_ED25519, SIG_ALG_ML_DSA_44};
 use lemmarium_node::admin::{verify_restricted_file_permissions, zeroize_bytes};
@@ -13,6 +13,71 @@ use crate::verify_helpers::validate_loopback_admin_url;
 use crate::wallet::zeroize_string;
 use crate::{AdminAction, Commands};
 
+/// Resolve `--token-file` or auto-discover a local node `webui.token` from standard paths.
+pub(super) fn resolve_admin_token_file(opt: Option<PathBuf>) -> Result<PathBuf, String> {
+    if let Some(p) = opt {
+        return Ok(p);
+    }
+    if let Ok(env_p) = std::env::var("LEMMARIUM_ADMIN_TOKEN_FILE")
+        && !env_p.trim().is_empty()
+    {
+        return Ok(PathBuf::from(env_p.trim()));
+    }
+    let mut candidates = vec![PathBuf::from("/var/lib/lemmarium/data/webui.token")];
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        candidates.push(
+            PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("lemmarium")
+                .join("data")
+                .join("webui.token"),
+        );
+    }
+    candidates.push(PathBuf::from("./lemmarium-data/webui.token"));
+    for cand in &candidates {
+        if fs::symlink_metadata(cand).is_ok() {
+            return Ok(cand.clone());
+        }
+    }
+    let searched: Vec<String> = candidates
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
+    Err(format!(
+        "could not auto-detect local node webui.token (checked: {}); pass --token-file <PATH>",
+        searched.join(", ")
+    ))
+}
+
+/// Securely call loopback `admin_signNodeRegister` (`R2C-10`: validates loopback URL and `0600`
+/// token permissions before reading `webui.token`, and zeroizes token immediately after).
+pub(super) async fn call_admin_sign_register(
+    admin_rpc: &str,
+    token_file_opt: Option<PathBuf>,
+    funder_wallet: String,
+    reward_wallet: String,
+    is_archive: Option<bool>,
+) -> Result<Value, String> {
+    validate_loopback_admin_url(admin_rpc)?;
+    let token_file = resolve_admin_token_file(token_file_opt)?;
+    verify_restricted_file_permissions(&token_file)?;
+    let mut token = fs::read_to_string(&token_file)
+        .map_err(|e| format!("failed to read token file '{}': {e}", token_file.display()))?;
+    let client = RpcClient::new(admin_rpc);
+    let mut p = serde_json::Map::new();
+    p.insert("funder_wallet".into(), Value::String(funder_wallet));
+    p.insert("reward_wallet".into(), Value::String(reward_wallet));
+    if let Some(a) = is_archive {
+        p.insert("is_archive".into(), Value::Bool(a));
+    }
+    let res = client
+        .admin_call(&token, "admin_signNodeRegister", Value::Object(p))
+        .await;
+    zeroize_string(&mut token);
+    res
+}
+
 pub(super) async fn execute_admin_command(command: Commands) -> Result<Value, String> {
     match command {
         Commands::Admin {
@@ -23,6 +88,7 @@ pub(super) async fn execute_admin_command(command: Commands) -> Result<Value, St
             // P3C-07 & R2C-10: Reject non-loopback URL and verify restricted file permissions BEFORE reading `webui.token`,
             // then immediately zeroize `token` in RAM after the call!
             validate_loopback_admin_url(&admin_rpc)?;
+            let token_file = resolve_admin_token_file(token_file)?;
             verify_restricted_file_permissions(&token_file)?;
             let mut token = fs::read_to_string(&token_file)
                 .map_err(|e| format!("failed to read token file '{}': {e}", token_file.display()))?;

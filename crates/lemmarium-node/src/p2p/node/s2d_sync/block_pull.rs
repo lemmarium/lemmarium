@@ -379,6 +379,10 @@ pub(super) async fn pull_blocks_via_0x74_with_options(
             opts.per_peer_response_timeout
         };
 
+        if let Err(e) = crate::p2p::direct_path::ensure_direct_path_before_send(&conn) {
+            last_error = Some(e);
+            continue;
+        }
         let open_timeout = Duration::from_secs(2).min(remaining);
         let (mut send, mut recv) = match tokio::time::timeout(open_timeout, conn.open_bi()).await {
             Ok(Ok(streams)) => streams,

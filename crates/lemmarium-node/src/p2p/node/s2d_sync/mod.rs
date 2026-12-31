@@ -483,6 +483,7 @@ impl LiveP2pNode {
         req: WantBlock,
     ) -> Result<Result<BlockResponse, StreamStatus>, String> {
         let conn = get_or_connect_peer(self.inner.clone(), peer_node_id, None).await?;
+        crate::p2p::direct_path::ensure_direct_path_before_send(&conn)?;
         let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
         write_typed_frame(&mut send, TAG_WANT_BLOCK, &req)
             .await

@@ -425,6 +425,7 @@ fn prometheus_metrics_exposition_renders_expected_gauges_and_counters() {
         blocks_committed: 42,
         handshakes_ok: 12,
         handshakes_rejected: 1,
+        relay_only_rejected: 0,
         shards_pushed_ok: 88,
         shards_rejected_invalid: 0,
         shard_pulls_sent: 16,

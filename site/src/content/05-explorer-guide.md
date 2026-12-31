@@ -4,7 +4,7 @@ Lemmarium 在架构上严格分离**共识/验证平面**与**公开检索展示
 
 ```mermaid
 flowchart LR
-    Node["lemmarium-node (Archive DA)<br/>127.0.0.1:8545 RPC<br/>127.0.0.1:9100 /metrics"] -->|"Loopback 只读同步"| Scan["lemmascan 无头 API Sidecar<br/>WAL SQLite + Source LRU<br/>127.0.0.1:8080 /api/v1/*"]
+    Node["lemmarium-node (Archive DA)<br/>127.0.0.1:31416 RPC<br/>127.0.0.1:31418 /metrics"] -->|"Loopback 只读同步"| Scan["lemmascan 无头 API Sidecar<br/>WAL SQLite + Source LRU<br/>127.0.0.1:8080 /api/v1/*"]
     Node -->|"Scrape"| Prom["Prometheus + Alertmanager"]
     Scan -->|"TLS + 限流"| Caddy["Caddy / Nginx 反代<br/>https://api.devnet.lemmascan.org"]
     Caddy -->|"CORS JSON"| Web["lemmascan-web (纯静态 React SPA)<br/>Cloudflare Pages / GitHub Pages / CDN"]
@@ -14,7 +14,7 @@ flowchart LR
 
 ## 1. 在 `lemmarium-node` 开启 Prometheus 监控
 
-任意验证节点或归档节点均可开启 `--metrics-listen`（建议仅绑定回环地址 `127.0.0.1:9100`）：
+任意验证节点或归档节点均可开启 `--metrics-listen`（建议仅绑定回环地址 `127.0.0.1:31418`）：
 
 ```bash
 lemmarium-node \
@@ -22,9 +22,10 @@ lemmarium-node \
   --archive \
   --serve-catalog \
   --serve-snapshots \
-  --rpc-listen 127.0.0.1:8545 \
-  --admin-listen 127.0.0.1:8546 \
-  --metrics-listen 127.0.0.1:9100 \
+  --bind 0.0.0.0:31415 \
+  --rpc-listen 127.0.0.1:31416 \
+  --admin-listen 127.0.0.1:31417 \
+  --metrics-listen 127.0.0.1:31418 \
   --genesis /etc/lemmarium/genesis.cbor \
   --genesis-goals /etc/lemmarium/genesis-goals.cbor.zst \
   --bootstrap /etc/lemmarium/bootstrap.toml
@@ -33,8 +34,8 @@ lemmarium-node \
 本地验证指标输出：
 
 ```bash
-curl -s http://127.0.0.1:9100/metrics \
-  | grep -E '^lemmarium_(chain_height|active_roster_count|archive_sealed_sectors|p2p_connected_peers)'
+curl -s http://127.0.0.1:31418/metrics \
+  | grep -E '^lemmarium_(chain_height|active_roster_count|archive_sealed_sectors|p2p_connected_peers|p2p_relay_only_rejected_total)'
 ```
 
 仓库内已预置开箱即用的监控与告警规则模板：
@@ -45,15 +46,15 @@ curl -s http://127.0.0.1:9100/metrics \
 
 ## 2. 部署无头索引 API 服务 `lemmascan`
 
-`lemmascan` 作为 Archive DA 节点的独立 Sidecar 运行：它通过 `127.0.0.1:8545` 订阅实时块头并索引全部区块、交易、悬赏题面、活跃存根与节点花名册到独立的 WAL SQLite（`explorer.sqlite`），并用受控内存 LRU 缓存（`--source-cache-mb`）加速不可变源码 `lmr_getSource` 读取。
+`lemmascan` 作为 Archive DA 节点的独立 Sidecar 运行：它默认通过 `127.0.0.1:31416` 订阅实时块头并索引全部区块、交易、悬赏题面、活跃存根与节点花名册到独立的 WAL SQLite（`explorer.sqlite`），并用受控内存 LRU 缓存（`--source-cache-mb`）加速不可变源码 `lmr_getSource` 读取。
 
 ```bash
 # 编译 lemmascan
 cargo build --release --locked --bin lemmascan
 
-# 启动无头 API 服务
+# 启动无头 API 服务（--rpc 默认 http://127.0.0.1:31416）
 lemmascan \
-  --rpc http://127.0.0.1:8545 \
+  --rpc http://127.0.0.1:31416 \
   --listen 127.0.0.1:8080 \
   --data-dir /var/lib/lemmascan \
   --cors-allow-origin '*' \

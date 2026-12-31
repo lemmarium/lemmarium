@@ -18,9 +18,9 @@ Environment=LEMMARIUM_LEAN_BIN=%h/.elan/toolchains/leanprover--lean4---v4.36.0/b
 Environment=LEMMARIUM_GENESIS=%h/.config/lemmarium/genesis.json
 Environment=LEMMARIUM_GENESIS_GOALS=%h/.config/lemmarium/genesis-goals.cbor.zst
 Environment=LEMMARIUM_BOOTSTRAP=%h/.config/lemmarium/bootstrap.toml
-Environment=LEMMARIUM_BIND=0.0.0.0:9000
-Environment=LEMMARIUM_RPC_LISTEN=127.0.0.1:8545
-Environment=LEMMARIUM_ADMIN_LISTEN=127.0.0.1:8546
+Environment=LEMMARIUM_BIND=0.0.0.0:31415
+Environment=LEMMARIUM_RPC_LISTEN=127.0.0.1:31416
+Environment=LEMMARIUM_ADMIN_LISTEN=127.0.0.1:31417
 Environment=LEMMARIUM_VERIFIER=sandbox
 Environment=LEMMARIUM_STORAGE_MODE=hot
 Environment=LEMMARIUM_EXTRA_ARGS=

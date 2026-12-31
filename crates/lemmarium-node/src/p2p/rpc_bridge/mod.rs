@@ -304,6 +304,7 @@ pub struct PrometheusMetricsSnapshot {
     pub blocks_committed: u64,
     pub handshakes_ok: u64,
     pub handshakes_rejected: u64,
+    pub relay_only_rejected: u64,
     pub shards_pushed_ok: u64,
     pub shards_rejected_invalid: u64,
     pub shard_pulls_sent: u64,

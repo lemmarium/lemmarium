@@ -48,7 +48,7 @@ use crate::node_cli::cluster::{
     run_cluster_node,
 };
 use crate::node_cli::doctor::{run_doctor_cli, run_startup_preflight};
-use crate::node_cli::init_network::{run_init_network_cli, run_keygen_cli};
+use crate::node_cli::init_network::{run_init_devnet_cli, run_init_network_cli, run_keygen_cli};
 use crate::node_cli::keys::{
     BootstrapConfig, load_bootstrap_config, load_genesis_file, load_genesis_goals_file,
     load_or_create_node_keys, load_recovery_bundle, load_recovery_toml,
@@ -166,7 +166,7 @@ pub(crate) async fn attach_services(
     let metrics = if let Some(addr) = cli.metrics_listen {
         if !addr.ip().is_loopback() {
             eprintln!(
-                "[lemmarium-node][WARN] --metrics-listen {addr} is non-loopback; prefer 127.0.0.1:9100 behind a private scrape tunnel or firewall"
+                "[lemmarium-node][WARN] --metrics-listen {addr} is non-loopback; prefer 127.0.0.1:31418 behind a private scrape tunnel or firewall"
             );
         }
         let srv = start_metrics_server(addr, node.handle()).await?;
@@ -392,6 +392,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             NodeCommand::InitNetwork(args) => {
                 let _ = run_init_network_cli(args)?;
+            }
+            NodeCommand::InitDevnet(args) => {
+                let _ = run_init_devnet_cli(args)?;
             }
         }
         return Ok(());
@@ -626,7 +629,16 @@ async fn run_standalone_node(
     } else {
         cli.max_height
     };
-    let bootstrap_eps: Vec<EndpointId> = bootstrap_peers.iter().map(|&(_, ep)| ep).collect();
+    let bootstrap_eps: Vec<EndpointId> = bootstrap_peers
+        .iter()
+        .filter(|&&(nid, _)| nid != my_nid)
+        .map(|&(_, ep)| ep)
+        .collect();
+    if !bootstrap_peers.is_empty() && bootstrap_eps.is_empty() {
+        eprintln!(
+            "[lemmarium-node] Running as sole configured bootstrap entrypoint; listening for inbound peers"
+        );
+    }
 
     // Release the pre-flight guard right before handing long-lived `DataDirLock` ownership to
     // `LiveP2pNode::start_with_verifier` (`#06`).

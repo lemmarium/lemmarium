@@ -31,10 +31,12 @@ use crate::verify_helpers::{
     parse_finality_cert, validate_chain_pin, verify_finality_cert_quorum,
     verify_finality_cert_structure,
 };
-use crate::wallet::{WalletKeystore, allocate_next_seq, build_signed_tx_header, zeroize_string};
+use crate::wallet::{
+    WalletKeystore, allocate_next_seq, build_signed_tx_header, resolve_wallet_path, zeroize_string,
+};
 use crate::{Commands, WalletAction};
 
-use super::admin::load_node_key_pair_restricted;
+use super::admin::{call_admin_sign_register, load_node_key_pair_restricted};
 use super::{
     SubmitContext, compress_cli_wire_zstd, compute_bounded_transfer_max_fee,
     enforce_compile_fee_cap, parse_optional_chain_pins,
@@ -56,18 +58,21 @@ pub(super) async fn execute_ledger_command(command: Commands) -> Result<Value, S
                     }
                     None => None,
                 };
+                let out_path = resolve_wallet_path(out);
                 let (ks, _) = WalletKeystore::generate(&alg, seed_opt)?;
-                ks.save_restricted(&out)?;
+                ks.save_restricted(&out_path)?;
                 Ok(json!({
-                    "saved_to": out.display().to_string(),
+                    "saved_to": out_path.display().to_string(),
                     "alg": ks.alg,
                     "alg_id": ks.alg_id,
                     "wallet_id": ks.wallet_id,
                 }))
             }
             WalletAction::Show { key } => {
-                let (ks, kp) = WalletKeystore::load(&key)?;
+                let key_path = resolve_wallet_path(key);
+                let (ks, kp) = WalletKeystore::load(&key_path)?;
                 Ok(json!({
+                    "path": key_path.display().to_string(),
                     "alg": ks.alg,
                     "alg_id": ks.alg_id,
                     "wallet_id": ks.wallet_id,
@@ -85,13 +90,14 @@ pub(super) async fn execute_ledger_command(command: Commands) -> Result<Value, S
             genesis_hash,
         } => {
             let (exp_net, exp_gh) =
-                parse_optional_chain_pins(network.as_deref(), genesis_hash.as_deref())?;
+                parse_optional_chain_pins(&rpc, network.as_deref(), genesis_hash.as_deref())?;
             if let Some(n) = exp_net
                 && n != Network::Devnet
             {
                 return Err("SECURITY VIOLATION: 0xF0 DEVNET_AIRDROP is only valid on devnet".into());
             }
-            let (_, kp) = WalletKeystore::load(&key)?;
+            let key_path = resolve_wallet_path(key);
+            let (_, kp) = WalletKeystore::load(&key_path)?;
             let client = RpcClient::new(&rpc);
             let recipient = match to {
                 Some(h) => parse_hash32_str(&h, "to")?,
@@ -132,8 +138,9 @@ pub(super) async fn execute_ledger_command(command: Commands) -> Result<Value, S
             genesis_hash,
         } => {
             let (exp_net, exp_gh) =
-                parse_optional_chain_pins(network.as_deref(), genesis_hash.as_deref())?;
-            let (_, kp) = WalletKeystore::load(&key)?;
+                parse_optional_chain_pins(&rpc, network.as_deref(), genesis_hash.as_deref())?;
+            let key_path = resolve_wallet_path(key);
+            let (_, kp) = WalletKeystore::load(&key_path)?;
             let client = RpcClient::new(&rpc);
             let to_wallet = parse_hash32_str(&to, "to")?;
             let ctx =
@@ -160,6 +167,89 @@ pub(super) async fn execute_ledger_command(command: Commands) -> Result<Value, S
             };
             send_tx_and_optionally_wait(&client, &env, wait).await
         }
+        Commands::Bond {
+            rpc,
+            admin_rpc,
+            token_file,
+            key,
+            reward_wallet,
+            archive,
+            amount,
+            max_fee,
+            max_fee_qed,
+            no_wait,
+            network,
+            genesis_hash,
+        } => {
+            let (exp_net, exp_gh) =
+                parse_optional_chain_pins(&rpc, network.as_deref(), genesis_hash.as_deref())?;
+            let key_path = resolve_wallet_path(key);
+            let (ks, kp) = WalletKeystore::load(&key_path)?;
+            let rw_hex = match reward_wallet {
+                Some(rw) => {
+                    let _ = parse_hash32_str(rw.trim(), "--reward-wallet")?;
+                    rw.trim().to_string()
+                }
+                None => ks.wallet_id.clone(),
+            };
+            let doc = call_admin_sign_register(
+                &admin_rpc,
+                token_file,
+                ks.wallet_id.clone(),
+                rw_hex,
+                Some(archive),
+            )
+            .await?;
+            let spec_val = doc.get("register_spec").unwrap_or(&doc);
+            let spec = parse_node_register_spec(spec_val).map_err(|e| e.message)?;
+            let target_node_id = spec.auth_pubkey.derive_node_id();
+            if let Some(nid_v) = doc.get("node_id") {
+                let declared_nid = parse_hash32_hex(nid_v, "node_id").map_err(|e| e.message)?;
+                if declared_nid != target_node_id {
+                    return Err("SECURITY VIOLATION: admin sign_register node_id mismatches auth_pubkey".into());
+                }
+            }
+            let default_amt = doc
+                .get("required_bond_lemma")
+                .map(|v| parse_u64_dec_str(v, "required_bond_lemma").map_err(|e| e.message))
+                .transpose()?
+                .unwrap_or(MIN_EARNED_BOND_FLOOR_LEMMA);
+            let bond_amount = amount.unwrap_or(default_amt);
+
+            let client = RpcClient::new(&rpc);
+            let ctx =
+                fetch_submit_context(&client, &kp.wallet_id(), exp_net, exp_gh.as_ref()).await?;
+            let bounded_max_fee =
+                compute_bounded_transfer_max_fee(ctx.transfer_fee, max_fee, max_fee_qed)?;
+            let hdr = build_signed_tx_header(
+                &kp,
+                ctx.network,
+                ctx.chain_context_hash,
+                ctx.seq,
+                ctx.block_ref,
+                ctx.pubkey_cached,
+                TxPayloadHead::NodeBond {
+                    node_id: target_node_id,
+                    amount_lemma: bond_amount,
+                    max_fee_lemma: bounded_max_fee,
+                    register_opt: Some(spec),
+                },
+            )?;
+            let env = TxEnvelope {
+                header: hdr,
+                blobs: Vec::new(),
+            };
+            let mut out = send_tx_and_optionally_wait(&client, &env, !no_wait).await?;
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("node_id".into(), Value::String(hex::encode(target_node_id)));
+                obj.insert(
+                    "bond_amount_lemma".into(),
+                    Value::String(bond_amount.to_string()),
+                );
+                obj.insert("is_archive".into(), Value::Bool(archive));
+            }
+            Ok(out)
+        }
         Commands::NodeBond {
             rpc,
             key,
@@ -178,8 +268,9 @@ pub(super) async fn execute_ledger_command(command: Commands) -> Result<Value, S
             genesis_hash,
         } => {
             let (exp_net, exp_gh) =
-                parse_optional_chain_pins(network.as_deref(), genesis_hash.as_deref())?;
-            let (_, kp) = WalletKeystore::load(&key)?;
+                parse_optional_chain_pins(&rpc, network.as_deref(), genesis_hash.as_deref())?;
+            let key_path = resolve_wallet_path(key);
+            let (_, kp) = WalletKeystore::load(&key_path)?;
             let client = RpcClient::new(&rpc);
             let ctx =
                 fetch_submit_context(&client, &kp.wallet_id(), exp_net, exp_gh.as_ref()).await?;
@@ -332,8 +423,9 @@ pub(super) async fn execute_ledger_command(command: Commands) -> Result<Value, S
             allow_unanchored_devnet,
         } => {
             let (exp_net, exp_gh) =
-                parse_optional_chain_pins(network.as_deref(), genesis_hash.as_deref())?;
-            let (_, kp) = WalletKeystore::load(&key)?;
+                parse_optional_chain_pins(&rpc, network.as_deref(), genesis_hash.as_deref())?;
+            let key_path = resolve_wallet_path(key);
+            let (_, kp) = WalletKeystore::load(&key_path)?;
             let mut deps_lock = BTreeMap::new();
             for entry in deps {
                 let (m, cid_hex) = entry
@@ -435,8 +527,9 @@ pub(super) async fn execute_ledger_command(command: Commands) -> Result<Value, S
             genesis_hash,
         } => {
             let (exp_net, exp_gh) =
-                parse_optional_chain_pins(network.as_deref(), genesis_hash.as_deref())?;
-            let (_, kp) = WalletKeystore::load(&key)?;
+                parse_optional_chain_pins(&rpc, network.as_deref(), genesis_hash.as_deref())?;
+            let key_path = resolve_wallet_path(key);
+            let (_, kp) = WalletKeystore::load(&key_path)?;
             let client = RpcClient::new(&rpc);
             let ctx =
                 fetch_submit_context(&client, &kp.wallet_id(), exp_net, exp_gh.as_ref()).await?;
@@ -480,8 +573,9 @@ pub(super) async fn execute_ledger_command(command: Commands) -> Result<Value, S
             genesis_hash,
         } => {
             let (exp_net, exp_gh) =
-                parse_optional_chain_pins(network.as_deref(), genesis_hash.as_deref())?;
-            let (_, kp) = WalletKeystore::load(&key)?;
+                parse_optional_chain_pins(&rpc, network.as_deref(), genesis_hash.as_deref())?;
+            let key_path = resolve_wallet_path(key);
+            let (_, kp) = WalletKeystore::load(&key_path)?;
             let raw_src = fs::read_to_string(&file)
                 .map_err(|e| format!("failed to read '{}': {e}", file.display()))?;
             let canon = canonicalize_lean_source(&raw_src)

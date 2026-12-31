@@ -2,7 +2,7 @@
 
 //! `lemmascan`: Headless Archive DA Explorer API Server.
 //!
-//! Runs alongside a `lemmarium-node` Archive DA instance (`--rpc http://127.0.0.1:8545`),
+//! Runs alongside a `lemmarium-node` Archive DA instance (`--rpc http://127.0.0.1:31416`),
 //! indexes blocks, transactions, goals, active stubs, and validator/archive roster into a
 //! dedicated WAL SQLite database, caches immutable `lmr_getSource` payloads in a bounded LRU,
 //! and exposes a CORS-enabled, rate-limited `/api/v1/*` JSON API for decoupled frontends
@@ -59,8 +59,8 @@ impl From<NetworkArg> for Network {
     about = "Headless Archive DA Explorer API server for LemmaScan"
 )]
 struct Cli {
-    /// Upstream `lemmarium-node` Public RPC URL (recommended local Archive DA loopback `http://127.0.0.1:8545`)
-    #[arg(long, default_value = "http://127.0.0.1:8545")]
+    /// Upstream `lemmarium-node` Public RPC URL (recommended local Archive DA loopback `http://127.0.0.1:31416`)
+    #[arg(long, default_value = "http://127.0.0.1:31416")]
     rpc: String,
 
     /// HTTP listen address for `/api/v1/*` JSON API
@@ -114,6 +114,7 @@ struct Cli {
 
 #[tokio::main]
 async fn main() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     if let Err(e) = run().await {
         eprintln!("[lemmascan][ERROR] {e}");
         std::process::exit(1);

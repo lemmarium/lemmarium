@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures_util::StreamExt;
-use iroh::EndpointId;
+use iroh::{EndpointId, TransportAddr};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh_gossip::{Event, GossipReceiver};
@@ -34,6 +34,9 @@ use lemmarium_protocol::types::{
 use tokio::sync::{RwLock, Semaphore, mpsc};
 
 use crate::bft::BftAction;
+use crate::p2p::direct_path::{
+    DIRECT_PATH_REQUIRED_ERR_CODE, ensure_direct_path_before_send, has_selected_direct_path,
+};
 use crate::p2p::handshake::{
     HandshakeError, build_peer_hello, perform_inbound_handshake_checked_budgeted,
     perform_outbound_handshake_checked,
@@ -279,6 +282,7 @@ impl LiveP2pNode {
         cbor_payload: Vec<u8>,
     ) -> Result<StreamStatus, String> {
         let conn = get_or_connect_peer(self.inner.clone(), peer_node_id, None).await?;
+        ensure_direct_path_before_send(&conn)?;
         let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
         write_frame_timeout(&mut send, msg_tag, cbor_payload, Duration::from_secs(5))
             .await
@@ -477,6 +481,23 @@ impl ProtocolHandler for LemmariumWireHandler {
             }
         }
         insert_known_endpoint_bounded(&node, peer_nid, verified.endpoint_id).await;
+        if is_roster
+            && let Some(observed_sa) = conn.paths().iter().find_map(|p| {
+                if !p.is_selected() {
+                    return None;
+                }
+                match p.remote_addr() {
+                    TransportAddr::Ip(sa) => Some(*sa),
+                    _ => None,
+                }
+            })
+        {
+            committee_disputes::record_observed_direct_addr(
+                &node,
+                verified.endpoint_id,
+                observed_sa,
+            );
+        }
         // F-22: Replay our current-round WAL votes to reconnecting current-height witnesses!
         replay_wal_votes_to_peer(node.clone(), peer_nid, conn.clone());
 
@@ -508,6 +529,14 @@ impl std::fmt::Debug for PeerDirHandler {
 
 impl ProtocolHandler for PeerDirHandler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        if !has_selected_direct_path(&conn) {
+            self.node
+                .metrics
+                .relay_only_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            conn.close(DIRECT_PATH_REQUIRED_ERR_CODE.into(), b"direct_path_required");
+            return Ok(());
+        }
         let node = self.node.clone();
         // R2A-07: Reserve `>= 6` of the `8` PeerDir slots exclusively for known on-chain Roster
         // endpoints so unbonded Sybils can never starve `/lemmarium/peerdir/1`!
@@ -667,10 +696,16 @@ fn run_authenticated_connection_loop(
             let Ok(stream_permit) = peer_stream_sem.clone().acquire_owned().await else {
                 break;
             };
-            let Ok((send, recv)) = conn.accept_bi().await else {
+            let Ok((mut send, mut recv)) = conn.accept_bi().await else {
                 drop(stream_permit);
                 break;
             };
+            if !has_selected_direct_path(&conn) {
+                let _ = recv.stop(DIRECT_PATH_REQUIRED_ERR_CODE.into());
+                let _ = send.reset(DIRECT_PATH_REQUIRED_ERR_CODE.into());
+                drop(stream_permit);
+                continue;
+            }
             let node_c = node.clone();
             let byte_sem_c = peer_byte_sem.clone();
             let byte_sem_is_roster_c = peer_byte_sem_is_roster.clone();
@@ -1220,9 +1255,23 @@ const MAX_RELAY_PREVOTES_ON_RECONNECT: usize = 32;
 ///    prevote/precommit votes (`F-22`) plus up to 32 prioritized verified `PREVOTE`s across
 ///    current and prior rounds (`#38`) so partitions/restarts recover `PrevoteQC` and quorum.
 fn replay_wal_votes_to_peer(node: Arc<NodeInner>, peer_nid: NodeId, conn: Connection) {
-    let (genesis_ready_opt, votes) = {
+    let (genesis_readies, votes) = {
         let core = node.core.lock().unwrap();
-        let gr_opt = bft_driver::local_genesis_ready_for_peer(&node, &core, peer_nid);
+        let mut grs: Vec<lemmarium_protocol::types::GenesisReady> = Vec::new();
+        let mut seen_seeds: BTreeSet<NodeId> = BTreeSet::new();
+        if let Some(local_gr) = bft_driver::local_genesis_ready_for_peer(&node, &core, peer_nid) {
+            let ctx = local_gr.chain_context_hash;
+            if local_gr.seed_node_id != peer_nid && seen_seeds.insert(local_gr.seed_node_id) {
+                grs.push(local_gr);
+            }
+            if let Some(collected) = core.genesis_ready_sigs.get(&ctx) {
+                for (&sid, msg) in collected {
+                    if sid != peer_nid && seen_seeds.insert(sid) {
+                        grs.push(msg.clone());
+                    }
+                }
+            }
+        }
         let votes = if core.bft.cfg.witnesses.contains(&peer_nid) {
             let mut out: Vec<(u8, lemmarium_protocol::types::Vote)> = core
                 .bft
@@ -1251,13 +1300,13 @@ fn replay_wal_votes_to_peer(node: Arc<NodeInner>, peer_nid: NodeId, conn: Connec
         } else {
             Vec::new()
         };
-        (gr_opt, votes)
+        (grs, votes)
     };
-    if genesis_ready_opt.is_none() && votes.is_empty() {
+    if genesis_readies.is_empty() && votes.is_empty() {
         return;
     }
     tokio::spawn(async move {
-        if let Some(msg) = genesis_ready_opt {
+        for msg in genesis_readies {
             let _ = send_one_way_typed_timeout(
                 &conn,
                 TAG_GENESIS_READY,
@@ -1329,7 +1378,7 @@ pub(super) async fn get_or_connect_peer(
         }
     }
     let conn = match tokio::time::timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(8),
         node.endpoint.connect(ep_id, WIRE_ALPN),
     )
     .await
@@ -1437,6 +1486,14 @@ pub(super) async fn get_or_connect_peer(
         }
     }
     replay_wal_votes_to_peer(node.clone(), peer_node_id, conn.clone());
+    // Trigger an immediate one-shot `/lemmarium/peerdir/1` sync with the newly connected peer
+    // so star topologies built around a single public entrypoint learn peer records in < 1s.
+    {
+        let node_pd = node.clone();
+        tokio::spawn(async move {
+            committee_disputes::sync_peer_directory_with_single_peer(node_pd, ep_id).await;
+        });
+    }
 
     // Spawn inbound stream accept loop on this outbound connection as well (symmetric QUIC reuse!)
     let node_c = node.clone();
@@ -1470,6 +1527,7 @@ pub(super) async fn send_one_way_typed_timeout<T: CanonicalCbor>(
     value: &T,
     timeout: Duration,
 ) -> Result<StreamStatus, String> {
+    ensure_direct_path_before_send(conn)?;
     tokio::time::timeout(timeout, async {
         let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
         write_typed_frame_timeout(&mut send, msg_tag, value, timeout)

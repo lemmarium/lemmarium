@@ -76,10 +76,14 @@ pub(crate) fn compress_cli_wire_zstd(raw: &[u8]) -> Result<(Vec<u8>, i32), Strin
 }
 
 pub(super) fn parse_optional_chain_pins(
+    rpc: &str,
     network_opt: Option<&str>,
     genesis_hash_opt: Option<&str>,
 ) -> Result<(Option<Network>, Option<Hash32>), String> {
-    let exp_net = network_opt.map(parse_network_flag).transpose()?;
+    let exp_net = match network_opt {
+        Some(s) => Some(parse_network_flag(s)?),
+        None => crate::config::infer_protocol_network_from_rpc(rpc),
+    };
     let exp_gh = genesis_hash_opt
         .map(|s| parse_hash32_str(s.trim(), "genesis_hash"))
         .transpose()?;
@@ -162,11 +166,15 @@ pub(crate) fn enforce_compile_fee_cap(
 
 pub(crate) async fn execute(command: Commands) -> Result<Value, String> {
     match command {
+        Commands::Network { target, name, rpc } => {
+            crate::config::execute_network_command(target, name, rpc)
+        }
         Commands::Check(check_args) => crate::local_check::run_check_cli(*check_args).await,
         Commands::Shake(shake_args) => crate::shake::run_shake_cli(*shake_args).await,
         cmd @ (Commands::Wallet { .. }
         | Commands::Airdrop { .. }
         | Commands::Transfer { .. }
+        | Commands::Bond { .. }
         | Commands::NodeBond { .. }
         | Commands::GoalCreate { .. }
         | Commands::GoalSponsor { .. }

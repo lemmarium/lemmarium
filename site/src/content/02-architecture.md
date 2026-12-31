@@ -38,8 +38,8 @@ flowchart LR
 2. **仅对已交卷者单播揭示 (`0x53`)**：收齐 $\ge k$ 份有效 `0x51` 后，只向同样提交了合法 `0x51` 的同组成员单播结论与签名；
 3. **首张合法回执不可替换**：出块提议人锁定某笔交易收到的第一张合法 `0x80/0x81` 回执，后到的同结论回执哪怕签名更多也严禁替换。
 
-### 全球低延迟分发（`iroh` QUIC BBRv3 + S2d RS-FEC）
-区块头定长 $\le 512\text{ B}$，区块主体上限 `4,177,408 B`。小块（$\le 2\text{ KiB}$）直接随 `0x82` 公告内联，大块采用 `16+4` 系统 **Cauchy Reed-Solomon FEC**（20 片任收 16 片即可无损还原），经 `iroh` QUIC BBRv3 配合 Geo-RTT `75%/25%` 选邻分发。跨六大洲严苛弱网实测中，`3.98 MiB` 满块全网 P99 到达时间稳定在 **`4.46 ~ 5.92 s`**。
+### 全球低延迟分发（`iroh` QUIC BBRv3 + S2d RS-FEC + 强制纯直连）
+区块头定长 $\le 512\text{ B}$，区块主体上限 `4,177,408 B`。小块（$\le 2\text{ KiB}$）直接随 `0x82` 公告内联，大块采用 `16+4` 系统 **Cauchy Reed-Solomon FEC**（20 片任收 16 片即可无损还原），经 `iroh` QUIC BBRv3 配合 Geo-RTT `75%/25%` 选邻分发。跨六大洲严苛弱网实测中，`3.98 MiB` 满块全网 P99 到达时间稳定在 **`4.46 ~ 5.92 s`**。此外，节点传输层通过 `DirectPathOnlyHook` 与发送前直连门禁严格禁止纯 Relay 传输业务数据——公共或自建 iroh Relay 仅用于 TLS 握手信令、STUN 与 NAT 打洞，4 秒内无法升级至直连 UDP 即主动拒连，并暴露 `lemmarium_p2p_relay_only_rejected_total` 指标。
 
 ---
 

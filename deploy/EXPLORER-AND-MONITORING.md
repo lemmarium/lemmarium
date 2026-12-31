@@ -12,9 +12,9 @@ lemmarium-node \
   --archive \
   --serve-catalog \
   --serve-snapshots \
-  --rpc-listen 127.0.0.1:8545 \
-  --admin-listen 127.0.0.1:8546 \
-  --metrics-listen 127.0.0.1:9100 \
+  --rpc-listen 127.0.0.1:31416 \
+  --admin-listen 127.0.0.1:31417 \
+  --metrics-listen 127.0.0.1:31418 \
   --genesis /etc/lemmarium/genesis.cbor \
   --genesis-goals /etc/lemmarium/genesis-goals.cbor.zst \
   --bootstrap /etc/lemmarium/bootstrap.toml
@@ -23,18 +23,18 @@ lemmarium-node \
 Verify telemetry locally:
 
 ```bash
-curl -s http://127.0.0.1:9100/metrics | grep -E '^lemmarium_(chain_height|active_roster_count|archive_sealed_sectors|p2p_connected_peers)'
+curl -s http://127.0.0.1:31418/metrics | grep -E '^lemmarium_(chain_height|active_roster_count|archive_sealed_sectors|p2p_connected_peers|p2p_relay_only_rejected_total)'
 ```
 
 Starter Prometheus scrape & alert rules are provided in `deploy/prometheus/prometheus.yml.example` and `deploy/prometheus/alerts.yml.example`.
 
 ## 2. Run the Headless `lemmascan` API Server
 
-`lemmascan` connects to the local Archive DA node over loopback (`http://127.0.0.1:8545`), indexes structured chain state (blocks, txs, goals, active stubs, roster/archive status) into its own WAL SQLite database, and proxies immutable `lmr_getSource` reads through a bounded in-memory LRU cache (`--source-cache-mb`).
+`lemmascan` connects to the local Archive DA node over loopback (`http://127.0.0.1:31416`), indexes structured chain state (blocks, txs, goals, active stubs, roster/archive status) into its own WAL SQLite database, and proxies immutable `lmr_getSource` reads through a bounded in-memory LRU cache (`--source-cache-mb`).
 
 ```bash
 lemmascan \
-  --rpc http://127.0.0.1:8545 \
+  --rpc http://127.0.0.1:31416 \
   --listen 127.0.0.1:8080 \
   --data-dir /var/lib/lemmascan \
   --cors-allow-origin '*' \
