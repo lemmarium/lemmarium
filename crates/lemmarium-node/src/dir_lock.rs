@@ -31,7 +31,6 @@ impl DataDirLock {
     /// Creates `data_dir` if it does not yet exist, refuses symlinks at the lock path,
     /// acquires the exclusive lock without truncating prior to lock acquisition, and
     /// writes the current process PID for operator diagnostics.
-    #[allow(clippy::incompatible_msrv)] // `File::try_lock` stabilized in Rust 1.89 (workspace uses 1.99+)
     pub fn acquire(data_dir: &Path) -> Result<Self, String> {
         fs::create_dir_all(data_dir).map_err(|e| {
             format!(
@@ -112,7 +111,6 @@ impl DataDirLock {
 }
 
 impl Drop for DataDirLock {
-    #[allow(clippy::incompatible_msrv)] // `File::unlock` stabilized in Rust 1.89 (workspace uses 1.99+)
     fn drop(&mut self) {
         let _ = self.file.unlock();
     }
