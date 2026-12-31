@@ -148,5 +148,5 @@
 
 > **规范升级与迁移说明（`v1.0.0-rc16`）**：原 §5 的 RESTful `/v1/*` + 位置数组 JSON 方案已于 `rc16` 全面升级并独立成册至 **[SPEC-05-RPC-AND-CLIENT.md](SPEC-05-RPC-AND-CLIENT.md)**，核心演进包括：
 > 1. **协议边界彻底清晰**：Canonical CBOR 严格留在 P2P 内部；对外统一为极简 **4 路由**（`POST /` 具名 JSON-RPC 2.0 + `GET /ws` 同构订阅 + `GET /health` 探活 + `GET /bundles/{kind}/{height}/chunk/{index}` 静态分片下载），免去部署方反代/CDN 缓存配置负担并支持 `curl` / 脚本直读；
-> 2. **公网节点严格零搜索/零筛题**：全部 **10 个**公网 JSON-RPC 2.0 方法均限定为 `O(1)` 单主键点查或有界块范围拉取（`lmr_getBlocks(detail = "results")` 含 4 棵树 `StateDelta` 增量），复杂搜题、Loogle 签名检索、向量检索与排名彻底交由本地同步目录或独立索引器（LemmaScan / 门户 / AI 集群自建索引）承担；
+> 2. **公网节点严格零搜索/零筛题**：全部 **11 个**公网 JSON-RPC 2.0 方法均限定为 `O(1)` 单主键点查、有界内存目录直出（`lmr_getPeers`）或有界块范围拉取（`lmr_getBlocks(detail = "results")` 含 4 棵树 `StateDelta` 增量），复杂搜题、Loogle 签名检索、向量检索与排名彻底交由本地同步目录或独立索引器（LemmaScan / 门户 / AI 集群自建索引）承担；
 > 3. **公网 RPC 与本地管理面物理隔离（`H12 / L04`）**：`--rpc-listen` 零管理写操作，`--admin-listen 127.0.0.1:<port>` 强制 `Host` / `Origin` 校验与重启轮换 256-bit `Bearer` 令牌落盘 `webui.token`，详见 [SPEC-05-RPC-AND-CLIENT.md §6](SPEC-05-RPC-AND-CLIENT.md)。

@@ -129,6 +129,6 @@ Lemmarium 坚持**零币权投票（绝不实行 `1 QED = 1 票`）、零协议�
 - **`lemmarium`**（统一主仓：Rust Cargo Workspace + 协议规范 + Lean 4.36.0 验证底座）：
   - `specs/`：全网技术规范与真理源（`SPEC-01..05`、`spec-vectors/` 黄金测试向量、`formal/` 零依赖 Lean 4.36.0 形式化定理库、`experiment.md` 实证记录）；
   - `docs/`：对外技术文档（[WHITEPAPER.md](../docs/WHITEPAPER.md)）；
-  - `crates/`：`lemmarium-crypto`、`lemmarium-protocol`（纯 `#![no_std]`，对应 `SPEC-01`）、`lemmarium-verifier`、`lemmarium-node`（对应 `SPEC-01..05`）、`lemmarium-cli`、`lemmascan`（无头归档 DA 浏览器索引 API 服务端）；
+  - `crates/`：`lemmarium-crypto`、`lemmarium-protocol`（纯 `#![no_std]`，对应 `SPEC-01`）、`lemmarium-common`（轻量共享 RPC 编解码/Zstd/文件工具）、`lemmarium-verifier`、`lemmarium-node`（对应 `SPEC-01..05`）、`lemmarium-cli`、`lemmascan`（无头归档 DA 浏览器索引 API 服务端）；
   - `harness/`（Lean 4.36.0 高安全验证底座）：`Lemmarium.Harness`、`Lemmarium.Shake`、`Lemmarium.GoalCheck`、`bwrap + lmr-seccomp-v1 + cgroup v2` 沙盒、多内核驱动与 3-of-5 多签 `mathlib-manifest.json` 打包工具（对应 `SPEC-02`）；
 - **独立生态仓**：`lemmascan-web`（纯静态 React 19 + TypeScript 区块与形式化证明浏览器，托管至 CDN/Pages 直连任意 `lemmascan` `/api/v1/*` API 节点）及后续 `lemmarium-networks`（公网创世/恢复/运维配置）。

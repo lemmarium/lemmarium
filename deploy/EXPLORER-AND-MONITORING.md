@@ -59,7 +59,8 @@ A hardened systemd unit and env file are provided in `deploy/systemd/lemmascan.s
 | `GET /api/v1/goals` · `/goals/{goal_id}` | Bounty board (filter/sort/search) and goal statement + subgoals |
 | `GET /api/v1/stubs` · `/stubs/{key}` | Active verified stubs, axioms, and `Stub.lean` interface |
 | `GET /api/v1/source/{tx_cid}/{blob_index}` | Content-verified immutable Lean source via LRU cache |
-| `GET /api/v1/roster` | Active validator and Archive DA roster with sealed sector counts |
+| `GET /api/v1/roster` | Active validator and Archive DA roster with sealed sector counts, live online status, signed `software_version`, and `last_seen_unix_ms` |
+| `GET /api/v1/peers` | Observed network peers from upstream `lmr_getPeers` (`node_id`, `role`, signed `software_version`, `connected`, `last_seen_unix_ms`) plus `version_counts` |
 | `GET /api/v1/account/{wallet_id}` | Live account balance/seq/window + recent indexed txs |
 | `GET /api/v1/search?q=...` | Unified instant search across heights, txs, goals, stubs, and nodes |
 | `GET /api/v1/metrics/fees?limit=64` | Recent base-rate and tx-count series for charts |

@@ -12,7 +12,7 @@ Lemmarium 的规范体系（**`v1.0.0-rc.17`**）全部收录在主仓库 [`spec
 | **[`SPEC-02-LEAN-VERIFIER.md`](specs/SPEC-02-LEAN-VERIFIER.md)** | Lean 4.36.0 Reference Oracle、插值栈词法规范化器、静态预筛、`PROP_ONLY` / `SLIM_ROUTE_C` 双档 `Stub.lean` 导出与 `Kernel.isDefEq` 健全性墙、`bwrap + lmr-seccomp-v1 + cgroup v2`（`6 GiB` RSS）硬沙盒、`Shadow Mode` 多内核差分审计与冻结 `harness-protocol-v1` |
 | **[`SPEC-03-SYNC-STORAGE-RPC.md`](specs/SPEC-03-SYNC-STORAGE-RPC.md)** | `iroh` QUIC BBRv3 P2P 网络、双隔离 Gossip 主题、`16+4` Cauchy RS-FEC S2d 块分发、SQLite ACID 存储、认证 `consensus.wal`、Archive DA `32 MiB` Sector DRG + Sloth-256 PoRep 与每 5 块无状态抽检 |
 | **[`SPEC-04-OPS-GOVERNANCE.md`](specs/SPEC-04-OPS-GOVERNANCE.md)** | 认证硬件基线与 `doctor --bench`、Stripped Mathlib 多签底座打包与原子安装、多方零私钥创世仪式、无币 1 节点 1 票 80% 盲计票 LIP 治理与 Layer-3 应急社会恢复（`recovery.toml`） |
-| **[`SPEC-05-RPC-AND-CLIENT.md`](specs/SPEC-05-RPC-AND-CLIENT.md)** | 10 个 `O(1)` Public JSON-RPC 2.0 / WS 方法、静态分片 `GoalBundle / StubBundle` 零信任目录水龙头、物理隔离的 `127.0.0.1` Admin RPC 与 `lemmarium-cli` 轻客户端规范 |
+| **[`SPEC-05-RPC-AND-CLIENT.md`](specs/SPEC-05-RPC-AND-CLIENT.md)** | 11 个 `O(1)` / 有界 Public JSON-RPC 2.0 / WS 方法（含 `lmr_getPeers`）、静态分片 `GoalBundle / StubBundle` 零信任目录水龙头、物理隔离的 `127.0.0.1` Admin RPC 与 `lemmarium-cli` 轻客户端规范 |
 
 ---
 

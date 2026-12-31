@@ -71,6 +71,7 @@ Lemmarium rolls out in four progressive stages: **`Devnet 1 → Devnet 2 → Tes
 | :--- | :--- |
 | [`crates/lemmarium-crypto`](crates/lemmarium-crypto) | `#![no_std] + alloc` crypto-agility primitives — SHA-256, `Ed25519` (`verify_strict`), `ML-DSA-44` (NIST FIPS 204 pure Rust, zero `unsafe`), and `BLS12-381` RFC 9380 (`BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_`, pure Rust default + optional `blst-backend` feature for Linux production). |
 | [`crates/lemmarium-protocol`](crates/lemmarium-protocol) | `#![no_std] + alloc`, zero `async` / `tokio` / IO / clock / RNG pure deterministic core — hand-written strict RFC 8949 §4.2.1 Canonical CBOR, 39 protocol tags, 17 signature domains, `BlockHeader` (`≤ 512 B`) / `BlockBody` (`≤ 4,177,408 B`) separation, 256-bit path-compressed Binary SMT/JMT + static flat Merkle, S2d `16+4` Cauchy RS-FEC over `GF(2^8)/0x11D`, Channel A/B Option A (`U_tr_eff`) & Delta economics, Mode-2 `10^12` recursive cross-route settlement, Scheme A2 1D VRF & BFT safety, `0x03` Patch DAG, `rc.17` Sector DRG + Sloth-256 PoRep, Lean 4.36.0 interpolation-stack canonicalizer, and synchronous `StateView` trait. Compiles cleanly to `wasm32-unknown-unknown`. |
+| [`crates/lemmarium-common`](crates/lemmarium-common) | Lightweight shared utilities (zero P2P / QUIC / HTTP / SQLite / Verifier dependencies) — strict named JSON-RPC 2.0 codecs & error types, bounded Zstd framing, and atomic / restricted-permission file I/O decoupling `lemmarium-cli` and `lemmascan` from `lemmarium-node`. |
 | [`crates/lemmarium-verifier`](crates/lemmarium-verifier) | Pluggable Lean 4.36.0 proof verifier adapters (`MockVerifier` for Devnet/tests and sandboxed `HarnessIpcVerifier` bridging to [`harness/`](harness/README.md)). |
 | [`harness/`](harness/README.md) | Official Lean 4.36.0 deterministic verifier (`Lemmarium.*`), dual-profile certified `Stub.lean` exporter, `Kernel.isDefEq` soundness gate, `bwrap + lmr-seccomp-v1 + cgroup v2` sandbox runner, multi-kernel `Shadow Mode` drivers, and frozen `harness-protocol-v1` schema. |
 | [`crates/lemmarium-node`](crates/lemmarium-node) | Production full/archive node daemon — SQLite ACID storage, authenticated consensus WAL, `iroh` QUIC BBRv3 P2P + S2d block propagation, BFT & committee engines, Archive DA / Sector DRG + Sloth-256 sealing, Public JSON-RPC 2.0 / WS, Prometheus `/metrics`, and physically isolated Local Admin RPC. |
@@ -81,7 +82,7 @@ Lemmarium rolls out in four progressive stages: **`Devnet 1 → Devnet 2 → Tes
 
 ## Verification (Linux & Windows CI)
 
-Run the locked workspace test suite, vector parity checks, and `wasm32-unknown-unknown` core check on both Linux and Windows:
+Run the locked workspace test suite (requires **Rust `1.100+`**), vector parity checks, and `wasm32-unknown-unknown` core check on both Linux and Windows:
 
 ```bash
 # 1. Full locked workspace test suite (includes golden & Lean formal vector parity)
@@ -90,8 +91,8 @@ cargo test --locked --workspace
 # 2. Independent Python golden vector verification
 python specs/spec-vectors/verify_vectors.py
 
-# 3. Targeted core / node / simnet consensus & storage suites
-cargo test --locked -p lemmarium-crypto -p lemmarium-protocol -p lemmarium-node -p lemmascan
+# 3. Targeted core / common / node / CLI / explorer & simnet suites
+cargo test --locked -p lemmarium-crypto -p lemmarium-protocol -p lemmarium-common -p lemmarium-node -p lemmarium-cli -p lemmascan
 cargo test --locked -p lemmarium-simnet
 
 # 4. Pure no_std WASM target compilation check

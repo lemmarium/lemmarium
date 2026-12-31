@@ -86,5 +86,5 @@ Lean 4 支持元编程与外部调用，直接在宿主机执行来路不明的�
 ## 6. 零 ZK 永久归档、后量子安全与无币治理
 
 - **Archive DA（DRG + Sloth-256）**：源码按 `32 MiB` Sector 切分，用节点 ID 绑定的深度鲁棒图与不可并行延迟编码封存；热见证人每 5 块用仅需 `3 µs` 的无状态抽检核验真存真盘，无需任何 ZK 电路或 GPU。
-- **数据面严格隔离**：`lemmarium-node` 的 Public RPC 仅提供 10 个 `O(1)` 主键/范围方法与静态分片目录水龙头（`GoalBundle / StubBundle`），Admin RPC 强制绑定 `127.0.0.1` + `0600` Bearer Token；公开检索和前端展示交由独立无头 Sidecar `lemmascan` 承担。
+- **数据面严格隔离**：`lemmarium-node` 的 Public RPC 仅提供 11 个 `O(1)` / 有界主键、目录（`lmr_getPeers`）与范围方法及静态分片目录水龙头（`GoalBundle / StubBundle`），Admin RPC 强制绑定 `127.0.0.1` + `0600` Bearer Token；公开检索和前端展示交由独立无头 Sidecar `lemmascan` 承担。
 - **无币 80% 盲计票治理**：协议升级（LIP）与高危应急恢复均按 **1 活跃在岗节点 = 1 票** 计算（需达 80% 超级多数），不按持币量加权，避免资本操控数学基础标准。
