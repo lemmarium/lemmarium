@@ -16,7 +16,7 @@ use iroh::SecretKey;
 use iroh::address_lookup::memory::MemoryLookup;
 use lemmarium_crypto::{AuthKeypair, BlsSecretKey, NodeId, SIG_ALG_ED25519, sha256};
 use lemmarium_node::archive::{encode_wire_zstd, sign_da_receipt};
-use lemmarium_node::committee::run_committee_verification;
+use lemmarium_simnet::committee::run_committee_verification;
 use lemmarium_node::p2p::node::{ByzantineMode, LiveNodeConfig, LiveP2pNode, P2pTransportMode};
 use lemmarium_protocol::LEMMA_PER_QED;
 use lemmarium_protocol::cbor::CanonicalCbor;

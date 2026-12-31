@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lemmarium_crypto::{AuthKeypair, AuthSig, Hash32, SIG_ALG_ED25519, WalletId};
-use lemmarium_node::rpc::codec::{parse_network, tx_header_to_json};
-use lemmarium_node::rpc::strict_json::{parse_hash32_str, parse_u64_dec_str};
+use lemmarium_common::rpc_codec::{parse_network, tx_header_to_json};
+use lemmarium_common::strict_json::{parse_hash32_str, parse_u64_dec_str};
 use lemmarium_protocol::types::{Network, TxHeader, TxPayloadHead};
 use serde_json::{Value, json};
 

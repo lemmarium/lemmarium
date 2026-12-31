@@ -37,8 +37,8 @@ use lemmarium_crypto::{AuthPubKey, AuthSig, Hash32, SeedPubKey, SeedReveal};
 use lemmarium_protocol::types::Network;
 use serde_json::{Map, Value, json};
 
-use crate::rpc::error::RpcError;
-use crate::rpc::strict_json::{
+use crate::rpc_error::RpcError;
+use crate::strict_json::{
     deny_unknown_keys, parse_hex_lower_bytes, parse_u8_int, req_field,
 };
 

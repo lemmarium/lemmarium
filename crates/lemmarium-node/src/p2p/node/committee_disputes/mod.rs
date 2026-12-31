@@ -25,10 +25,12 @@ use lemmarium_protocol::state_leaves::{
     CaseLeaf, GasSingletonLeaf, LipStateLeaf, PREFIX_CASE, key_gas_singleton, key_hash32, key_lip,
 };
 use lemmarium_protocol::state_view::{StateTreeId, StateView};
+#[cfg(any(test, feature = "test-support"))]
+use lemmarium_protocol::types::ArchiveSealCommitment;
 use lemmarium_protocol::types::{
-    ArchiveSealCommitment, CommitteePropose, DaPushSource, GenesisReady, LedgerTxForward,
-    ReviewCert, ReviewRuling, ReviewVote, StreamStatus, TAG_COMMITTEE_PROPOSE, TAG_DA_PUSH_SOURCE,
-    TAG_GENESIS_READY, TAG_LEDGER_TX_FORWARD, TAG_REVIEW_VOTE, TxEnvelope, TxPayloadHead,
+    CommitteePropose, DaPushSource, GenesisReady, LedgerTxForward, ReviewCert, ReviewRuling,
+    ReviewVote, StreamStatus, TAG_COMMITTEE_PROPOSE, TAG_DA_PUSH_SOURCE, TAG_GENESIS_READY,
+    TAG_LEDGER_TX_FORWARD, TAG_REVIEW_VOTE, TxEnvelope, TxPayloadHead,
 };
 
 use crate::archive::DaPushOutcome;
@@ -61,9 +63,9 @@ pub(super) use self::peer_dir_sync::{
 pub(super) use self::tx_inputs::verify_tx_header_signature_only;
 
 use self::committee::{handle_committee_propose, select_committee_for_tx};
-use self::disputes_control::{
-    broadcast_review_cert_to_witnesses, emit_node_control_with_seal_override, ingest_review_vote,
-};
+#[cfg(any(test, feature = "test-support"))]
+use self::disputes_control::emit_node_control_with_seal_override;
+use self::disputes_control::{broadcast_review_cert_to_witnesses, ingest_review_vote};
 use self::tx_inputs::verify_tx_envelope_basic;
 
 pub(super) const MAX_PENDING_DISPUTES: usize = 256;
@@ -307,6 +309,7 @@ impl LiveP2pNode {
 
     /// Test-only helper: submit a `0x32 NODE_HEARTBEAT` with an explicit `seal_commitment_opt`
     /// (e.g., to simulate a dishonest archive committing a bogus `replica_super_root`!).
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn submit_custom_seal_heartbeat_for_test(
         &self,
         seal_commitment_opt: Option<ArchiveSealCommitment>,

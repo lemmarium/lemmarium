@@ -12,6 +12,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+use lemmarium_common::fs_utils::{atomic_tmp_path, sync_parent_dir};
+pub use lemmarium_common::fs_utils::atomic_write_file;
 use lemmarium_crypto::{Hash32, NodeId, sha256};
 use lemmarium_protocol::cbor::{CanonicalCbor, CborError, CborValue, decode_strict_cbor, encode_cbor};
 use lemmarium_protocol::types::{BlockPropose, FinalityCert, Network, PrevoteQc, Vote};
@@ -35,13 +37,6 @@ const WAL_BODY_DOMAIN: &[u8] = b"LMR_WAL_BODY_V2";
 const WAL_HWM_MAGIC: [u8; 4] = *b"LHWM";
 const WAL_HWM_LEN: usize = 52;
 const WAL_HWM_DOMAIN: &[u8] = b"LMR_WAL_HWM_V2";
-
-#[inline]
-fn atomic_tmp_path(path: &Path) -> PathBuf {
-    let mut tmp_os = path.as_os_str().to_os_string();
-    tmp_os.push(".tmp");
-    PathBuf::from(tmp_os)
-}
 
 #[inline]
 fn hwm_path(path: &Path) -> PathBuf {
@@ -81,82 +76,6 @@ fn compute_hwm_mac(magic: &[u8; 4], committed_bytes: u64, committed_seq: u64) ->
     preimage.extend_from_slice(&committed_bytes.to_be_bytes());
     preimage.extend_from_slice(&committed_seq.to_be_bytes());
     sha256(&preimage)
-}
-
-#[inline]
-fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        if let Some(parent) = path.parent() {
-            let dir = if parent.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                parent
-            };
-            let d = File::open(dir)?;
-            d.sync_all()?;
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-    }
-    Ok(())
-}
-
-/// Windows- and POSIX-safe atomic file replacement: writes `<path>.tmp`, flushes via
-/// `File::sync_all`, replaces `path` cleanly (retrying transient Windows sharing locks without
-/// swallowing errors), and `fsync`s the parent directory on POSIX.
-pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = atomic_tmp_path(path);
-    let write_res = (|| -> std::io::Result<()> {
-        let mut f = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-
-    #[cfg(windows)]
-    {
-        if fs::rename(&tmp, path).is_ok() {
-            return Ok(());
-        }
-        let mut last_err = None;
-        for attempt in 0..5u32 {
-            if attempt > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            match fs::remove_file(path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    last_err = Some(e);
-                    continue;
-                }
-            }
-            match fs::rename(&tmp, path) {
-                Ok(()) => return Ok(()),
-                Err(e) => {
-                    last_err = Some(e);
-                }
-            }
-        }
-        Err(last_err.unwrap_or_else(|| std::io::Error::other("atomic rename failed")))
-    }
-    #[cfg(not(windows))]
-    {
-        fs::rename(&tmp, path)?;
-        sync_parent_dir(path)?;
-        Ok(())
-    }
 }
 
 /// Cryptographic domain & node identity binding persisted inside `ConsensusWal`.

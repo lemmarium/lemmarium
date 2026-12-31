@@ -10,8 +10,9 @@ publish = false
 [dependencies]
 lemmarium-crypto.workspace = true
 lemmarium-protocol.workspace = true
+lemmarium-common.workspace = true
 lemmarium-verifier.workspace = true
-lemmarium-node.workspace = true
+lemmarium-node = { workspace = true, features = ["test-support"] }
 
 [dev-dependencies]
 hex.workspace = true

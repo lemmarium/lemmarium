@@ -1035,7 +1035,7 @@ mod tests {
         concat.extend_from_slice(&zb);
         assert!(matches!(
             decode_wire_zstd(&concat, 4096),
-            Err(ArchiveError::Zstd(_))
+            Err(lemmarium_common::zstd_codec::ZstdCodecError::Zstd(_))
         ));
 
         // Single valid frame with 1 trailing garbage byte MUST fail (`P3D-16`)
@@ -1043,13 +1043,13 @@ mod tests {
         trailing.push(0xFF);
         assert!(matches!(
             decode_wire_zstd(&trailing, 4096),
-            Err(ArchiveError::Zstd(_))
+            Err(lemmarium_common::zstd_codec::ZstdCodecError::Zstd(_))
         ));
 
         // Oversized payload exceeding `max_raw_bytes` MUST return `PayloadTooLarge`
         assert!(matches!(
             decode_wire_zstd(&za, a.len() - 1),
-            Err(ArchiveError::PayloadTooLarge { .. })
+            Err(lemmarium_common::zstd_codec::ZstdCodecError::PayloadTooLarge { .. })
         ));
     }
 

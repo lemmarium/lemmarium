@@ -17,7 +17,7 @@ use axum::http::{HeaderValue, Method, Request, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use lemmarium_node::rpc::strict_json::parse_hash32_str;
+use lemmarium_common::strict_json::parse_hash32_str;
 use serde::Deserialize;
 use serde_json::json;
 

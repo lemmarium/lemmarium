@@ -149,6 +149,7 @@ impl ArchiveDaStore {
 
     /// Test-only real disk bit-rot injection: flips 1 bit directly inside `archive/pack_<P>.sealed`
     /// at `(sector_id, byte_offset)`!
+    #[cfg(any(test, feature = "test-support"))]
     pub fn corrupt_sealed_pack_byte_for_test(
         &mut self,
         sector_id: u64,
@@ -185,6 +186,7 @@ impl ArchiveDaStore {
     }
 
     /// Test-only real disk bit-rot injection across ALL sealed sectors so any audit draw hits bit-rot!
+    #[cfg(any(test, feature = "test-support"))]
     pub fn corrupt_all_sealed_sectors_for_test(&mut self) -> Result<usize, ArchiveError> {
         let n = self.sealed_sector_count();
         for s in 0..n {
@@ -591,6 +593,7 @@ impl ArchiveDaStore {
     /// - Mode 0 (`required_sectors == 0`): Tail Plaintext Audit (`seal_proof_opt = None`).
     /// - Mode 1 (`required_sectors >= 1`): Mandatory Zero-ZK DRG + Sloth-256 Sealed PoRep (`SealAuditProof`),
     ///   bound to `committed_sealed_sectors` (the archive's on-chain `0x07` `sealed_sectors`).
+    #[cfg(any(test, feature = "test-support"))]
     #[allow(clippy::too_many_arguments)]
     pub fn build_audit_proof<FItem, FChunk>(
         &self,

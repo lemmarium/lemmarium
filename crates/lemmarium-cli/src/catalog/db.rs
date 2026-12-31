@@ -6,8 +6,8 @@ use std::fs;
 use std::path::Path;
 
 use lemmarium_crypto::Hash32;
-use lemmarium_node::rpc::codec::{network_to_str, parse_block_header, parse_network};
-use lemmarium_node::rpc::strict_json::parse_hash32_str;
+use lemmarium_common::rpc_codec::{network_to_str, parse_block_header, parse_network};
+use lemmarium_common::strict_json::parse_hash32_str;
 use lemmarium_protocol::cbor::{CanonicalCbor, decode_strict_cbor};
 use lemmarium_protocol::merkle::JmtTree;
 use lemmarium_protocol::params::{GenesisConfig, ProtocolParams};

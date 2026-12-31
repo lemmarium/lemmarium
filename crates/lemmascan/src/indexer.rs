@@ -18,13 +18,12 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use lemmarium_crypto::{Hash32, sha256};
-use lemmarium_node::archive::decode_genesis_goals_zstd;
-use lemmarium_node::bundles::decompress_bundle_zstd;
-use lemmarium_node::rpc::codec::{
+use lemmarium_common::rpc_codec::{
     network_to_str, parse_block_header, parse_goal_bundle_manifest, parse_network,
     parse_state_snapshot_manifest, parse_stub_bundle_manifest, parse_tx_header,
 };
-use lemmarium_node::rpc::strict_json::{parse_hash32_str, parse_u64_dec_str};
+use lemmarium_common::strict_json::{parse_hash32_str, parse_u64_dec_str};
+use lemmarium_common::zstd_codec::{decode_genesis_goals_zstd, decompress_bundle_zstd};
 use lemmarium_protocol::bundles::{GoalBundlePayload, StubBundlePayload};
 use lemmarium_protocol::cbor::{CanonicalCbor, decode_strict_cbor};
 use lemmarium_protocol::params::{GenesisConfig, GenesisGoalEntry, ProtocolParams};

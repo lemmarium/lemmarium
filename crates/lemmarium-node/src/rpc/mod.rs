@@ -8,9 +8,10 @@
 //!
 //! **Security Invariant (`SPEC-05 §6`)**: Zero `admin_*` methods are EVER mounted on this listener!
 
-pub mod codec;
+pub use lemmarium_common::is_terminal_tx_status;
+pub use lemmarium_common::rpc_codec as codec;
+pub use lemmarium_common::strict_json;
 pub mod error;
-pub mod strict_json;
 mod ws;
 pub mod metrics;
 mod methods;
@@ -219,18 +220,6 @@ pub async fn start_public_rpc_server(
         shutdown_tx: Some(shutdown_tx),
         task,
     })
-}
-
-pub fn is_terminal_tx_status(status: &str) -> bool {
-    matches!(
-        status,
-        "FINALIZED"
-            | "REJECTED"
-            | "REJECTED_REVOKED"
-            | "EXPIRED"
-            | "REVOKED"
-            | "SUPERSEDED"
-    )
 }
 
 // ---------------------------------------------------------------------------

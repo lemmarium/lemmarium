@@ -13,7 +13,7 @@ path = "src/main.rs"
 [dependencies]
 lemmarium-crypto.workspace = true
 lemmarium-protocol.workspace = true
-lemmarium-node.workspace = true
+lemmarium-common.workspace = true
 axum.workspace = true
 clap.workspace = true
 futures-util.workspace = true
@@ -29,4 +29,5 @@ tokio-tungstenite.workspace = true
 
 [dev-dependencies]
 iroh.workspace = true
+lemmarium-node.workspace = true
 lemmarium-verifier.workspace = true

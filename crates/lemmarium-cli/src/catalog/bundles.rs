@@ -4,8 +4,8 @@
 use std::collections::BTreeMap;
 
 use lemmarium_crypto::{Hash32, sha256};
-use lemmarium_node::rpc::codec::parse_block_header;
-use lemmarium_node::rpc::strict_json::parse_u64_dec_str;
+use lemmarium_common::rpc_codec::parse_block_header;
+use lemmarium_common::strict_json::parse_u64_dec_str;
 use lemmarium_protocol::cbor::{CanonicalCbor, decode_strict_cbor};
 use lemmarium_protocol::merkle::JmtTree;
 use lemmarium_protocol::params::ProtocolParams;

@@ -8,6 +8,8 @@
 //! `lemmarium-node` (`SqliteChainStore`, `ConsensusWal`, `BftEngine`, `committee`)
 //! under a 100% deterministic virtual clock.
 
+pub mod committee;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -17,7 +19,7 @@ use lemmarium_crypto::{
     SIG_ALG_ML_DSA_44, SeedPubKey, SeedReveal, WalletId, sha256,
 };
 use lemmarium_node::bft::{BftAction, BftEngine, BftHeightConfig, BftStep};
-use lemmarium_node::committee::{CommitteeRunOutcome, run_committee_verification};
+use crate::committee::{CommitteeRunOutcome, run_committee_verification};
 use lemmarium_node::storage::SqliteChainStore;
 use lemmarium_node::wal::ConsensusWal;
 use lemmarium_protocol::cbor::CanonicalCbor;

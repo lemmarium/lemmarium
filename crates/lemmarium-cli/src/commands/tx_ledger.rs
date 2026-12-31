@@ -6,10 +6,10 @@ use std::fs;
 use std::path::Path;
 
 use lemmarium_crypto::{AuthSig, Hash32, sha256};
-use lemmarium_node::rpc::codec::{
+use lemmarium_common::rpc_codec::{
     network_to_str, parse_block_header, parse_network, parse_node_register_spec,
 };
-use lemmarium_node::rpc::strict_json::{
+use lemmarium_common::strict_json::{
     encode_base64_standard, parse_hash32_hex, parse_hash32_str, parse_u64_dec_str,
 };
 use lemmarium_protocol::cbor::CanonicalCbor;

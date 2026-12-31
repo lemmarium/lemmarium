@@ -5,7 +5,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use lemmarium_node::rpc::is_terminal_tx_status;
+use lemmarium_common::is_terminal_tx_status;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 use tokio::time::{Instant, timeout};

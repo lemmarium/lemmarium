@@ -140,7 +140,7 @@ pub fn run_committee_verification(
                 let is_pass = outcome.verdict_kind == CommitteeOutcome::VERDICT_PASS;
                 let stub_lean_zstd = if is_pass {
                     match stub_opt {
-                        Some(raw) => Some(crate::archive::encode_wire_zstd(&raw).ok()?),
+                        Some(raw) => Some(lemmarium_common::zstd_codec::encode_wire_zstd(&raw).ok()?),
                         None => None,
                     }
                 } else {
@@ -149,7 +149,7 @@ pub fn run_committee_verification(
                 let goal_statements_zstd = if is_pass {
                     goal_statements_raw
                         .iter()
-                        .map(|raw| crate::archive::encode_wire_zstd(raw).ok())
+                        .map(|raw| lemmarium_common::zstd_codec::encode_wire_zstd(raw).ok())
                         .collect::<Option<Vec<_>>>()?
                 } else {
                     Vec::new()

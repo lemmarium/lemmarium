@@ -10,10 +10,10 @@ mod tx_proof;
 mod tests;
 
 use lemmarium_crypto::Hash32;
-use lemmarium_node::archive::{
+use lemmarium_common::strict_json::parse_hash32_str;
+use lemmarium_common::zstd_codec::{
     CLI_SUBMIT_ZSTD_DEFAULT_LEVEL, CLI_SUBMIT_ZSTD_ESCALATION_LEVELS, encode_wire_zstd_with_level,
 };
-use lemmarium_node::rpc::strict_json::parse_hash32_str;
 use lemmarium_protocol::LEMMA_PER_QED;
 use lemmarium_protocol::economics::calc_storage_rate_per_kib;
 use lemmarium_protocol::params::ProtocolParams;

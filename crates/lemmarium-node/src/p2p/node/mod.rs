@@ -59,7 +59,9 @@ use crate::p2p::s2d::{
     GeoRttSelector, MAX_SHARD_PUSH_CONCURRENCY, MAX_SHARD_UPLOAD_SLOTS, S2dAssembler,
     SHARD_PULL_INTERVAL,
 };
-use crate::p2p::wan_fault_transport::{Region, WanFaultNetwork, lemmarium_bbr3_quic_config};
+use crate::p2p::bbr3::lemmarium_bbr3_quic_config;
+#[cfg(any(test, feature = "test-support"))]
+use crate::p2p::wan_fault_transport::{Region, WanFaultNetwork};
 use crate::p2p::wire::{ROSTER_INBOUND_BUDGET_KIB, UNBONDED_INBOUND_BUDGET_KIB};
 use crate::p2p::{GOSSIP_BLK_ALPN, GOSSIP_TX_ALPN};
 use crate::storage::SqliteChainStore;
@@ -138,6 +140,7 @@ pub enum P2pTransportMode {
         relay_mode: RelayMode,
     },
     /// Real `iroh 1.7.0` QUIC BBRv3 over programmable multi-continent WAN fault-injection transport.
+    #[cfg(any(test, feature = "test-support"))]
     WanFault {
         network: WanFaultNetwork,
         region: Region,
@@ -651,6 +654,7 @@ impl LiveP2pNode {
                     .map_err(|e| e.to_string())?;
                 (ep, Some(lookup_clone))
             }
+            #[cfg(any(test, feature = "test-support"))]
             P2pTransportMode::WanFault { network, region } => {
                 let ep = network
                     .spawn_endpoint(cfg.iroh_secret, region)
@@ -1324,6 +1328,7 @@ impl LiveP2pNode {
             .and_then(|raw| CaseLeaf::decode_canonical(&raw).ok())
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_committee_attempt_timeout_for_test(&self, d: Duration) {
         self.inner
             .committee_attempt_timeout_override_ms

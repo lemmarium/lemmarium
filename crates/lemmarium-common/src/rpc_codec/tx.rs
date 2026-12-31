@@ -10,9 +10,9 @@ use lemmarium_protocol::types::{
 };
 use serde_json::{Value, json};
 
-use crate::archive::decode_wire_zstd;
-use crate::rpc::error::RpcError;
-use crate::rpc::strict_json::{
+use crate::zstd_codec::decode_wire_zstd;
+use crate::rpc_error::RpcError;
+use crate::strict_json::{
     deny_unknown_keys, parse_hash32_hex, parse_u8_int, parse_u16_int, parse_u32_int,
     parse_u64_dec_str, req_bool, req_field, req_str,
 };

@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use clap::Args;
-use lemmarium_node::wal::atomic_write_file;
+use lemmarium_common::fs_utils::atomic_write_file;
 use lemmarium_protocol::bundles::scan_static_escapes;
 use lemmarium_protocol::lean_canon::canonicalize_lean_source;
 use serde_json::{Value, json};

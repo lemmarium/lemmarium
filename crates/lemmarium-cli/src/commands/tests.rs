@@ -6,7 +6,7 @@ use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lemmarium_crypto::{AuthKeypair, AuthSig, BlsSecretKey, SIG_ALG_ED25519, sha256};
-use lemmarium_node::rpc::codec::{
+use lemmarium_common::rpc_codec::{
     block_header_to_json, finality_cert_to_json, smt_proof_to_json, stub_leaf_to_json,
     tx_execution_record_to_json, tx_header_to_json,
 };
@@ -439,7 +439,7 @@ fn stub_verify_preconfirmed_requires_reject_non_existence_and_valid_anchor() {
             outcome,
             attestations: atts,
         },
-        stub_lean_zstd: Some(lemmarium_node::archive::encode_wire_zstd(stub_body.as_bytes()).unwrap()),
+        stub_lean_zstd: Some(lemmarium_common::zstd_codec::encode_wire_zstd(stub_body.as_bytes()).unwrap()),
         goal_statements_zstd: vec![],
     };
 
@@ -1299,7 +1299,7 @@ async fn r2c05_verify_block_ref_fee_rates_detects_lying_status_and_peer_mismatch
 
 #[test]
 fn cli_submit_zstd_uses_level6_default_and_escalates_past_64kib_preserving_window_log() {
-    use lemmarium_node::archive::{
+    use lemmarium_common::zstd_codec::{
         CLI_SUBMIT_ZSTD_DEFAULT_LEVEL, decode_wire_zstd, encode_wire_zstd_with_level,
     };
 
@@ -1331,7 +1331,7 @@ fn cli_submit_zstd_uses_level6_default_and_escalates_past_64kib_preserving_windo
         }
         raw.extend_from_slice(&seg);
     }
-    assert!(raw.len() <= lemmarium_node::archive::MAX_RAW_BLOB_BYTES);
+    assert!(raw.len() <= lemmarium_common::zstd_codec::MAX_RAW_BLOB_BYTES);
 
     let l6 = encode_wire_zstd_with_level(&raw, CLI_SUBMIT_ZSTD_DEFAULT_LEVEL).unwrap();
     assert!(

@@ -267,7 +267,7 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use iroh::TransportAddr;
     use iroh::endpoint::{Endpoint, RelayMode, presets};
-    use iroh_base::RelayUrl;
+    use iroh::RelayUrl;
     use tokio::sync::mpsc;
 
     fn make_relay_addr() -> TransportAddr {
@@ -276,7 +276,7 @@ mod tests {
     }
 
     fn make_ip_addr() -> TransportAddr {
-        let sa: SocketAddr = "203.0.113.10:9000".parse().unwrap();
+        let sa: SocketAddr = "203.0.113.10:31415".parse().unwrap();
         TransportAddr::Ip(sa)
     }
 

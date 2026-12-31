@@ -7,10 +7,10 @@ use std::path::{Path, PathBuf};
 use lemmarium_crypto::{
     AuthKeypair, AuthSig, Hash32, SIG_ALG_ED25519, SIG_ALG_ML_DSA_44, WalletId,
 };
-use lemmarium_node::admin::{
+use lemmarium_common::fs_utils::{
     verify_restricted_file_permissions, write_restricted_file, zeroize_bytes,
 };
-use lemmarium_node::rpc::strict_json::parse_hash32_str;
+use lemmarium_common::strict_json::parse_hash32_str;
 use lemmarium_protocol::types::{Network, TxHeader, TxPayloadHead};
 use serde::{Deserialize, Serialize};
 

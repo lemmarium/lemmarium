@@ -4,8 +4,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use lemmarium_crypto::{AuthKeypair, BlsSecretKey, SIG_ALG_ED25519, SIG_ALG_ML_DSA_44};
-use lemmarium_node::admin::{verify_restricted_file_permissions, zeroize_bytes};
-use lemmarium_node::rpc::strict_json::parse_hash32_str;
+use lemmarium_common::fs_utils::{verify_restricted_file_permissions, zeroize_bytes};
+use lemmarium_common::strict_json::parse_hash32_str;
 use serde_json::{Value, json};
 
 use crate::rpc_client::RpcClient;

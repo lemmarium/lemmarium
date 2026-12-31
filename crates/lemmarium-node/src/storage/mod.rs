@@ -65,7 +65,7 @@ impl From<rusqlite::Error> for StorageError {
 }
 
 /// Single state-tree mutation persisted per block for `lmr_getBlocks(detail = "results"|"full")`.
-pub type StateLeafMutation = (StateTreeId, Vec<u8>, Option<Vec<u8>>);
+pub use lemmarium_common::StateLeafMutation;
 
 /// Persistent SQLite state + block store implementing `StateView` & `BlockHistoryView`.
 pub struct SqliteChainStore {

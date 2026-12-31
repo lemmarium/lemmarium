@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
-use lemmarium_node::rpc::strict_json::parse_hash32_str;
+use lemmarium_common::strict_json::parse_hash32_str;
 use lemmarium_protocol::types::Network;
 use tokio::net::TcpListener;
 use tokio::sync::watch;

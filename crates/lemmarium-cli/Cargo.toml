@@ -13,7 +13,7 @@ path = "src/main.rs"
 [dependencies]
 lemmarium-crypto.workspace = true
 lemmarium-protocol.workspace = true
-lemmarium-node.workspace = true
+lemmarium-common.workspace = true
 clap.workspace = true
 hex.workspace = true
 getrandom.workspace = true

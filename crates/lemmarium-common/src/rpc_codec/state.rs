@@ -14,9 +14,9 @@ use lemmarium_protocol::state_view::StateTreeId;
 use lemmarium_protocol::types::Network;
 use serde_json::{Map, Value, json};
 
-use crate::bundles::BundleManifest;
-use crate::rpc::error::RpcError;
-use crate::rpc::strict_json::{
+use crate::BundleManifest;
+use crate::rpc_error::RpcError;
+use crate::strict_json::{
     deny_unknown_keys, parse_hash32_hex, parse_hash32_str, parse_u8_int, parse_u16_int,
     parse_u32_int, parse_u64_dec_str, req_bool, req_field, req_str,
 };
@@ -247,7 +247,7 @@ pub fn parse_smt_proof(val: &Value) -> Result<SmtProof, RpcError> {
 }
 
 /// Format 4-tree state leaf deltas (`SPEC-05 §3.4 detail = "results" | "full"`).
-pub fn state_deltas_to_json(deltas: &[crate::storage::StateLeafMutation]) -> Value {
+pub fn state_deltas_to_json(deltas: &[crate::StateLeafMutation]) -> Value {
     let mut tree0 = Vec::new();
     let mut tree1 = Vec::new();
     let mut tree2 = Vec::new();

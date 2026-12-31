@@ -22,10 +22,12 @@ use lemmarium_protocol::state_leaves::{
     key_gas_singleton, key_hash32,
 };
 use lemmarium_protocol::state_view::{StateTreeId, StateView};
+#[cfg(any(test, feature = "test-support"))]
+use lemmarium_protocol::types::{ArchiveAuditProof, TAG_ARCHIVE_AUDIT_PROOF};
 use lemmarium_protocol::types::{
-    ArchivableItem, ArchiveAuditProof, ArchiveSealCommitment, CommitteeOutcome, DaPushSource,
-    DaReceipt, SourceResponse, StreamStatus, TAG_ARCHIVE_AUDIT_PROOF, TAG_COMMITTEE_CONFIRM,
-    TAG_COMMITTEE_REJECT, TAG_DA_PUSH_SOURCE, TAG_DA_RECEIPT, TxExecutionRecord,
+    ArchivableItem, ArchiveSealCommitment, CommitteeOutcome, DaPushSource, DaReceipt,
+    SourceResponse, StreamStatus, TAG_COMMITTEE_CONFIRM, TAG_COMMITTEE_REJECT, TAG_DA_PUSH_SOURCE,
+    TAG_DA_RECEIPT, TxExecutionRecord,
 };
 
 use crate::bft::BftEngine;
@@ -57,7 +59,9 @@ pub(super) use self::streams::{
 };
 
 use self::backfill_seal::{decode_0x77_receipt_read, sync_archive_backfill};
-use self::ingest_audit::{build_local_audit_proof, send_want_source};
+#[cfg(any(test, feature = "test-support"))]
+use self::ingest_audit::build_local_audit_proof;
+use self::ingest_audit::send_want_source;
 
 pub(super) const MAX_PENDING_RECORDS: usize = 4096;
 pub(super) const MAX_PENDING_DA_RECEIPTS: usize = 4096;
@@ -410,6 +414,7 @@ impl LiveP2pNode {
     }
 
     /// Test-only real disk bit-rot injection across ALL sealed sectors on disk.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn corrupt_all_sealed_sectors_for_test(&self) -> Result<usize, String> {
         self.inner
             .core
@@ -422,6 +427,7 @@ impl LiveP2pNode {
 
     /// Test-only helper: build this Archive node's `0x76 ARCHIVE_AUDIT_PROOF` for `audit_height`
     /// without sending it (allows adversarial tamper / stolen-proof replay tests).
+    #[cfg(any(test, feature = "test-support"))]
     pub fn build_audit_proof_for_test(
         &self,
         audit_height: u64,
@@ -432,6 +438,7 @@ impl LiveP2pNode {
 
     /// Test-only helper: send a raw `0x76 ARCHIVE_AUDIT_PROOF` over `/lemmarium/wire/1` to `peer_node_id`
     /// and return its exact `StreamStatus`.
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn send_archive_audit_proof_to_peer(
         &self,
         peer_node_id: NodeId,
@@ -445,6 +452,7 @@ impl LiveP2pNode {
         .await
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn insert_hot_source_for_test(&self, tx_cid: Hash32, blob_index: u16, raw: Vec<u8>) {
         self.inner
             .core

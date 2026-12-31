@@ -6,11 +6,11 @@ use std::path::Path;
 use std::time::Duration;
 
 use lemmarium_crypto::Hash32;
-use lemmarium_node::bundles::decompress_bundle_zstd;
-use lemmarium_node::rpc::codec::{
+use lemmarium_common::rpc_codec::{
     block_header_to_json, parse_network, parse_state_snapshot_manifest, parse_stub_bundle_manifest,
 };
-use lemmarium_node::rpc::strict_json::{parse_hash32_hex, parse_u64_dec_str};
+use lemmarium_common::strict_json::{parse_hash32_hex, parse_u64_dec_str};
+use lemmarium_common::zstd_codec::decompress_bundle_zstd;
 use lemmarium_protocol::bundles::verify_stub_bundle;
 use lemmarium_protocol::cbor::CanonicalCbor;
 use lemmarium_protocol::executor::LipRegistry;

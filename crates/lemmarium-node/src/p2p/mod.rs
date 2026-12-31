@@ -1,5 +1,6 @@
 //! Real `iroh 1.7.0` QUIC BBRv3 + `iroh-gossip 0.103.0` dual-topic S2d P2P networking layer.
 
+pub mod bbr3;
 pub mod committee;
 pub mod direct_path;
 pub mod handshake;
@@ -8,6 +9,7 @@ pub mod peer_dir;
 pub mod peer_score;
 pub mod rpc_bridge;
 pub mod s2d;
+#[cfg(any(test, feature = "test-support"))]
 pub mod wan_fault_transport;
 pub mod wire;
 

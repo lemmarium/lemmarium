@@ -6,8 +6,8 @@ use lemmarium_protocol::types::{
 };
 use serde_json::{Value, json};
 
-use crate::rpc::error::RpcError;
-use crate::rpc::strict_json::{
+use crate::rpc_error::RpcError;
+use crate::strict_json::{
     deny_unknown_keys, parse_hash32_hex, parse_u32_int, parse_u64_dec_str, req_field,
 };
 

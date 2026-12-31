@@ -20,8 +20,8 @@ use std::time::Instant;
 
 use clap::{Args, ValueEnum};
 use lemmarium_crypto::sha256;
-use lemmarium_node::rpc::strict_json::parse_hash32_str;
-use lemmarium_node::wal::atomic_write_file;
+use lemmarium_common::fs_utils::atomic_write_file;
+use lemmarium_common::strict_json::parse_hash32_str;
 use lemmarium_protocol::bundles::{scan_static_escapes, validate_module_namespace};
 use lemmarium_protocol::lean_canon::canonicalize_lean_source;
 use lemmarium_protocol::merkle::chunk_root;

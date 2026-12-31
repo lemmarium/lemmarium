@@ -12,6 +12,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
+pub use lemmarium_common::zstd_codec::{compress_bundle_zstd, decompress_bundle_zstd};
+pub use lemmarium_common::{BundleKind, BundleManifest};
 use lemmarium_crypto::Hash32;
 use lemmarium_protocol::bundles::{
     GoalBundleManifest, GoalBundlePayload, StubBundleManifest, StubBundlePayload,
@@ -19,79 +21,17 @@ use lemmarium_protocol::bundles::{
 use lemmarium_protocol::cbor::{CanonicalCbor, decode_strict_cbor};
 use lemmarium_protocol::executor::BlockHistoryView;
 use lemmarium_protocol::snapshot::{
-    MAX_SNAPSHOT_CHUNK_BYTES, SNAPSHOT_VERSION_V1, StateSnapshotManifest, split_snapshot_chunks,
+    MAX_SNAPSHOT_CHUNK_BYTES, SNAPSHOT_VERSION_V1, split_snapshot_chunks,
 };
 use lemmarium_protocol::state_leaves::{GoalLeaf, PREFIX_GOAL};
 use lemmarium_protocol::state_view::StateTreeId;
 
-use crate::archive::{
-    ArchiveDaStore, OFFLINE_BUNDLE_ZSTD_LEVEL, zstd_compress_bounded_with_level,
-    zstd_decompress_bounded,
-};
+use crate::archive::ArchiveDaStore;
 use crate::snapshot::export_checkpoint_snapshot;
 use crate::storage::{SqliteChainStore, StorageError};
 
 pub const DEFAULT_BUNDLE_INTERVAL_BLOCKS: u64 = 360;
 pub const DEFAULT_RETAINED_CHECKPOINTS: usize = 2;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum BundleKind {
-    State,
-    Goals,
-    Stubs,
-}
-
-impl BundleKind {
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "state" => Some(Self::State),
-            "goals" => Some(Self::Goals),
-            "stubs" => Some(Self::Stubs),
-            _ => None,
-        }
-    }
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::State => "state",
-            Self::Goals => "goals",
-            Self::Stubs => "stubs",
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum BundleManifest {
-    State(StateSnapshotManifest),
-    Goals(GoalBundleManifest),
-    Stubs(StubBundleManifest),
-}
-
-impl BundleManifest {
-    pub fn height(&self) -> u64 {
-        match self {
-            Self::State(m) => m.height,
-            Self::Goals(m) => m.height,
-            Self::Stubs(m) => m.height,
-        }
-    }
-
-    pub fn manifest_sha256(&self) -> Hash32 {
-        match self {
-            Self::State(m) => m.manifest_sha256(),
-            Self::Goals(m) => m.manifest_sha256(),
-            Self::Stubs(m) => m.manifest_sha256(),
-        }
-    }
-
-    pub fn chunk_count(&self) -> usize {
-        match self {
-            Self::State(m) => m.chunk_hashes.len(),
-            Self::Goals(m) => m.chunk_hashes.len(),
-            Self::Stubs(m) => m.chunk_hashes.len(),
-        }
-    }
-}
 
 #[derive(Clone, Debug)]
 struct RetainedBundle {
@@ -307,21 +247,6 @@ impl BundleStore {
     }
 }
 
-/// Compress an offline Epoch bundle CBOR payload with streaming Zstd (`level = 12`,
-/// `OFFLINE_BUNDLE_ZSTD_LEVEL`, single-frame, no-dict, `window_log = 19`, `TODO §6`).
-pub fn compress_bundle_zstd(raw_cbor: &[u8]) -> Result<Vec<u8>, StorageError> {
-    zstd_compress_bounded_with_level(raw_cbor, OFFLINE_BUNDLE_ZSTD_LEVEL)
-        .map_err(|e| StorageError::Protocol(format!("bundle zstd compress: {e}")))
-}
-
-/// Decompress a bundle payload with bounded `window_log` and explicit max byte cap.
-pub fn decompress_bundle_zstd(compressed: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
-    match zstd_decompress_bounded(compressed, max_bytes).map_err(|e| e.to_string())? {
-        Some(out) => Ok(out),
-        None => Err(format!("decompressed bundle exceeds {max_bytes} B cap")),
-    }
-}
-
 fn build_goal_bundle(
     store: &SqliteChainStore,
     chunk_size_bytes: u32,
@@ -356,7 +281,8 @@ fn build_goal_bundle(
         tree2_leaves_sorted,
         open_goal_statements_sorted,
     };
-    let compressed = compress_bundle_zstd(&payload.encode_canonical())?;
+    let compressed =
+        compress_bundle_zstd(&payload.encode_canonical()).map_err(StorageError::Protocol)?;
     let (chunks, chunk_hashes) = split_snapshot_chunks(&compressed, chunk_size_bytes);
     let manifest = GoalBundleManifest {
         version: SNAPSHOT_VERSION_V1,
@@ -409,7 +335,8 @@ fn build_stub_bundle(
         active_stubs_sorted,
         active_stub_axioms_sorted,
     };
-    let compressed = compress_bundle_zstd(&payload.encode_canonical())?;
+    let compressed =
+        compress_bundle_zstd(&payload.encode_canonical()).map_err(StorageError::Protocol)?;
     let (chunks, chunk_hashes) = split_snapshot_chunks(&compressed, chunk_size_bytes);
     let manifest = StubBundleManifest {
         version: SNAPSHOT_VERSION_V1,

@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use std::fs;
 
 use lemmarium_crypto::sha256;
-use lemmarium_node::rpc::codec::parse_stub_leaf;
-use lemmarium_node::rpc::strict_json::{encode_base64_standard, parse_hash32_str};
+use lemmarium_common::rpc_codec::parse_stub_leaf;
+use lemmarium_common::strict_json::{encode_base64_standard, parse_hash32_str};
 use lemmarium_protocol::LEMMA_PER_QED;
 use lemmarium_protocol::bundles::scan_static_escapes;
 use lemmarium_protocol::cbor::CanonicalCbor;

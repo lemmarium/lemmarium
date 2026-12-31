@@ -8,7 +8,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use lemmarium_crypto::sha256;
-use lemmarium_node::rpc::strict_json::parse_hash32_str;
+use lemmarium_common::strict_json::parse_hash32_str;
 use lemmarium_protocol::merkle::chunk_root;
 use serde_json::{Value, json};
 

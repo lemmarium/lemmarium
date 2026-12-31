@@ -2019,8 +2019,8 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.4",
  "hex",
+ "lemmarium-common",
  "lemmarium-crypto",
- "lemmarium-node",
  "lemmarium-protocol",
  "reqwest",
  "rusqlite",
@@ -2029,6 +2029,19 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-tungstenite 0.30.0",
+]
+
+[[package]]
+name = "lemmarium-common"
+version = "1.0.0-rc.17"
+dependencies = [
+ "base64 0.23.1",
+ "getrandom 0.4.4",
+ "hex",
+ "lemmarium-crypto",
+ "lemmarium-protocol",
+ "serde_json",
+ "zstd",
 ]
 
 [[package]]
@@ -2049,7 +2062,6 @@ name = "lemmarium-node"
 version = "1.0.0-rc.17"
 dependencies = [
  "axum",
- "base64 0.23.1",
  "bytes",
  "clap",
  "futures-util",
@@ -2060,6 +2072,7 @@ dependencies = [
  "iroh",
  "iroh-base",
  "iroh-gossip",
+ "lemmarium-common",
  "lemmarium-crypto",
  "lemmarium-protocol",
  "lemmarium-verifier",
@@ -2072,7 +2085,6 @@ dependencies = [
  "serde_json",
  "tokio",
  "tower",
- "zstd",
 ]
 
 [[package]]
@@ -2094,6 +2106,7 @@ dependencies = [
  "hex",
  "iroh",
  "iroh-gossip",
+ "lemmarium-common",
  "lemmarium-crypto",
  "lemmarium-node",
  "lemmarium-protocol",
@@ -2127,6 +2140,7 @@ dependencies = [
  "getrandom 0.4.4",
  "hex",
  "iroh",
+ "lemmarium-common",
  "lemmarium-crypto",
  "lemmarium-node",
  "lemmarium-protocol",

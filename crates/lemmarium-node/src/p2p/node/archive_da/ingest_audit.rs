@@ -335,6 +335,7 @@ pub(in crate::p2p::node) fn on_chain_sealed_sectors(store: &SqliteChainStore, no
         .unwrap_or(0)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub(super) fn build_local_audit_proof(
     node: &NodeInner,
     core: &NodeCore,

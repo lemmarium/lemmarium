@@ -9,12 +9,11 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use lemmarium_crypto::{AuthKeypair, AuthSig, BlsSecretKey, SIG_ALG_ED25519, sha256};
-use lemmarium_node::archive::encode_wire_zstd;
-use lemmarium_node::bundles::compress_bundle_zstd;
-use lemmarium_node::rpc::codec::{
+use lemmarium_common::rpc_codec::{
     block_header_to_json, finality_cert_to_json, state_snapshot_manifest_to_json,
     stub_bundle_manifest_to_json, tx_execution_record_to_json, tx_header_to_json,
 };
+use lemmarium_common::zstd_codec::{compress_bundle_zstd, encode_wire_zstd};
 use lemmarium_protocol::bundles::{StubBundleManifest, StubBundlePayload};
 use lemmarium_protocol::cbor::CanonicalCbor;
 use lemmarium_protocol::merkle::{chunk_root, merkle_root};

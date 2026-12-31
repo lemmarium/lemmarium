@@ -11,7 +11,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use lemmarium_crypto::Hash32;
 use serde_json::{Map, Number, Value};
 
-use crate::rpc::error::RpcError;
+use crate::rpc_error::RpcError;
 
 const MAX_JSON_DEPTH: usize = 32;
 
