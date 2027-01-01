@@ -121,42 +121,9 @@ jobs:
           name: dist-windows-x86_64
           path: dist/*
 
-  build-macos-aarch64:
-    name: Build macOS arm64 (standalone cli)
-    runs-on: macos-14
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event.release.tag_name || github.event.inputs.tag || github.ref }}
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Resolve release tag
-        id: meta
-        run: |
-          TAG="${{ github.event.release.tag_name || github.event.inputs.tag || github.ref_name }}"
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-
-      - name: Build lemmarium-cli
-        run: cargo build --release --locked --bin lemmarium-cli
-
-      - name: Package macOS CLI tar.gz
-        run: |
-          TAG="${{ steps.meta.outputs.tag }}"
-          mkdir -p dist "lemmarium-cli-${TAG}-aarch64-macos"
-          cp target/release/lemmarium-cli "lemmarium-cli-${TAG}-aarch64-macos/lemmarium-cli"
-          chmod 0755 "lemmarium-cli-${TAG}-aarch64-macos/lemmarium-cli"
-          tar -czf "dist/lemmarium-cli-${TAG}-aarch64-macos.tar.gz" "lemmarium-cli-${TAG}-aarch64-macos"
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: dist-macos-aarch64
-          path: dist/*
-
   publish:
     name: Publish GitHub Release & Mirror to R2
-    needs: [build-linux-x86_64, build-windows-x86_64, build-macos-aarch64]
+    needs: [build-linux-x86_64, build-windows-x86_64]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

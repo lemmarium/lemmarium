@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Lemmarium Standalone CLI Installer for Linux & macOS (Researchers / AI Provers)
+# Lemmarium Standalone CLI Installer for Linux x86_64 (Researchers / AI Provers)
 #
 # Usage:
 #   curl -sSfL https://raw.githubusercontent.com/lemmarium/lemmarium/main/deploy/scripts/install-cli.sh | sh
@@ -57,11 +57,8 @@ case "${OS}:${ARCH}" in
   Linux:x86_64|Linux:amd64)
     TARGET="x86_64-linux"
     ;;
-  Darwin:arm64|Darwin:aarch64)
-    TARGET="aarch64-macos"
-    ;;
   *)
-    echo "ERROR: prebuilt lemmarium-cli supports Linux x86_64, macOS arm64, and Windows x86_64 (detected: ${OS} ${ARCH})." >&2
+    echo "ERROR: prebuilt lemmarium-cli currently supports Linux x86_64 and Windows x86_64 (detected: ${OS} ${ARCH})." >&2
     echo "Build from source with: cargo install --git https://github.com/${GH_REPO} lemmarium-cli --locked" >&2
     exit 1
     ;;
