@@ -186,6 +186,7 @@ pub(crate) async fn execute(command: Commands) -> Result<Value, String> {
         | Commands::ProofChallenge { .. }) => tx_proof::execute_proof_command(cmd).await,
         cmd @ (Commands::Health { .. }
         | Commands::Status { .. }
+        | Commands::Balance { .. }
         | Commands::Account { .. }
         | Commands::Tx { .. }
         | Commands::Goal { .. }

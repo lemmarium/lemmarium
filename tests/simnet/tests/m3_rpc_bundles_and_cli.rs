@@ -266,7 +266,10 @@ async fn rpc_call(http: &reqwest::Client, url: &str, method: &str, params: Value
 async fn run_cli(cli_bin: &Path, args: &[&str]) -> Value {
     let out = tokio::time::timeout(
         Duration::from_secs(20),
-        tokio::process::Command::new(cli_bin).args(args).output(),
+        tokio::process::Command::new(cli_bin)
+            .arg("--json")
+            .args(args)
+            .output(),
     )
     .await
     .unwrap_or_else(|_| panic!("lemmarium-cli {args:?} timed out after 20s"))
@@ -2007,6 +2010,19 @@ async fn test_m3_rpc_03_standalone_lemmarium_node_binary_startup_flags_and_cli_e
     )
     .await;
     assert_eq!(airdrop["terminal"]["status"], "FINALIZED");
+
+    // Verify default human-readable output (without `--json`): `balance` prints concise `1 QED`
+    let human_bal = tokio::process::Command::new(&cli_bin)
+        .args(["balance", "--rpc", &rpc_url, "--key", &wallet_str])
+        .output()
+        .await
+        .expect("run human balance");
+    assert!(human_bal.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&human_bal.stdout).trim(),
+        "1 QED",
+        "default `lemmarium-cli balance` must emit single-line human QED balance"
+    );
 
     let lean_path = root_dir.join("StandaloneProof.lean");
     let w_pfx = &wallet_hex[..16];

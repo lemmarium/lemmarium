@@ -6,6 +6,7 @@
 mod catalog;
 mod commands;
 mod config;
+mod display;
 mod local_check;
 mod rpc_client;
 mod shake;
@@ -41,6 +42,10 @@ fn default_admin_rpc_url() -> String {
     about = "Lemmarium SPEC-05 wallet, light-client JMT verifier, and zero-trust catalog syncer"
 )]
 struct Cli {
+    /// Emit structured JSON instead of concise human-readable text (also enabled via LEMMARIUM_OUTPUT=json)
+    #[arg(long, global = true)]
+    json: bool,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -78,8 +83,17 @@ pub(crate) enum Commands {
         #[arg(long, default_value_t = default_rpc_url())]
         rpc: String,
     },
-    /// Query `lmr_getAccount` (alias: `balance`; omits wallet address to query `~/.lemmarium/wallet.json`)
-    #[command(visible_alias = "balance")]
+    /// Print wallet QED balance (`1 QED` concise output by default; `--json` for structured fields)
+    Balance {
+        #[arg(long, default_value_t = default_rpc_url())]
+        rpc: String,
+        /// Optional 64-hex wallet address (defaults to `--key` / `~/.lemmarium/wallet.json`)
+        wallet_hex: Option<String>,
+        /// Wallet keystore used when `wallet_hex` is omitted (defaults to `~/.lemmarium/wallet.json`)
+        #[arg(short = 'k', long)]
+        key: Option<PathBuf>,
+    },
+    /// Query `lmr_getAccount` (balance, nonce, pubkey cache status; omits wallet address to query `~/.lemmarium/wallet.json`)
     Account {
         #[arg(long, default_value_t = default_rpc_url())]
         rpc: String,
@@ -613,6 +627,11 @@ fn main() -> ExitCode {
         .stack_size(8 * 1024 * 1024)
         .spawn(|| {
             let cli = Cli::parse();
+            let json_mode = cli.json
+                || std::env::var("LEMMARIUM_OUTPUT")
+                    .ok()
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("json"));
+            let display_kind = display::DisplayKind::from_command(&cli.command);
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .thread_stack_size(8 * 1024 * 1024)
@@ -620,7 +639,7 @@ fn main() -> ExitCode {
                 .expect("tokio runtime");
             match rt.block_on(commands::execute(cli.command)) {
                 Ok(val) => {
-                    println!("{}", serde_json::to_string_pretty(&val).unwrap());
+                    println!("{}", display::render_output(&display_kind, &val, json_mode));
                     ExitCode::SUCCESS
                 }
                 Err(e) => {

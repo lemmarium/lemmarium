@@ -1437,7 +1437,9 @@ fn block2_cli_parsers_for_challenge_kind_subgoal_and_all_new_subcommands() {
     assert!(crate::Cli::try_parse_from(["lemmarium-cli", "wallet", "new"]).is_ok());
     assert!(crate::Cli::try_parse_from(["lemmarium-cli", "wallet", "info"]).is_ok());
     assert!(crate::Cli::try_parse_from(["lemmarium-cli", "balance"]).is_ok());
-    assert!(crate::Cli::try_parse_from(["lemmarium-cli", "balance", "--full"]).is_ok());
+    assert!(crate::Cli::try_parse_from(["lemmarium-cli", "balance", "--json"]).is_ok());
+    assert!(crate::Cli::try_parse_from(["lemmarium-cli", "--json", "balance"]).is_ok());
+    assert!(crate::Cli::try_parse_from(["lemmarium-cli", "account", "--full"]).is_ok());
     assert!(crate::Cli::try_parse_from(["lemmarium-cli", "faucet", "--wait"]).is_ok());
     assert!(crate::Cli::try_parse_from([
         "lemmarium-cli", "send", "--to", &"cc".repeat(32), "--amount", "1000"
@@ -1496,7 +1498,8 @@ async fn faucet_refuses_mainnet_rpc_endpoint_before_touching_network() {
 
 #[test]
 fn balance_output_compacts_cached_mldsa44_pubkey_by_default_and_formats_qed() {
-    use super::query_verify::{format_account_output, format_lemma_as_qed_str};
+    use super::query_verify::format_account_output;
+    use crate::display::format_lemma_as_qed_str;
 
     assert_eq!(format_lemma_as_qed_str(0), "0");
     assert_eq!(format_lemma_as_qed_str(1_000_000_000), "1");

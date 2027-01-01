@@ -11,7 +11,6 @@ use lemmarium_common::rpc_codec::{
     parse_tx_header,
 };
 use lemmarium_common::strict_json::{parse_hash32_hex, parse_hash32_str, parse_u64_dec_str};
-use lemmarium_protocol::LEMMA_PER_QED;
 use lemmarium_protocol::bundles::{
     FreshnessStatus, LightStubResponse, PreconfirmAnchor, StubStateStatus, check_header_freshness,
     verify_light_stub_response,
@@ -27,6 +26,7 @@ use lemmarium_protocol::types::{
 use serde_json::{Value, json};
 
 use crate::catalog::{CatalogSyncOptions, load_catalog_trust_context, run_catalog_sync};
+use crate::display::format_lemma_as_qed_str;
 use crate::rpc_client::RpcClient;
 use crate::verify_helpers::{
     parse_finality_cert, parse_trusted_checkpoint, parse_tx_execution_record, validate_chain_pin,
@@ -36,18 +36,6 @@ use crate::wallet::{WalletKeystore, resolve_wallet_path};
 use crate::Commands;
 
 use super::{StubQueryKey, parse_optional_chain_pins};
-
-pub(super) fn format_lemma_as_qed_str(lemma: u64) -> String {
-    let whole = lemma / LEMMA_PER_QED;
-    let frac = lemma % LEMMA_PER_QED;
-    if frac == 0 {
-        whole.to_string()
-    } else {
-        let frac_padded = format!("{frac:09}");
-        let trimmed = frac_padded.trim_end_matches('0');
-        format!("{whole}.{trimmed}")
-    }
-}
 
 pub(super) fn format_account_output(mut val: Value, full: bool) -> Value {
     if let Some(obj) = val.as_object_mut() {
@@ -89,6 +77,25 @@ pub(super) async fn execute_query_command(command: Commands) -> Result<Value, St
         Commands::Status { rpc } => {
             let client = RpcClient::new(&rpc);
             client.call("lmr_getStatus", json!({})).await
+        }
+        Commands::Balance {
+            rpc,
+            wallet_hex,
+            key,
+        } => {
+            let addr = match wallet_hex {
+                Some(h) => h,
+                None => {
+                    let key_path = resolve_wallet_path(key);
+                    let (ks, _) = WalletKeystore::load(&key_path)?;
+                    ks.wallet_id.clone()
+                }
+            };
+            let client = RpcClient::new(&rpc);
+            let raw = client
+                .call("lmr_getAccount", json!({ "wallet": addr }))
+                .await?;
+            Ok(format_account_output(raw, false))
         }
         Commands::Account {
             rpc,

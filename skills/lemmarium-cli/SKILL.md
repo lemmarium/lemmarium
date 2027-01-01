@@ -25,6 +25,8 @@ Use this skill when acting as a **researcher, wallet user, or autonomous Lean 4.
 > - Windows PowerShell: `irm https://raw.githubusercontent.com/lemmarium/lemmarium/main/deploy/scripts/install-cli.ps1 | iex`
 >
 > Defaults: current release defaults to **`devnet`** (`https://devnet-api.lemmarium.org`); switch persistently with `lemmarium-cli network mainnet` (`https://mainnet-api.lemmarium.org`), `lemmarium-cli network testnet` (`https://testnet-api.lemmarium.org`), `lemmarium-cli network devnet`, or `lemmarium-cli network local` (`http://127.0.0.1:31416`). Precedence: `--rpc` > `LEMMARIUM_RPC` > `LEMMARIUM_NETWORK` > `~/.lemmarium/config.json` > `devnet`. Wallet defaults to `LEMMARIUM_WALLET` or `~/.lemmarium/wallet.json`.
+>
+> Output format: all commands emit **concise human-readable text** by default (e.g., `lemmarium-cli balance` prints `1 QED`; `account` prints balance + nonce + pubkey cache summary). Pass global **`--json`** (or set `LEMMARIUM_OUTPUT=json`) whenever you need full structured JSON for scripts, `jq`, or exact field extraction.
 
 ```bash
 # 1. Create post-quantum ML-DSA-44 wallet (default ~/.lemmarium/wallet.json) and inspect public IDs

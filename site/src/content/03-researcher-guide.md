@@ -65,7 +65,8 @@ lemmarium-cli network            # 查看当前激活网络与内置端点（dev
 # 如需临时指定自定义 RPC，仍可用 --rpc <URL> 或 export LEMMARIUM_RPC=...
 
 lemmarium-cli status
-lemmarium-cli balance    # 不传地址时自动查询 ~/.lemmarium/wallet.json 余额（1 QED = 1,000,000,000 lemma）
+lemmarium-cli balance    # 单行输出当前钱包余额（例如 `1 QED`）；查详细 nonce 与公钥缓存状态用 `lemmarium-cli account`
+# 所有命令默认输出精简可读文本；脚本 / `jq` / Agent 如需完整结构化 JSON，传全局 `--json` 或设 `LEMMARIUM_OUTPUT=json`
 ```
 
 ### Devnet 领水与转账
