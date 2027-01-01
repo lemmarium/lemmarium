@@ -235,8 +235,16 @@ install -m 0755 "${BIN_SRC_DIR}/lemmarium-node" "${BIN_DIR}/lemmarium-node"
 HARNESS_SRC_REAL="$(realpath "$HARNESS_SRC")"
 HARNESS_DST_REAL="$(realpath -m "$HARNESS_DST")"
 if [[ "$HARNESS_SRC_REAL" != "$HARNESS_DST_REAL" ]]; then
-  rm -rf "$HARNESS_DST"
-  cp -a "$HARNESS_SRC_REAL" "$HARNESS_DST"
+  HARNESS_STAGING="${RUNTIME_DIR}/.harness.staging.$$"
+  HARNESS_OLD="${RUNTIME_DIR}/.harness.old.$$"
+  rm -rf "$HARNESS_STAGING" "$HARNESS_OLD"
+  cp -a "$HARNESS_SRC_REAL" "$HARNESS_STAGING"
+  chmod -R a+rX "$HARNESS_STAGING"
+  if [[ -e "$HARNESS_DST" ]]; then
+    mv "$HARNESS_DST" "$HARNESS_OLD"
+  fi
+  mv "$HARNESS_STAGING" "$HARNESS_DST"
+  rm -rf "$HARNESS_OLD"
 fi
 
 # Install `lemmarium-node.service` (patch unbraced $LEMMARIUM_EXTRA_ARGS + user D-Bus for cgroup v2)
