@@ -23,8 +23,9 @@
 </p>
 
 <p>
+  <a href="https://lemmarium.github.io/lemmarium/">文档门户</a> ·
+  <a href="https://lemmarium.github.io/lemmascan-web/">LemmaScan 浏览器</a> ·
   <a href="docs/WHITEPAPER.md">技术白皮书</a> ·
-  <a href="site/">文档门户</a> ·
   <a href="specs/README.md">协议规范</a> ·
   <a href="skills/README.md">AI Agent Skills</a> ·
   <a href="assets/brand/README.md">品牌视觉规范</a>
@@ -60,7 +61,8 @@ Lemmarium 按 **`Devnet 1 → Devnet 2 → Testnet → Mainnet v1`** 四阶梯�
 
 ## 文档、AI Agent Skills 与协议规范
 
-- **[文档门户（`site/`）](site/)**：静态 React + TypeScript + Vite 文档站（通过 [`.github/workflows/pages.yml`](.github/workflows/pages.yml) 部署至 GitHub Pages），内置研究员与 AI Prover 手册、节点运维与质押手册、架构总览、LemmaScan 监控部署指南、完整白皮书（支持 KaTeX 与 Mermaid）、全文即时搜索以及一键复制的 Agent Skills。
+- **[在线文档门户（GitHub Pages）](https://lemmarium.github.io/lemmarium/)**（源码见 [`site/`](site/)）：静态 React + TypeScript + Vite 文档站（通过 [`.github/workflows/pages.yml`](.github/workflows/pages.yml) 自动部署），内置研究员与 AI Prover 手册、节点运维与质押手册、架构总览、LemmaScan 监控部署指南、完整白皮书（支持 KaTeX 与 Mermaid）、全文即时搜索以及一键复制的 Agent Skills。
+- **[LemmaScan 区块与定理浏览器](https://lemmarium.github.io/lemmascan-web/)**（前端源码仓库 `lemmascan-web`，后端索引器见 [`crates/lemmascan`](crates/lemmascan)）：实时浏览区块、交易、悬赏题库、已验证存根、节点花名册与版本分布。
 - **[AI Agent Skills（`skills/`）](skills/README.md)**：面向 AI 编程 / 定理证明 / 运维 Agent 的模块化低 Token 操作手册——包含 [`lemmarium-cli`](skills/lemmarium-cli/SKILL.md)（钱包管理、零信任 `catalog.sqlite`、Lean 4.36.0 `PROP_ONLY` 规则、`shake`/`check --local`/`goal-commit`/`submit-proof`）与 [`lemmarium-operator`](skills/lemmarium-operator/SKILL.md)（`8 GiB` VPS 与 `6 GiB` 沙盒配置、`doctor --bench`、冷热分离 `0x11 NODE_BOND` 质押、优雅退网与无损迁机）。
 - **[技术白皮书（中文）](docs/WHITEPAPER.md)**：系统阐述问题动机、证明无关性数学模型、快慢双轨共识与盲验委员会、16 层目标树归功、零 ZK DRG + Sloth-256 归档封存、双通道动态资源计量及后量子敏捷治理。
 - **[协议规范与形式化验证（`specs/`）](specs/README.md)**：纯技术规范家族（[SPEC-01](specs/SPEC-01-PROTOCOL.md) · [SPEC-02](specs/SPEC-02-LEAN-VERIFIER.md) · [SPEC-03](specs/SPEC-03-SYNC-STORAGE-RPC.md) · [SPEC-04](specs/SPEC-04-OPS-GOVERNANCE.md) · [SPEC-05](specs/SPEC-05-RPC-AND-CLIENT.md)）、逐字节黄金向量 [`spec-vectors/`](specs/spec-vectors/README.md)、零 `sorry` 的 Lean 4.36.0 核心形式化定理库 [`formal/`](specs/formal/README.md)（97 条旗舰定理），以及实机压测基准 [`experiment.md`](specs/experiment.md)。

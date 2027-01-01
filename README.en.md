@@ -23,7 +23,8 @@
 </p>
 
 <p>
-  <a href="site/">Docs Portal</a> ·
+  <a href="https://lemmarium.github.io/lemmarium/">Docs Portal</a> ·
+  <a href="https://lemmarium.github.io/lemmascan-web/">LemmaScan Explorer</a> ·
   <a href="docs/WHITEPAPER.md">Whitepaper (中文)</a> ·
   <a href="specs/README.md">Protocol Specs</a> ·
   <a href="skills/README.md">AI Agent Skills</a> ·
@@ -60,7 +61,8 @@ Lemmarium rolls out in four progressive stages: **`Devnet 1 → Devnet 2 → Tes
 
 ## Documentation, Agent Skills & Specifications
 
-- **[Documentation Site (`site/`)](site/)**: Static React + TypeScript + Vite documentation portal (deployed via [`.github/workflows/pages.yml`](.github/workflows/pages.yml) to GitHub Pages) featuring human-readable Researcher & Operator Handbooks, Architecture Overview, LemmaScan Monitoring Guide, full Whitepaper with KaTeX/Mermaid, instant full-text search, and one-click copyable Agent Skills.
+- **[Docs Portal (GitHub Pages)](https://lemmarium.github.io/lemmarium/)** (source in [`site/`](site/)): Static React + TypeScript + Vite documentation portal (auto-deployed via [`.github/workflows/pages.yml`](.github/workflows/pages.yml)) featuring human-readable Researcher & Operator Handbooks, Architecture Overview, LemmaScan Monitoring Guide, full Whitepaper with KaTeX/Mermaid, instant full-text search, and one-click copyable Agent Skills.
+- **[LemmaScan Explorer](https://lemmarium.github.io/lemmascan-web/)** (frontend in `lemmascan-web`, indexer sidecar in [`crates/lemmascan`](crates/lemmascan)): Live block, transaction, goal bounty, verified stub, roster, and peer version explorer.
 - **[AI Agent Skills (`skills/`)](skills/README.md)**: Modular, token-efficient operational playbooks for AI coding/proving/DevOps agents — [`lemmarium-cli`](skills/lemmarium-cli/SKILL.md) (wallet, zero-trust `catalog.sqlite`, Lean 4.36.0 `PROP_ONLY`, `shake`/`check --local`/`goal-commit`/`submit-proof`) and [`lemmarium-operator`](skills/lemmarium-operator/SKILL.md) (`8 GiB` VPS & `6 GiB` sandbox setup, `doctor --bench`, hot-cold `0x11 NODE_BOND`, graceful exit & zero-downtime migration).
 - **[Whitepaper (中文)](docs/WHITEPAPER.md)**: Problem statement, core mathematical models, consensus & blind verification, 16-level goal tree attribution, Zero-ZK DRG + Sloth-256 archiving, dynamic dual-channel metering, and post-quantum agility.
 - **[Protocol Specifications (`specs/`)](specs/README.md)**: Pure technical specifications ([SPEC-01](specs/SPEC-01-PROTOCOL.md) · [SPEC-02](specs/SPEC-02-LEAN-VERIFIER.md) · [SPEC-03](specs/SPEC-03-SYNC-STORAGE-RPC.md) · [SPEC-04](specs/SPEC-04-OPS-GOVERNANCE.md) · [SPEC-05](specs/SPEC-05-RPC-AND-CLIENT.md)), byte-exact [`spec-vectors/`](specs/spec-vectors/README.md), zero-sorry Lean 4.36.0 [`formal/`](specs/formal/README.md) proofs (97 flagship theorems), and empirical benchmarks ([`experiment.md`](specs/experiment.md)).
