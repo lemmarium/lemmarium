@@ -40,7 +40,7 @@ curl https://elan.lean-lang.org/elan-init.sh -sSf | sh -s -- -y --default-toolch
 python3 ./harness/tools/install_foundation.py --dest ~/.lemmarium/foundation
 ```
 
-> `lemmarium-cli` 会自动发现当前目录下的 `./harness`（或环境变量 `LEMMARIUM_HARNESS_DIR`），无需每次手动传 `--harness-dir`。
+> `lemmarium-cli` 会按优先级自动发现 `--harness-dir`、环境变量 `LEMMARIUM_HARNESS_DIR`、`/opt/lemmarium/harness` 或 `~/.local/share/lemmarium-runtime/harness`（出于安全隔离考虑，不会隐式加载当前工作目录下的 `./harness`）。
 
 ---
 

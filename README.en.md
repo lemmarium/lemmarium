@@ -25,7 +25,7 @@
 <p>
   <a href="https://lemmarium.github.io/lemmarium/">Docs Portal</a> ·
   <a href="https://lemmarium.github.io/lemmascan-web/">LemmaScan Explorer</a> ·
-  <a href="docs/WHITEPAPER.md">Whitepaper (中文)</a> ·
+  <a href="docs/WHITEPAPER.en.md">Whitepaper</a> ·
   <a href="specs/README.md">Protocol Specs</a> ·
   <a href="skills/README.md">AI Agent Skills</a> ·
   <a href="assets/brand/README.md">Brand Kit</a>
@@ -49,7 +49,7 @@ Lemmarium rolls out in four progressive stages: **`Devnet 1 → Devnet 2 → Tes
 4. **Rehearse Live Cross-Generation Mathlib Upgrade (`v4.36.0 → v4.37.1`)**: Bootstrap directly on the locked **`mathlib-v4.36.0`** foundation and rehearse a live forward Track 1 upgrade to **`mathlib-v4.37.1`** via 3-of-5 multisig `mathlib-manifest.json` and dual-foundation coexistence, verifying zero false slashing of honest nodes and clean replay of prior `v4.36.0` proofs.
 5. **Validate Accessible Hardware & WAN Stability**: Exercise multi-node `iroh` QUIC BBRv3 peering, NAT traversal, `16+4` Cauchy RS-FEC block propagation, and genesis bounty granularity on commodity **8 GiB RAM** Linux hosts ahead of Devnet 2 load testing and Testnet/Mainnet launch.
 
-> Ready to join Devnet 1? Researchers & AI Provers can follow the [Researcher Guide](site/src/content/03-researcher-guide.md) or load [`skills/lemmarium-cli`](skills/lemmarium-cli/SKILL.md); Node Operators can follow the [Operator Guide](site/src/content/04-operator-guide.md) or load [`skills/lemmarium-operator`](skills/lemmarium-operator/SKILL.md).
+> Ready to join Devnet 1? Researchers & AI Provers can follow the [Researcher Guide](site/src/content/en/03-researcher-guide.md) or load [`skills/lemmarium-cli`](skills/lemmarium-cli/SKILL.md); Node Operators can follow the [Operator Guide](site/src/content/en/04-operator-guide.md) or load [`skills/lemmarium-operator`](skills/lemmarium-operator/SKILL.md).
 
 ## Core Primitives
 
@@ -64,7 +64,7 @@ Lemmarium rolls out in four progressive stages: **`Devnet 1 → Devnet 2 → Tes
 - **[Docs Portal (GitHub Pages)](https://lemmarium.github.io/lemmarium/)** (source in [`site/`](site/)): Static React + TypeScript + Vite documentation portal (auto-deployed via [`.github/workflows/pages.yml`](.github/workflows/pages.yml)) featuring human-readable Researcher & Operator Handbooks, Architecture Overview, LemmaScan Monitoring Guide, full Whitepaper with KaTeX/Mermaid, instant full-text search, and one-click copyable Agent Skills.
 - **[LemmaScan Explorer](https://lemmarium.github.io/lemmascan-web/)** (frontend in `lemmascan-web`, indexer sidecar in [`crates/lemmascan`](crates/lemmascan)): Live block, transaction, goal bounty, verified stub, roster, and peer version explorer.
 - **[AI Agent Skills (`skills/`)](skills/README.md)**: Modular, token-efficient operational playbooks for AI coding/proving/DevOps agents — [`lemmarium-cli`](skills/lemmarium-cli/SKILL.md) (wallet, zero-trust `catalog.sqlite`, Lean 4.36.0 `PROP_ONLY`, `shake`/`check --local`/`goal-commit`/`submit-proof`) and [`lemmarium-operator`](skills/lemmarium-operator/SKILL.md) (`8 GiB` VPS & `6 GiB` sandbox setup, `doctor --bench`, hot-cold `0x11 NODE_BOND`, graceful exit & zero-downtime migration).
-- **[Whitepaper (中文)](docs/WHITEPAPER.md)**: Problem statement, core mathematical models, consensus & blind verification, 16-level goal tree attribution, Zero-ZK DRG + Sloth-256 archiving, dynamic dual-channel metering, and post-quantum agility.
+- **[Technical Whitepaper](docs/WHITEPAPER.en.md)** ([中文版](docs/WHITEPAPER.md)): Problem statement, core mathematical models, consensus & blind verification, 16-level goal tree attribution, Zero-ZK DRG + Sloth-256 archiving, dynamic dual-channel metering, and post-quantum agility.
 - **[Protocol Specifications (`specs/`)](specs/README.md)**: Pure technical specifications ([SPEC-01](specs/SPEC-01-PROTOCOL.md) · [SPEC-02](specs/SPEC-02-LEAN-VERIFIER.md) · [SPEC-03](specs/SPEC-03-SYNC-STORAGE-RPC.md) · [SPEC-04](specs/SPEC-04-OPS-GOVERNANCE.md) · [SPEC-05](specs/SPEC-05-RPC-AND-CLIENT.md)), byte-exact [`spec-vectors/`](specs/spec-vectors/README.md), zero-sorry Lean 4.36.0 [`formal/`](specs/formal/README.md) proofs (97 flagship theorems), and empirical benchmarks ([`experiment.md`](specs/experiment.md)).
 
 ## Workspace Layout

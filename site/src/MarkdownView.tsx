@@ -4,12 +4,20 @@ import type { RenderedMarkdown } from './markdown';
 interface MarkdownViewProps {
   rendered: RenderedMarkdown;
   theme: 'dark' | 'light';
+  copyLabel: string;
+  copiedLabel: string;
   onNavigateRoute: (route: string) => void;
 }
 
 let mermaidRenderSeq = 0;
 
-export function MarkdownView({ rendered, theme, onNavigateRoute }: MarkdownViewProps) {
+export function MarkdownView({
+  rendered,
+  theme,
+  copyLabel,
+  copiedLabel,
+  onNavigateRoute,
+}: MarkdownViewProps) {
   const containerRef = useRef<HTMLDivElement>(null);
 
   // Render Mermaid diagrams lazily whenever HTML or theme changes
@@ -72,10 +80,10 @@ export function MarkdownView({ rendered, theme, onNavigateRoute }: MarkdownViewP
         const text = codeEl?.textContent ?? '';
         if (text && navigator.clipboard) {
           void navigator.clipboard.writeText(text).then(() => {
-            copyBtn.textContent = '已复制 ✓';
+            copyBtn.textContent = copiedLabel;
             copyBtn.classList.add('copied');
             window.setTimeout(() => {
-              copyBtn.textContent = '复制';
+              copyBtn.textContent = copyLabel;
               copyBtn.classList.remove('copied');
             }, 1600);
           });
@@ -111,7 +119,7 @@ export function MarkdownView({ rendered, theme, onNavigateRoute }: MarkdownViewP
 
     root.addEventListener('click', handleClick);
     return () => root.removeEventListener('click', handleClick);
-  }, [onNavigateRoute]);
+  }, [copyLabel, copiedLabel, onNavigateRoute]);
 
   return (
     <article

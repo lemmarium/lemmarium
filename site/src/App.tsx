@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  DOC_GROUPS,
-  DOC_PAGES,
   findDocByRoute,
+  getDocGroups,
+  getDocPages,
   searchDocs,
   stripYamlFrontmatter,
 } from './docs';
+import { getInitialLang, LANG_STORAGE_KEY, UI_TEXT, type DocLang } from './i18n';
 import { getRepoBaseUrl, getRepoFileUrl, renderMarkdown } from './markdown';
 import { MarkdownView } from './MarkdownView';
 
@@ -30,6 +31,7 @@ function getInitialTheme(): 'dark' | 'light' {
 export function App() {
   const [route, setRoute] = useState<string>(readHashRoute);
   const [theme, setTheme] = useState<'dark' | 'light'>(getInitialTheme);
+  const [lang, setLang] = useState<DocLang>(getInitialLang);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
@@ -37,19 +39,30 @@ export function App() {
   const [copiedFull, setCopiedFull] = useState(false);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
-  const activeDoc = useMemo(() => findDocByRoute(route), [route]);
-  const docIndex = useMemo(() => DOC_PAGES.findIndex((p) => p.id === activeDoc.id), [activeDoc]);
-  const prevDoc = docIndex > 0 ? DOC_PAGES[docIndex - 1] : null;
-  const nextDoc = docIndex < DOC_PAGES.length - 1 ? DOC_PAGES[docIndex + 1] : null;
+  const ui = UI_TEXT[lang];
+  const docPages = useMemo(() => getDocPages(lang), [lang]);
+  const docGroups = useMemo(() => getDocGroups(lang), [lang]);
+  const activeDoc = useMemo(() => findDocByRoute(route, lang), [route, lang]);
+  const docIndex = useMemo(() => docPages.findIndex((p) => p.id === activeDoc.id), [docPages, activeDoc]);
+  const prevDoc = docIndex > 0 ? docPages[docIndex - 1] : null;
+  const nextDoc = docIndex < docPages.length - 1 ? docPages[docIndex + 1] : null;
 
   const { frontmatter, body } = useMemo(
     () => stripYamlFrontmatter(activeDoc.rawMarkdown),
     [activeDoc.rawMarkdown],
   );
-  const rendered = useMemo(() => renderMarkdown(body), [body]);
-  const searchHits = useMemo(() => searchDocs(searchQuery), [searchQuery]);
+  const rendered = useMemo(
+    () =>
+      renderMarkdown(body, {
+        copyLabel: ui.codeCopy,
+        anchorAriaLabel: ui.headingAnchorAria,
+      }),
+    [body, ui.codeCopy, ui.headingAnchorAria],
+  );
+  const searchHits = useMemo(() => searchDocs(searchQuery, lang), [searchQuery, lang]);
   const repoBaseUrl = getRepoBaseUrl();
   const activeSourceUrl = activeDoc.sourcePath ? getRepoFileUrl(activeDoc.sourcePath) : null;
+  const appVersion = `v${__APP_VERSION__}`;
 
   const navigateRoute = useCallback((nextRoute: string) => {
     const normalized = nextRoute.startsWith('/') ? nextRoute : `/${nextRoute}`;
@@ -70,8 +83,17 @@ export function App() {
   }, [theme]);
 
   useEffect(() => {
-    document.title = `${activeDoc.title} — Lemmarium Docs`;
-  }, [activeDoc]);
+    document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en';
+    try {
+      window.localStorage.setItem(LANG_STORAGE_KEY, lang);
+    } catch {
+      // ignore
+    }
+  }, [lang]);
+
+  useEffect(() => {
+    document.title = `${activeDoc.title} — ${ui.pageTitleSuffix}`;
+  }, [activeDoc, ui.pageTitleSuffix]);
 
   useEffect(() => {
     const onHashChange = () => {
@@ -157,7 +179,7 @@ export function App() {
             <button
               type="button"
               className="icon-btn mobile-only"
-              aria-label="展开目录"
+              aria-label={ui.mobileNavLabel}
               onClick={() => setMobileNavOpen((v) => !v)}
             >
               ☰
@@ -186,7 +208,7 @@ export function App() {
                 <span className="brand-sub">Docs</span>
               </span>
             </a>
-            <span className="version-pill">v1.0.0-rc.17</span>
+            <span className="version-pill">{appVersion}</span>
           </div>
 
           <div className="topbar-right">
@@ -198,15 +220,29 @@ export function App() {
               <span className="search-icon" aria-hidden="true">
                 ⌕
               </span>
-              <span className="search-placeholder">搜索文档、命令、参数…</span>
+              <span className="search-placeholder">{ui.searchPlaceholder}</span>
               <kbd className="kbd">Ctrl K</kbd>
             </button>
 
             <button
               type="button"
+              className="lang-toggle"
+              title={ui.langSwitchTitle}
+              aria-label={ui.langSwitchAria}
+              onClick={() => setLang((prev) => (prev === 'zh' ? 'en' : 'zh'))}
+            >
+              <span className={lang === 'zh' ? 'active' : ''}>中</span>
+              <span className="lang-sep" aria-hidden="true">
+                /
+              </span>
+              <span className={lang === 'en' ? 'active' : ''}>EN</span>
+            </button>
+
+            <button
+              type="button"
               className="icon-btn"
-              title={theme === 'dark' ? '切换浅色阅读模式' : '切换深色模式'}
-              aria-label="切换明暗主题"
+              title={theme === 'dark' ? ui.themeToLight : ui.themeToDark}
+              aria-label={ui.themeAria}
               onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
             >
               {theme === 'dark' ? '☀' : '☾'}
@@ -235,9 +271,9 @@ export function App() {
           />
         )}
 
-        <aside className={`sidebar ${mobileNavOpen ? 'open' : ''}`} aria-label="文档导航">
+        <aside className={`sidebar ${mobileNavOpen ? 'open' : ''}`} aria-label={ui.sidebarNavLabel}>
           <nav className="sidebar-nav">
-            {DOC_GROUPS.map((group) => (
+            {docGroups.map((group) => (
               <div className="nav-group" key={group.name}>
                 <div className="nav-group-title">{group.name}</div>
                 <ul className="nav-list">
@@ -279,7 +315,7 @@ export function App() {
                   className={`action-btn primary ${copiedFull ? 'copied' : ''}`}
                   onClick={handleCopyFullMarkdown}
                 >
-                  {copiedFull ? '已复制原文 ✓' : activeDoc.copyLabel}
+                  {copiedFull ? ui.copiedFull : activeDoc.copyLabel}
                 </button>
               )}
               {activeSourceUrl && (
@@ -289,7 +325,7 @@ export function App() {
                   target="_blank"
                   rel="noopener noreferrer"
                 >
-                  查看源文件 ↗
+                  {ui.viewSource}
                 </a>
               )}
             </div>
@@ -298,11 +334,11 @@ export function App() {
           {frontmatter.name && (
             <div className="skill-meta-card">
               <div className="skill-meta-row">
-                <span className="skill-meta-label">Skill 标识</span>
+                <span className="skill-meta-label">{ui.skillNameLabel}</span>
                 <code>{frontmatter.name}</code>
                 {activeDoc.sourcePath && (
                   <>
-                    <span className="skill-meta-label">仓库路径</span>
+                    <span className="skill-meta-label">{ui.skillPathLabel}</span>
                     <code>{activeDoc.sourcePath}</code>
                   </>
                 )}
@@ -316,10 +352,12 @@ export function App() {
           <MarkdownView
             rendered={rendered}
             theme={theme}
+            copyLabel={ui.codeCopy}
+            copiedLabel={ui.codeCopied}
             onNavigateRoute={navigateRoute}
           />
 
-          <nav className="doc-pager" aria-label="上下篇导航">
+          <nav className="doc-pager" aria-label={ui.pagerAria}>
             {prevDoc ? (
               <a
                 className="pager-card"
@@ -329,7 +367,7 @@ export function App() {
                   navigateRoute(prevDoc.route);
                 }}
               >
-                <span className="pager-dir">← 上一篇</span>
+                <span className="pager-dir">{ui.prevPage}</span>
                 <span className="pager-title">{prevDoc.title}</span>
               </a>
             ) : (
@@ -344,7 +382,7 @@ export function App() {
                   navigateRoute(nextDoc.route);
                 }}
               >
-                <span className="pager-dir">下一篇 →</span>
+                <span className="pager-dir">{ui.nextPage}</span>
                 <span className="pager-title">{nextDoc.title}</span>
               </a>
             )}
@@ -352,17 +390,16 @@ export function App() {
 
           <footer className="doc-footer">
             <span>
-              <strong>⊢ Lemmarium</strong> · 去中心化形式化数学证明网络（Lean 4.36.0 ·
-              v1.0.0-rc.17）
+              <strong>⊢ Lemmarium</strong> · {ui.footerTagline} (Lean 4.36.0 · {appVersion})
             </span>
             <span>Dual-licensed Apache-2.0 OR MIT</span>
           </footer>
         </main>
 
-        <aside className="toc" aria-label="本页目录">
+        <aside className="toc" aria-label={ui.tocAria}>
           {rendered.headings.length > 0 && (
             <div className="toc-inner">
-              <div className="toc-title">本页目录</div>
+              <div className="toc-title">{ui.tocTitle}</div>
               <ul className="toc-list">
                 {rendered.headings.map((h) => (
                   <li key={h.id} className={`toc-item level-${h.level}`}>
@@ -394,7 +431,7 @@ export function App() {
           onClick={() => setSearchOpen(false)}
           role="dialog"
           aria-modal="true"
-          aria-label="站内全文搜索"
+          aria-label={ui.searchDialogAria}
         >
           <div className="search-modal" onClick={(e) => e.stopPropagation()}>
             <div className="search-modal-head">
@@ -405,7 +442,7 @@ export function App() {
                 ref={searchInputRef}
                 type="search"
                 className="search-modal-input"
-                placeholder="输入关键词（例如 lemmarium-node init、lemmarium-genesis、doctor、bond、PROP_ONLY、31415）…"
+                placeholder={ui.searchModalPlaceholder}
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
               />
@@ -419,11 +456,9 @@ export function App() {
             </div>
             <div className="search-results">
               {!searchQuery.trim() ? (
-                <div className="search-empty">
-                  输入任意协议术语、CLI 子命令、报错码或运维步骤即可全站检索（含技术白皮书与两份 Agent Skills）。
-                </div>
+                <div className="search-empty">{ui.searchEmptyPrompt}</div>
               ) : searchHits.length === 0 ? (
-                <div className="search-empty">未找到匹配「{searchQuery}」的文档片段。</div>
+                <div className="search-empty">{ui.searchNoResults(searchQuery)}</div>
               ) : (
                 searchHits.map((hit) => (
                   <button

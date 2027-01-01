@@ -74,7 +74,7 @@ function resolveDocHref(href: string): { href: string; external: boolean } {
 
   // Normalize repository-relative markdown/file paths (e.g. ../specs/experiment.md, specs/SPEC-01-PROTOCOL.md)
   const normalized = href.replace(/^(\.\.\/)+/, '').replace(/^\.\//, '');
-  if (normalized === 'docs/WHITEPAPER.md') {
+  if (normalized === 'docs/WHITEPAPER.md' || normalized === 'docs/WHITEPAPER.en.md') {
     return { href: '#/whitepaper', external: false };
   }
   if (normalized === 'skills/lemmarium-cli/SKILL.md') {
@@ -98,7 +98,14 @@ function resolveDocHref(href: string): { href: string; external: boolean } {
   return { href, external: false };
 }
 
-export function renderMarkdown(raw: string): RenderedMarkdown {
+export interface RenderMarkdownOptions {
+  copyLabel?: string;
+  anchorAriaLabel?: string;
+}
+
+export function renderMarkdown(raw: string, options: RenderMarkdownOptions = {}): RenderedMarkdown {
+  const copyLabel = options.copyLabel ?? '复制';
+  const anchorAriaLabel = options.anchorAriaLabel ?? '锚点';
   const codeTokens: string[] = [];
   const mathTokens: string[] = [];
 
@@ -167,7 +174,7 @@ export function renderMarkdown(raw: string): RenderedMarkdown {
         if (depth >= 2 && depth <= 3) {
           headings.push({ id, text: plainText, level: depth });
         }
-        return `<h${depth} id="${escapeHtml(id)}"><a class="heading-anchor" href="#${escapeHtml(id)}" aria-label="锚点">#</a>${innerHtml}</h${depth}>\n`;
+        return `<h${depth} id="${escapeHtml(id)}"><a class="heading-anchor" href="#${escapeHtml(id)}" aria-label="${escapeHtml(anchorAriaLabel)}">#</a>${innerHtml}</h${depth}>\n`;
       },
       code({ text, lang }) {
         const language = (lang || '').trim().toLowerCase();
@@ -176,7 +183,7 @@ export function renderMarkdown(raw: string): RenderedMarkdown {
           return `<div class="mermaid-host" data-mermaid="${escapeHtml(text)}"><pre class="mermaid-fallback">${escapeHtml(text)}</pre></div>\n`;
         }
         const badge = language ? `<span class="code-lang">${escapeHtml(language)}</span>` : '<span></span>';
-        return `<div class="code-block"><div class="code-block-bar">${badge}<button type="button" class="code-copy-btn" data-copy-code="1">复制</button></div><pre><code class="language-${escapeHtml(language || 'text')}">${escapeHtml(text)}</code></pre></div>\n`;
+        return `<div class="code-block"><div class="code-block-bar">${badge}<button type="button" class="code-copy-btn" data-copy-code="1">${escapeHtml(copyLabel)}</button></div><pre><code class="language-${escapeHtml(language || 'text')}">${escapeHtml(text)}</code></pre></div>\n`;
       },
       link({ href, title, tokens }) {
         const text = this.parser.parseInline(tokens);

@@ -6,7 +6,7 @@ on:
       - main
     paths:
       - 'site/**'
-      - 'docs/WHITEPAPER.md'
+      - 'docs/*.md'
       - 'skills/**'
       - '.github/workflows/pages.yml'
   workflow_dispatch:

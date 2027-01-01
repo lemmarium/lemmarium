@@ -219,6 +219,36 @@ a:hover {
   border-color: var(--accent);
 }
 
+.lang-toggle {
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.lang-toggle:hover {
+  border-color: var(--accent);
+}
+
+.lang-toggle .active {
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.lang-toggle .lang-sep {
+  opacity: 0.45;
+}
+
 .repo-link {
   font-size: 13px;
   font-weight: 500;

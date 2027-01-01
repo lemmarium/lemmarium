@@ -222,7 +222,7 @@ lemmarium-genesis verify ./devnet-out/public
 - 将 `./devnet-out/keys/seed-0.key.json` 放至 `seed-0` 的 `/var/lib/lemmarium/keys/node.key.json`（`0600`）后再执行 `lemmarium-node init --network devnet --reward-wallet <64位ID> --archive`。
 
 ### 7.2 Testnet / Mainnet 零私钥多方创世仪式（`lemmarium-genesis ceremony`）
-生产网严禁协调方代生私钥（`ceremony` 在 `mainnet` 下代码级禁止 `--generate-keys` 与 `[devnet_overrides]`）：
+生产与测试网严禁协调方代生私钥（`ceremony` 在 `testnet` 与 `mainnet` 下均在代码级禁止 `--generate-keys`，`mainnet` 下亦禁止 `[devnet_overrides]`）：
 1. **各创世运营方（≥ 4 家）各自在本机生成密钥并导出零私钥公钥文件**：
    ```bash
    sudo lemmarium-node keygen \
