@@ -88,6 +88,9 @@ pub(crate) enum Commands {
         /// Wallet keystore used when `wallet_hex` is omitted (defaults to `~/.lemmarium/wallet.json`)
         #[arg(short = 'k', long)]
         key: Option<PathBuf>,
+        /// Include raw cached public-key bytes (`auth_pubkey_opt`) instead of compact summary
+        #[arg(long)]
+        full: bool,
     },
     /// Submit `0xF0 DEVNET_AIRDROP` (Devnet only; alias: `faucet`)
     #[command(visible_alias = "faucet")]

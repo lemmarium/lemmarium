@@ -1437,6 +1437,7 @@ fn block2_cli_parsers_for_challenge_kind_subgoal_and_all_new_subcommands() {
     assert!(crate::Cli::try_parse_from(["lemmarium-cli", "wallet", "new"]).is_ok());
     assert!(crate::Cli::try_parse_from(["lemmarium-cli", "wallet", "info"]).is_ok());
     assert!(crate::Cli::try_parse_from(["lemmarium-cli", "balance"]).is_ok());
+    assert!(crate::Cli::try_parse_from(["lemmarium-cli", "balance", "--full"]).is_ok());
     assert!(crate::Cli::try_parse_from(["lemmarium-cli", "faucet", "--wait"]).is_ok());
     assert!(crate::Cli::try_parse_from([
         "lemmarium-cli", "send", "--to", &"cc".repeat(32), "--amount", "1000"
@@ -1490,5 +1491,44 @@ async fn faucet_refuses_mainnet_rpc_endpoint_before_touching_network() {
     assert!(
         err.contains("SECURITY VIOLATION") && err.contains("devnet"),
         "expected fail-closed devnet-only error on mainnet RPC, got: {err}"
+    );
+}
+
+#[test]
+fn balance_output_compacts_cached_mldsa44_pubkey_by_default_and_formats_qed() {
+    use super::query_verify::{format_account_output, format_lemma_as_qed_str};
+
+    assert_eq!(format_lemma_as_qed_str(0), "0");
+    assert_eq!(format_lemma_as_qed_str(1_000_000_000), "1");
+    assert_eq!(format_lemma_as_qed_str(1_250_000_000), "1.25");
+    assert_eq!(format_lemma_as_qed_str(1), "0.000000001");
+
+    let raw = json!({
+        "wallet": "1c".repeat(32),
+        "balance_lemma": "1000000000",
+        "base_seq": "1",
+        "pending_seqs": [],
+        "pubkey_cached": true,
+        "recommended_window_w": 16,
+        "seq_bitmap_u64": "0",
+        "auth_pubkey_opt": {
+            "alg_id": 2,
+            "bytes_hex": "aa".repeat(1312)
+        }
+    });
+
+    let compact = format_account_output(raw.clone(), false);
+    assert!(compact.get("auth_pubkey_opt").is_none());
+    assert_eq!(compact["balance_qed"], "1");
+    assert_eq!(compact["balance_lemma"], "1000000000");
+    assert_eq!(compact["pubkey_cached"], true);
+    assert_eq!(compact["pubkey_alg"], "mldsa44");
+    assert_eq!(compact["pubkey_bytes"], 1312);
+
+    let full = format_account_output(raw, true);
+    assert_eq!(full["balance_qed"], "1");
+    assert_eq!(
+        full["auth_pubkey_opt"]["bytes_hex"].as_str().unwrap().len(),
+        2624
     );
 }

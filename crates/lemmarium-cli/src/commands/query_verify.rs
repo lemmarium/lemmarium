@@ -5,12 +5,13 @@ use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use lemmarium_crypto::{Hash32, sha256};
+use lemmarium_crypto::{Hash32, SIG_ALG_ED25519, SIG_ALG_ML_DSA_44, sha256};
 use lemmarium_common::rpc_codec::{
     network_to_str, parse_block_header, parse_network, parse_smt_proof, parse_stub_leaf,
     parse_tx_header,
 };
 use lemmarium_common::strict_json::{parse_hash32_hex, parse_hash32_str, parse_u64_dec_str};
+use lemmarium_protocol::LEMMA_PER_QED;
 use lemmarium_protocol::bundles::{
     FreshnessStatus, LightStubResponse, PreconfirmAnchor, StubStateStatus, check_header_freshness,
     verify_light_stub_response,
@@ -36,6 +37,48 @@ use crate::Commands;
 
 use super::{StubQueryKey, parse_optional_chain_pins};
 
+pub(super) fn format_lemma_as_qed_str(lemma: u64) -> String {
+    let whole = lemma / LEMMA_PER_QED;
+    let frac = lemma % LEMMA_PER_QED;
+    if frac == 0 {
+        whole.to_string()
+    } else {
+        let frac_padded = format!("{frac:09}");
+        let trimmed = frac_padded.trim_end_matches('0');
+        format!("{whole}.{trimmed}")
+    }
+}
+
+pub(super) fn format_account_output(mut val: Value, full: bool) -> Value {
+    if let Some(obj) = val.as_object_mut() {
+        if let Some(lemma) = obj
+            .get("balance_lemma")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            obj.insert("balance_qed".into(), json!(format_lemma_as_qed_str(lemma)));
+        }
+        if !full {
+            if let Some(pk) = obj.remove("auth_pubkey_opt")
+                && let Some(pk_obj) = pk.as_object()
+            {
+                if let Some(alg_id) = pk_obj.get("alg_id").and_then(Value::as_u64) {
+                    let alg_name = match alg_id as u8 {
+                        SIG_ALG_ED25519 => "ed25519".to_string(),
+                        SIG_ALG_ML_DSA_44 => "mldsa44".to_string(),
+                        other => format!("alg-{other}"),
+                    };
+                    obj.insert("pubkey_alg".into(), json!(alg_name));
+                }
+                if let Some(hex_s) = pk_obj.get("bytes_hex").and_then(Value::as_str) {
+                    obj.insert("pubkey_bytes".into(), json!(hex_s.len() / 2));
+                }
+            }
+        }
+    }
+    val
+}
+
 pub(super) async fn execute_query_command(command: Commands) -> Result<Value, String> {
     match command {
         Commands::Health { rpc } => {
@@ -51,6 +94,7 @@ pub(super) async fn execute_query_command(command: Commands) -> Result<Value, St
             rpc,
             wallet_hex,
             key,
+            full,
         } => {
             let addr = match wallet_hex {
                 Some(h) => h,
@@ -61,9 +105,10 @@ pub(super) async fn execute_query_command(command: Commands) -> Result<Value, St
                 }
             };
             let client = RpcClient::new(&rpc);
-            client
+            let raw = client
                 .call("lmr_getAccount", json!({ "wallet": addr }))
-                .await
+                .await?;
+            Ok(format_account_output(raw, full))
         }
         Commands::Tx { rpc, tx_cid } => {
             let client = RpcClient::new(&rpc);
