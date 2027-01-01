@@ -233,7 +233,7 @@ else
 
   mkdir -p "${TMP_DIR}/bundle"
   tar --use-compress-program=zstd -xf "${TMP_DIR}/${ASSET}" -C "${TMP_DIR}/bundle"
-  BUNDLE_ROOT="$(find "${TMP_DIR}/bundle" -maxdepth 2 -type f -name 'lemmarium-node' -printf '%h/..\n' | head -n1)"
+  BUNDLE_ROOT="$(find "${TMP_DIR}/bundle" -maxdepth 4 -type f -name 'lemmarium-node' -printf '%h/..\n' | awk 'NR==1')"
   if [[ -z "$BUNDLE_ROOT" || ! -x "${BUNDLE_ROOT}/bin/lemmarium-node" ]]; then
     echo "ERROR: release archive ${ASSET} missing bin/lemmarium-node." >&2
     exit 1
