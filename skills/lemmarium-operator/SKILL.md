@@ -20,9 +20,9 @@ Use this skill when **installing, validating, staking/onboarding, monitoring, gr
 
 ## Hot Path 1: Install Shared Read-Only Runtime (`install-node.sh`)
 
-Minimum host profile:
-- **Hot Validator**: `x86_64` Linux, 2–4+ fast cores (`≤ 2,449 ms/CU`), **≥ 8 GiB RAM**, 30–100 GiB NVMe SSD.
-- **Archive DA Node**: 4–8 cores, 8–16 GiB RAM (16 GiB recommended if co-hosting `lemmascan`), 250 GiB–1 TB+ NVMe SSD.
+Minimum host profile (shared `/opt/lemmarium` read-only runtime is `~4 GiB` once):
+- **Archive DA Node (recommended default, `--archive`)**: 2–8 cores, 8–16 GiB RAM (16 GiB if co-hosting `lemmascan`), 50 GiB–1 TB+ NVMe SSD (`~1–5 GiB/yr` Devnet, `~10 GiB/yr` steady Mainnet / `~40 inodes/yr`, `50–150 GiB/yr` heavy load).
+- **Hot Validator (omit `--archive`)**: `x86_64` Linux, 2–8 fast cores (`≤ 2,449 ms/CU`), **≥ 8 GiB RAM**, 20–100 GiB NVMe SSD (`≤ 1.5 GiB` hard-capped LRU hot cache + `~0.5–1 GiB/yr` headers & active stubs).
 
 ```bash
 # System-wide read-only runtime installer: installs binaries (/usr/local/bin/{lemmarium-node,
@@ -31,6 +31,8 @@ Minimum host profile:
 # (`/etc/systemd/system/{lemmarium-node.service, lemmascan.service}`). NEVER touches `/var/lib/lemmarium`
 # or starts any service.
 curl -sSfL https://raw.githubusercontent.com/lemmarium/lemmarium/main/deploy/scripts/install-node.sh | sudo bash
+# Ubuntu 26.04 uses `sudo-rs`, which ignores `-E`. Behind an HTTP proxy, pass proxy env explicitly:
+#   curl -sSfL .../install-node.sh | sudo env http_proxy="$http_proxy" https_proxy="$https_proxy" HTTP_PROXY="$HTTP_PROXY" HTTPS_PROXY="$HTTPS_PROXY" bash
 # Local source build alternative: `cargo build --release --locked --bin lemmarium-node --bin lemmarium-cli --bin lemmascan && sudo bash deploy/scripts/install-node.sh --from-source .`
 ```
 
@@ -41,12 +43,12 @@ curl -sSfL https://raw.githubusercontent.com/lemmarium/lemmarium/main/deploy/scr
 ## Hot Path 2: Initialize `<home>`, Run `doctor --bench`, and Start (`lemmarium-node init`)
 
 ```bash
-# 1. Initialize clean 3-folder `<home>` (`config/`, `keys/`, `data/`):
-#    Default `<home>`: `/var/lib/lemmarium` (root). `--reward-wallet <HEX64>` is REQUIRED so rewards
-#    never burn to an unspendable derived address (create offline via `lemmarium-cli wallet new`).
+# 1. Initialize clean 3-folder `<home>` (`config/`, `keys/`, `data/`) — static setup ONLY, NEVER dials P2P or starts daemon:
+#    Default `<home>`: `/var/lib/lemmarium` (root). `--reward-wallet <HEX64>` is REQUIRED (public 64-hex `wallet_id`
+#    from `lemmarium-cli wallet new`, never private `seed_hex`). Default `--archive` for Archive DA; omit for Hot Validator.
 #    Auto-fetches & SHA256SUMS-verifies public genesis from r2.lemmarium.org/networks/<net>/ (or --genesis-dir <DIR>),
-#    writes `config/node.json`, creates/preserves `0600` `keys/node.key.json`, exports `config/node.pub.json`.
-sudo lemmarium-node init --network "$NETWORK" --reward-wallet "$REWARD_WALLET"   # add --archive for Archive DA
+#    writes `config/node.json` (`export_on_start: true`), creates/preserves `0600` `keys/node.key.json`, exports `config/node.pub.json`.
+sudo lemmarium-node init --network "$NETWORK" --reward-wallet "$REWARD_WALLET" --archive   # omit --archive for Hot Validator
 
 # 2. Run full offline readiness & single-core benchmark self-check (must print `Result: READY`):
 sudo lemmarium-node doctor --bench
@@ -76,7 +78,8 @@ sudo lemmarium-cli admin peers
 
 Wait until the node has **fully synced to chain tip** (`healthcheck.sh` / `admin info` height matches network tip):
 
-- **Devnet single-host one-liner**: `sudo lemmarium-cli bond` (add `--archive` for Archive DA; uses default `~/.lemmarium/wallet.json` and auto-detected `webui.token`).
+- **Devnet single-host one-liner** (faucet mints `1 QED/block` vs `25 QED` bond floor, so fund `26 QED` first via coordinator transfer or 26× `faucet --wait`; pass `-k "$HOME/.lemmarium/wallet.json"` because `sudo` resets `$HOME` to `/root`):
+  `sudo lemmarium-cli bond --rpc http://127.0.0.1:31416 -k "$HOME/.lemmarium/wallet.json" --archive` (omit `--archive` for Hot Validator).
 - **Testnet / Mainnet production hot-cold flow** (`25 QED` genesis floor; zero wallet private keys on validator VPS):
 
 ```bash
@@ -84,7 +87,7 @@ Wait until the node has **fully synced to chain tip** (`healthcheck.sh` / `admin
 sudo lemmarium-cli admin sign-register \
   --funder "$FUNDER_WALLET_ID" \
   --reward-wallet "$REWARD_WALLET_ID" \
-  --archive false \
+  --archive true \
   --out /tmp/reg.json
 
 # Step 2: Copy `/tmp/reg.json` (contains zero private keys) to your wallet machine
@@ -103,7 +106,8 @@ lemmarium-cli node-bond \
 ## Hot Path 4: Graceful Exit (`admin leave`) & Archive Toggle
 
 ```bash
-# Request graceful exit (stops new committee assignments; bond refunds to reward_wallet after 24h lock)
+# Request graceful exit (stops new committee assignments; bond refunds to reward_wallet after 1-epoch lock).
+# CRITICAL on 2-node (`2/2`) Devnet: ALWAYS run `admin leave` before stopping or deleting `keys/node.key.json`, or the chain halts!
 sudo lemmarium-cli admin leave
 
 # Cancel a deferred leave OR toggle archive capability on-chain via heartbeat
@@ -142,7 +146,7 @@ Zero risk of double-signing and zero downtime; `node_id` only tracks active live
 
 ## Cold-Path Pointers (Read Only When Needed)
 
-- **Standalone Coordinator Genesis Tool (`lemmarium-genesis`)**: `lemmarium-genesis devnet --entrypoint <DOMAIN> --reward-wallet <HEX64>` (Mainnet-aligned `60s` block / `60`-block epoch, default 1-seed progressive BFT scaling `1/1 → 2/2 → 2/3 → 3/4 → 4/5`, auto-discovers `lemmarium-genesis-goals/manifest.toml` [or pass `--goals-manifest` / `--goals-dir` / `--no-goals`], outputs R2-ready `<out>/public/` with `SHA256SUMS.txt` + `lemmarium-genesis verify`); formal zero-private-key Testnet/Mainnet ceremony via `lemmarium-genesis ceremony --help` and `site/src/content/04-operator-guide.md`.
+- **Standalone Coordinator Genesis Tool (`lemmarium-genesis`)**: run OUTSIDE the git repo so `keys/` never lands in git: `lemmarium-genesis devnet --entrypoint <DOMAIN> --reward-wallet <HEX64> --out ./devnet-out` (Mainnet-aligned `60s` block / `60`-block epoch, default 1-seed progressive BFT scaling `1/1 → 2/2 → 2/3 → 3/4 → 4/5`, auto-discovers `lemmarium-genesis-goals/manifest.toml`, outputs R2-ready `<out>/public/` with `SHA256SUMS.txt` + `lemmarium-genesis verify`); formal zero-private-key Testnet/Mainnet ceremony via `lemmarium-node keygen --out-pub` → `lemmarium-genesis ceremony` (full template in `site/src/content/04-operator-guide.md` §7).
 - **LemmaScan Explorer Sidecar, Caddy TLS & Prometheus Alerts**: `site/src/content/05-explorer-guide.md`, `deploy/systemd/lemmascan.service`, `deploy/caddy/Caddyfile.example`, `deploy/prometheus/`.
 - **Admin Utilities (`peers`, `export-bundle`, `seal-sectors`)**: `lemmarium-cli admin --help` and `crates/lemmarium-cli/src/commands/admin.rs`.
 - **Layer-3 Emergency Social Recovery (`recovery.toml`) & LIP Governance**: `specs/SPEC-04-OPS-GOVERNANCE.md` §4–5.

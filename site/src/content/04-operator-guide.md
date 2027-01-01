@@ -12,9 +12,17 @@
 
 | 节点角色 | CPU（`x86_64` 高单核 IPC） | 内存 (RAM) | 磁盘 (NVMe SSD) | 内存与通道配置说明 |
 | :--- | :--- | :--- | :--- | :--- |
-| **早期 Devnet 轻负载节点** | 2–4 核 | **8 GiB** | 30 GiB+ | 默认 `verifier.verify_lanes = 1`（单通道串行 `MemoryMax=6G`）+ `512 MiB` 热缓存，稳定不 OOM |
-| **生产热验证节点 (Hot)** | 4–8 核 | **8–16 GiB**（底线 8 GiB） | 100 GiB+ | 含 `bwrap + lmr-seccomp-v1 + cgroup v2`；仅在 `16+ GiB` 服务器上于 `node.json` 显式调高 `verifier.verify_lanes` |
-| **生产归档节点 (Archive DA)** | 4–8 核 | **8–16 GiB**（推荐 16 GiB） | 250 GiB–1 TB+ | 永久保存源文本 Sector 与 PoRep 证明；若同机跑 `lemmascan` 建议 16 GiB |
+| **Archive DA 归档节点（默认推荐）** | 2–8 核 | **8–16 GiB**（同机跑 `lemmascan` 推荐 16 GiB） | **50 GiB–1 TB+** | 永久保存所有 `PASS` 证明源码与证据（单副本 `256 MiB` 封存大包 `pack_*.sealed`，无小文件 inode 爆炸），可参与归档池分成并支撑本机 `lemmascan` 源码浏览 |
+| **Hot 热验证节点（轻量模式）** | 2–8 核 | **8–16 GiB**（底线 8 GiB） | **20–100 GiB** | 不带 `--archive`；默认 `verifier.verify_lanes = 1`（单通道串行 `MemoryMax=6G`）+ 硬顶 `≤ 1.5 GiB` LRU 热缓存，仅在 `16+ GiB` 服务器上于 `node.json` 调高 `verify_lanes` |
+
+### 存储模式与年均磁盘增长估算（`SPEC-03 §3.1`）
+
+两类节点共用约 **`~4 GiB` 只读底座**（`/opt/lemmarium`：Lean 4.36.0 工具链 `~1.8 GiB` + Stripped Mathlib v4.36.0 `~2.14 GiB`，只下载一次）。`/var/lib/lemmarium/data` 的年均增量估算：
+
+| 模式 | 初始化参数 | 存储机制 | 年均增量估算 |
+| :--- | :--- | :--- | :--- |
+| **Archive DA 归档节点（默认推荐）** | **带 `--archive`** | 永久保存全网所有 `PASS` 源码与关键挑战证据，按 `256 MiB`（`8 × 32 MiB` Sector）DRG+Sloth-256 单副本封存，不留冗余明文 | **Devnet / 早期**：**1～5 GiB / 年**<br>**稳态主网**：约 **10 GiB / 年**（`5～20 GiB / 年`，约 `40` 个 inode/年）<br>**高负载满载**：`50～150 GiB / 年` |
+| **Hot 热节点（轻量模式）** | **不带 `--archive`** | 仅保留不可剪裁状态树与活跃 `Stub.lean`；热缓存硬锁 **`≤ 1.5 GiB` LRU**，满额自动淘汰老块原文与冷 `.olean` | **约 0.5～1 GiB / 年**（热缓存锁死 `≤ 1.5 GiB` 不随年份膨胀 + 块头流水 `~0.4 GiB/年` + 每十万条活跃定理存根仅 `~30 MiB`） |
 
 **专属端口规划（`31415` π 系列，避开以太坊 `8545/8546/9000` 与 Prometheus `9100`）**：
 - **必须放行入站**：**UDP `31415`**（`iroh` QUIC BBRv3 P2P 网络；节点内核已强制禁止经 Relay 传输业务数据，公共 Relay 仅用于 STUN/NAT 打洞信令）；
@@ -35,6 +43,11 @@ curl -sSfL https://raw.githubusercontent.com/lemmarium/lemmarium/main/deploy/scr
 ```
 
 > **三层清晰解耦**：`install-node.sh` **只装只读软件、共享底座与 `systemd` 单元，绝不碰 `/var/lib/lemmarium`、不生密钥、不写 `node.json`、也不启动任何服务**。
+> - **Ubuntu 26.04 代理环境特别提示（`sudo-rs`）**：Ubuntu 26.04 默认采用 Rust 版 `sudo-rs`，它会直接忽略 `-E` 参数导致 `http_proxy` / `https_proxy` 丢失（下载 `579.5 MiB` Lean 工具链与 `471.8 MiB` Mathlib 会退回裸连变慢）。若本机或 WSL 2 需走代理，请显式使用 `sudo env` 透传：
+>   ```bash
+>   curl -sSfL https://raw.githubusercontent.com/lemmarium/lemmarium/main/deploy/scripts/install-node.sh \
+>     | sudo env http_proxy="$http_proxy" https_proxy="$https_proxy" HTTP_PROXY="$HTTP_PROXY" HTTPS_PROXY="$HTTPS_PROXY" bash
+>   ```
 > - 从源码编译的开发者，运行 `cargo build --release --locked --bin lemmarium-node --bin lemmarium-cli --bin lemmascan` 后执行 `sudo bash deploy/scripts/install-node.sh --from-source .`。
 
 ---
@@ -43,12 +56,19 @@ curl -sSfL https://raw.githubusercontent.com/lemmarium/lemmarium/main/deploy/scr
 
 ### 3.1 单命令初始化 `/var/lib/lemmarium`（`config/`、`keys/`、`data/`）
 
-`lemmarium-node init` 创建干净的 3 目录 `/var/lib/lemmarium`，自动从 `https://r2.lemmarium.org/networks/<network>/`（或本地 `--genesis-dir`）拉取并校验 `SHA256SUMS.txt` 与公开创世，生成 `config/node.json`，保留已有或新建 `0600` `keys/node.key.json`，导出零私钥 `config/node.pub.json`，并自动将属主设为 `lemmarium:lemmarium`（**不自动启动**）：
+> **先理清两把钥匙的区别**：
+> 1. **收款钱包地址（64 位 `wallet_id`）**：先用 `lemmarium-cli wallet new`（建议在本地冷钱包机，或在 Devnet 服务器用普通用户执行）拿到公开的 64 位小写十六进制 `Wallet:` 地址——**只把这 64 位地址传给 `--reward-wallet`，绝不把 `wallet.json` 私钥上传到生产节点服务器**。
+> 2. **节点身份私钥（`/var/lib/lemmarium/keys/node.key.json`）**：负责共识与 P2P，由 `lemmarium-node init` 自动在服务器上生成并锁定 `0600` 权限，无需手动创建。
+
+`lemmarium-node init` **只做静态初始化，绝不连接任何 P2P 节点，也不启动服务**：它会创建干净的 3 目录 `/var/lib/lemmarium`，从 `https://r2.lemmarium.org/networks/<network>/`（或本地 `--genesis-dir`）通过 HTTPS 拉取并校验 `SHA256SUMS.txt`、创世文件与 `bootstrap.toml`，生成默认开启 `bundles.export_on_start = true` 的 `config/node.json`，保留已有或新建 `0600` `keys/node.key.json`，导出零私钥 `config/node.pub.json`，并自动将属主设为 `lemmarium:lemmarium`：
 
 ```bash
-# 先在本机离线生成冷钱包获取 64 位收款地址（`lemmarium-cli wallet new && lemmarium-cli wallet info`）
-# 加入官方 Devnet（--reward-wallet 为必填项防止奖励打入黑洞；Archive DA 加 --archive；离线创世加 --genesis-dir ./public）
-sudo lemmarium-node init --network devnet --reward-wallet <你的64位冷钱包地址>
+# 默认带上 `--archive` 初始化为 Archive DA 归档节点；若跑轻量 Hot 热节点，去掉 `--archive` 即可
+# `--reward-wallet` 为强制必填项（拒绝全零黑洞地址）；有代理时用 `sudo env http_proxy=... https_proxy=...`
+sudo lemmarium-node init \
+  --network devnet \
+  --reward-wallet <你的64位冷钱包地址> \
+  --archive
 ```
 
 ### 3.2 离线体检与正式启动
@@ -57,13 +77,15 @@ sudo lemmarium-node init --network devnet --reward-wallet <你的64位冷钱包�
 # 自动发现 /opt/lemmarium/{lean-v4.36.0, harness, foundation}，须看到 Result: READY 且单核 ≤ 2,449 ms/CU
 sudo lemmarium-node doctor --bench
 
-# 体检通过后启动常驻服务（或直接前台运行 `sudo lemmarium-node --home /var/lib/lemmarium`）
+# 体检通过后启动常驻服务（此时才会读取 config/bootstrap.toml 建立 P2P 连接并追平区块）
 sudo systemctl enable --now lemmarium-node
 sudo journalctl -u lemmarium-node -f
 
 # 随时离线复验共享 Mathlib 底座完整性：
 python3 /opt/lemmarium/harness/tools/install_foundation.py --verify-only --dest /opt/lemmarium/foundation
 ```
+
+> **未质押同步期（Observer）与主网哨兵分层**：在执行第 4 节 `bond` 之前，节点处于**全同步只读状态**，可自由测试环境、查询本地 RPC 或重启重装，对全网出块 **0 影响**。到主网阶段，新节点在 `bond` 前的追块与外部浏览器只读查询统一经公共 Archive / Sentry 哨兵入口完成，核心验证者节点则只与链上已质押花名册对端直连，兼顾「先追平再 `bond`」平滑入网与核心抗 DDoS 保护。
 
 ### 日常健康巡检
 
@@ -85,23 +107,30 @@ lemmarium-cli network local   # 切回官方公共 Devnet 入口：lemmarium-cli
 
 ## 4. 免许可质押并网（`0x11 NODE_BOND`）
 
+`0x11 NODE_BOND` 是一笔原子双签链上账本交易：由**出资钱包**签名锁出 `≥ 25 QED` 保证金底仓，同时载荷内嵌由**运行中节点私钥**签发的 `NodeRegisterSpec`（包含节点身份签名与 BLS PoP，防止冒名抢注与奖励劫持）。
+
 > **生产安全红线（Testnet / Mainnet）**：永远不要把存有真实资产的 `wallet.json` 私钥上传到公网验证节点！
 
-等待节点同步追平至网络最新区块高度后：
+等待节点同步追平至网络最新区块高度（且确认钱包已有 **`≥ 26 QED`**——含 `25 QED` 底仓与少量手续费）后：
 
-- **Devnet 单机快速一步入席**（使用默认 `~/.lemmarium/wallet.json` 与自动发现的本机 `webui.token`）：
+- **Devnet 单机快速一步入席**（协议限速水龙头每块每地址 `1 QED` / 60s，可向协调方直接要一笔 `26 QED` 转账，或跑 `for i in $(seq 1 26); do lemmarium-cli faucet --wait; done` 领满）：
   ```bash
-  lemmarium-cli wallet new && lemmarium-cli faucet --wait
-  sudo lemmarium-cli bond            # 普通验证节点（Archive DA 加 --archive）
+  # 注意：加 `sudo` 后 `$HOME` 会切到 `/root`，务必用 `-k "$HOME/.lemmarium/wallet.json"` 显式指向当前用户钱包
+  # 默认带 `--archive`；若第 3 节初始化的是不带 `--archive` 的热节点，这里也去掉 `--archive`
+  sudo lemmarium-cli bond \
+    --rpc http://127.0.0.1:31416 \
+    -k "$HOME/.lemmarium/wallet.json" \
+    --archive
   ```
-- **Testnet / Mainnet 生产冷热分离注册**（创世底仓门槛 **`25 QED`**）：
+- **Testnet / Mainnet 生产冷热分离注册**（创世底仓门槛 **`25 QED`**，钱包私钥绝不上服务器）：
 
 ```bash
 # 步骤 1（在节点服务器上执行）：签发不含任何私钥的公开注册凭证 reg.json
+# 默认 `--archive true`；若为热节点，改为 `--archive false`
 sudo lemmarium-cli admin sign-register \
   --funder "<FUNDER_WALLET_ID>" \
   --reward-wallet "<REWARD_WALLET_ID>" \
-  --archive false \
+  --archive true \
   --out /tmp/reg.json
 
 # 步骤 2：把 /tmp/reg.json 传回你本地存有 wallet.json 的机器
@@ -113,21 +142,25 @@ lemmarium-cli node-bond \
   --wait
 ```
 
-入块后，节点将在下一个 Epoch 自动进入活跃花名册参与出块与判题委员会，连续在线满 24 小时（`1,440` 块）后达到完全成熟状态。所有区块/判题/归档收益均直接结算至 `--reward-wallet`，与节点热身份解耦。
+入块后，节点即加入活跃花名册参与出块与判题委员会（Devnet 支持 `1/1 → 2/2 → 2/3 → 3/4 → 4/5` 渐进强化），连续在线满 1 个 Epoch 后达到完全成熟状态。所有区块/判题/归档收益均直接结算至 `--reward-wallet`，与节点热身份解耦。
 
 ---
 
-## 5. 优雅退网与运行期状态变更
+## 5. 优雅退网、运行期变更与 Devnet 渐进 BFT 纪律
 
-当你计划下线节点或回收 `25 QED` 质押底仓时，务必先发起优雅退网：
+当你计划下线节点、换机或回收 `25 QED` 质押底仓时，**关机前务必先发起优雅退网**：
 
 ```bash
-# 发起优雅退网（停止后续排班，24 小时冷静锁仓结束后底仓自动退还至 reward_wallet）
+# 发起优雅退网（停止后续排班，1 个 Epoch 解锁期结束后底仓自动退还至 reward_wallet）
 sudo lemmarium-cli admin leave
 
 # 若改变主意取消退网，或在线切换 Archive 归档声明，可发送心跳：
 sudo lemmarium-cli admin heartbeat --archive true
 ```
+
+> **Devnet 渐进 BFT 伸缩与 `2/2` 档位防踩坑**：
+> - 开启 `allow_single_node_bootstrap = true` 的 Devnet 允许席位在 `1 ↔ 2 ↔ 3 ↔ 4 ↔ 5+` 之间双向伸缩（只要剩余在席节点仍能凑齐法定票数，退席节点即可平滑移除；Testnet/Mainnet 则硬锁 `min_seats = 4`）。
+> - **特别注意 `W = 2`（法定票数 `2/2`）最脆弱档**：当全网仅有 2 个在席节点时，若第 2 台机器**未执行 `admin leave` 就直接关机或删除 `keys/node.key.json`**，剩余单节点凑不够 `2/2` 会导致全网暂停出块。建议折腾完环境再 `bond`，尽量拉齐 2 位协作者快速跨过 `2/2` 进入 `2/3` 容错档。
 
 ---
 
@@ -164,3 +197,60 @@ sudo lemmarium-cli admin heartbeat --archive true
    - `archive/`（如为 Archive DA 节点）
 4. 在新机器恢复目录归属与权限（`chown -R lemmarium:lemmarium`、`chmod 0600 keys/node.key.json`），运行 `doctor --bench` 通过后再启动 `lemmarium-node`；
 5. **立即从旧服务器彻底删除（`shred -u`）`keys/node.key.json`**，防止后续误重启造成双签事故。
+
+---
+
+## 7. 创世协调方速查：单机 Devnet 与多机零私钥创世仪式（`lemmarium-genesis`）
+
+普通节点加入已有网络**无需运行** `lemmarium-genesis`；本节仅供需要从第 0 块拉起全新网络的协调方参考。
+
+### 7.1 Devnet 一键创世（单节点渐进式或 `--nodes 4` 多机）
+> **切勿在 git 仓库目录内运行 `--out ./devnet-out`**，避免将隔离生成的 `keys/seed-*.key.json` 误留在工作树内。
+
+```bash
+# 默认 1 节点主网对齐 Devnet（--reward-wallet 必填且拒绝全零地址；自动编入同级 lemmarium-genesis-goals/manifest.toml）
+# 多机 4 节点真实 3/4 BFT 演练可追加 `--nodes 4 --archives 2`
+lemmarium-genesis devnet \
+  --entrypoint devnet-n0.lemmarium.org \
+  --reward-wallet <协调方冷钱包64位ID> \
+  --out ./devnet-out
+
+# 上传 R2 `networks/devnet/` 前强制核验 SHA256SUMS.txt、CBOR/JSON 一致性与零私钥防泄露
+lemmarium-genesis verify ./devnet-out/public
+```
+- 仅把 `./devnet-out/public/` 下 6 个零私钥公开文件上传至对象存储（R2）；
+- 将 `./devnet-out/keys/seed-0.key.json` 放至 `seed-0` 的 `/var/lib/lemmarium/keys/node.key.json`（`0600`）后再执行 `lemmarium-node init --network devnet --reward-wallet <64位ID> --archive`。
+
+### 7.2 Testnet / Mainnet 零私钥多方创世仪式（`lemmarium-genesis ceremony`）
+生产网严禁协调方代生私钥（`ceremony` 在 `mainnet` 下代码级禁止 `--generate-keys` 与 `[devnet_overrides]`）：
+1. **各创世运营方（≥ 4 家）各自在本机生成密钥并导出零私钥公钥文件**：
+   ```bash
+   sudo lemmarium-node keygen \
+     --name val-0 \
+     --reward-wallet <本运营方64位冷钱包ID> \
+     --archive \
+     --direct-addr n0.testnet.lemmarium.org:31415 \
+     --out-pub ./val-0.pub.json
+   ```
+2. **协调方汇总 `*.pub.json` 编写 `network-spec.toml` 并编译核验**：
+   ```toml
+   network = "testnet"   # 或 "mainnet"
+   genesis_seed = "sha256:<多方共同见证的32字节随机种子HEX>"
+   initial_foundation = "mathlib-v4.36.0"
+   mathlib_manifest_sha256 = "sha256:d6eb8e7211d2fe816e2fda3b84ad374cdcf4b90827a6a6829cf46e39619d5c8e"
+   allow_public_iroh_relays = true
+   iroh_relays = []
+   default_rpc_urls = ["https://testnet-api.lemmarium.org"]
+   mathlib_mirrors = ["https://r2.lemmarium.org/mathlib/v4.36.0/"]
+   goals_manifest = "../lemmarium-genesis-goals/manifest.toml"
+
+   [[nodes]]
+   name = "val-0"
+   pubkey_file = "operators/val-0.pub.json"
+   # ... 至少 4 个 [[nodes]]
+   ```
+   ```bash
+   lemmarium-genesis ceremony --spec ./network-spec.toml --out ./testnet-public
+   lemmarium-genesis verify ./testnet-public
+   ```
+3. 上传公开目录至 R2 并公布 `Genesis Hash`，各运营方用 `sudo lemmarium-node init --network testnet --genesis-hash <HASH> --reward-wallet <各自ID> --archive`（自动保留已有 `keys/node.key.json`）同步开机，≥ 3/4 上线后自动产出第 1 块。

@@ -50,8 +50,11 @@ sudo systemctl enable --now lemmascan
 sudo journalctl -u lemmascan -f
 ```
 
-> 生产环境可直接参考 `deploy/caddy/Caddyfile.example` 配置自动签发 HTTPS 证书与反代至 `devnet-scan.lemmarium.org`（源码编译方式：`cargo build --release --locked --bin lemmascan`）。
-> **安全保障**：`faucet.enabled = true` / `--enable-devnet-faucet` 会在启动与调用时校验上游链身份，非 `devnet` 网络将被协议级拒绝。
+> **开局即可见创世题库**：`lemmarium-node init` 默认写入 `bundles.export_on_start = true`，新链从第 0/1 块起即可向 `lemmascan` 提供 `/bundles/goals/manifest` 索引全部官方悬赏题，无需等待首个 360 块周期。
+> **Caddy 反代与 Cloudflare 橙云实战**：
+> - 域名建议采用一级子域名（`devnet-api.lemmarium.org`、`devnet-scan.lemmarium.org` 开 Cloudflare 橙云代理；P2P 入口 `devnet-n0.lemmarium.org` 保持**仅 DNS 灰云**），原生兼容免费 Universal SSL；
+> - 若服务器已有运行中的 Caddy 站点，切勿直接覆盖 `/etc/caddy/Caddyfile`——参考 `deploy/caddy/Caddyfile.example` 仅**追加**两个反代块，执行 `caddy validate --config /etc/caddy/Caddyfile` 校验后 `systemctl reload caddy` 即可零中断生效并自动签发 HTTPS 证书；
+> - **安全保障**：`faucet.enabled = true` / `--enable-devnet-faucet` 会在启动与调用时校验上游链身份，非 `devnet` 网络将被协议级拒绝。源码编译方式：`cargo build --release --locked --bin lemmascan`。
 
 ### 核心 REST API 端点一览（`/api/v1/*`）
 
