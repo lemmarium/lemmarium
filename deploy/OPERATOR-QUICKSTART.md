@@ -1,6 +1,11 @@
 # Lemmarium Node Operator Quickstart (`x86_64` Linux / WSL2)
 
-> **认证运行环境 (`SPEC-02 §2.2.1`)**：所有参与共识判题（Checker）的验证节点必须运行在 **`x86_64-unknown-linux-gnu`**（推荐 **Ubuntu 26.04 LTS KVM 虚拟机或 WSL2 x86_64 Linux + `systemd=true`**）。
+> **认证运行环境 (`SPEC-02 §2.2.1`)**：所有参与共识判题（Checker）的验证节点必须运行在 **`x86_64-unknown-linux-gnu`**（推荐 **Ubuntu 26.04 LTS KVM 虚拟机或 WSL2 `x86_64` Linux + `systemd=true`**）。
+
+> **三层清晰解耦**：
+> 1. **只读共享运行环境 (`install-node.sh`)**：仅安装二进制与 `/opt/lemmarium/{lean-v4.36.0, harness, foundation}`（用户模式为 `~/.local/share/lemmarium-runtime/`），绝不碰 `<home>` 或密钥；
+> 2. **单节点实例初始化 (`lemmarium-node init`)**：一键创建干净的 3 目录 `<home>`（`config/`、`keys/`、`data/`），拉取并核验 `SHA256SUMS.txt` 公开创世、生成 `node.json` 与 `0600` 私钥；
+> 3. **纯运行 (`lemmarium-node --home <DIR>`)**：只读 `<home>/config/` + `<home>/keys/`，仅向 `<home>/data/` 写入状态。
 
 ---
 
@@ -12,121 +17,110 @@
 | **生产热节点 (Hot)** | 4–8 核 | 8–16 GiB (底线 8 GiB) | 100 GiB+ | 含 `bwrap + lmr-seccomp-v1 + cgroup v2`；16+ GiB 可开多通道 |
 | **生产归档节点 (Archive DA)** | 4–8 核 | 8–16 GiB (推荐 16 GiB) | 250 GiB–1 TB+ | 永久保存源文本 Sector 与 DA 证明；若同机跑 `lemmascan` 建议 16 GiB |
 
-安装系统依赖（Ubuntu / Debian）：
-
-```bash
-sudo apt-get update && sudo apt-get install -y bubblewrap zstd python3 curl
-```
-
 > **WSL2 用户注意**：请在 `/etc/wsl.conf` 启用 `[boot]\nsystemd=true` 后在 PowerShell 执行 `wsl --shutdown` 重启，以开启 `cgroup v2` 与 `systemd-run --user --scope`。
 
 ---
 
-## 1. 安装 Stripped Mathlib v4.36.0 底座包（零信任原子校验）
-
-发布方已将 Stripped Mathlib v4.36.0（零 `.olean.private`）与 `Lemmarium.*.olean` 托管至官方 R2 镜像 `https://r2.lemmarium.org/mathlib/v4.36.0/`；节点运营者只需一行命令即可自动下载并完成双 SHA-256 + 36,583 文件 Merkle 根零信任原子安装（离线安装可加 `--source /local/file.tar.zst`）：
+## 1. 一键安装只读共享运行环境 (`install-node.sh`)
 
 ```bash
-python3 /opt/lemmarium/harness/tools/install_foundation.py --dest /var/lib/lemmarium/foundation
+# 生产服务器系统模式：安装二进制到 /usr/local/bin，Lean 4.36.0 + harness + R2 底座到 /opt/lemmarium/
+curl -sSfL https://r2.lemmarium.org/install-node.sh | sudo sh
+
+# 非 root / WSL2 用户模式（安装至 ~/.local/bin 与 ~/.local/share/lemmarium-runtime/）：
+curl -sSfL https://r2.lemmarium.org/install-node.sh | sh
+
+# 从本地源码构建安装：
+cargo build --release --locked --bin lemmarium-node --bin lemmarium-cli --bin lemmascan
+sudo bash deploy/scripts/install-node.sh --from-source .
 ```
 
-后续随时可复验完整性：
+随时离线复验共享 Stripped Mathlib v4.36.0 底座完整性（双 SHA-256 + 36,583 文件 Merkle 根）：
 
 ```bash
 python3 /opt/lemmarium/harness/tools/install_foundation.py \
-  --verify-only --dest /var/lib/lemmarium/foundation
+  --verify-only --dest /opt/lemmarium/foundation
 ```
 
 ---
 
-## 2. 运行节点环境体检与单核基准 (`lemmarium-node doctor`)
+## 2. 初始化 `<home>` 实例 (`lemmarium-node init`)
 
-在正式并网前，执行全链路自检（核查 CPU/RAM/磁盘、512 MiB `RLIMIT_STACK`、`bwrap + lmr-seccomp-v1`、`cgroup v2`、Lean 4.36.0、Stripped Mathlib、`Lemmarium.*.olean` 哈希及真实 Lean 沙箱验真 + 单核 `ms/CU` 标定）：
+`lemmarium-node init` 自动创建 `<home>/{config, keys, data}`（默认：root 为 `/var/lib/lemmarium`，非 root 为 `~/.lemmarium/node`），从 `https://r2.lemmarium.org/networks/<network>/`（或本地 `--genesis-dir`）拉取并严格校验 `SHA256SUMS.txt`、创世哈希、种子题库 Merkle 根与 `bootstrap.toml`，生成 `<home>/config/node.json`，保留已有或新建 `0600` `<home>/keys/node.key.json`，并导出零私钥 `<home>/config/node.pub.json`（**绝不自动启动节点**）：
 
 ```bash
-lemmarium-node doctor \
-  --home /var/lib/lemmarium \
-  --network devnet \
-  --bench
-```
+# 加入官方 Devnet（Archive DA 节点加 --archive；非 root / WSL2 去掉 sudo）
+sudo lemmarium-node init --network devnet
 
-> 判定基准：`SPEC-02 §2.2` 单核实测需满足 `<= 2,449 ms/CU`（目标基线 `2,041 ms/CU`）。所有检查显示 `Result: READY` 即可并网。
+# 使用离线/本地创世目录：
+sudo lemmarium-node init --network devnet --archive --genesis-dir ./devnet-out/public
+```
 
 ---
 
-## 3. 生成节点身份密钥 & 创世仪式（或多方并网）
+## 3. 节点环境体检与启动 (`doctor --bench` + `systemd`)
 
-### 3.1 每个运营者在本地生成 `0600` 密钥并仅导出公钥描述
+在正式并网前运行全链路体检（自动发现 `/opt/lemmarium/{lean-v4.36.0, harness, foundation}`；核查 CPU/RAM/磁盘、`bwrap + lmr-seccomp-v1`、`cgroup v2`、Lean 4.36.0、Stripped Mathlib 及单核 `ms/CU` 标定，须 `≤ 2,449 ms/CU` 且输出 `Result: READY`）：
 
 ```bash
-lemmarium-node keygen \
-  --home /var/lib/lemmarium \
-  --alg mldsa44 \
-  --archive \
-  --direct-addr <YOUR_DOMAIN_OR_IP>:31415 \
-  --out-pub ./my-node.pub.json
+sudo lemmarium-node doctor --bench
 ```
 
-私钥仅保存在本地 `<home>/keys/node.key.json`（权限 `0600`），`my-node.pub.json` **不含任何私钥种子**，可安全发给创世协调方。
-
-### 3.2 协调方编译创世包 (`init-devnet` / `init-network`)
-
-快速起网（1 行生成 4 节点创世、`bootstrap.toml` 单域名入口 + `r2.lemmarium.org` 镜像 + `devnet.lemmarium.org` RPC 与分离的 `keys/` 私钥，无需手写 TOML 或传 `--manifest`）：
+体检通过后手动启动：
 
 ```bash
-lemmarium-node init-devnet \
-  --entrypoint seed0.devnet.lemmarium.org \
-  --goals-dir ./deploy/devnet/goals
-```
-
-多方零私钥仪式（Testnet / Mainnet 通用，读取 `./network-spec.toml` 输出 `./genesis`）：
-
-```bash
-lemmarium-node init-network
-# 若在 Devnet 用 TOML 并自动生密钥：lemmarium-node init-network -g
-```
-
-产物包含：`genesis.cbor`、`genesis.json`、`genesis-goals.cbor.zst`、`bootstrap.toml`、`network-manifest.json`（含全量 SHA-256 摘要，并自动反向通过解码器复验一致性）。
-
----
-
-## 4. 一键装机自检与手动并网 (`install-node.sh` + `lemmarium-node join`)
-
-### 一键装机与全套离线自检（不自动启动/不自动并网）
-
-```bash
-# 生产服务器系统模式（自动装依赖、拉取校验二进制 + Lean 4.36.0 + R2 底座、生成 0600 密钥与 node.pub.json、跑 doctor --bench）
-curl -sSfL https://r2.lemmarium.org/install-node.sh | sudo sh
-# 归档节点加：| sudo sh -s -- --archive；WSL2/非 root 用户模式去掉 sudo。
-
-# 若从源码仓库本地编译安装：
-cargo build --release --locked --bin lemmarium-node --bin lemmarium-cli
-sudo bash deploy/scripts/install-node.sh --from-source . --archive
-```
-
-### 手动并网启动
-
-确认 `doctor --bench` 输出 `Result: READY` 后，手动调用 `lemmarium-node join`（若本地尚未放创世文件，自动从 `https://r2.lemmarium.org/networks/<network>/` 拉取并校 `SHA256SUMS.txt`；本地创世目录可传 `--genesis-dir ./genesis`）：
-
-```bash
-# 前台运行
-sudo lemmarium-node join --network devnet
-
-# 或交由 systemd 后台常驻运行（WSL2 用户模式去掉 sudo）
-sudo lemmarium-node join --network devnet --daemon
+# 系统常驻服务（推荐生产服务器）
+sudo systemctl enable --now lemmarium-node
 sudo journalctl -u lemmarium-node -f
+
+# 或前台直接运行（纯执行模式，仅读 <home>/config & keys，写 <home>/data）
+sudo lemmarium-node --home /var/lib/lemmarium
 ```
 
-### 探针健康检查（可接入 cron / Prometheus / 告警）
+### 探针健康检查 & 非创世节点入席
 
 ```bash
 bash deploy/scripts/healthcheck.sh \
   --rpc-url http://127.0.0.1:31416 \
   --data-dir /var/lib/lemmarium/data \
-  --min-peers 1 \
-  --min-height 1
+  --min-peers 1 --min-height 1
 ```
 
-### 同步追平后的非创世节点注册
+非创世新节点同步追平后，执行一步入席命令 `sudo lemmarium-cli bond`（Archive 节点加 `--archive`；Testnet/Mainnet 生产环境请务必采用冷热分离 `admin sign-register` → `node-bond --reg-spec`），系统将在下一个 Epoch 自动将其编入共识与判题委员会。
 
-非创世新节点待区块高度追平后，执行一步入席命令 `sudo lemmarium-cli bond`（归档节点加 `--archive`；`lemmarium-cli` 默认连当前激活网络 RPC——Devnet 默认 `https://devnet.lemmarium.org`，如连本机节点可执行 `lemmarium-cli network local` 或传 `--rpc http://127.0.0.1:31416`），系统将在下一个 Epoch 自动将其编入共识与判题委员会。
+---
+
+## 4. 协调方创世工具（独立二进制 `lemmarium-genesis`）
+
+创世生成已彻底剥离出 `lemmarium-node`，由独立协调方工具 **`lemmarium-genesis`** 承担（普通节点运维者无需安装）：
+
+### 4.1 预生成多方创世身份（Testnet / Mainnet 仪式前）
+
+```bash
+sudo lemmarium-node keygen --archive --direct-addr <YOUR_DOMAIN>:31415 --out-pub ./my-node.pub.json
+```
+
+私钥保留在 `<home>/keys/node.key.json`（`0600`），仅提交零私钥 `my-node.pub.json`。后续执行 `lemmarium-node init` 时会自动复用该密钥。
+
+### 4.2 一键生成主网对齐的 Devnet 创世包（`lemmarium-genesis devnet`）
+
+默认生成 **1 创世种子**（`60s` 出块、`60` 块 / 1 小时 Epoch、`export_profile = 0`、`seal_grace_blocks = 10`、`earned_bond_floor = 25 QED`，全套对齐 Mainnet；启用渐进 BFT 增强：新节点入席自动从 `1/1 → 2/2 → 2/3 → 3/4 → 4/5` 升级共识强度！），输出可直接整目录传至 Cloudflare R2 `networks/devnet/` 的 `<out>/public/`（自带 `SHA256SUMS.txt` 与零私钥）以及独立 `0600` `<out>/keys/seed-0.key.json`：
+
+```bash
+lemmarium-genesis devnet \
+  --entrypoint seed0.devnet.lemmarium.org \
+  --goals-dir ./deploy/devnet/goals \
+  --out ./devnet-out
+
+# 上传 R2 前一键复核 SHA256SUMS.txt、CBOR/JSON 一致性、题库 Merkle 根与防私钥泄露检查：
+lemmarium-genesis verify ./devnet-out/public
+```
+
+### 4.3 正式多方零私钥仪式（Testnet / Mainnet，`lemmarium-genesis ceremony`）
+
+Testnet 与 Mainnet 协议参数 **100% 一致**（`60s` 出块、`1,440` 块 / 24 小时 Epoch、严禁 `[devnet_overrides]`）：
+
+```bash
+lemmarium-genesis ceremony -s ./network-spec.toml -o ./genesis-public
+lemmarium-genesis verify ./genesis-public
+```

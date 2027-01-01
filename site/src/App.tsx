@@ -405,7 +405,7 @@ export function App() {
                 ref={searchInputRef}
                 type="search"
                 className="search-modal-input"
-                placeholder="输入关键词（例如 init-devnet、doctor、bond、Mode-2、PROP_ONLY、31415）…"
+                placeholder="输入关键词（例如 lemmarium-node init、lemmarium-genesis、doctor、bond、PROP_ONLY、31415）…"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
               />

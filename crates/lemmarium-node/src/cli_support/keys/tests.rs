@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use iroh::SecretKey;
 use lemmarium_crypto::{AuthKeypair, BlsSecretKey, SIG_ALG_ED25519, sha256};
-use lemmarium_node::archive::{MAX_GENESIS_GOALS_ZSTD_BYTES, encode_genesis_goals_zstd};
+use crate::archive::{MAX_GENESIS_GOALS_ZSTD_BYTES, encode_genesis_goals_zstd};
 use lemmarium_protocol::LEMMA_PER_QED;
 use lemmarium_protocol::cbor::{CanonicalCbor, CborValue, encode_cbor};
 use lemmarium_protocol::merkle::merkle_root;

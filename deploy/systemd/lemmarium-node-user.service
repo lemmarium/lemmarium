@@ -5,16 +5,18 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=%h/.local/share/lemmarium
+WorkingDirectory=%h/.lemmarium/node
 
-# Structured node home (`config/`, `keys/`, `data/`, `foundation/`, `harness/`).
-# Per-node settings live in `~/.local/share/lemmarium/config/node.json`.
+# Clean 3-folder node home (`config/`, `keys/`, `data/`) paired with shared read-only `~/.local/share/lemmarium-runtime/`.
+# Per-node settings live in `~/.lemmarium/node/config/node.json`.
 Environment=RUST_LOG=info
 Environment=RUST_MIN_STACK=134217728
-Environment=LEMMARIUM_HOME=%h/.local/share/lemmarium
-Environment=LEMMARIUM_LEAN_BIN=%h/.local/share/lemmarium/lean-v4.36.0/bin/lean
+Environment=LEMMARIUM_HOME=%h/.lemmarium/node
+Environment=LEMMARIUM_LEAN_BIN=%h/.local/share/lemmarium-runtime/lean-v4.36.0/bin/lean
+Environment=LEMMARIUM_HARNESS_DIR=%h/.local/share/lemmarium-runtime/harness
+Environment=LEMMARIUM_FOUNDATION_DIR=%h/.local/share/lemmarium-runtime/foundation
 Environment=LEMMARIUM_EXTRA_ARGS=
-EnvironmentFile=-%h/.local/share/lemmarium/config/node.env
+EnvironmentFile=-%h/.lemmarium/node/config/node.env
 
 ExecStartPre=%h/.local/bin/lemmarium-node doctor \
   --home ${LEMMARIUM_HOME} \

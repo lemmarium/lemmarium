@@ -1,10 +1,20 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Lemmarium Full Node Installer for Linux x86_64 (Validators & Archive DA Nodes)
-# Self-contained: installs dependencies, binaries, Lean 4.36.0, Stripped Mathlib v4.36.0,
-# systemd unit, persistent 0600 node identity (`node.pub.json`), and runs full offline
-# `lemmarium-node doctor --bench` self-check — NEVER starts or joins any network automatically.
+# Lemmarium Shared Read-Only Runtime & Binary Installer for Linux x86_64
+#
+# Strict 3-layer separation:
+#   1. THIS SCRIPT installs ONLY shared read-only software & verification stack:
+#        - Binaries: `lemmarium-node`, `lemmarium-cli`, `lemmascan`
+#        - Shared runtime: `/opt/lemmarium/{lean-v4.36.0/, harness/, foundation/}` (system mode)
+#          or `~/.local/share/lemmarium-runtime/{lean-v4.36.0/, harness/, foundation/}` (user mode)
+#        - Systemd unit template (`lemmarium-node.service`)
+#      NEVER touches `<home>`, NEVER generates keys, NEVER writes `node.json`, and NEVER starts a node.
+#   2. Next, initialize your node instance `<home>` (`config/`, `keys/`, `data/`):
+#        sudo lemmarium-node init --network devnet [--archive]
+#   3. Verify readiness & start the daemon:
+#        sudo lemmarium-node doctor --bench
+#        sudo systemctl enable --now lemmarium-node
 #
 # Usage:
 #   # Production VPS / Ubuntu 26.04 LTS KVM (system-wide install, recommended):
@@ -12,9 +22,6 @@ set -euo pipefail
 #
 #   # Rootless / WSL2 user-mode install:
 #   curl -sSfL https://r2.lemmarium.org/install-node.sh | sh
-#
-#   # Archive DA mode (16 GiB RAM recommended):
-#   curl -sSfL https://r2.lemmarium.org/install-node.sh | sudo sh -s -- --archive
 #
 #   # Install from a local source checkout (after `cargo build --release --locked`):
 #   sudo bash deploy/scripts/install-node.sh --from-source .
@@ -28,25 +35,21 @@ readonly LEAN_R2_URL="https://r2.lemmarium.org/toolchains/lean-4.36.0-linux.tar.
 readonly LEAN_GH_URL="https://github.com/leanprover/lean4/releases/download/v4.36.0/lean-4.36.0-linux.tar.zst"
 
 VERSION=""
-NETWORK="devnet"
 MODE=""
-ARCHIVE=0
-SKIP_BENCH=0
-DIRECT_ADDR=""
 FROM_SOURCE=""
 
 usage() {
   cat <<'EOF'
 Usage: install-node.sh [OPTIONS]
 
+Installs shared read-only Lemmarium node binaries, Lean 4.36.0, harness,
+Stripped Mathlib v4.36.0 foundation, and systemd unit.
+Does NOT touch `<home>`, generate keys, or start any network service.
+
 Options:
   --version <TAG>              Install a specific release tag (default: latest)
-  --network <NET>              Target network profile (devnet|testnet|mainnet; default: devnet)
   --mode system|user           Install mode (default: system when root, user otherwise)
-  --archive                    Configure node in permanent Archive DA mode (16 GiB RAM recommended)
-  --direct-addr <HOST|IP:PORT> Optional public UDP entrypoint recorded in exported node.pub.json
   --from-source <REPO_DIR>     Install locally built binaries/harness/deploy instead of downloading a release
-  --skip-bench                 Skip single-core ms/CU benchmark during final doctor self-check
   -h, --help                   Show this help message
 EOF
 }
@@ -54,12 +57,8 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --version) VERSION="$2"; shift 2 ;;
-    --network) NETWORK="$2"; shift 2 ;;
     --mode) MODE="$2"; shift 2 ;;
-    --archive) ARCHIVE=1; shift ;;
-    --direct-addr) DIRECT_ADDR="$2"; shift 2 ;;
     --from-source) FROM_SOURCE="$2"; shift 2 ;;
-    --skip-bench) SKIP_BENCH=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "ERROR: unknown argument: $1" >&2; usage; exit 2 ;;
   esac
@@ -90,7 +89,7 @@ if [[ -r /proc/meminfo ]]; then
 fi
 
 # 2. Check & install OS sandbox dependencies + AppArmor + UFW UDP 31415
-echo "[install-node] 1/7 Checking OS runtime dependencies..."
+echo "[install-node] 1/5 Checking OS runtime dependencies..."
 MISSING_PKGS=()
 command -v curl >/dev/null 2>&1 || MISSING_PKGS+=("curl")
 command -v zstd >/dev/null 2>&1 || MISSING_PKGS+=("zstd")
@@ -123,34 +122,28 @@ if [[ "$(id -u)" -eq 0 ]]; then
   fi
 fi
 
-# 3. Resolve directory layout (system vs user)
+# 3. Resolve shared read-only runtime layout (system vs user) — NEVER touches `<home>`!
 if [[ "$MODE" == "system" ]]; then
   if [[ "$(id -u)" -ne 0 ]]; then
     echo "ERROR: --mode system requires root (run with sudo or pass --mode user)." >&2
     exit 1
   fi
   BIN_DIR="/usr/local/bin"
-  HOME_DIR="/var/lib/lemmarium"
-  CFG_DIR="${HOME_DIR}/config"
-  KEYS_DIR="${HOME_DIR}/keys"
-  DATA_DIR="${HOME_DIR}/data"
-  FOUNDATION_DIR="${HOME_DIR}/foundation"
-  HARNESS_DST="${HOME_DIR}/harness"
-  LEAN_DIR="/opt/lemmarium/lean-v4.36.0"
+  RUNTIME_DIR="/opt/lemmarium"
+  LEAN_DIR="${RUNTIME_DIR}/lean-v4.36.0"
+  HARNESS_DST="${RUNTIME_DIR}/harness"
+  FOUNDATION_DIR="${RUNTIME_DIR}/foundation"
   UNIT_DST="/etc/systemd/system/lemmarium-node.service"
   UNIT_FILE="lemmarium-node.service"
   if ! id -u lemmarium >/dev/null 2>&1; then
-    useradd --system --home-dir /var/lib/lemmarium --shell /usr/sbin/nologin --create-home lemmarium
+    useradd --system --home-dir /var/lib/lemmarium --shell /usr/sbin/nologin --no-create-home lemmarium
   fi
 elif [[ "$MODE" == "user" ]]; then
   BIN_DIR="${HOME}/.local/bin"
-  HOME_DIR="${HOME}/.local/share/lemmarium"
-  CFG_DIR="${HOME_DIR}/config"
-  KEYS_DIR="${HOME_DIR}/keys"
-  DATA_DIR="${HOME_DIR}/data"
-  FOUNDATION_DIR="${HOME_DIR}/foundation"
-  HARNESS_DST="${HOME_DIR}/harness"
-  LEAN_DIR="${HOME_DIR}/lean-v4.36.0"
+  RUNTIME_DIR="${HOME}/.local/share/lemmarium-runtime"
+  LEAN_DIR="${RUNTIME_DIR}/lean-v4.36.0"
+  HARNESS_DST="${RUNTIME_DIR}/harness"
+  FOUNDATION_DIR="${RUNTIME_DIR}/foundation"
   UNIT_DST="${HOME}/.config/systemd/user/lemmarium-node.service"
   UNIT_FILE="lemmarium-node-user.service"
 else
@@ -158,8 +151,7 @@ else
   exit 2
 fi
 
-mkdir -p "$BIN_DIR" "$CFG_DIR" "$KEYS_DIR" "$DATA_DIR" "$(dirname "$UNIT_DST")"
-chmod 0700 "$KEYS_DIR" "$DATA_DIR"
+mkdir -p "$BIN_DIR" "$RUNTIME_DIR" "$(dirname "$UNIT_DST")"
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
@@ -173,10 +165,10 @@ if [[ -n "$FROM_SOURCE" ]]; then
   INSTALL_LABEL="source (${SRC_ROOT})"
   if [[ ! -x "${BIN_SRC_DIR}/lemmarium-node" ]]; then
     echo "ERROR: ${BIN_SRC_DIR}/lemmarium-node not found. Build first with:" >&2
-    echo "  cargo build --release --locked --bin lemmarium-node --bin lemmarium-cli" >&2
+    echo "  cargo build --release --locked --bin lemmarium-node --bin lemmarium-cli --bin lemmascan" >&2
     exit 1
   fi
-  echo "[install-node] 2/7 Using local build from ${SRC_ROOT}..."
+  echo "[install-node] 2/5 Using local build from ${SRC_ROOT}..."
 else
   resolve_latest_version() {
     local json tag
@@ -214,7 +206,7 @@ else
   INSTALL_LABEL="${VERSION}"
   ASSET="lemmarium-node-${VERSION}-x86_64-linux.tar.zst"
 
-  echo "[install-node] 2/7 Downloading & verifying release ${VERSION}..."
+  echo "[install-node] 2/5 Downloading & verifying release ${VERSION}..."
   download_asset "$ASSET" "${TMP_DIR}/${ASSET}"
   download_asset "SHA256SUMS.txt" "${TMP_DIR}/SHA256SUMS.txt"
 
@@ -242,7 +234,7 @@ else
   DEPLOY_SRC="${BUNDLE_ROOT}/deploy"
 fi
 
-echo "[install-node] 3/7 Installing binaries, harness & systemd unit..."
+echo "[install-node] 3/5 Installing binaries, shared harness & systemd unit..."
 install -m 0755 "${BIN_SRC_DIR}/lemmarium-node" "${BIN_DIR}/lemmarium-node"
 [[ -x "${BIN_SRC_DIR}/lemmarium-cli" ]] && install -m 0755 "${BIN_SRC_DIR}/lemmarium-cli" "${BIN_DIR}/lemmarium-cli"
 [[ -x "${BIN_SRC_DIR}/lemmascan" ]] && install -m 0755 "${BIN_SRC_DIR}/lemmascan" "${BIN_DIR}/lemmascan"
@@ -255,19 +247,10 @@ if [[ "$HARNESS_SRC_REAL" != "$HARNESS_DST_REAL" ]]; then
 fi
 
 cp -f "${DEPLOY_SRC}/systemd/${UNIT_FILE}" "$UNIT_DST"
-if [[ ! -f "${CFG_DIR}/node.json" ]]; then
-  CFG_INIT_ARGS=(config init --home "$HOME_DIR" --network "$NETWORK")
-  [[ "$ARCHIVE" -eq 1 ]] && CFG_INIT_ARGS+=(--archive)
-  "${BIN_DIR}/lemmarium-node" "${CFG_INIT_ARGS[@]}" >/dev/null
-fi
-if [[ ! -f "${CFG_DIR}/node.env" ]]; then
-  cp -f "${DEPLOY_SRC}/systemd/node.env.example" "${CFG_DIR}/node.env"
-  sed -i "s|^LEMMARIUM_HOME=.*|LEMMARIUM_HOME=${HOME_DIR}|" "${CFG_DIR}/node.env"
-fi
 
 # 5. Install official Lean 4.36.0 toolchain
 LEAN_BIN="${LEAN_DIR}/bin/lean"
-echo "[install-node] 4/7 Ensuring official Lean 4.36.0 toolchain..."
+echo "[install-node] 4/5 Ensuring official Lean 4.36.0 toolchain..."
 if [[ -x "$LEAN_BIN" ]]; then
   echo "[install-node] Reusing existing Lean 4.36.0 at ${LEAN_BIN}"
 else
@@ -280,11 +263,10 @@ else
   fi
   mkdir -p "$LEAN_DIR"
   tar --use-compress-program=zstd -xf "$TMP_LEAN" -C "$LEAN_DIR" --strip-components=1
-  chmod -R a+rX "$LEAN_DIR"
 fi
 
 # 6. Zero-trust Stripped Mathlib v4.36.0 foundation from R2 (skip download if already verified)
-echo "[install-node] 5/7 Verifying / installing Stripped Mathlib v4.36.0 foundation..."
+echo "[install-node] 5/5 Verifying / installing Stripped Mathlib v4.36.0 foundation..."
 if [[ -f "${FOUNDATION_DIR}/foundation-manifest.json" ]] && \
    python3 "${HARNESS_DST}/tools/install_foundation.py" \
      --verify-only \
@@ -300,46 +282,42 @@ else
     --dest "$FOUNDATION_DIR"
 fi
 
-# 7. Generate/inspect persistent 0600 node identity & export public ceremony JSON
-echo "[install-node] 6/7 Ensuring persistent 0600 node identity..."
-KEYGEN_ARGS=(keygen --home "$HOME_DIR" --out-pub "${CFG_DIR}/node.pub.json")
-[[ "$ARCHIVE" -eq 1 ]] && KEYGEN_ARGS+=(--archive)
-[[ -n "$DIRECT_ADDR" ]] && KEYGEN_ARGS+=(--direct-addr "$DIRECT_ADDR")
-"${BIN_DIR}/lemmarium-node" "${KEYGEN_ARGS[@]}" >/dev/null
-
+chmod -R a+rX "$RUNTIME_DIR"
 if [[ "$MODE" == "system" ]]; then
-  chown -R lemmarium:lemmarium "$HOME_DIR"
   systemctl daemon-reload || true
 else
   systemctl --user daemon-reload || true
 fi
 
-# 8. Full offline readiness self-check (`doctor --bench`) — NEVER auto-starts!
-echo "[install-node] 7/7 Running full offline self-check (lemmarium-node doctor)..."
-DOC_ARGS=(
-  doctor
-  --home "$HOME_DIR"
-  --network "$NETWORK"
-  --lean-bin "$LEAN_BIN"
-)
-[[ "$ARCHIVE" -eq 1 ]] && DOC_ARGS+=(--archive)
-[[ "$SKIP_BENCH" -eq 0 ]] && DOC_ARGS+=(--bench)
-"${BIN_DIR}/lemmarium-node" "${DOC_ARGS[@]}"
-
-JOIN_PREFIX=""
-[[ "$MODE" == "system" ]] && JOIN_PREFIX="sudo "
-ARCHIVE_FLAG=""
-[[ "$ARCHIVE" -eq 1 ]] && ARCHIVE_FLAG=" --archive"
+SUDO_PREFIX=""
+SVC_CMD="systemctl --user enable --now lemmarium-node"
+LOGS_CMD="journalctl --user -u lemmarium-node -f"
+DEFAULT_HOME="${HOME}/.lemmarium/node"
+if [[ "$MODE" == "system" ]]; then
+  SUDO_PREFIX="sudo "
+  SVC_CMD="sudo systemctl enable --now lemmarium-node"
+  LOGS_CMD="sudo journalctl -u lemmarium-node -f"
+  DEFAULT_HOME="/var/lib/lemmarium"
+fi
 
 echo ""
 echo "================================================================================"
-echo " Lemmarium Node (${INSTALL_LABEL}) ready — offline self-check PASSED (NOT started)"
+echo " Lemmarium Shared Runtime (${INSTALL_LABEL}) installed cleanly!"
 echo "================================================================================"
-echo " Public node identity (safe to share for genesis ceremony, ZERO private keys):"
-echo "   ${CFG_DIR}/node.pub.json"
+echo " Binaries:       ${BIN_DIR}/{lemmarium-node, lemmarium-cli, lemmascan}"
+echo " Shared Runtime: ${RUNTIME_DIR}/{lean-v4.36.0, harness, foundation}"
+echo " Default Home:   ${DEFAULT_HOME} (untouched — initialize when ready)"
 echo ""
-echo " Manually join the network when ready:"
-echo "   ${JOIN_PREFIX}lemmarium-node join --network ${NETWORK}${ARCHIVE_FLAG}"
-echo "   ${JOIN_PREFIX}lemmarium-node join --network ${NETWORK}${ARCHIVE_FLAG} --daemon"
-echo "   ${JOIN_PREFIX}lemmarium-node join --network ${NETWORK}${ARCHIVE_FLAG} --genesis-dir ./genesis"
+echo " Next 3 steps:"
+echo "   1. Initialize node home (fetches verified genesis, writes node.json & 0600 keys):"
+echo "        ${SUDO_PREFIX}lemmarium-node init --network devnet"
+echo "        # Add --archive for Archive DA, or --genesis-dir <DIR> for offline genesis"
+echo "        # (For pre-genesis Testnet/Mainnet ceremonies, run \`${SUDO_PREFIX}lemmarium-node keygen --out-pub ./my-node.pub.json\` first)"
+echo ""
+echo "   2. Run full offline readiness & single-core benchmark self-check:"
+echo "        ${SUDO_PREFIX}lemmarium-node doctor --bench"
+echo ""
+echo "   3. Start the node daemon:"
+echo "        ${SVC_CMD}"
+echo "        ${LOGS_CMD}"
 echo "================================================================================"

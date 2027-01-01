@@ -457,7 +457,11 @@ fn compile_fee_tip_u128_overflow_never_wraps_to_tiny_fee() {
         matched_decl: None,
         used_dep_cids: vec![],
         transitive_axioms: vec![],
-        exported_decls: vec![],
+        exported_decls: vec![lemmarium_protocol::types::ExportedDecl {
+            name: "overflow_thm".into(),
+            kind: 1,
+            type_hash: [0x11; 32],
+        }],
     };
     outcome.verdict_hash = outcome.calc_verdict_hash(Network::Devnet, &gh, "mathlib-v4.36.0");
     let oh = outcome.outcome_hash();

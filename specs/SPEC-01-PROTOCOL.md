@@ -718,9 +718,9 @@ SignDigest = SHA256(CanonicalCBOR([
 | `review_panel_size` | **`5`**（真 BFT `f = 1`，与 `W = 5, Q = 4` 对齐；未来大网 LIP 可升至 `7`） | 沿用 `5` | 独立复审庭规模与旗舰（`≥ 10,000 QED`）放款外审池门禁（中档 `[100, 10k) QED` 豁免外审人数硬锁，彻底消除创世 4~9 节点锁款死锁） |
 | `review_quorum` | **`4`**（V1 `≥ 4/5`，未来随 `review_panel_size = 7` 同步升 `5`） | 沿用 `4` | `0x56 REVIEW_CERT` 最小有效复审签名数 |
 | `nominal_lanes_per_node` | `2` | 沿用 `2` | 单节点名义并发核验 Lane 数（用于 EIP-1559 通道 A 扣除 `committee_size_m` 冗余倍数后的真实有效产能换算） |
-| `block_duration_sec` | `60` | 可覆写（如 `10` / `15`） | 出块目标周期 |
+| `block_duration_sec` | `60` | 默认沿用 `60`（仅测速场景可创世覆写） | 出块目标周期 |
 | `tx_inclusion_window_blocks` | `15`（15m） | 沿用 `15` | 全链交易统一确定性收录窗口 `[H + 1, H + 15]`（兜住 5m 大原子题 + 2.04× 压线机 + 扩池；本地排队 TTL 为纯本地调度，不进签名头） |
-| `blocks_per_epoch` | **`1_440`（创世后永久不可变 · 精确 1 天，禁止 LIP 修改）** | 仅创世覆写一次（如 `10` / `4`），运行期不可变 | 统一天级刻度（直接 `epoch(h) = h / blocks_per_epoch`，删除 `0x05` 分段日历；管辖 24h 预热龄、退网解锁 `1 Epoch`、归档冷切与 LIP 统票） |
+| `blocks_per_epoch` | **`1_440`（创世后永久不可变 · 精确 1 天，禁止 LIP 修改；Testnet 与 Mainnet 完全一致）** | Devnet 默认 **`60`（1 小时）**，可创世覆写一次，运行期不可变 | 统一 Epoch 刻度（直接 `epoch(h) = h / blocks_per_epoch`，删除 `0x05` 分段日历；管辖 1 Epoch 预热龄、退网解锁 `1 Epoch`、归档冷切与 LIP 统票） |
 | `lease_expiry_blocks` | `30`（30m） | 可覆写（如 `5`） | 节点轻活跃租约窗口 |
 | `medium_goal_delay_blocks` | `10`（10m） | 可覆写（如 `2`） | **`[instant_threshold, 10_000) QED`** 中档赏金冷静锁仓期，其中 **`instant_threshold = min(100 QED, params.earned_bond_floor_lemma)`**（`25 QED` 创世起步期为 **`25 QED`**，确保 `k = 2` 串谋最小罚没 `50 QED` 恒为最大秒放金额的 **`≥ 2×`**，彻底封死 `[50, 100) QED` 盈利套利；未来 LIP 将底仓调高至 `50 / 100 QED` 时秒放门槛同步自动抬升至 `50 / 100 QED`！） |
 | `flagship_delay_blocks` | `60`（1h） | 可覆写（如 `3`） | `≥ 10_000 QED` 旗舰赏金冷静锁仓期 |
@@ -743,11 +743,11 @@ SignDigest = SHA256(CanonicalCBOR([
 | `archive_audit_interval_blocks` | `5`（5m） | 沿用 `5` | 归档分片与 Sector PoRep 抽检周期 |
 | `seal_sector_chunks` | **`8_192`**（`8_192 × 4 KiB = 32 MiB` = `1_048_576` 个 `32 B` DRG 节点；**创世不可变**） | 可覆写（如 `4` = `16 KiB` 供 Devnet/SimNet 秒级压测） | **`rc17` 归档专属封存固定 Sector 尺寸**（按 `ArchivableList` 累积 `4 KiB` 分片槽位定长切分；禁止 LIP 热改以保旧 Sector 边界永不漂移） |
 | `seal_sloth_rounds` | **`20`**（单核整 Sector 封存 `~150 s > 60 s`；解码 `~0.43 s`；单页验真 `~3 µs`；**创世不可变**） | 可覆写（如 `4`） | **`rc17` Sloth-256（`p = 2^256 - 189`）每 `32 B` 节点顺序开平方轮数**（与 `seal_sector_chunks` 一并锁死为创世不可变，避免热改导致历史旧 Sector `0x76` 验真失效；未来升级须引入带版本号的新 Seal 算法） |
-| `seal_grace_blocks` | **`10`**（`10 min`；**Track 2 LIP 可调**） | 可覆写（Devnet 默认 `2`） | **`rc17` 新 Sector 凑满后的封存上链宽限块数**（`S_required(h) = S_complete(h - 1 - seal_grace_blocks)`） |
+| `seal_grace_blocks` | **`10`**（`10 min`；**Track 2 LIP 可调**） | 默认沿用 `10`（与 Mainnet 对齐） | **`rc17` 新 Sector 凑满后的封存上链宽限块数**（`S_required(h) = S_complete(h - 1 - seal_grace_blocks)`） |
 | `heartbeats_raw_per_cu` | `20_000_000` | 沿用 `20_000_000` | Lean 原始总心跳计费换算（`20k maxHB = 20M raw`） |
 | `max_lane_rss_mib` | `6_144`（`6 GiB`） | 沿用 `6_144` | 单沙盒 Lane `cgroup v2` 内存硬顶（适配 `8 GiB` 云服务器单通道串行；未来可经 Track 2 LIP 调整） |
 | `max_top_level_decls` | `128` | 沿用 `128` | 单文件静态门禁顶层声明上限（与 `CommitteeOutcome ≤ 32 KiB` / `0x53 ≤ 64 KiB` 纯 2 次幂预算闭环，解决 B06） |
-| `export_profile` | **`0` (`PROP_ONLY` 主网保底：单笔允许 `1..=128` 条公开 `: Prop` `theorem`/`lemma`；若 Devnet 充分压测无致命缺陷可通过 Track 2 LIP 或创世决策启用 `1`)** | **`1` (`SLIM_ROUTE_C` Option A 实验档，Devnet 开放全网公开压测)** | `SPEC-02 §5.0` 验证器双档导出轮廓：`0 = PROP_ONLY` 仅允许公开 `: Prop` 定理/引理（内部 `private` 辅助与策略不限），`1 = SLIM_ROUTE_C` 放开公开纯 term `def`/`structure`/`class`/`instance`/`notation`；`0` 为 `1` 严格子集，`0 → 1` 100% 向前兼容 |
+| `export_profile` | **`0` (`PROP_ONLY` 主网保底：单笔允许 `1..=128` 条公开 `: Prop` `theorem`/`lemma`；若充分压测无致命缺陷可通过 Track 2 LIP 升级至 `1`)** | 默认沿用 **`0` (`PROP_ONLY`，与 Mainnet 对齐)** | `SPEC-02 §5.0` 验证器双档导出轮廓：`0 = PROP_ONLY` 仅允许公开 `: Prop` 定理/引理（内部 `private` 辅助与策略不限），`1 = SLIM_ROUTE_C` 放开公开纯 term `def`/`structure`/`class`/`instance`/`notation`；`0` 为 `1` 严格子集，`0 → 1` 100% 向前兼容 |
 | `enabled_sig_algs` | `[1, 2]`（`1 = Ed25519` 可选兼容、`2 = ML-DSA-44` 官方默认；Track 2 LIP 可扩 `3+` 或落日移除 `1`） | 沿用 `[1, 2]` | 允许通过共识验签的签名算法白名单（绝不锁死创世） |
 | `enabled_seed_algs` | `[1]`（V1 `1 = BLS12-381`；Track 2 LIP 可扩 `2 = 后量子 VRF`） | 沿用 `[1]` | 允许用于 `proposer_bls_reveal` 的唯一随机揭示算法白名单 |
 | `max_block_finalized_bytes` | `4_194_304`（`4 MiB`；**未来 LIP 升至 `W = 7/10` 须同步扩至 `4 MiB + 32 KiB` / `5 MiB`**） | 沿用 `4 MiB` | 链上完整终局块 `Block = [BlockHeader, BlockBody, FinalityCert]` 编码硬顶（用于 `0x74/0x75` 与归档；V1 `W = 5` 最坏 `4,190,173 B < 4 MiB`；`W = 7` 为 `4,195,093 B`、`W = 10` 为 `4,202,473 B`，升档须联动调整） |

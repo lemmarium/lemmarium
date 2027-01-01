@@ -13,6 +13,8 @@ pub mod admin;
 pub mod archive;
 pub mod bft;
 pub mod bundles;
+#[doc(hidden)]
+pub mod cli_support;
 pub mod dir_lock;
 pub mod p2p;
 pub mod rpc;

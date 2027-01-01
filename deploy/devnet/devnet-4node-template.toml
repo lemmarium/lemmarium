@@ -1,25 +1,25 @@
 # Lemmarium Devnet 4-Node Ceremony Template (`SPEC-01 §5.1 / §5.3`)
 #
-# Tip: For a 1-line public Devnet 4-node ceremony with a single fixed DNS entrypoint
-# (no TOML editing required), use:
-#   lemmarium-node init-devnet \
+# Tip: For a 1-line Mainnet-aligned public Devnet genesis with progressive BFT scaling
+# (`1/1 -> 2/2 -> 2/3 -> 3/4 -> 4/5`, R2-ready `<out>/public/` + `SHA256SUMS.txt`), use:
+#   lemmarium-genesis devnet \
 #     --entrypoint seed0.devnet.lemmarium.org \
-#     --manifest /var/lib/lemmarium/foundation/foundation-manifest.json \
 #     --goals-dir deploy/devnet/goals
 #
-# Quick local / LAN Devnet ignition from this TOML (generates fresh CSPRNG 0600 keys under <out>/nodes/):
-#   lemmarium-node init-network \
+# Quick local / LAN 4-node Devnet ignition from this TOML (generates fresh CSPRNG 0600 keys under <out>/nodes/):
+#   lemmarium-genesis ceremony \
 #     -s deploy/devnet/devnet-4node-template.toml \
 #     -o ./devnet-bundle \
 #     -g
 #
 # Multi-party operator ceremony (zero centralized private keys):
 #   1. Each operator runs locally:
-#        lemmarium-node keygen --data-dir /var/lib/lemmarium/data --archive \
+#        lemmarium-node keygen --home /var/lib/lemmarium --archive \
 #          --direct-addr <PUBLIC_IP>:31415 --out-pub val-0.pub.json
 #   2. Replace each `[[nodes]]` entry below with `pubkey_file = "operators/val-0.pub.json"`,
-#      replace `mathlib_manifest_sha256` with the pinned value from `foundation-manifest.json`,
-#      and run `lemmarium-node init-network -s ... -o ./devnet-bundle` (WITHOUT `-g`).
+#      verify `mathlib_manifest_sha256` against `/opt/lemmarium/foundation/foundation-manifest.json`,
+#      and run `lemmarium-genesis ceremony -s ... -o ./devnet-bundle` (WITHOUT `-g`).
+#   3. Pre-upload verification: `lemmarium-genesis verify ./devnet-bundle`.
 
 network = "devnet"
 initial_foundation = "mathlib-v4.36.0"
@@ -33,17 +33,14 @@ mathlib_mirrors = [
 allow_public_iroh_relays = false
 iroh_relays = []
 default_rpc_urls = [
-  "http://127.0.0.1:18545",
-  "http://127.0.0.1:18546",
+  "https://devnet.lemmarium.org",
 ]
 
-# Fast Devnet cadence overrides (`SPEC-01:706` — strictly forbidden on Testnet/Mainnet!)
+# Mainnet-aligned Devnet overrides (`SPEC-01:706` — strictly forbidden on Testnet/Mainnet!):
+# 60s block cadence & 1-hour epoch (60 blocks); all other params inherit Mainnet V1.
 [devnet_overrides]
-block_duration_sec = 5
+block_duration_sec = 60
 blocks_per_epoch = 60
-lease_expiry_blocks = 30
-medium_goal_delay_blocks = 2
-flagship_delay_blocks = 4
 
 # 4 Genesis Seed Validators (2 Archive DA + 2 Hot; quorum Q=3, f=1)
 [[nodes]]

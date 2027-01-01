@@ -1669,16 +1669,32 @@ async fn test_m3_rpc_03_standalone_lemmarium_node_binary_startup_flags_and_cli_e
     } else {
         "lemmarium-cli"
     };
+    let genesis_bin_name = if cfg!(windows) {
+        "lemmarium-genesis.exe"
+    } else {
+        "lemmarium-genesis"
+    };
     let node_bin = workspace_root.join("target").join("debug").join(node_bin_name);
     let cli_bin = workspace_root.join("target").join("debug").join(cli_bin_name);
+    let genesis_bin = workspace_root
+        .join("target")
+        .join("debug")
+        .join(genesis_bin_name);
 
-    if !node_bin.exists() || !cli_bin.exists() {
+    if !node_bin.exists() || !cli_bin.exists() || !genesis_bin.exists() {
         let build_out = tokio::process::Command::new("cargo")
-            .args(["build", "-p", "lemmarium-node", "-p", "lemmarium-cli"])
+            .args([
+                "build",
+                "-p",
+                "lemmarium-node",
+                "-p",
+                "lemmarium-cli",
+                "--bins",
+            ])
             .current_dir(&workspace_root)
             .output()
             .await
-            .expect("build lemmarium-node & lemmarium-cli");
+            .expect("build lemmarium-node, lemmarium-genesis & lemmarium-cli");
         assert!(
             build_out.status.success(),
             "failed to build binaries: {}",
@@ -1686,7 +1702,7 @@ async fn test_m3_rpc_03_standalone_lemmarium_node_binary_startup_flags_and_cli_e
         );
     }
 
-    // 1. `--help` documents all SPEC-03 / SPEC-05 production & devnet startup flags
+    // 1. `--help` documents clean decoupled `lemmarium-node` & `lemmarium-genesis` CLIs
     let help_out = tokio::process::Command::new(&node_bin)
         .arg("--help")
         .output()
@@ -1701,10 +1717,14 @@ async fn test_m3_rpc_03_standalone_lemmarium_node_binary_startup_flags_and_cli_e
         "--devnet-single-node",
         "--sync-mode",
         "--trusted-checkpoint",
+        "init",
+        "config",
+        "doctor",
+        "keygen",
     ] {
         assert!(
             help_txt.contains(flag),
-            "lemmarium-node --help missing expected flag '{flag}'"
+            "lemmarium-node --help missing expected item '{flag}'"
         );
     }
     for removed_flag in [
@@ -1726,10 +1746,26 @@ async fn test_m3_rpc_03_standalone_lemmarium_node_binary_startup_flags_and_cli_e
         "--max-run-secs",
         "--worker-threads",
         "--cluster",
+        "init-devnet",
+        "init-network",
     ] {
         assert!(
             !help_txt.contains(removed_flag),
-            "lemmarium-node --help must no longer expose removed flag '{removed_flag}'"
+            "lemmarium-node --help must no longer expose removed item '{removed_flag}'"
+        );
+    }
+
+    let gen_help_out = tokio::process::Command::new(&genesis_bin)
+        .arg("--help")
+        .output()
+        .await
+        .expect("lemmarium-genesis --help");
+    assert!(gen_help_out.status.success(), "lemmarium-genesis --help failed");
+    let gen_help_txt = String::from_utf8_lossy(&gen_help_out.stdout);
+    for sub in ["devnet", "ceremony", "verify"] {
+        assert!(
+            gen_help_txt.contains(sub),
+            "lemmarium-genesis --help missing expected subcommand '{sub}'"
         );
     }
 
@@ -1771,7 +1807,8 @@ async fn test_m3_rpc_03_standalone_lemmarium_node_binary_startup_flags_and_cli_e
         .expect("run checkpoint missing anchor check");
     assert!(!bad_cp_out.status.success());
 
-    // 3. Reserve 2 free loopback TCP ports and boot a real standalone `lemmarium-node --home` process!
+    // 3. Drive the real decoupled pipeline: `lemmarium-genesis devnet` -> `lemmarium-genesis verify`
+    //    -> `lemmarium-node init` -> `lemmarium-node --home` (with 2s fast test cadence in Genesis)!
     let rpc_port = {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap().port()
@@ -1780,14 +1817,89 @@ async fn test_m3_rpc_03_standalone_lemmarium_node_binary_startup_flags_and_cli_e
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap().port()
     };
+    let goals_dir = root_dir.join("seed_goals");
+    std::fs::create_dir_all(&goals_dir).unwrap();
+    std::fs::write(
+        goals_dir.join("welcome.lean"),
+        "module\n@[expose] public def GoalStatement : Prop := True\n",
+    )
+    .unwrap();
+    let gen_out = root_dir.join("genesis_out");
+    let gen_run = tokio::process::Command::new(&genesis_bin)
+        .args([
+            "devnet",
+            "--entrypoint",
+            "127.0.0.1:31415",
+            "--nodes",
+            "1",
+            "--archives",
+            "1",
+            "--block-time",
+            "2",
+            "--epoch-blocks",
+            "60",
+            "--no-public-relays",
+            "--goals-dir",
+            &goals_dir.to_string_lossy(),
+            "--out",
+            &gen_out.to_string_lossy(),
+        ])
+        .output()
+        .await
+        .expect("run lemmarium-genesis devnet");
+    assert!(
+        gen_run.status.success(),
+        "lemmarium-genesis devnet failed: {}",
+        String::from_utf8_lossy(&gen_run.stderr)
+    );
+    let pub_dir = gen_out.join("public");
+    let ver_run = tokio::process::Command::new(&genesis_bin)
+        .args(["verify", &pub_dir.to_string_lossy()])
+        .output()
+        .await
+        .expect("run lemmarium-genesis verify");
+    assert!(
+        ver_run.status.success(),
+        "lemmarium-genesis verify failed: {}",
+        String::from_utf8_lossy(&ver_run.stderr)
+    );
+
     let node_home = root_dir.join("node_home");
     let data_dir = node_home.join("data");
-    std::fs::create_dir_all(node_home.join("config")).unwrap();
+    // Place the generated seed-0 keystore into `<home>/keys/node.key.json` before `init` so `init` preserves it!
+    std::fs::create_dir_all(node_home.join("keys")).unwrap();
+    std::fs::copy(
+        gen_out.join("keys").join("seed-0.key.json"),
+        node_home.join("keys").join("node.key.json"),
+    )
+    .unwrap();
+    let init_run = tokio::process::Command::new(&node_bin)
+        .args([
+            "init",
+            "--home",
+            &node_home.to_string_lossy(),
+            "--network",
+            "devnet",
+            "--archive",
+            "--genesis-dir",
+            &pub_dir.to_string_lossy(),
+        ])
+        .output()
+        .await
+        .expect("run lemmarium-node init");
+    assert!(
+        init_run.status.success(),
+        "lemmarium-node init failed: {}",
+        String::from_utf8_lossy(&init_run.stderr)
+    );
+    // Tune local ports / mock verifier / fast bundle cadence in `<home>/config/node.json`
     std::fs::write(
         node_home.join("config").join("node.json"),
         format!(
             r#"{{
+  "network": "devnet",
   "storage_mode": "archive",
+  "preflight": false,
   "listen": {{
     "p2p_udp": "127.0.0.1:0",
     "rpc": "127.0.0.1:{rpc_port}",
@@ -1798,6 +1910,9 @@ async fn test_m3_rpc_03_standalone_lemmarium_node_binary_startup_flags_and_cli_e
     "serve_snapshots": true,
     "export_on_start": true,
     "interval_blocks": 2
+  }},
+  "verifier": {{
+    "backend": "mock"
   }},
   "runtime": {{
     "round_timeout_ms": 2000,
@@ -1814,11 +1929,7 @@ async fn test_m3_rpc_03_standalone_lemmarium_node_binary_startup_flags_and_cli_e
     let stderr_file = std::fs::File::create(&stderr_log).unwrap();
 
     let mut child = tokio::process::Command::new(&node_bin)
-        .args([
-            "--home",
-            &node_home.to_string_lossy(),
-            "--devnet-single-node",
-        ])
+        .args(["--home", &node_home.to_string_lossy()])
         .stdout(std::process::Stdio::from(stdout_file))
         .stderr(std::process::Stdio::from(stderr_file))
         .kill_on_drop(true)

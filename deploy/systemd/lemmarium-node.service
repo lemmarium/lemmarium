@@ -10,12 +10,14 @@ User=lemmarium
 Group=lemmarium
 WorkingDirectory=/var/lib/lemmarium
 
-# Structured node home (`config/`, `keys/`, `data/`, `foundation/`, `harness/`).
+# Clean 3-folder node home (`config/`, `keys/`, `data/`) paired with shared read-only `/opt/lemmarium/`.
 # Per-node settings live in `/var/lib/lemmarium/config/node.json`.
 Environment=RUST_LOG=info
 Environment=RUST_MIN_STACK=134217728
 Environment=LEMMARIUM_HOME=/var/lib/lemmarium
 Environment=LEMMARIUM_LEAN_BIN=/opt/lemmarium/lean-v4.36.0/bin/lean
+Environment=LEMMARIUM_HARNESS_DIR=/opt/lemmarium/harness
+Environment=LEMMARIUM_FOUNDATION_DIR=/opt/lemmarium/foundation
 Environment=LEMMARIUM_EXTRA_ARGS=
 EnvironmentFile=-/var/lib/lemmarium/config/node.env
 

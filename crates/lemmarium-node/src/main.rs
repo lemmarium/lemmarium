@@ -43,15 +43,15 @@ use lemmarium_protocol::snapshot::MAX_SNAPSHOT_CHUNK_BYTES;
 use lemmarium_protocol::types::{Network, RecoveryTuple};
 use lemmarium_verifier::ProofVerifier;
 
-use crate::node_cli::cluster::run_cluster_command;
-use crate::node_cli::config::{NodeRuntimeConfig, resolve_runtime_config, run_config_cli};
-use crate::node_cli::doctor::{run_doctor_cli, run_startup_preflight};
-use crate::node_cli::init_network::{run_init_devnet_cli, run_init_network_cli, run_keygen_cli};
-use crate::node_cli::join::{JoinExecution, prepare_join_execution};
-use crate::node_cli::keys::{
+use lemmarium_node::cli_support::keys::{
     BootstrapConfig, load_bootstrap_config, load_genesis_file, load_genesis_goals_file,
     load_or_create_node_keys, load_recovery_bundle, load_recovery_toml,
 };
+use crate::node_cli::cluster::run_cluster_command;
+use crate::node_cli::config::{NodeRuntimeConfig, resolve_runtime_config, run_config_cli};
+use crate::node_cli::doctor::{run_doctor_cli, run_startup_preflight};
+use crate::node_cli::init::run_init_cli;
+use crate::node_cli::keygen::run_keygen_cli;
 use crate::node_cli::{Cli, NodeCommand, validate_early_config};
 
 pub(crate) struct AttachedServices {
@@ -381,12 +381,14 @@ pub(crate) async fn run_event_loop(
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut cli = Cli::parse();
 
-    // Operator utility subcommands (`config`, `doctor`, `keygen`, `init-network`, `init-devnet`)
-    // execute synchronously without touching daemon locks or spawning a Tokio runtime; `join`
-    // resolves `<home>` & public genesis, then either enables systemd (`--daemon`) or runs.
-    let mut join_runtime_cfg: Option<NodeRuntimeConfig> = None;
+    // Operator utility subcommands (`init`, `config`, `doctor`, `keygen`, hidden `cluster`)
+    // execute cleanly without polluting pure runtime execution (`lemmarium-node --home <DIR>`).
     if let Some(cmd) = cli.command.take() {
         match cmd {
+            NodeCommand::Init(args) => {
+                let _ = run_init_cli(&args)?;
+                return Ok(());
+            }
             NodeCommand::Config(args) => {
                 run_config_cli(&args)?;
                 return Ok(());
@@ -399,30 +401,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let _ = run_keygen_cli(&args)?;
                 return Ok(());
             }
-            NodeCommand::InitNetwork(args) => {
-                let _ = run_init_network_cli(&args)?;
-                return Ok(());
-            }
-            NodeCommand::InitDevnet(args) => {
-                let _ = run_init_devnet_cli(&args)?;
-                return Ok(());
-            }
-            NodeCommand::Join(args) => match prepare_join_execution(&args)? {
-                JoinExecution::DaemonStarted => return Ok(()),
-                JoinExecution::Foreground(run_cfg) => {
-                    join_runtime_cfg = Some(*run_cfg);
-                }
-            },
             NodeCommand::Cluster(args) => {
                 return run_cluster_command(args);
             }
         }
     }
 
-    let cfg = match join_runtime_cfg {
-        Some(c) => c,
-        None => resolve_runtime_config(&cli)?,
-    };
+    let cfg = resolve_runtime_config(&cli)?;
 
     let validated = validate_early_config(&cfg)?;
     if cfg.preflight {
@@ -485,8 +470,8 @@ async fn run_standalone_node(
 ) -> Result<(), Box<dyn std::error::Error>> {
     if !cfg.devnet_single_node && cfg.genesis.is_none() {
         return Err(format!(
-            "missing network genesis under '{}': place genesis.json / genesis.cbor in '<home>/config/', \
-             run `lemmarium-node join --home {}`, or pass `--devnet-single-node` for an instant local 1-node Devnet",
+            "missing network genesis under '{}': run `lemmarium-node init --home {}` to initialize `<home>` \
+             from official R2 or a local `--genesis-dir`, or pass `--devnet-single-node` for an instant local 1-node Devnet",
             cfg.layout.config_dir.display(),
             cfg.layout.home_dir.display()
         )
@@ -526,10 +511,11 @@ async fn run_standalone_node(
             .map(|(k, v)| (k.as_slice(), v.as_slice()))
             .collect();
 
-        // #27: Embed canonical SPEC-01:706 8th-slot `DevnetOverrides` (`allow_single_node_bootstrap`
-        // + `block_duration_sec = 2`) into the persisted `<data_dir>/genesis.cbor` and derive
-        // `params` via `GenesisConfig::derive_protocol_params()`, so re-importing the exported
-        // `genesis.cbor` reproduces 100% identical block cadence, consensus parameters, and State[0]!
+        // #27: Embed canonical SPEC-01:706 8th-slot `DevnetOverrides` (`allow_single_node_bootstrap = true`,
+        // `block_duration_sec = 60`, `blocks_per_epoch = 60`; all other params Mainnet-aligned) into
+        // the persisted `<home>/config/genesis.cbor` and derive `params` via
+        // `GenesisConfig::derive_protocol_params()`, so re-importing the exported `genesis.cbor`
+        // reproduces 100% identical block cadence, consensus parameters, and State[0]!
         let genesis = GenesisConfig {
             version: 1,
             network: Network::Devnet,
@@ -545,7 +531,8 @@ async fn run_standalone_node(
             genesis_goals_merkle_root: merkle_root(&goal_refs),
             devnet_overrides: Some(DevnetOverrides {
                 allow_single_node_bootstrap: Some(true),
-                block_duration_sec: Some(2),
+                block_duration_sec: Some(60),
+                blocks_per_epoch: Some(60),
                 ..Default::default()
             }),
         };
@@ -1080,25 +1067,27 @@ mod tests {
 
     #[tokio::test]
     async fn audit_27_devnet_single_node_genesis_reimport_continues_producing_blocks() {
-        let dir = temp_main_dir("audit27_reimport");
+        use lemmarium_protocol::params::{EXPORT_PROFILE_PROP_ONLY, MIN_EARNED_BOND_FLOOR_LEMMA};
 
-        // Phase 1: Start via `--devnet-single-node --home <dir>`, persist `<home>/config/genesis.cbor`,
-        // produce h >= 1, and shut down cleanly!
-        let cfg_dir = dir.join("config");
-        fs::create_dir_all(&cfg_dir).unwrap();
-        let node_cfg_path = cfg_dir.join("node.json");
+        // Phase 1: Start via `--devnet-single-node --home <dir>` and verify the persisted
+        // `<home>/config/genesis.cbor` carries Mainnet-aligned Devnet defaults (`block_duration_sec = 60`,
+        // `blocks_per_epoch = 60`, `export_profile = 0 [PROP_ONLY]`, `seal_grace_blocks = 10`,
+        // `earned_bond_floor_lemma = 25 QED`, `allow_single_node_bootstrap = true`).
+        let dir1 = temp_main_dir("audit27_defaults");
+        let cfg_dir1 = dir1.join("config");
+        fs::create_dir_all(&cfg_dir1).unwrap();
         fs::write(
-            &node_cfg_path,
+            cfg_dir1.join("node.json"),
             r#"{
   "listen": { "p2p_udp": "127.0.0.1:0" },
-  "runtime": { "round_timeout_ms": 1000, "max_height": 1, "max_run_secs": 4 }
+  "runtime": { "round_timeout_ms": 1000, "max_run_secs": 1 }
 }"#,
         )
         .unwrap();
         let cli1 = Cli::try_parse_from([
             "lemmarium-node",
             "--home",
-            dir.to_str().unwrap(),
+            dir1.to_str().unwrap(),
             "--devnet-single-node",
         ])
         .unwrap();
@@ -1113,59 +1102,101 @@ mod tests {
         .await
         .expect("devnet-single-node phase 1 must run and persist config/genesis.cbor");
 
-        let gen_path = cfg_dir.join("genesis.cbor");
-        assert!(
-            gen_path.exists(),
-            "config/genesis.cbor must be persisted on disk"
-        );
-        let loaded_gen = load_genesis_file(&gen_path).expect("persisted genesis.cbor must validate");
+        let gen_path1 = cfg_dir1.join("genesis.cbor");
+        assert!(gen_path1.exists(), "config/genesis.cbor must be persisted on disk");
+        let loaded_gen = load_genesis_file(&gen_path1).expect("persisted genesis.cbor must validate");
         assert!(
             loaded_gen
                 .devnet_overrides
                 .as_ref()
                 .is_some_and(|ov| ov.allow_single_node_bootstrap == Some(true)
-                    && ov.block_duration_sec == Some(2)),
-            "persisted genesis.cbor must embed SPEC-01:706 allow_single_node_bootstrap + block_duration_sec overrides"
+                    && ov.block_duration_sec == Some(60)
+                    && ov.blocks_per_epoch == Some(60)),
+            "persisted genesis.cbor must embed SPEC-01:706 allow_single_node_bootstrap + 60s/60-block Devnet overrides"
         );
         let derived_params = loaded_gen.derive_protocol_params().unwrap();
         assert!(derived_params.allow_single_node_bootstrap);
         assert_eq!(derived_params.min_genesis_nodes, 1);
-        assert_eq!(derived_params.block_duration_sec, 2);
+        assert_eq!(derived_params.block_duration_sec, 60);
+        assert_eq!(derived_params.blocks_per_epoch, 60);
+        assert_eq!(derived_params.export_profile, EXPORT_PROFILE_PROP_ONLY);
+        assert_eq!(derived_params.seal_grace_blocks, 10);
+        assert_eq!(derived_params.earned_bond_floor_lemma, MIN_EARNED_BOND_FLOOR_LEMMA);
+        let _ = fs::remove_dir_all(&dir1);
 
-        // Phase 2: Restart on the SAME `--home` with ZERO `--devnet-single-node` and ZERO `--genesis`
-        // flags! `<home>/config/genesis.cbor` and `<home>/data/status.json` are auto-discovered!
-        let status_path = dir.join("data").join("status.json");
+        // Phase 2: Fast 1s Devnet genesis (`block_duration_sec = 1`) proves auto-discovered
+        // `<home>/config/genesis.cbor` drives block cadence from Genesis and continues cleanly across restarts!
+        let dir2 = temp_main_dir("audit27_reimport_fast");
+        let cfg_dir2 = dir2.join("config");
+        fs::create_dir_all(&cfg_dir2).unwrap();
+        let (auth, bls, _) = load_or_create_node_keys(&dir2, crate::node_cli::KeyAlgArg::Mldsa44).unwrap();
+        let nid = auth.public_key().derive_node_id();
+        let fast_gen = GenesisConfig {
+            version: 1,
+            network: Network::Devnet,
+            genesis_seed: sha256(b"audit27-fast-reimport"),
+            initial_foundation: "mathlib-v4.36.0".into(),
+            mathlib_manifest_sha256: sha256(b"mathlib-v4.36.0-manifest"),
+            genesis_seeds: vec![GenesisSeed {
+                auth_pubkey: auth.public_key(),
+                seed_pubkey: bls.public_key(),
+                reward_wallet: sha256(&[b"lemmarium-reward-wallet-".as_slice(), &nid].concat()),
+                is_archive: false,
+            }],
+            genesis_goals_merkle_root: merkle_root(&[]),
+            devnet_overrides: Some(DevnetOverrides {
+                allow_single_node_bootstrap: Some(true),
+                block_duration_sec: Some(1),
+                blocks_per_epoch: Some(60),
+                ..Default::default()
+            }),
+        };
+        persist_devnet_genesis(&cfg_dir2, &fast_gen).unwrap();
+
+        let node_cfg_path2 = cfg_dir2.join("node.json");
         fs::write(
-            &node_cfg_path,
+            &node_cfg_path2,
             r#"{
   "network": "devnet",
   "listen": { "p2p_udp": "127.0.0.1:0" },
-  "runtime": { "round_timeout_ms": 1000, "max_height": 3, "max_run_secs": 6 }
+  "runtime": { "round_timeout_ms": 1000, "max_height": 1, "max_run_secs": 4 }
 }"#,
         )
         .unwrap();
-        let cli2 = Cli::try_parse_from(["lemmarium-node", "--home", dir.to_str().unwrap()])
-            .unwrap();
-        let cfg2 = resolve_runtime_config(&cli2).unwrap();
-        let val2 = validate_early_config(&cfg2).unwrap();
-        run_standalone_node(
-            cfg2,
-            val2.reward_wallet,
-            val2.trusted_checkpoint,
-            val2.verifier,
+        let cli_a = Cli::try_parse_from(["lemmarium-node", "--home", dir2.to_str().unwrap()]).unwrap();
+        let cfg_a = resolve_runtime_config(&cli_a).unwrap();
+        let val_a = validate_early_config(&cfg_a).unwrap();
+        run_standalone_node(cfg_a, val_a.reward_wallet, val_a.trusted_checkpoint, val_a.verifier)
+            .await
+            .expect("fast genesis run 1 must produce h >= 1");
+
+        // Restart on the SAME `--home` with ZERO `--devnet-single-node` flags
+        let status_path = dir2.join("data").join("status.json");
+        fs::write(
+            &node_cfg_path2,
+            r#"{
+  "network": "devnet",
+  "listen": { "p2p_udp": "127.0.0.1:0" },
+  "runtime": { "round_timeout_ms": 1000, "max_height": 3, "max_run_secs": 5 }
+}"#,
         )
-        .await
-        .expect("re-imported --genesis node must continue producing blocks cleanly");
+        .unwrap();
+        let cli_b = Cli::try_parse_from(["lemmarium-node", "--home", dir2.to_str().unwrap()]).unwrap();
+        let cfg_b = resolve_runtime_config(&cli_b).unwrap();
+        let val_b = validate_early_config(&cfg_b).unwrap();
+        run_standalone_node(cfg_b, val_b.reward_wallet, val_b.trusted_checkpoint, val_b.verifier)
+            .await
+            .expect("re-imported genesis node must continue producing blocks cleanly");
 
         let status_json: serde_json::Value =
             serde_json::from_slice(&fs::read(&status_path).unwrap()).unwrap();
         let h_final = status_json["latest_height"].as_u64().unwrap_or(0);
         assert!(
             h_final >= 2,
-            "re-imported --genesis node must advance past h=1 to h >= 2, got h={h_final}"
+            "re-imported genesis node must advance past h=1 to h >= 2, got h={h_final}"
         );
 
-        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
     }
 
     #[tokio::test]

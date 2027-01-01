@@ -1,6 +1,6 @@
 ---
 name: lemmarium-operator
-description: Production node operations for Lemmarium validators and Archive DA nodes — bootstrap Ubuntu 26.04 LTS x86_64 host via install-node.sh (R2 Stripped Mathlib v4.36.0 + 6 GiB sandbox doctor --bench), manually join via lemmarium-node join, configure direct-path-only P2P/RPC ports (31415–31418), onboard via Devnet bond or hot-cold 0x11 NODE_BOND, gracefully exit with admin leave, and execute zero-downtime server migrations safely without double-signing.
+description: Production node operations for Lemmarium validators and Archive DA nodes — install shared read-only runtime via install-node.sh (/opt/lemmarium/{lean-v4.36.0, harness, foundation}), initialize clean 3-folder <home> via lemmarium-node init, verify via doctor --bench, run systemd or pure lemmarium-node --home, configure direct-path-only P2P/RPC ports (31415–31418), onboard via Devnet bond or hot-cold 0x11 NODE_BOND, gracefully exit with admin leave, and execute zero-downtime server migrations safely without double-signing.
 ---
 
 # Lemmarium Node Operator Skill (`lemmarium-operator`)
@@ -18,47 +18,40 @@ Use this skill when **installing, validating, staking/onboarding, monitoring, gr
 
 ---
 
-## Hot Path 1: One-Line Node Bootstrap & Offline Self-Check (`install-node.sh`)
+## Hot Path 1: Install Shared Read-Only Runtime (`install-node.sh`)
 
 Minimum host profile:
 - **Hot Validator**: `x86_64` Linux, 2–4+ fast cores (`≤ 2,449 ms/CU`), **≥ 8 GiB RAM**, 30–100 GiB NVMe SSD.
 - **Archive DA Node**: 4–8 cores, 8–16 GiB RAM (16 GiB recommended if co-hosting `lemmascan`), 250 GiB–1 TB+ NVMe SSD.
 
 ```bash
-# Self-contained installer: checks OS deps, downloads & SHA-256 verifies release binaries + Lean 4.36.0
-# + R2 Stripped Mathlib v4.36.0, generates persistent 0600 key & public node.pub.json, and runs `doctor --bench`.
-# NEVER auto-starts or joins any network.
+# Shared read-only runtime installer ONLY: installs binaries (/usr/local/bin), Lean 4.36.0,
+# harness, R2 Stripped Mathlib v4.36.0 into `/opt/lemmarium/` (or `~/.local/share/lemmarium-runtime/`
+# for user mode), and systemd unit. NEVER touches `<home>`, generates keys, or starts a node.
 curl -sSfL https://r2.lemmarium.org/install-node.sh | sudo sh
-# Archive DA node: add `-s -- --archive`; rootless/WSL2 user mode: omit `sudo`.
-# Local source build alternative: `cargo build --release --locked --bin lemmarium-node --bin lemmarium-cli && sudo bash deploy/scripts/install-node.sh --from-source .`
+# Rootless/WSL2 user mode: omit `sudo`.
+# Local source build alternative: `cargo build --release --locked --bin lemmarium-node --bin lemmarium-cli --bin lemmascan && sudo bash deploy/scripts/install-node.sh --from-source .`
 ```
 
-> Official `v4.36.0` foundation bundle on `https://r2.lemmarium.org/mathlib/v4.36.0/`: `471.8 MiB` `.tar.zst` → `2.14 GiB` (`36,583` files, zero `.olean.private`). Re-verify anytime with `python3 /opt/lemmarium/harness/tools/install_foundation.py --verify-only --dest /var/lib/lemmarium/foundation`.
+> Official `v4.36.0` foundation bundle on `https://r2.lemmarium.org/mathlib/v4.36.0/`: `471.8 MiB` `.tar.zst` → `2.14 GiB` (`36,583` files, zero `.olean.private`). Re-verify anytime with `python3 /opt/lemmarium/harness/tools/install_foundation.py --verify-only --dest /opt/lemmarium/foundation`.
 
 ---
 
-## Hot Path 2: Manually Join Network (`lemmarium-node join`)
-
-### Option A: Zero-flag manual join (recommended)
+## Hot Path 2: Initialize `<home>`, Run `doctor --bench`, and Start (`lemmarium-node init`)
 
 ```bash
-# Foreground run (auto-fetches & SHA-256 verifies public genesis from r2.lemmarium.org/networks/<net>/ if missing)
-sudo lemmarium-node join --network "$NETWORK"
+# 1. Initialize clean 3-folder `<home>` (`config/`, `keys/`, `data/`):
+#    Default `<home>`: `/var/lib/lemmarium` (root) or `~/.lemmarium/node` (non-root).
+#    Auto-fetches & SHA256SUMS-verifies public genesis from r2.lemmarium.org/networks/<net>/ (or --genesis-dir <DIR>),
+#    writes `config/node.json`, creates/preserves `0600` `keys/node.key.json`, exports `config/node.pub.json`.
+sudo lemmarium-node init --network "$NETWORK"             # add --archive for Archive DA
 
-# Or start as a background systemd daemon (add --archive for Archive DA; add --genesis-dir ./genesis for local genesis)
-sudo lemmarium-node join --network "$NETWORK" --daemon
+# 2. Run full offline readiness & single-core benchmark self-check (must print `Result: READY`):
+sudo lemmarium-node doctor --bench
+
+# 3. Start via systemd (or foreground `sudo lemmarium-node --home /var/lib/lemmarium`):
+sudo systemctl enable --now lemmarium-node
 sudo journalctl -u lemmarium-node -f
-```
-
-### Option B: Structured `--home` Layout + Direct Invocation (dedicated π port series `31415–31418`)
-
-```bash
-# Generate path-free `<home>/config/node.json` (listen/storage/bundles/verifier/runtime tuning;
-# consensus parameters like `block_duration_sec` are locked in `config/genesis.json`/`.cbor`)
-lemmarium-node config init --home /var/lib/lemmarium --network "$NETWORK"
-
-# Start directly from structured `--home` (auto-discovers `config/{node.json,genesis.*,bootstrap.toml}`, `keys/`, `data/`, `foundation/`, `harness/`)
-lemmarium-node --home /var/lib/lemmarium
 ```
 
 ### Health & Sync Verification
@@ -147,7 +140,7 @@ Zero risk of double-signing and zero downtime; `node_id` only tracks active live
 
 ## Cold-Path Pointers (Read Only When Needed)
 
-- **One-Line Devnet Ceremony (`init-devnet`) & Multi-Party Ceremony (`init-network`)**: `lemmarium-node init-devnet --entrypoint <DOMAIN> --goals-dir deploy/devnet/goals` (auto-pins `mathlib-v4.36.0` manifest & `https://r2.lemmarium.org/mathlib/v4.36.0/` mirror); multi-party zero-private-key ceremony in `deploy/OPERATOR-QUICKSTART.md` §3 and `deploy/devnet/devnet-4node-template.toml`.
+- **Standalone Coordinator Genesis Tool (`lemmarium-genesis`)**: `lemmarium-genesis devnet --entrypoint <DOMAIN> --goals-dir deploy/devnet/goals` (Mainnet-aligned `60s` block / `60`-block epoch, default 1-seed progressive BFT scaling `1/1 → 2/2 → 2/3 → 3/4 → 4/5`, outputs R2-ready `<out>/public/` with `SHA256SUMS.txt` + `lemmarium-genesis verify`); formal zero-private-key Testnet/Mainnet ceremony via `lemmarium-genesis ceremony` in `deploy/OPERATOR-QUICKSTART.md` §4 and `deploy/devnet/devnet-4node-template.toml`.
 - **LemmaScan Explorer Sidecar, Caddy TLS & Prometheus Alerts**: `deploy/EXPLORER-AND-MONITORING.md`, `deploy/caddy/Caddyfile.example`, `deploy/prometheus/`.
 - **Admin Utilities (`peers`, `export-bundle`, `seal-sectors`)**: `lemmarium-cli admin --help` and `crates/lemmarium-cli/src/commands/admin.rs`.
 - **Layer-3 Emergency Social Recovery (`recovery.toml`) & LIP Governance**: `specs/SPEC-04-OPS-GOVERNANCE.md` §4–5.

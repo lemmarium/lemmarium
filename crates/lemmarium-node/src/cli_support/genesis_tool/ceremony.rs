@@ -1,11 +1,11 @@
-//! Multi-validator `lemmarium-node init-network` ceremony spec parsing & orchestration.
+//! Multi-validator `lemmarium-genesis ceremony` spec parsing, identity resolution & orchestration.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use iroh::RelayUrl;
-use lemmarium_crypto::Hash32;
+use iroh::{EndpointId, RelayUrl};
+use lemmarium_crypto::{AuthPubKey, Hash32, SeedPubKey, sha256};
 use lemmarium_protocol::LEMMA_PER_QED;
 use lemmarium_protocol::bundles::scan_static_escapes;
 use lemmarium_protocol::cbor::CanonicalCbor;
@@ -16,18 +16,193 @@ use lemmarium_protocol::params::{
 };
 use lemmarium_protocol::types::Network;
 
-use super::super::keys::{
-    TomlValue, parse_network_str, parse_network_u64, parse_prefixed_hash32, parse_toml_document,
-    read_file_bounded, validate_bootstrap_addr_str,
+use crate::cli_support::keys::{
+    TomlValue, load_or_create_node_keys, parse_hex_bytes, parse_network_str, parse_network_u64,
+    parse_prefixed_hash32, parse_toml_document, read_file_bounded, validate_bootstrap_addr_str,
 };
+use crate::cli_support::{KeyAlgArg, PublicOperatorIdentity};
+
 use super::artifacts::{
     NetworkArtifactsInput, read_mathlib_manifest_hash_from_file, write_and_verify_network_artifacts,
 };
-use super::keygen::resolve_ceremony_node_identity;
-use super::{InitNetworkArgs, InitNetworkManifest, ResolvedNodeSummary};
+use super::{CeremonyArgs, InitNetworkManifest, ResolvedNodeSummary};
 
 const MAX_NETWORK_SPEC_BYTES: usize = 512 * 1024;
 const MAX_GOAL_LEAN_FILE_BYTES: usize = 256 * 1024;
+const MAX_PUBKEY_JSON_BYTES: usize = 64 * 1024;
+
+fn parse_key_alg_str(raw: &str, ctx: &str) -> Result<KeyAlgArg, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "mldsa44" | "ml-dsa-44" => Ok(KeyAlgArg::Mldsa44),
+        "ed25519" => Ok(KeyAlgArg::Ed25519),
+        other => Err(format!(
+            "invalid {ctx} '{other}' (expected 'mldsa44' or 'ed25519')"
+        )),
+    }
+}
+
+fn parse_toml_pubkey_pair(val: &TomlValue, ctx: &str) -> Result<(u8, Vec<u8>), String> {
+    let arr = val.as_array(ctx)?;
+    if arr.len() != 2 {
+        return Err(format!("{ctx} must be [alg_id, hex_string]"));
+    }
+    let alg = u8::try_from(arr[0].as_u64(&format!("{ctx}[0]"))?)
+        .map_err(|_| format!("{ctx}[0] out of u8 range"))?;
+    let bytes = parse_hex_bytes(arr[1].as_str(&format!("{ctx}[1]"))?, &format!("{ctx}[1]"))?;
+    Ok((alg, bytes))
+}
+
+fn resolve_ceremony_node_identity(
+    tbl: &BTreeMap<String, TomlValue>,
+    ctx: &str,
+    name: &str,
+    spec_dir: &Path,
+    out_dir: &Path,
+    generate_keys: bool,
+    direct_addrs: &mut Vec<String>,
+) -> Result<(AuthPubKey, SeedPubKey, EndpointId, Hash32, bool, bool), String> {
+    let has_pubkey_file = tbl.contains_key("pubkey_file");
+    let has_inline_keys = tbl.contains_key("auth_pubkey") || tbl.contains_key("seed_pubkey");
+    if has_pubkey_file && has_inline_keys {
+        return Err(format!(
+            "{ctx} cannot specify both 'pubkey_file' and inline 'auth_pubkey'/'seed_pubkey'"
+        ));
+    }
+
+    if let Some(pf_val) = tbl.get("pubkey_file") {
+        let rel = pf_val.as_str(&format!("{ctx}.pubkey_file"))?;
+        let path = if Path::new(rel).is_absolute() {
+            PathBuf::from(rel)
+        } else {
+            spec_dir.join(rel)
+        };
+        let raw = read_file_bounded(&path, MAX_PUBKEY_JSON_BYTES, "pubkey_file")?;
+        let desc: PublicOperatorIdentity = serde_json::from_slice(&raw)
+            .map_err(|e| format!("invalid pubkey_file {}: {e}", path.display()))?;
+        if desc.version != 1 {
+            return Err(format!(
+                "unsupported pubkey_file {} version {}",
+                path.display(),
+                desc.version
+            ));
+        }
+        let auth_pk = AuthPubKey {
+            alg_id: desc.auth_pubkey.0,
+            pk_bytes: parse_hex_bytes(&desc.auth_pubkey.1, "pubkey_file.auth_pubkey")?,
+        };
+        auth_pk
+            .validate_shape()
+            .map_err(|_| format!("{ctx} pubkey_file has invalid auth_pubkey shape"))?;
+        let derived_nid_hex = hex::encode(auth_pk.derive_node_id());
+        if derived_nid_hex != desc.node_id {
+            return Err(format!(
+                "{ctx} pubkey_file node_id '{}' mismatches derived '{}'",
+                desc.node_id, derived_nid_hex
+            ));
+        }
+        let seed_pk = SeedPubKey {
+            seed_alg_id: desc.seed_pubkey.0,
+            pk_bytes: parse_hex_bytes(&desc.seed_pubkey.1, "pubkey_file.seed_pubkey")?,
+        };
+        let ep_id: EndpointId = desc
+            .endpoint_id
+            .trim()
+            .parse()
+            .map_err(|e| format!("{ctx} pubkey_file invalid endpoint_id: {e}"))?;
+        let rw = match tbl.get("reward_wallet") {
+            Some(v) => parse_prefixed_hash32(
+                v.as_str(&format!("{ctx}.reward_wallet"))?,
+                &format!("{ctx}.reward_wallet"),
+            )?,
+            None => parse_prefixed_hash32(&desc.reward_wallet, "pubkey_file.reward_wallet")?,
+        };
+        let arch = match tbl.get("is_archive") {
+            Some(v) => v.as_bool(&format!("{ctx}.is_archive"))?,
+            None => desc.is_archive,
+        };
+        if direct_addrs.is_empty() {
+            for (j, raw_addr) in desc.direct_addrs.iter().enumerate() {
+                let norm = validate_bootstrap_addr_str(
+                    raw_addr,
+                    &format!("{ctx} pubkey_file.direct_addrs[{j}]"),
+                )?;
+                if !direct_addrs.contains(&norm) {
+                    direct_addrs.push(norm);
+                }
+            }
+        }
+        Ok((auth_pk, seed_pk, ep_id, rw, arch, false))
+    } else if has_inline_keys {
+        let (a_alg, a_bytes) = parse_toml_pubkey_pair(
+            tbl.get("auth_pubkey")
+                .ok_or_else(|| format!("{ctx} missing 'auth_pubkey'"))?,
+            &format!("{ctx}.auth_pubkey"),
+        )?;
+        let (s_alg, s_bytes) = parse_toml_pubkey_pair(
+            tbl.get("seed_pubkey")
+                .ok_or_else(|| format!("{ctx}.seed_pubkey"))?,
+            &format!("{ctx}.seed_pubkey"),
+        )?;
+        let auth_pk = AuthPubKey {
+            alg_id: a_alg,
+            pk_bytes: a_bytes,
+        };
+        auth_pk
+            .validate_shape()
+            .map_err(|_| format!("{ctx} invalid auth_pubkey shape"))?;
+        let seed_pk = SeedPubKey {
+            seed_alg_id: s_alg,
+            pk_bytes: s_bytes,
+        };
+        let ep_str = tbl
+            .get("endpoint_id")
+            .ok_or_else(|| format!("{ctx} missing 'endpoint_id'"))?
+            .as_str(&format!("{ctx}.endpoint_id"))?;
+        let ep_id: EndpointId = ep_str
+            .trim()
+            .parse()
+            .map_err(|e| format!("{ctx} invalid endpoint_id '{ep_str}': {e}"))?;
+        let nid = auth_pk.derive_node_id();
+        let rw = match tbl.get("reward_wallet") {
+            Some(v) => parse_prefixed_hash32(
+                v.as_str(&format!("{ctx}.reward_wallet"))?,
+                &format!("{ctx}.reward_wallet"),
+            )?,
+            None => sha256(&[b"lemmarium-reward-wallet-".as_slice(), &nid].concat()),
+        };
+        let arch = match tbl.get("is_archive") {
+            Some(v) => v.as_bool(&format!("{ctx}.is_archive"))?,
+            None => false,
+        };
+        Ok((auth_pk, seed_pk, ep_id, rw, arch, false))
+    } else if generate_keys {
+        let alg = match tbl.get("key_alg") {
+            Some(v) => parse_key_alg_str(v.as_str(&format!("{ctx}.key_alg"))?, ctx)?,
+            None => KeyAlgArg::Mldsa44,
+        };
+        let node_data_dir = out_dir.join("nodes").join(name);
+        let (auth_kp, bls_sk, iroh_sk) = load_or_create_node_keys(&node_data_dir, alg)?;
+        let auth_pk = auth_kp.public_key();
+        let seed_pk = bls_sk.public_key();
+        let nid = auth_pk.derive_node_id();
+        let rw = match tbl.get("reward_wallet") {
+            Some(v) => parse_prefixed_hash32(
+                v.as_str(&format!("{ctx}.reward_wallet"))?,
+                &format!("{ctx}.reward_wallet"),
+            )?,
+            None => sha256(&[b"lemmarium-reward-wallet-".as_slice(), &nid].concat()),
+        };
+        let arch = match tbl.get("is_archive") {
+            Some(v) => v.as_bool(&format!("{ctx}.is_archive"))?,
+            None => false,
+        };
+        Ok((auth_pk, seed_pk, iroh_sk.public(), rw, arch, true))
+    } else {
+        Err(format!(
+            "{ctx} ('{name}') has neither 'pubkey_file' nor inline pubkeys; pass --generate-keys for Devnet/staging local key generation"
+        ))
+    }
+}
 
 fn parse_devnet_overrides_toml(
     tbl: &BTreeMap<String, TomlValue>,
@@ -116,7 +291,7 @@ fn parse_string_array(
     Ok(out)
 }
 
-pub(crate) fn run_init_network_cli(args: &InitNetworkArgs) -> Result<InitNetworkManifest, String> {
+pub fn run_ceremony_cli(args: &CeremonyArgs) -> Result<InitNetworkManifest, String> {
     let spec_bytes = read_file_bounded(&args.spec, MAX_NETWORK_SPEC_BYTES, "network spec")?;
     let spec_text = std::str::from_utf8(&spec_bytes)
         .map_err(|e| format!("network spec {} is not valid UTF-8: {e}", args.spec.display()))?;
@@ -273,7 +448,6 @@ pub(crate) fn run_init_network_cli(args: &InitNetworkArgs) -> Result<InitNetwork
     let mathlib_mirrors = parse_string_array(&doc, "mathlib_mirrors")?;
     let default_rpc_urls = parse_string_array(&doc, "default_rpc_urls")?;
 
-    // Resolve `[[nodes]]`
     let nodes_arr = doc
         .get("nodes")
         .ok_or_else(|| "network spec missing [[nodes]] entries".to_string())?
@@ -365,10 +539,8 @@ pub(crate) fn run_init_network_cli(args: &InitNetworkArgs) -> Result<InitNetwork
         });
     }
 
-    // Sort genesis_seeds strictly ascending by `node_id` (`SPEC-01 §5.1`).
     seeds.sort_by_key(GenesisSeed::node_id);
 
-    // Resolve optional `[[goals]]`
     let mut goals: Vec<GenesisGoalEntry> = Vec::new();
     let mut seen_goal_ids = BTreeSet::new();
     if let Some(goals_val) = doc.get("goals") {
@@ -455,7 +627,6 @@ pub(crate) fn run_init_network_cli(args: &InitNetworkArgs) -> Result<InitNetwork
                 }
             };
 
-            // Enforce SPEC-02 canonicalization + static escape screening + GoalStatement presence!
             let canonical_src = canonicalize_lean_source(&raw_src).map_err(|e| {
                 format!("{ctx} ('{goal_id}') Lean source canonicalization failed: {e}")
             })?;
@@ -479,7 +650,6 @@ pub(crate) fn run_init_network_cli(args: &InitNetworkArgs) -> Result<InitNetwork
         }
     }
 
-    // Sort goals strictly ascending by `goal_id` (`SPEC-01 §5.1`).
     goals.sort_by(|a, b| a.goal_id.cmp(&b.goal_id));
     let goal_entries: Vec<(Vec<u8>, Vec<u8>)> = goals
         .iter()

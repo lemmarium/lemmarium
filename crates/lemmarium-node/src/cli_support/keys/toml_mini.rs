@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum TomlValue {
+pub enum TomlValue {
     Str(String),
     Bool(bool),
     Int(u64),
@@ -16,35 +16,35 @@ pub(crate) enum TomlValue {
 }
 
 impl TomlValue {
-    pub(crate) fn as_str(&self, ctx: &str) -> Result<&str, String> {
+    pub fn as_str(&self, ctx: &str) -> Result<&str, String> {
         match self {
             Self::Str(s) => Ok(s.as_str()),
             _ => Err(format!("TOML field '{ctx}' must be a string")),
         }
     }
 
-    pub(crate) fn as_bool(&self, ctx: &str) -> Result<bool, String> {
+    pub fn as_bool(&self, ctx: &str) -> Result<bool, String> {
         match self {
             Self::Bool(b) => Ok(*b),
             _ => Err(format!("TOML field '{ctx}' must be a boolean")),
         }
     }
 
-    pub(crate) fn as_u64(&self, ctx: &str) -> Result<u64, String> {
+    pub fn as_u64(&self, ctx: &str) -> Result<u64, String> {
         match self {
             Self::Int(n) => Ok(*n),
             _ => Err(format!("TOML field '{ctx}' must be a non-negative integer")),
         }
     }
 
-    pub(crate) fn as_array(&self, ctx: &str) -> Result<&[TomlValue], String> {
+    pub fn as_array(&self, ctx: &str) -> Result<&[TomlValue], String> {
         match self {
             Self::Array(a) => Ok(a.as_slice()),
             _ => Err(format!("TOML field '{ctx}' must be an array")),
         }
     }
 
-    pub(crate) fn as_table(&self, ctx: &str) -> Result<&BTreeMap<String, TomlValue>, String> {
+    pub fn as_table(&self, ctx: &str) -> Result<&BTreeMap<String, TomlValue>, String> {
         match self {
             Self::Table(t) => Ok(t),
             _ => Err(format!("TOML field '{ctx}' must be a table")),
@@ -328,7 +328,7 @@ impl<'a> TomlParser<'a> {
     }
 }
 
-pub(crate) fn parse_toml_document(raw: &str) -> Result<BTreeMap<String, TomlValue>, String> {
+pub fn parse_toml_document(raw: &str) -> Result<BTreeMap<String, TomlValue>, String> {
     enum ActiveSection {
         Table(String, BTreeMap<String, TomlValue>),
         ArrayTable(String, BTreeMap<String, TomlValue>),

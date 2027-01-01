@@ -1,23 +1,25 @@
-//! Atomic serialization, self-verification, and manifest generation for `genesis.cbor`,
-//! `genesis.json`, `genesis-goals.cbor.zst`, `bootstrap.toml`, and `network-manifest.json`.
+//! Atomic serialization, self-verification, `SHA256SUMS.txt`, and manifest generation for
+//! `genesis.cbor`, `genesis.json`, `genesis-goals.cbor.zst`, `bootstrap.toml`, and `network-manifest.json`.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
 use lemmarium_crypto::{Hash32, sha256};
-use lemmarium_node::archive::encode_genesis_goals_zstd;
-use lemmarium_node::wal::atomic_write_file;
 use lemmarium_protocol::cbor::{CanonicalCbor, CborValue, encode_cbor};
 use lemmarium_protocol::params::{DevnetOverrides, GenesisConfig, GenesisGoalEntry};
 use lemmarium_protocol::types::Network;
 use serde_json::Value as JsonValue;
 
-use super::super::keys::{
+use crate::archive::encode_genesis_goals_zstd;
+use crate::cli_support::keys::{
     load_bootstrap_config_syntax_only, load_genesis_file, load_genesis_goals_file,
     parse_prefixed_hash32, read_file_bounded,
 };
-use super::{InitNetworkManifest, ResolvedGoalSummary, ResolvedNodeSummary, network_str};
+use crate::cli_support::network_str;
+use crate::wal::atomic_write_file;
+
+use super::{InitNetworkManifest, ResolvedGoalSummary, ResolvedNodeSummary};
 
 fn serialize_devnet_overrides_json(ov: &DevnetOverrides) -> JsonValue {
     let mut map = serde_json::Map::new();
@@ -156,7 +158,7 @@ fn write_bootstrap_toml_file(
 
     // Decouple permanent public bootstrap entrypoints from regular genesis seeds:
     // if at least one node specifies `direct_addrs` (e.g. a single domain entrypoint like
-    // `seed0.devnet.lemmarium.org:9000`), emit ONLY those public entrypoints in `bootstrap.toml`
+    // `seed0.devnet.lemmarium.org:31415`), emit ONLY those public entrypoints in `bootstrap.toml`
     // while keeping ALL genesis seeds in `genesis.json` / `genesis.cbor`! Other nodes join via
     // the entrypoint and automatically discover each other over `/lemmarium/peerdir/1`.
     let has_any_direct_entrypoint = peers.iter().any(|p| !p.direct_addrs.is_empty());
@@ -211,8 +213,9 @@ pub(super) struct NetworkArtifactsInput<'a> {
     pub(super) node_summaries: Vec<ResolvedNodeSummary>,
 }
 
-/// Write `genesis.cbor`, `genesis.json`, `genesis-goals.cbor.zst`, `bootstrap.toml`, and
-/// `network-manifest.json` atomically, then self-verify every artifact via production decoders.
+/// Write `genesis.cbor`, `genesis.json`, `genesis-goals.cbor.zst`, `bootstrap.toml`,
+/// `network-manifest.json`, and `SHA256SUMS.txt` atomically, then self-verify every artifact
+/// via production decoders.
 pub(super) fn write_and_verify_network_artifacts(
     input: NetworkArtifactsInput<'_>,
 ) -> Result<InitNetworkManifest, String> {
@@ -227,7 +230,6 @@ pub(super) fn write_and_verify_network_artifacts(
         node_summaries,
     } = input;
 
-    // Write artifacts atomically
     let genesis_cbor = genesis.encode_canonical();
     let genesis_cbor_path = out_dir.join("genesis.cbor");
     atomic_write_file(&genesis_cbor_path, &genesis_cbor)
@@ -310,7 +312,7 @@ pub(super) fn write_and_verify_network_artifacts(
         seed_count: genesis.genesis_seeds.len(),
         archive_seed_count,
         goal_count: goals.len(),
-        artifacts,
+        artifacts: artifacts.clone(),
         nodes: node_summaries,
         goals: goal_summaries,
     };
@@ -322,9 +324,16 @@ pub(super) fn write_and_verify_network_artifacts(
     atomic_write_file(&manifest_path, &manifest_bytes)
         .map_err(|e| format!("failed to write network-manifest.json: {e}"))?;
 
-    println!(
-        "{}",
-        String::from_utf8_lossy(&manifest_bytes).trim_end()
-    );
+    // Emit canonical `SHA256SUMS.txt` ready for direct Cloudflare R2 upload & `lemmarium-node init` verification!
+    let mut sums_txt = String::new();
+    for (fname, digest) in &artifacts {
+        sums_txt.push_str(&format!("{digest}  {fname}\n"));
+    }
+    let manifest_sha = hex::encode(sha256(&manifest_bytes));
+    sums_txt.push_str(&format!("{manifest_sha}  network-manifest.json\n"));
+    let sums_path = out_dir.join("SHA256SUMS.txt");
+    atomic_write_file(&sums_path, sums_txt.as_bytes())
+        .map_err(|e| format!("failed to write SHA256SUMS.txt: {e}"))?;
+
     Ok(manifest)
 }

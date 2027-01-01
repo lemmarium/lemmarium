@@ -32,6 +32,13 @@ pub(super) fn resolve_admin_token_file(opt: Option<PathBuf>) -> Result<PathBuf, 
     candidates.push(PathBuf::from("/var/lib/lemmarium/data/webui.token"));
     if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
         candidates.push(
+            PathBuf::from(&home)
+                .join(".lemmarium")
+                .join("node")
+                .join("data")
+                .join("webui.token"),
+        );
+        candidates.push(
             PathBuf::from(home)
                 .join(".local")
                 .join("share")

@@ -5,7 +5,7 @@ use std::io::Read;
 use std::path::Path;
 
 use lemmarium_crypto::{AuthPubKey, SeedPubKey};
-use lemmarium_node::archive::{MAX_GENESIS_GOALS_ZSTD_BYTES, decode_genesis_goals_zstd};
+use crate::archive::{MAX_GENESIS_GOALS_ZSTD_BYTES, decode_genesis_goals_zstd};
 use lemmarium_protocol::cbor::{CanonicalCbor, CborValue, decode_strict_cbor};
 use lemmarium_protocol::params::{
     DevnetOverrides, GenesisConfig, GenesisGoalEntry, GenesisSeed, MAX_GENESIS_CBOR_BYTES,
@@ -23,7 +23,7 @@ const MAX_GENESIS_JSON_BYTES: usize = 1024 * 1024;
 /// Load a `GenesisConfig` from EITHER `SPEC-01 §5.1` `genesis.json` OR canonical CBOR `genesis.cbor`,
 /// enforcing the unified `SPEC-01:706` validator (`<= 128 KiB` CBOR, strict production rejection of
 /// ANY `devnet_overrides` key/slot, ascending unique `node_id`, unique `seed_pubkey`, etc.) (`#10`, `#27`, `#40`).
-pub(crate) fn load_genesis_file(path: &Path) -> Result<GenesisConfig, String> {
+pub fn load_genesis_file(path: &Path) -> Result<GenesisConfig, String> {
     let is_json_ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -268,7 +268,7 @@ fn parse_devnet_overrides_json(val: &JsonValue) -> Result<DevnetOverrides, Strin
     })
 }
 
-pub(crate) fn load_genesis_goals_file(path: &Path) -> Result<Vec<GenesisGoalEntry>, String> {
+pub fn load_genesis_goals_file(path: &Path) -> Result<Vec<GenesisGoalEntry>, String> {
     let file =
         fs::File::open(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     let mut compressed = Vec::new();

@@ -3,10 +3,16 @@
 //!
 //! ## Standard Node Home Layout (`--home <DIR>`)
 //!
+//! Strictly separates per-node mutable instance state (`<home>`) from the shared read-only
+//! software/verification runtime (`/opt/lemmarium/` for system installs, or
+//! `~/.local/share/lemmarium-runtime/` for rootless user installs):
+//!
 //! ```text
-//! <home>/
+//! <home>/                         # Default: /var/lib/lemmarium (root) or ~/.lemmarium/node
 //! ├── config/
 //! │   ├── node.json               # Per-node declarative settings (`deny_unknown_fields`)
+//! │   ├── node.env                # Systemd `LEMMARIUM_HOME` pointer
+//! │   ├── node.pub.json           # Exported public-only operator descriptor (zero private keys)
 //! │   ├── genesis.json / .cbor    # Network-locked Genesis (auto-discovered)
 //! │   ├── genesis-goals.cbor.zst  # Optional seed goals (auto-discovered)
 //! │   ├── bootstrap.toml          # Optional bootstrap peers & relay signaling (auto-discovered)
@@ -14,15 +20,13 @@
 //! │   └── recovery_bundle.cbor    # Optional social-recovery bundle (auto-discovered)
 //! ├── keys/
 //! │   └── node.key.json           # 0600 persistent node identity keys
-//! ├── data/
-//! │   ├── state.sqlite            # Chain state DB
-//! │   ├── consensus.wal           # BFT WAL
-//! │   ├── archive/                # Archive DA sectors
-//! │   ├── bundles/                # Exported rolling checkpoint bundles
-//! │   ├── status.json             # Live node metrics snapshot
-//! │   └── webui.token             # 0600 loopback Admin Bearer token
-//! ├── foundation/                 # Optional local Stripped Mathlib foundation
-//! └── harness/                    # Optional local Lean 4.36.0 harness
+//! └── data/
+//!     ├── state.sqlite            # Chain state DB
+//!     ├── consensus.wal           # BFT WAL
+//!     ├── archive/                # Archive DA sectors
+//!     ├── bundles/                # Exported rolling checkpoint bundles
+//!     ├── status.json             # Live node metrics snapshot
+//!     └── webui.token             # 0600 loopback Admin Bearer token
 //! ```
 //!
 //! Strictly separates two parameter domains:
@@ -60,7 +64,42 @@ pub(crate) fn default_p2p_bind() -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 31415)
 }
 
-/// Resolve `--home` -> `$LEMMARIUM_HOME` -> `./lemmarium-home`.
+pub(crate) fn is_effective_root() -> bool {
+    #[cfg(unix)]
+    {
+        std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .is_some_and(|s| s.trim() == "0")
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+pub(crate) fn user_home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Shared read-only runtime root for rootless user installs (`~/.local/share/lemmarium-runtime`).
+pub(crate) fn user_runtime_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|h| {
+            PathBuf::from(h)
+                .join(".local")
+                .join("share")
+                .join("lemmarium-runtime")
+        })
+}
+
+/// Resolve `--home` -> `$LEMMARIUM_HOME` -> `/var/lib/lemmarium` (root) -> `~/.lemmarium/node` (non-root).
 pub(crate) fn resolve_home_dir(cli_home: Option<&Path>) -> PathBuf {
     if let Some(p) = cli_home {
         return p.to_path_buf();
@@ -70,18 +109,22 @@ pub(crate) fn resolve_home_dir(cli_home: Option<&Path>) -> PathBuf {
     {
         return PathBuf::from(env_p.trim());
     }
+    if is_effective_root() {
+        return PathBuf::from("/var/lib/lemmarium");
+    }
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        return PathBuf::from(home).join(".lemmarium").join("node");
+    }
     PathBuf::from("./lemmarium-home")
 }
 
-/// Structured directory layout rooted at `<home>`.
+/// Structured 3-directory node home layout rooted at `<home>` (`config/`, `keys/`, `data/`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NodeHomeLayout {
     pub(crate) home_dir: PathBuf,
     pub(crate) config_dir: PathBuf,
     pub(crate) keys_dir: PathBuf,
     pub(crate) data_dir: PathBuf,
-    pub(crate) foundation_dir: PathBuf,
-    pub(crate) harness_dir: PathBuf,
 }
 
 impl NodeHomeLayout {
@@ -91,8 +134,6 @@ impl NodeHomeLayout {
             config_dir: home_dir.join("config"),
             keys_dir: home_dir.join("keys"),
             data_dir: home_dir.join("data"),
-            foundation_dir: home_dir.join("foundation"),
-            harness_dir: home_dir.join("harness"),
             home_dir,
         }
     }
@@ -142,32 +183,40 @@ impl NodeHomeLayout {
         p.is_file().then_some(p)
     }
 
-    /// Resolve Lean harness directory:
+    /// Resolve shared read-only Lean harness directory:
     /// 1. Explicit `verifier.harness_dir` in `node.json`
-    /// 2. `<home>/harness`
-    /// 3. `$LEMMARIUM_HARNESS_DIR`
-    /// 4. System shared `/opt/lemmarium/harness`
-    /// 5. `./harness` or sibling of executable
+    /// 2. `$LEMMARIUM_HARNESS_DIR`
+    /// 3. System shared `/opt/lemmarium/harness`
+    /// 4. User shared `~/.local/share/lemmarium-runtime/harness`
+    /// 5. Legacy `<home>/harness`, `./harness`, or sibling of executable
     pub(crate) fn resolve_harness_dir(&self, config_override: Option<&Path>) -> PathBuf {
         if let Some(p) = config_override {
             return p.to_path_buf();
-        }
-        if self.harness_dir.join("verifier").join("cli.py").is_file()
-            || self.harness_dir.join("tools").join("doctor.py").is_file()
-        {
-            return self.harness_dir.clone();
         }
         if let Ok(env_p) = std::env::var("LEMMARIUM_HARNESS_DIR")
             && !env_p.trim().is_empty()
         {
             return PathBuf::from(env_p.trim());
         }
+        let is_valid_harness = |p: &Path| {
+            p.join("verifier").join("cli.py").is_file() || p.join("tools").join("doctor.py").is_file()
+        };
         let sys_harness = PathBuf::from("/opt/lemmarium/harness");
-        if sys_harness.join("verifier").join("cli.py").is_file() {
+        if is_valid_harness(&sys_harness) {
             return sys_harness;
         }
+        if let Some(rt) = user_runtime_dir() {
+            let user_harness = rt.join("harness");
+            if is_valid_harness(&user_harness) {
+                return user_harness;
+            }
+        }
+        let legacy_home_harness = self.home_dir.join("harness");
+        if is_valid_harness(&legacy_home_harness) {
+            return legacy_home_harness;
+        }
         let cwd_harness = PathBuf::from("harness");
-        if cwd_harness.join("verifier").join("cli.py").is_file() {
+        if is_valid_harness(&cwd_harness) {
             return cwd_harness;
         }
         if let Ok(exe) = std::env::current_exe()
@@ -180,7 +229,7 @@ impl NodeHomeLayout {
                     .map(|p| p.join("harness"))
                     .unwrap_or_default(),
             ] {
-                if !cand.as_os_str().is_empty() && cand.join("verifier").join("cli.py").is_file() {
+                if !cand.as_os_str().is_empty() && is_valid_harness(&cand) {
                     return cand;
                 }
             }
@@ -188,35 +237,74 @@ impl NodeHomeLayout {
         cwd_harness
     }
 
-    /// Resolve Stripped Mathlib foundation directory:
+    /// Resolve shared read-only Stripped Mathlib foundation directory:
     /// 1. Explicit `verifier.foundation_dir` in `node.json`
-    /// 2. `<home>/foundation` (if directory exists)
-    /// 3. `$LEMMARIUM_FOUNDATION_DIR`
-    /// 4. System shared `/var/lib/lemmarium/foundation` or `~/.local/share/lemmarium/foundation`
+    /// 2. `$LEMMARIUM_FOUNDATION_DIR`
+    /// 3. System shared `/opt/lemmarium/foundation`
+    /// 4. User shared `~/.local/share/lemmarium-runtime/foundation`
+    /// 5. Legacy fallback (`/var/lib/lemmarium/foundation`, `~/.local/share/lemmarium/foundation`, `<home>/foundation`)
     pub(crate) fn resolve_foundation_dir(&self, config_override: Option<&Path>) -> Option<PathBuf> {
         if let Some(p) = config_override {
             return Some(p.to_path_buf());
-        }
-        if self.foundation_dir.is_dir() {
-            return Some(self.foundation_dir.clone());
         }
         if let Ok(env_p) = std::env::var("LEMMARIUM_FOUNDATION_DIR")
             && !env_p.trim().is_empty()
         {
             return Some(PathBuf::from(env_p.trim()));
         }
-        let sys_f = PathBuf::from("/var/lib/lemmarium/foundation");
-        if sys_f.is_dir() {
-            return Some(sys_f);
+        let opt_f = PathBuf::from("/opt/lemmarium/foundation");
+        if opt_f.is_dir() {
+            return Some(opt_f);
+        }
+        if let Some(rt) = user_runtime_dir() {
+            let user_rt_f = rt.join("foundation");
+            if user_rt_f.is_dir() {
+                return Some(user_rt_f);
+            }
+        }
+        let legacy_home_f = self.home_dir.join("foundation");
+        if legacy_home_f.is_dir() {
+            return Some(legacy_home_f);
+        }
+        let legacy_sys_f = PathBuf::from("/var/lib/lemmarium/foundation");
+        if legacy_sys_f.is_dir() {
+            return Some(legacy_sys_f);
         }
         if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-            let user_f = PathBuf::from(home)
+            let legacy_user_f = PathBuf::from(home)
                 .join(".local")
                 .join("share")
                 .join("lemmarium")
                 .join("foundation");
-            if user_f.is_dir() {
-                return Some(user_f);
+            if legacy_user_f.is_dir() {
+                return Some(legacy_user_f);
+            }
+        }
+        None
+    }
+
+    /// Resolve shared read-only Lean 4.36.0 `lean` binary:
+    /// 1. Explicit `--lean-bin`
+    /// 2. `$LEMMARIUM_LEAN_BIN`
+    /// 3. System shared `/opt/lemmarium/lean-v4.36.0/bin/lean`
+    /// 4. User shared `~/.local/share/lemmarium-runtime/lean-v4.36.0/bin/lean`
+    pub(crate) fn resolve_lean_bin(&self, cli_override: Option<&Path>) -> Option<PathBuf> {
+        if let Some(p) = cli_override {
+            return Some(p.to_path_buf());
+        }
+        if let Ok(env_p) = std::env::var("LEMMARIUM_LEAN_BIN")
+            && !env_p.trim().is_empty()
+        {
+            return Some(PathBuf::from(env_p.trim()));
+        }
+        let opt_lean = PathBuf::from("/opt/lemmarium/lean-v4.36.0/bin/lean");
+        if opt_lean.is_file() {
+            return Some(opt_lean);
+        }
+        if let Some(rt) = user_runtime_dir() {
+            let user_lean = rt.join("lean-v4.36.0").join("bin").join("lean");
+            if user_lean.is_file() {
+                return Some(user_lean);
             }
         }
         None
@@ -657,7 +745,7 @@ pub(crate) struct ConfigArgs {
 pub(crate) enum ConfigAction {
     /// Generate a starter `<home>/config/node.json` configuration file
     Init {
-        /// Node home directory (defaults to `$LEMMARIUM_HOME` or `./lemmarium-home`)
+        /// Node home directory (defaults to `$LEMMARIUM_HOME`, `/var/lib/lemmarium` for root, or `~/.lemmarium/node`)
         #[arg(long)]
         home: Option<PathBuf>,
         /// Target network profile (`devnet`, `testnet`, `mainnet`)
@@ -672,7 +760,7 @@ pub(crate) enum ConfigAction {
     },
     /// Show the effective merged configuration & discovered layout for `<home>` as pretty JSON
     Show {
-        /// Node home directory (defaults to `$LEMMARIUM_HOME` or `./lemmarium-home`)
+        /// Node home directory (defaults to `$LEMMARIUM_HOME`, `/var/lib/lemmarium` for root, or `~/.lemmarium/node`)
         #[arg(long)]
         home: Option<PathBuf>,
     },

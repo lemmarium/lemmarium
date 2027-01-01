@@ -6,7 +6,7 @@ use std::path::Path;
 use iroh::address_lookup::memory::MemoryLookup;
 use iroh::{EndpointAddr, EndpointId, RelayMode, RelayUrl, TransportAddr};
 use lemmarium_crypto::NodeId;
-use lemmarium_node::p2p::peer_dir::{MAX_DIRECT_ADDRS, direct_ip_addr_priority};
+use crate::p2p::peer_dir::{MAX_DIRECT_ADDRS, direct_ip_addr_priority};
 
 use super::toml_mini::parse_toml_document;
 use super::{parse_prefixed_hash32, read_file_bounded};
@@ -14,15 +14,15 @@ use super::{parse_prefixed_hash32, read_file_bounded};
 const MAX_BOOTSTRAP_FILE_BYTES: usize = 256 * 1024;
 
 /// Parsed bootstrap peer directory + `SPEC-01 §5.3` relay hole-punching signaling policy (`#10`).
-pub(crate) struct BootstrapConfig {
-    pub(crate) peers: Vec<(NodeId, EndpointId)>,
-    pub(crate) lookup: MemoryLookup,
-    pub(crate) iroh_relays: Vec<RelayUrl>,
-    pub(crate) allow_public_iroh_relays: bool,
+pub struct BootstrapConfig {
+    pub peers: Vec<(NodeId, EndpointId)>,
+    pub lookup: MemoryLookup,
+    pub iroh_relays: Vec<RelayUrl>,
+    pub allow_public_iroh_relays: bool,
 }
 
 impl BootstrapConfig {
-    pub(crate) fn empty() -> Self {
+    pub fn empty() -> Self {
         Self {
             peers: Vec::new(),
             lookup: MemoryLookup::new(),
@@ -31,7 +31,7 @@ impl BootstrapConfig {
         }
     }
 
-    pub(crate) fn relay_mode(&self) -> RelayMode {
+    pub fn relay_mode(&self) -> RelayMode {
         if !self.iroh_relays.is_empty() {
             RelayMode::custom(self.iroh_relays.clone())
         } else if self.allow_public_iroh_relays {
@@ -41,7 +41,7 @@ impl BootstrapConfig {
         }
     }
 
-    pub(crate) fn is_isolated(&self) -> bool {
+    pub fn is_isolated(&self) -> bool {
         self.peers.is_empty() && self.iroh_relays.is_empty() && !self.allow_public_iroh_relays
     }
 }
@@ -51,7 +51,7 @@ impl BootstrapConfig {
 /// (e.g. `seed0.devnet.lemmarium.org:31415`, port `1..=65535`).
 ///
 /// Returns the canonical normalized address string (lowercase DNS hostname or normalized `SocketAddr`).
-pub(crate) fn validate_bootstrap_addr_str(raw: &str, field: &str) -> Result<String, String> {
+pub fn validate_bootstrap_addr_str(raw: &str, field: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 255 {
         return Err(format!(
@@ -159,13 +159,13 @@ fn resolve_bootstrap_addr_str(raw: &str, field: &str) -> Result<Vec<SocketAddr>,
 /// Load bootstrap configuration from canonical `SPEC-01 §5.3` `bootstrap.toml` (multi-address
 /// `bootstrap_peers[].direct_addrs` accepting `IP:PORT` or DNS `hostname:PORT`, `iroh_relays`,
 /// `allow_public_iroh_relays`) (`#10`).
-pub(crate) fn load_bootstrap_config(path: &Path) -> Result<BootstrapConfig, String> {
+pub fn load_bootstrap_config(path: &Path) -> Result<BootstrapConfig, String> {
     load_bootstrap_config_with_options(path, true)
 }
 
 /// Validate a `bootstrap.toml` file strictly for schema and address syntax without
 /// requiring live external DNS resolution (used by `lemmarium-node init-network` offline self-check).
-pub(crate) fn load_bootstrap_config_syntax_only(path: &Path) -> Result<BootstrapConfig, String> {
+pub fn load_bootstrap_config_syntax_only(path: &Path) -> Result<BootstrapConfig, String> {
     load_bootstrap_config_with_options(path, false)
 }
 

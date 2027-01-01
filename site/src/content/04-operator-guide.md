@@ -23,47 +23,46 @@
 
 ---
 
-## 2. 一键装机、下载底座与全套离线自检（推荐）
+## 2. 安装只读共享运行环境（`install-node.sh`）
 
 面向 **Linux `x86_64`** 验证节点与归档节点（脚本源码托管于 GitHub [`deploy/scripts/install-node.sh`](https://github.com/lemmarium/lemmarium/blob/main/deploy/scripts/install-node.sh)，发版 CI 自动同步至 R2）：
 
 ```bash
-# 生产服务器系统级安装（自动装依赖/放行 UDP 31415/拉取校验二进制 + Lean 4.36.0 + R2 底座 + 生成 0600 身份 + 跑 doctor --bench）
+# 生产服务器系统级安装：仅装只读二进制 (/usr/local/bin) 与共享验证底座 (/opt/lemmarium/{lean-v4.36.0, harness, foundation}) + systemd 模板
 curl -sSfL https://r2.lemmarium.org/install-node.sh | sudo sh
 
-# 归档节点（建议 16 GiB RAM）加 --archive：
-curl -sSfL https://r2.lemmarium.org/install-node.sh | sudo sh -s -- --archive
-
-# 非 root / WSL2 用户模式（去掉 sudo）：
+# 非 root / WSL2 用户模式（装入 ~/.local/bin 与 ~/.local/share/lemmarium-runtime/）：
 curl -sSfL https://r2.lemmarium.org/install-node.sh | sh
 ```
 
-> **安全边界**：`install-node.sh` 只完成本地环境准备、私钥生成（绝不出本机）与全套离线 `doctor --bench` 自检（须看到 **`Result: READY`** 且单核速度 **`≤ 2,449 ms/CU`**），**不会自动并网或启动服务**。
-> - 如果你是**创世阶段 Core Dev**，此时即可把导出的公开身份文件 `/var/lib/lemmarium/config/node.pub.json`（零私钥）发给协调方参与创世。
-> - 如果是从源码编译的开发者，可运行 `cargo build --release --locked --bin lemmarium-node --bin lemmarium-cli` 后执行 `sudo bash deploy/scripts/install-node.sh --from-source .`。
+> **三层清晰解耦**：`install-node.sh` **只装只读软件与共享底座，绝不碰 `<home>`、不生密钥、不写 `node.json`、也不启动任何服务**。
+> - 从源码编译的开发者，运行 `cargo build --release --locked --bin lemmarium-node --bin lemmarium-cli --bin lemmascan` 后执行 `sudo bash deploy/scripts/install-node.sh --from-source .`。
 
 ---
 
-## 3. 手动并网启动（`lemmarium-node join`）
+## 3. 初始化节点实例、体检并启动（`lemmarium-node init` + `doctor` + `systemd`）
 
-确认 `doctor --bench` 通过后，由你手动调用 `lemmarium-node join` 并网（自动发现已安装的底座 / Lean / harness 与密钥；若本地尚未放置创世文件，自动从 `https://r2.lemmarium.org/networks/<network>/` 拉取并核验 `SHA256SUMS.txt` 与网络身份）：
+### 3.1 单命令初始化 `<home>`（`config/`、`keys/`、`data/`）
+
+`lemmarium-node init` 创建干净的 3 目录 `<home>`（root 默认 `/var/lib/lemmarium`，非 root 默认 `~/.lemmarium/node`），自动从 `https://r2.lemmarium.org/networks/<network>/`（或本地 `--genesis-dir`）拉取并校验 `SHA256SUMS.txt` 与公开创世，生成 `<home>/config/node.json`，保留已有或新建 `0600` `<home>/keys/node.key.json`，并导出零私钥 `<home>/config/node.pub.json`（**不自动启动**）：
 
 ```bash
-# 前台运行（默认 devnet；归档节点加 --archive；主网加 --network mainnet）
-sudo lemmarium-node join
-
-# 或交由 systemd 后台常驻运行（推荐生产服务器）
-sudo lemmarium-node join --daemon          # Archive DA 加 --archive
-
-# 若使用本地自定义创世目录（例如离线创世包或自建测试网）：
-sudo lemmarium-node join --genesis-dir ./genesis --daemon
+# 加入官方 Devnet（Archive DA 节点加 --archive；主网加 --network mainnet；离线创世加 --genesis-dir ./public）
+sudo lemmarium-node init --network devnet
 ```
 
-查看日志与随时离线复验 Mathlib 底座完整性：
+### 3.2 离线体检与正式启动
 
 ```bash
+# 自动发现 /opt/lemmarium/{lean-v4.36.0, harness, foundation}，须看到 Result: READY 且单核 ≤ 2,449 ms/CU
+sudo lemmarium-node doctor --bench
+
+# 体检通过后启动常驻服务（或直接前台运行 `sudo lemmarium-node --home /var/lib/lemmarium`）
+sudo systemctl enable --now lemmarium-node
 sudo journalctl -u lemmarium-node -f
-python3 /var/lib/lemmarium/harness/tools/install_foundation.py --verify-only --dest /var/lib/lemmarium/foundation
+
+# 随时离线复验共享 Mathlib 底座完整性：
+python3 /opt/lemmarium/harness/tools/install_foundation.py --verify-only --dest /opt/lemmarium/foundation
 ```
 
 ### 日常健康巡检

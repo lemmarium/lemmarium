@@ -18,7 +18,7 @@ const MAX_RECOVERY_TOML_BYTES: usize = 512 * 1024;
 const MAX_RECOVERY_BUNDLE_CBOR_BYTES: usize = 4 * 1024 * 1024;
 
 /// Load a `SPEC-04 §4.2` 6-field social-recovery `recovery.toml` file (`#09`).
-pub(crate) fn load_recovery_toml(path: &Path) -> Result<RecoveryTuple, String> {
+pub fn load_recovery_toml(path: &Path) -> Result<RecoveryTuple, String> {
     let raw_bytes = read_file_bounded(path, MAX_RECOVERY_TOML_BYTES, "recovery.toml")?;
     let raw = std::str::from_utf8(&raw_bytes)
         .map_err(|e| format!("recovery.toml {} is not valid UTF-8: {e}", path.display()))?;
@@ -153,7 +153,7 @@ fn parse_recovery_toml(raw: &str) -> Result<RecoveryTuple, String> {
 }
 
 /// Load a `SPEC-01 §3.3` canonical CBOR `recovery_bundle.cbor` (`Vec<RecoveryTuple>`) (`#09`).
-pub(crate) fn load_recovery_bundle(path: &Path) -> Result<Vec<RecoveryTuple>, String> {
+pub fn load_recovery_bundle(path: &Path) -> Result<Vec<RecoveryTuple>, String> {
     let raw = read_file_bounded(path, MAX_RECOVERY_BUNDLE_CBOR_BYTES, "recovery_bundle.cbor")?;
     let cv = decode_strict_cbor(&raw)
         .map_err(|e| format!("invalid recovery_bundle.cbor {}: {e:?}", path.display()))?;

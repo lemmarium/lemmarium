@@ -36,14 +36,14 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Build release binaries
-        run: cargo build --release --locked --bin lemmarium-node --bin lemmarium-cli --bin lemmascan
+        run: cargo build --release --locked --bin lemmarium-node --bin lemmarium-genesis --bin lemmarium-cli --bin lemmascan
 
-      - name: Package node & standalone CLI archives
+      - name: Package node, coordinator genesis tool & standalone CLI archives
         run: |
           TAG="${{ steps.meta.outputs.tag }}"
           mkdir -p dist
 
-          # 1. Full node bundle (`install-node.sh`)
+          # 1. Full node bundle (`install-node.sh` — regular operators only; does NOT bundle `lemmarium-genesis`)
           NODE_STAGE="lemmarium-node-${TAG}-x86_64-linux"
           mkdir -p "${NODE_STAGE}/bin"
           cp target/release/lemmarium-node target/release/lemmarium-cli target/release/lemmascan "${NODE_STAGE}/bin/"
@@ -54,7 +54,14 @@ jobs:
           cp -a deploy "${NODE_STAGE}/deploy"
           tar --use-compress-program="zstd -T0 -19" -cf "dist/lemmarium-node-${TAG}-x86_64-linux.tar.zst" "${NODE_STAGE}"
 
-          # 2. Standalone researcher CLI bundle (`install-cli.sh`)
+          # 2. Standalone coordinator genesis & ceremony tool (`lemmarium-genesis`)
+          GEN_STAGE="lemmarium-genesis-${TAG}-x86_64-linux"
+          mkdir -p "${GEN_STAGE}"
+          cp target/release/lemmarium-genesis "${GEN_STAGE}/lemmarium-genesis"
+          chmod 0755 "${GEN_STAGE}/lemmarium-genesis"
+          tar -czf "dist/lemmarium-genesis-${TAG}-x86_64-linux.tar.gz" "${GEN_STAGE}"
+
+          # 3. Standalone researcher CLI bundle (`install-cli.sh`)
           CLI_STAGE="lemmarium-cli-${TAG}-x86_64-linux"
           mkdir -p "${CLI_STAGE}"
           cp target/release/lemmarium-cli "${CLI_STAGE}/lemmarium-cli"

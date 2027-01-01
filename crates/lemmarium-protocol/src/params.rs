@@ -186,12 +186,14 @@ impl ProtocolParams {
         }
     }
 
-    /// Devnet V1 defaults (same base as Mainnet except `export_profile = 1 [SLIM_ROUTE_C]`,
-    /// `seal_grace_blocks = 2`).
+    /// Devnet V1 defaults: strictly aligned with Mainnet V1 (`export_profile = 0 [PROP_ONLY]`,
+    /// `seal_grace_blocks = 10`, `block_duration_sec = 60`, `earned_bond_floor_lemma = 25 QED`,
+    /// etc.), differing ONLY in the shorter 1-hour epoch (`blocks_per_epoch = 60`).
+    /// Single-node bootstrap or custom test cadence is opted into explicitly via genesis
+    /// `devnet_overrides`.
     pub fn devnet_v1() -> Self {
         let mut p = Self::mainnet_v1();
-        p.export_profile = EXPORT_PROFILE_SLIM_ROUTE_C;
-        p.seal_grace_blocks = 2;
+        p.blocks_per_epoch = 60;
         p
     }
 
@@ -1085,6 +1087,28 @@ mod tests {
         assert_eq!(GenesisConfig::decode_canonical_checked(&raw7).unwrap(), gen7);
         let p7 = gen7.derive_protocol_params().unwrap();
         assert_eq!(p7, ProtocolParams::devnet_v1());
+        assert_eq!(p7.block_duration_sec, 60);
+        assert_eq!(p7.blocks_per_epoch, 60);
+        assert_eq!(p7.export_profile, EXPORT_PROFILE_PROP_ONLY);
+        assert_eq!(p7.seal_grace_blocks, 10);
+        assert_eq!(p7.earned_bond_floor_lemma, MIN_EARNED_BOND_FLOOR_LEMMA);
+        assert!(!p7.allow_single_node_bootstrap);
+        // Verify Devnet base differs from Mainnet/Testnet ONLY in `blocks_per_epoch` (60 vs 1440)
+        let mut expected_devnet_from_mainnet = ProtocolParams::mainnet_v1();
+        expected_devnet_from_mainnet.blocks_per_epoch = 60;
+        assert_eq!(p7, expected_devnet_from_mainnet);
+
+        // Verify Testnet and Mainnet derive 100% identical Mainnet V1 params (60s block, 1440 blocks/epoch)
+        for prod in [Network::Mainnet, Network::Testnet] {
+            let g_prod = GenesisConfig {
+                network: prod,
+                ..gen7.clone()
+            };
+            let p_prod = g_prod.derive_protocol_params().unwrap();
+            assert_eq!(p_prod, ProtocolParams::mainnet_v1());
+            assert_eq!(p_prod.block_duration_sec, 60);
+            assert_eq!(p_prod.blocks_per_epoch, 1_440);
+        }
 
         // 8-slot Devnet roundtrip & derived params (including reward_bucket_blocks = 1 when epoch < 60)
         let ov = DevnetOverrides {

@@ -22,6 +22,7 @@ DEFAULT_HARNESS_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)/harness"
 NODE_BIN="${1:-${HOME}/lmr_wsl_target/debug/lemmarium-node}"
 CLI_BIN="${2:-${HOME}/lmr_wsl_target/debug/lemmarium-cli}"
 HARNESS_DIR="${3:-${LEMMARIUM_HARNESS_DIR:-${DEFAULT_HARNESS_DIR}}}"
+GENESIS_BIN="${4:-$(dirname "$NODE_BIN")/lemmarium-genesis}"
 
 RPC_PORT=18545
 ADMIN_PORT=18546
@@ -45,18 +46,43 @@ cleanup() {
 }
 trap cleanup EXIT
 
-for bin in "$NODE_BIN" "$CLI_BIN"; do
+for bin in "$NODE_BIN" "$CLI_BIN" "$GENESIS_BIN"; do
     if [[ ! -x "$bin" ]]; then
         echo "ERROR: executable not found: $bin" >&2
         exit 1
     fi
 done
 
-mkdir -p "$WORK_DIR/node_home/config" "$WORK_DIR/proofs" "$WORK_DIR/catalog"
+mkdir -p "$WORK_DIR/goals" "$WORK_DIR/node_home/keys" "$WORK_DIR/proofs" "$WORK_DIR/catalog"
+cat > "$WORK_DIR/goals/welcome.lean" <<'EOF'
+module
+@[expose] public def GoalStatement : Prop := True
+EOF
+
+echo "[E2E-LEAN] 0. Generating fast 2s 1-node Devnet genesis via lemmarium-genesis & initializing node_home..."
+"$GENESIS_BIN" devnet \
+    --entrypoint "127.0.0.1:31415" \
+    --nodes 1 \
+    --archives 1 \
+    --block-time 2 \
+    --epoch-blocks 60 \
+    --no-public-relays \
+    --goals-dir "$WORK_DIR/goals" \
+    --out "$WORK_DIR/devnet-out" >/dev/null
+"$GENESIS_BIN" verify "$WORK_DIR/devnet-out/public" >/dev/null
+cp "$WORK_DIR/devnet-out/keys/seed-0.key.json" "$WORK_DIR/node_home/keys/node.key.json"
+chmod 0600 "$WORK_DIR/node_home/keys/node.key.json"
+"$NODE_BIN" init \
+    --home "$WORK_DIR/node_home" \
+    --network devnet \
+    --archive \
+    --genesis-dir "$WORK_DIR/devnet-out/public" >/dev/null
 
 cat > "$WORK_DIR/node_home/config/node.json" <<EOF
 {
+  "network": "devnet",
   "storage_mode": "archive",
+  "preflight": false,
   "listen": {
     "p2p_udp": "127.0.0.1:0",
     "rpc": "127.0.0.1:${RPC_PORT}",
@@ -80,10 +106,9 @@ cat > "$WORK_DIR/node_home/config/node.json" <<EOF
 }
 EOF
 
-echo "[E2E-LEAN] 1. Booting real lemmarium-node (--home node_home --devnet-single-node)..."
+echo "[E2E-LEAN] 1. Booting real lemmarium-node (--home node_home)..."
 "$NODE_BIN" \
     --home "$WORK_DIR/node_home" \
-    --devnet-single-node \
     >"$WORK_DIR/node.stdout.log" 2>"$WORK_DIR/node.stderr.log" &
 NODE_PID=$!
 

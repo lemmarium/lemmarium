@@ -22,8 +22,8 @@ use super::{Cli, NetworkArg, VerifierBackendArg};
 /// CLI arguments for `lemmarium-node doctor`.
 #[derive(Args, Debug, Clone)]
 pub(crate) struct DoctorArgs {
-    /// Structured node home directory (`config/node.json`, `data/`, `foundation/`, `harness/`;
-    /// defaults to `$LEMMARIUM_HOME` or `./lemmarium-home`)
+    /// Structured node home directory (`config/node.json`, `keys/`, `data/`;
+    /// defaults to `$LEMMARIUM_HOME`, `/var/lib/lemmarium` for root, or `~/.lemmarium/node`)
     #[arg(long)]
     pub(crate) home: Option<PathBuf>,
 
@@ -441,7 +441,7 @@ fn run_harness_doctor(spec: &DoctorSpec, net: Network) -> (Vec<CheckItem>, Optio
                     doctor_py.display()
                 ),
                 true,
-                Some("Place harness at <home>/harness, set verifier.harness_dir in config/node.json, or set LEMMARIUM_HARNESS_DIR.".into()),
+                Some("Install shared runtime via install-node.sh (/opt/lemmarium/harness), set verifier.harness_dir in config/node.json, or set LEMMARIUM_HARNESS_DIR.".into()),
                 None,
             )],
             None,
@@ -470,7 +470,7 @@ fn run_harness_doctor(spec: &DoctorSpec, net: Network) -> (Vec<CheckItem>, Optio
     if let Some(fdir) = spec.layout.resolve_foundation_dir(spec.foundation_dir.as_deref()) {
         cmd.arg("--foundation-dir").arg(fdir);
     }
-    if let Some(lbin) = &spec.lean_bin {
+    if let Some(lbin) = spec.layout.resolve_lean_bin(spec.lean_bin.as_deref()) {
         cmd.arg("--lean-bin").arg(lbin);
     }
 

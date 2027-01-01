@@ -15,25 +15,25 @@ use std::path::Path;
 
 use iroh::SecretKey;
 use lemmarium_crypto::{AuthKeypair, BlsSecretKey, Hash32, SIG_ALG_ED25519, SIG_ALG_ML_DSA_44};
-use lemmarium_node::admin::{
+use crate::admin::{
     verify_restricted_file_permissions, write_restricted_file, zeroize_bytes,
 };
-use lemmarium_node::rpc::strict_json::parse_hash32_str;
+use crate::rpc::strict_json::parse_hash32_str;
 use lemmarium_protocol::types::Network;
 use serde::{Deserialize, Serialize};
 
 use super::KeyAlgArg;
 
-pub(crate) use self::bootstrap::{
+pub use self::bootstrap::{
     BootstrapConfig, load_bootstrap_config, load_bootstrap_config_syntax_only,
     validate_bootstrap_addr_str,
 };
-pub(crate) use self::genesis::{load_genesis_file, load_genesis_goals_file};
-pub(crate) use self::recovery::{load_recovery_bundle, load_recovery_toml};
-pub(crate) use self::toml_mini::{TomlValue, parse_toml_document};
+pub use self::genesis::{load_genesis_file, load_genesis_goals_file};
+pub use self::recovery::{load_recovery_bundle, load_recovery_toml};
+pub use self::toml_mini::{TomlValue, parse_toml_document};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-pub(crate) struct NodeKeyFile {
+pub struct NodeKeyFile {
     version: u8,
     alg: String,
     alg_id: u8,
@@ -55,7 +55,7 @@ impl Drop for NodeKeyFile {
     }
 }
 
-pub(crate) fn load_or_create_node_keys(
+pub fn load_or_create_node_keys(
     data_dir: &Path,
     alg: KeyAlgArg,
 ) -> Result<(AuthKeypair, BlsSecretKey, SecretKey), String> {
@@ -191,7 +191,7 @@ pub(crate) fn load_or_create_node_keys(
     Ok((auth, bls, iroh_sk))
 }
 
-pub(crate) fn read_file_bounded(path: &Path, max_bytes: usize, label: &str) -> Result<Vec<u8>, String> {
+pub fn read_file_bounded(path: &Path, max_bytes: usize, label: &str) -> Result<Vec<u8>, String> {
     let file =
         fs::File::open(path).map_err(|e| format!("failed to read {label} {}: {e}", path.display()))?;
     let mut buf = Vec::new();
@@ -207,7 +207,7 @@ pub(crate) fn read_file_bounded(path: &Path, max_bytes: usize, label: &str) -> R
     Ok(buf)
 }
 
-pub(crate) fn parse_prefixed_hash32(raw: &str, field: &str) -> Result<Hash32, String> {
+pub fn parse_prefixed_hash32(raw: &str, field: &str) -> Result<Hash32, String> {
     let trimmed = raw.trim();
     let stripped = trimmed
         .strip_prefix("sha256:")
@@ -216,7 +216,7 @@ pub(crate) fn parse_prefixed_hash32(raw: &str, field: &str) -> Result<Hash32, St
     parse_hash32_str(stripped, field)
 }
 
-pub(crate) fn parse_hex_bytes(raw: &str, field: &str) -> Result<Vec<u8>, String> {
+pub fn parse_hex_bytes(raw: &str, field: &str) -> Result<Vec<u8>, String> {
     let trimmed = raw.trim();
     let stripped = trimmed
         .strip_prefix("0x")
@@ -225,7 +225,7 @@ pub(crate) fn parse_hex_bytes(raw: &str, field: &str) -> Result<Vec<u8>, String>
     hex::decode(stripped).map_err(|e| format!("invalid hex in {field}: {e}"))
 }
 
-pub(crate) fn parse_network_str(s: &str, field: &str) -> Result<Network, String> {
+pub fn parse_network_str(s: &str, field: &str) -> Result<Network, String> {
     match s.trim().to_ascii_lowercase().as_str() {
         "mainnet" => Ok(Network::Mainnet),
         "testnet" => Ok(Network::Testnet),
@@ -236,7 +236,7 @@ pub(crate) fn parse_network_str(s: &str, field: &str) -> Result<Network, String>
     }
 }
 
-pub(crate) fn parse_network_u64(v: u64, field: &str) -> Result<Network, String> {
+pub fn parse_network_u64(v: u64, field: &str) -> Result<Network, String> {
     match v {
         1 => Ok(Network::Mainnet),
         2 => Ok(Network::Testnet),

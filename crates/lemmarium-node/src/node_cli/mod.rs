@@ -3,15 +3,15 @@
 pub(crate) mod cluster;
 pub(crate) mod config;
 pub(crate) mod doctor;
-pub(crate) mod init_network;
-pub(crate) mod join;
-pub(crate) mod keys;
+pub(crate) mod init;
+pub(crate) mod keygen;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use lemmarium_crypto::{Hash32, WalletId};
+pub(crate) use lemmarium_node::cli_support::KeyAlgArg;
 use lemmarium_node::rpc::strict_json::parse_hash32_str;
 use lemmarium_protocol::snapshot::MAX_SNAPSHOT_CHUNK_BYTES;
 use lemmarium_protocol::types::Network;
@@ -58,13 +58,6 @@ pub(crate) enum SyncModeArg {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub(crate) enum KeyAlgArg {
-    Mldsa44,
-    Ed25519,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
 pub(crate) enum VerifierBackendArg {
     Mock,
     Sandbox,
@@ -74,18 +67,14 @@ pub(crate) enum VerifierBackendArg {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum NodeCommand {
+    /// Initialize `<home>` (`config/`, `keys/`, `data/`): fetch & verify public genesis, write `node.json`, ensure `0600` keys & export `node.pub.json`
+    Init(init::InitArgs),
     /// Generate or inspect `<home>/config/node.json` configuration (`init`, `show`)
     Config(config::ConfigArgs),
     /// Verify host hardware, Linux bwrap+seccomp/cgroup v2 sandbox, Lean 4.36.0 & Stripped Mathlib readiness
     Doctor(doctor::DoctorArgs),
-    /// Generate or inspect persistent 0600 `<home>/keys/node.key.json` and export public ceremony descriptor
-    Keygen(init_network::KeygenArgs),
-    /// Generate verified SPEC-01 genesis.cbor, genesis.json, genesis-goals.cbor.zst, and bootstrap.toml
-    InitNetwork(init_network::InitNetworkArgs),
-    /// One-line Devnet ceremony: auto-generates 4-node genesis, single-entrypoint bootstrap.toml, and separated 0600 keys/
-    InitDevnet(init_network::InitDevnetArgs),
-    /// Manually join a Lemmarium network into `<home>` (auto-fetches verified public genesis from r2.lemmarium.org if missing)
-    Join(join::JoinArgs),
+    /// Generate or inspect persistent `0600` `<home>/keys/node.key.json` and export public ceremony descriptor
+    Keygen(keygen::KeygenArgs),
     /// Internal multi-process WAN cluster benchmark runner (`scripts/wsl_netns_*wan_stress.sh`)
     #[command(hide = true)]
     Cluster(cluster::ClusterArgs),
@@ -98,12 +87,12 @@ pub(crate) enum NodeCommand {
     about = "Lemmarium consensus, Archive DA, Public JSON-RPC 2.0 / WS, and Local Admin node daemon"
 )]
 pub(crate) struct Cli {
-    /// Optional operator utility subcommand (`join`, `config`, `doctor`, `keygen`, `init-devnet`, `init-network`)
+    /// Optional operator utility subcommand (`init`, `config`, `doctor`, `keygen`)
     #[command(subcommand)]
     pub(crate) command: Option<NodeCommand>,
 
-    /// Structured node home directory (`config/`, `keys/`, `data/`, `foundation/`, `harness/`;
-    /// defaults to `$LEMMARIUM_HOME` or `./lemmarium-home`)
+    /// Structured node home directory (`config/`, `keys/`, `data/`;
+    /// defaults to `$LEMMARIUM_HOME`, `/var/lib/lemmarium` for root, or `~/.lemmarium/node`)
     #[arg(long)]
     pub(crate) home: Option<PathBuf>,
 
@@ -115,7 +104,7 @@ pub(crate) struct Cli {
     #[arg(long)]
     pub(crate) archive: bool,
 
-    /// Boot an immediate standalone 1-node Devnet (`allow_single_node_bootstrap = true`, `block_duration_sec = 2`, persisted into `<home>/config/genesis.cbor`)
+    /// Boot an immediate standalone 1-node Devnet (`allow_single_node_bootstrap = true`, `block_duration_sec = 60`, `blocks_per_epoch = 60`, persisted into `<home>/config/genesis.cbor`)
     #[arg(long)]
     pub(crate) devnet_single_node: bool,
 
@@ -552,6 +541,14 @@ mod tests {
             assert!(
                 Cli::try_parse_from(["lemmarium-node", removed, "1"]).is_err(),
                 "removed flag '{removed}' must no longer be accepted on top-level CLI"
+            );
+        }
+
+        // Decoupled coordinator subcommands & legacy `join` MUST no longer exist on `lemmarium-node`
+        for removed_sub in ["init-devnet", "init-network", "join"] {
+            assert!(
+                Cli::try_parse_from(["lemmarium-node", removed_sub]).is_err(),
+                "removed subcommand '{removed_sub}' must no longer be accepted on lemmarium-node"
             );
         }
 
