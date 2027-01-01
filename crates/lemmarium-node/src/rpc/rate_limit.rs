@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use axum::http::HeaderMap;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -100,13 +101,33 @@ impl ConnTracker {
         }
     }
 
+    /// TCP accept-layer connection limiter (`I3`):
+    /// - Non-loopback TCP peers are strictly capped at `max_per_ip`.
+    /// - Loopback TCP peers (trusted local reverse proxy such as Caddy) are capped at `max_global`
+    ///   so proxied clients are never bottlenecked under a single 16-connection loopback bucket;
+    ///   per-real-client-IP concurrency (`max_per_ip`) is enforced via [`Self::try_acquire_per_client`].
     pub(super) fn try_acquire(&self, ip: IpAddr) -> Option<ConnGuard> {
+        let effective_per_ip = if is_loopback_ip(ip) {
+            self.max_global
+        } else {
+            self.max_per_ip
+        };
+        self.try_acquire_with_cap(ip, effective_per_ip)
+    }
+
+    /// Strict per-real-client-IP concurrency limiter (`I3`), always enforcing `max_per_ip`
+    /// regardless of whether the resolved client IP is loopback or public.
+    pub(super) fn try_acquire_per_client(&self, ip: IpAddr) -> Option<ConnGuard> {
+        self.try_acquire_with_cap(ip, self.max_per_ip)
+    }
+
+    fn try_acquire_with_cap(&self, ip: IpAddr, per_ip_cap: usize) -> Option<ConnGuard> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.total >= self.max_global {
             return None;
         }
         let per_ip = guard.per_ip.get(&ip).copied().unwrap_or(0);
-        if per_ip >= self.max_per_ip {
+        if per_ip >= per_ip_cap {
             return None;
         }
         guard.total += 1;
@@ -300,6 +321,46 @@ impl BoundedTcpListener {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PeerConnInfo(pub(crate) SocketAddr);
+
+fn is_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+/// Derive the effective real client IP for rate-limiting and per-IP concurrency tracking (`I3`).
+///
+/// - When `tcp_peer_ip` is NOT loopback, reverse-proxy headers are completely ignored so direct
+///   Internet clients can never spoof their IP.
+/// - When `tcp_peer_ip` IS loopback (trusted local reverse proxy such as Caddy / Nginx):
+///   1. Prefer `cf-connecting-ip` when present and a valid `IpAddr`.
+///   2. Otherwise use the **rightmost** valid `IpAddr` across `x-forwarded-for` (appended by the
+///      local reverse proxy, preventing client-injected leftmost header spoofing).
+///   3. Fall back to `tcp_peer_ip` if neither header yields a valid `IpAddr`.
+pub(crate) fn resolve_client_ip(tcp_peer_ip: IpAddr, headers: &HeaderMap) -> IpAddr {
+    if !is_loopback_ip(tcp_peer_ip) {
+        return tcp_peer_ip;
+    }
+    if let Some(cf_val) = headers.get("cf-connecting-ip").and_then(|v| v.to_str().ok())
+        && let Ok(ip) = cf_val.trim().parse::<IpAddr>()
+    {
+        return ip;
+    }
+    let mut last_valid: Option<IpAddr> = None;
+    for hv in headers.get_all("x-forwarded-for") {
+        if let Ok(s) = hv.to_str() {
+            for part in s.split(',') {
+                if let Ok(ip) = part.trim().parse::<IpAddr>() {
+                    last_valid = Some(ip);
+                }
+            }
+        }
+    }
+    last_valid.unwrap_or(tcp_peer_ip)
+}
 
 /// Fast zero-allocation pre-parse JSON byte, node count & nesting depth limiter (`P3C-05`).
 pub(crate) fn prescreen_json_limits(

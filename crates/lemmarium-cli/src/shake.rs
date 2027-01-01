@@ -57,7 +57,7 @@ pub(crate) struct ShakeArgs {
     #[arg(long)]
     pub(crate) local: bool,
 
-    /// Path to Lemmarium Lean harness directory (defaults to `LEMMARIUM_HARNESS_DIR` or `./harness`)
+    /// Path to Lemmarium Lean harness directory (defaults to `LEMMARIUM_HARNESS_DIR` or installed runtime harness)
     #[arg(long)]
     pub(crate) harness_dir: Option<PathBuf>,
 
@@ -257,7 +257,7 @@ pub(crate) async fn run_shake_cli(args: ShakeArgs) -> Result<Value, String> {
     let mut local_shake_json = Value::Null;
 
     if args.local {
-        let harness_dir = resolve_cli_harness_dir(args.harness_dir.as_deref());
+        let harness_dir = resolve_cli_harness_dir(args.harness_dir.as_deref())?;
         let shake_py = harness_dir.join("tools").join("shake.py");
         if !shake_py.is_file() {
             return Err(format!(

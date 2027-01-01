@@ -8,8 +8,9 @@ use lemmarium_protocol::bundles::{StubStateStatus, wallet_concurrency_window};
 use lemmarium_protocol::cbor::{CanonicalCbor, decode_strict_cbor};
 use lemmarium_protocol::executor::BlockHistoryView;
 use lemmarium_protocol::state_leaves::{
-    PREFIX_DA_CONFIRMED, PREFIX_REJECT, PREFIX_STUB, PREFIX_WALLET, RejectLeaf, StubLeaf, U64Leaf,
-    WalletLeaf, key_hash32,
+    CaseLeaf, CommitLeaf, GoalLeaf, PREFIX_CASE, PREFIX_COMMIT, PREFIX_DA_CONFIRMED, PREFIX_GOAL,
+    PREFIX_PAYOUT_PLAN, PREFIX_REJECT, PREFIX_ROUTE, PREFIX_STUB, PREFIX_WALLET, PayoutPlanLeaf,
+    RejectLeaf, RouteLeaf, StubLeaf, U64Leaf, WalletLeaf, key_hash32, key_str,
 };
 use lemmarium_protocol::state_view::{StateTreeId, StateView};
 use lemmarium_protocol::types::{CommitteeOutcome, TxEnvelope, TxExecutionRecord, TxHeader};
@@ -59,15 +60,91 @@ impl LiveNodeHandle {
     }
 
     pub fn goal_info(&self, goal_id: &str) -> Result<Option<GoalInfoSnapshot>, String> {
-        let core = self.inner.core.lock().unwrap();
-        let Some((goal_leaf, stmt_raw_opt, routes, active_commits, blocking_cases, payout_plans)) =
-            core.store
-                .get_goal_details(goal_id)
-                .map_err(|e| e.to_string())?
-        else {
-            return Ok(None);
+        // C1: Snapshot raw goal/prefix leaves under a brief lock, then drop `node.core` BEFORE
+        // bulk CBOR decoding of routes/commits/cases/payout plans and UTF-8 validation.
+        let (goal_leaf, stmt_raw_opt, raw_routes, raw_commits, raw_cases, raw_payouts) = {
+            let core = self.inner.core.lock().unwrap();
+            let Some(raw_goal) = core
+                .store
+                .get_leaf(StateTreeId::Goals, &key_str(PREFIX_GOAL, goal_id))
+            else {
+                return Ok(None);
+            };
+            let cv = decode_strict_cbor(&raw_goal).map_err(|e| e.to_string())?;
+            let goal_leaf = GoalLeaf::from_cbor(&cv).map_err(|e| e.to_string())?;
+            let stmt_raw_opt = core
+                .store
+                .get_goal_statement_raw(goal_id)
+                .map_err(|e| e.to_string())?;
+            let raw_routes = core.store.scan_prefix(StateTreeId::Goals, &[PREFIX_ROUTE]);
+            let raw_commits = core.store.scan_prefix(StateTreeId::Goals, &[PREFIX_COMMIT]);
+            let mut raw_cases = Vec::with_capacity(goal_leaf.blocking_case_ids_sorted.len());
+            for cid in &goal_leaf.blocking_case_ids_sorted {
+                if let Some(v) = core
+                    .store
+                    .get_leaf(StateTreeId::Goals, &key_hash32(PREFIX_CASE, cid))
+                {
+                    raw_cases.push((*cid, v));
+                }
+            }
+            let raw_payouts = core
+                .store
+                .scan_prefix(StateTreeId::Goals, &[PREFIX_PAYOUT_PLAN]);
+            (
+                goal_leaf,
+                stmt_raw_opt,
+                raw_routes,
+                raw_commits,
+                raw_cases,
+                raw_payouts,
+            )
         };
+
         let statement_utf8_opt = stmt_raw_opt.and_then(|b| String::from_utf8(b).ok());
+        let mut routes = Vec::new();
+        for (k, v) in raw_routes {
+            if k.len() == 33
+                && let Ok(cv) = decode_strict_cbor(&v)
+                && let Ok(r) = RouteLeaf::from_cbor(&cv)
+                && r.parent_id == goal_id
+            {
+                let mut rid = [0u8; 32];
+                rid.copy_from_slice(&k[1..33]);
+                routes.push((rid, r));
+            }
+        }
+        let mut active_commits = Vec::new();
+        for (k, v) in raw_commits {
+            if k.len() == 33
+                && let Ok(cv) = decode_strict_cbor(&v)
+                && let Ok(c) = CommitLeaf::from_cbor(&cv)
+                && c.goal_id == goal_id
+            {
+                let mut cid = [0u8; 32];
+                cid.copy_from_slice(&k[1..33]);
+                active_commits.push((cid, c));
+            }
+        }
+        let mut blocking_cases = Vec::new();
+        for (cid, v) in raw_cases {
+            if let Ok(cv) = decode_strict_cbor(&v)
+                && let Ok(c) = CaseLeaf::from_cbor(&cv)
+            {
+                blocking_cases.push((cid, c));
+            }
+        }
+        let mut payout_plans = Vec::new();
+        for (k, v) in raw_payouts {
+            if k.len() == 33
+                && let Ok(cv) = decode_strict_cbor(&v)
+                && let Ok(p) = PayoutPlanLeaf::from_cbor(&cv)
+                && p.goal_id == goal_id
+            {
+                let mut pid = [0u8; 32];
+                pid.copy_from_slice(&k[1..33]);
+                payout_plans.push((pid, p));
+            }
+        }
         Ok(Some(GoalInfoSnapshot {
             goal_id: goal_id.to_string(),
             goal_leaf,
@@ -77,6 +154,18 @@ impl LiveNodeHandle {
             blocking_cases,
             payout_plans,
         }))
+    }
+
+    /// Offload `lmr_getGoal` state snapshot + off-lock CBOR/UTF-8 decoding onto a Tokio blocking
+    /// thread (`C1`).
+    pub async fn goal_info_async(
+        &self,
+        goal_id: String,
+    ) -> Result<Option<GoalInfoSnapshot>, String> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || this.goal_info(&goal_id))
+            .await
+            .map_err(|e| format!("goal_info blocking task failed: {e}"))?
     }
 
     pub fn stub_info(
@@ -178,7 +267,8 @@ impl LiveNodeHandle {
                             .map(|(_, r)| r)
                     })
             };
-            if let Some(rec) = preconfirm_rec_opt {
+            if let Some(rec) = preconfirm_rec_opt.cloned() {
+                drop(core);
                 let stub_utf8 = if include_stub {
                     rec.stub_lean_zstd
                         .as_deref()
@@ -202,7 +292,7 @@ impl LiveNodeHandle {
                     da_smt_proof_opt: None,
                     reject_smt_proof_opt,
                     lock_smt_proof_opt,
-                    preconfirm_record_opt: Some(rec.clone()),
+                    preconfirm_record_opt: Some(rec),
                 });
             }
             return Ok(StubInfoSnapshot {
@@ -246,15 +336,14 @@ impl LiveNodeHandle {
                 (None, None)
             };
 
-        let stub_lean_utf8_opt = if include_stub
+        let stub_zstd_opt = if include_stub
             && matches!(
                 state_status,
                 StubStateStatus::Finalized | StubStateStatus::Healed
             ) {
             core.store
-                .get_active_stub_utf8(&effective_cid)
+                .get_active_stub_zstd(&effective_cid)
                 .map_err(|e| e.to_string())?
-                .and_then(|b| String::from_utf8(b).ok())
         } else {
             None
         };
@@ -270,6 +359,16 @@ impl LiveNodeHandle {
             Some(core.store.prove_leaf(StateTreeId::Stubs, &da_key))
         } else {
             None
+        };
+        drop(core);
+
+        let stub_lean_utf8_opt = match stub_zstd_opt {
+            Some(z) => {
+                let raw = decode_wire_zstd(&z, 65_536)
+                    .map_err(|e| format!("stub zstd decode failed: {e}"))?;
+                String::from_utf8(raw).ok()
+            }
+            None => None,
         };
 
         Ok(StubInfoSnapshot {

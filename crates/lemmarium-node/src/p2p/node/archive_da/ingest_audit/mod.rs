@@ -11,6 +11,8 @@ pub(super) use self::audit::verify_and_store_archive_audit;
 pub(in crate::p2p::node) use self::audit::{
     maybe_emit_archive_audit_for_height, on_chain_sealed_sectors,
 };
+#[cfg(test)]
+pub(super) use self::record_ingest::verify_tx_record_auxiliary_zstd;
 pub(in crate::p2p::node) use self::record_ingest::{
     broadcast_da_receipt_to_witnesses, handle_gossip_tx_bytes, ingest_committee_record,
     lookup_manifest_hash, verify_and_store_da_receipt,

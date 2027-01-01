@@ -8,7 +8,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use iroh::endpoint::{RecvStream, SendStream};
-use lemmarium_protocol::cbor::{CanonicalCbor, CborError, CborValue, decode_strict_cbor};
+use lemmarium_protocol::cbor::{
+    CanonicalCbor, CborError, CborValue, MAX_CBOR_DEPTH, MAX_CBOR_ITEMS,
+    decode_strict_cbor_with_limits,
+};
 use lemmarium_protocol::types::{
     FrameError, StreamStatus, TAG_WANT_BLOCK, TAG_WANT_SOURCE, TAG_WANT_TX_RECORD, WireFrame,
     max_frame_bytes,
@@ -34,6 +37,20 @@ pub const ROSTER_PEER_INBOUND_BUDGET_KIB: usize = 8 * 1024;
 pub const UNBONDED_PEER_INBOUND_BUDGET_KIB: usize = 2 * 1024;
 /// Maximum wait when reserving upfront byte-budget permits before replying `BusyOrFull` (`R2A-03`).
 pub const BUDGET_ACQUIRE_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Anti-amplification decoded CBOR item ceiling proportional to wire payload length (`C2`):
+/// prevents 1-byte CBOR primitives (e.g. `0xf6` nulls) from expanding ~32x on the heap while
+/// keeping ample headroom for all valid Lemmarium protocol frames.
+pub const fn max_wire_cbor_items(cbor_len: usize) -> usize {
+    let scaled = cbor_len / 4;
+    if scaled < 256 {
+        256
+    } else if scaled > MAX_CBOR_ITEMS {
+        MAX_CBOR_ITEMS
+    } else {
+        scaled
+    }
+}
 
 /// Tightened node-side `MAX_FRAME_BYTES` per tag (`F-06`):
 /// clamps small request frames (`0x70 <= 8 KiB`, `0x72 <= 1 KiB`, `0x74 <= 1 KiB`)
@@ -190,7 +207,9 @@ where
         payload_cbor.extend_from_slice(&scratch[..n]);
     }
 
-    let val = decode_strict_cbor(&payload_cbor).map_err(FrameError::Cbor)?;
+    let max_items = max_wire_cbor_items(payload_cbor.len());
+    let val = decode_strict_cbor_with_limits(&payload_cbor, MAX_CBOR_DEPTH, max_items)
+        .map_err(FrameError::Cbor)?;
     Ok((
         WireFrame {
             msg_tag,
@@ -744,5 +763,56 @@ mod tests {
         assert_eq!(ok_budget.available_permits(), 1);
         drop(guard);
         assert_eq!(ok_budget.available_permits(), 4);
+    }
+
+    #[tokio::test]
+    async fn c2_rejects_320kib_cbor_null_array_heap_amplification() {
+        // 320 KiB canonical CBOR array of 1-byte `0xf6` nulls:
+        // 5-byte major-4 header (0x9a || u32_be(count)) + count * 0xf6 = 327_679 B (+ 1 B tag = 320 KiB).
+        let count: usize = 320 * 1024 - 1 - 5;
+        let mut payload = Vec::with_capacity(5 + count);
+        payload.push(0x9a);
+        payload.extend_from_slice(&(count as u32).to_be_bytes());
+        payload.resize(5 + count, 0xf6);
+
+        let mut wire = Vec::with_capacity(5 + payload.len());
+        wire.extend_from_slice(&((1 + payload.len()) as u32).to_be_bytes());
+        wire.push(TAG_BLOCK_PROPOSE);
+        wire.extend_from_slice(&payload);
+
+        let mut reader = SliceReader {
+            data: wire,
+            pos: 0,
+            max_step: 16 * 1024,
+        };
+        let err = read_frame_from_reader_checked(&mut reader, None, None, |_, _| Ok(()))
+            .await
+            .expect_err("320 KiB CBOR array of nulls MUST be rejected by bounded item limit");
+        assert!(
+            matches!(
+                err,
+                WireIoError::Frame(FrameError::Cbor(CborError::ItemBudgetExceeded(limit)))
+                    if limit == max_wire_cbor_items(payload.len())
+            ),
+            "expected ItemBudgetExceeded, got {err:?}"
+        );
+
+        // Small valid array (128 uints < 256 floor) still decodes cleanly
+        let small_arr = CborValue::Array((0u64..128).map(CborValue::uint).collect());
+        let small_payload = encode_cbor(&small_arr);
+        let mut small_wire = Vec::with_capacity(5 + small_payload.len());
+        small_wire.extend_from_slice(&((1 + small_payload.len()) as u32).to_be_bytes());
+        small_wire.push(TAG_PEER_HELLO);
+        small_wire.extend_from_slice(&small_payload);
+        let mut small_reader = SliceReader {
+            data: small_wire,
+            pos: 0,
+            max_step: 256,
+        };
+        let (_, decoded, _) =
+            read_frame_from_reader_checked(&mut small_reader, None, None, |_, _| Ok(()))
+                .await
+                .expect("valid small CBOR array must decode cleanly");
+        assert_eq!(decoded.as_array().unwrap().len(), 128);
     }
 }

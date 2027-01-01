@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 
 use iroh::endpoint::SendStream;
 use lemmarium_crypto::{AuthPubKey, NodeId, verify_auth_sig};
-use lemmarium_protocol::cbor::{CanonicalCbor, CborValue};
+use lemmarium_protocol::cbor::{
+    CanonicalCbor, CborValue, MAX_CBOR_DEPTH, decode_strict_cbor_with_limits,
+};
 use lemmarium_protocol::executor::{BlockHistoryView, bft_quorum_for_roster, select_witnesses};
 use lemmarium_protocol::types::{
     BlockFinalizedAnnounce, BlockHeader, BlockShardPush, BlockShardSync, FinalityCert,
@@ -19,7 +21,7 @@ use crate::p2p::s2d::{
     AnnounceOutcome, MAX_SHARD_UPLOAD_PER_PEER, ShardIngestOutcome, full_shard_bitmask,
     verify_announce,
 };
-use crate::p2p::wire::{write_status, write_status_and_frame};
+use crate::p2p::wire::{max_wire_cbor_items, write_status, write_status_and_frame};
 
 use super::super::super::archive_da::{
     ensure_missing_tx_records, spawn_post_commit_archive_tasks,
@@ -243,7 +245,15 @@ pub(in crate::p2p::node) async fn handle_block_announce_0x82(node: Arc<NodeInner
     if bytes.is_empty() || bytes[0] != TAG_BLOCK_FINALIZED_ANNOUNCE {
         return;
     }
-    let Ok(ann) = BlockFinalizedAnnounce::decode_canonical(&bytes[1..]) else {
+    let payload = &bytes[1..];
+    let Ok(val) = decode_strict_cbor_with_limits(
+        payload,
+        MAX_CBOR_DEPTH,
+        max_wire_cbor_items(payload.len()),
+    ) else {
+        return;
+    };
+    let Ok(ann) = BlockFinalizedAnnounce::from_cbor(&val) else {
         return;
     };
     let h = ann.header.block_height;
@@ -450,7 +460,11 @@ pub(super) fn ingest_shard_push_verified(
             Err("height_ahead_need_sync") => {
                 return Err(ShardIngestError::HeightAhead);
             }
-            Err("missing roster" | "missing prev meta") => {
+            Err(
+                "missing roster"
+                | "missing prev meta"
+                | "shard_set_id blacklisted after failed decode",
+            ) => {
                 return Err(ShardIngestError::Benign(StreamStatus::NotFound));
             }
             Err(_) => {

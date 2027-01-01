@@ -1,7 +1,7 @@
 //! BFT vote ingestion (`PREVOTE` / `PRECOMMIT`), round timeouts, `f + 1` fast-forward,
 //! quorum formation, peer prevote relay, WAL vote signing, and `0x66` double-sign reporting.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use lemmarium_crypto::{AuthKeypair, AuthSig, Hash32, NodeId, verify_auth_sig};
 use lemmarium_protocol::cbor::CanonicalCbor;
@@ -12,7 +12,9 @@ use lemmarium_protocol::types::{
 
 use crate::wal::{ConsensusWal, WAL_STEP_PRECOMMIT, WAL_STEP_PREVOTE, WalError};
 
-use super::{BftAction, BftEngine, BftStep, MAX_FUTURE_ROUND_WINDOW};
+use super::{
+    BftAction, BftEngine, BftStep, MAX_FUTURE_ROUND_WINDOW, MAX_RETAINED_PAST_ROUNDS,
+};
 
 impl BftEngine {
     /// Return up to `max_votes` cryptographically verified `PREVOTE`s from `self.round` and prior
@@ -120,8 +122,11 @@ impl BftEngine {
         } else {
             false
         };
+        if fast_forwarded {
+            self.prune_stale_vote_rounds(wal);
+        }
 
-        if r <= self.round.saturating_add(MAX_FUTURE_ROUND_WINDOW) {
+        if self.is_vote_round_in_window(r, wal, false) {
             self.ingest_verified_prevote(vote, keypair, wal, &mut actions)?;
         }
 
@@ -172,8 +177,11 @@ impl BftEngine {
             } else {
                 false
             };
+        if fast_forwarded {
+            self.prune_stale_vote_rounds(wal);
+        }
 
-        if r <= self.round.saturating_add(MAX_FUTURE_ROUND_WINDOW) {
+        if self.is_vote_round_in_window(r, wal, true) {
             self.ingest_verified_precommit(vote, keypair, wal, &mut actions)?;
         }
 
@@ -239,9 +247,96 @@ impl BftEngine {
         {
             self.round += 1;
             self.step = BftStep::Propose;
+            self.prune_stale_vote_rounds(wal);
             self.replay_cached_round_events(keypair, wal, &mut actions)?;
         }
         Ok(actions)
+    }
+
+    fn is_vote_round_in_window(&self, r: u32, wal: &ConsensusWal, is_precommit: bool) -> bool {
+        if r > self.round.saturating_add(MAX_FUTURE_ROUND_WINDOW) {
+            return false;
+        }
+        let min_keep = self.round.saturating_sub(MAX_RETAINED_PAST_ROUNDS);
+        if r >= min_keep {
+            return true;
+        }
+        if wal
+            .get_lock(self.cfg.height)
+            .is_some_and(|l| l.locked_round == r)
+            || self
+                .pending_finality
+                .as_ref()
+                .is_some_and(|(pf_r, _, _)| *pf_r == r)
+            || self
+                .last_finalized_cert
+                .as_ref()
+                .is_some_and(|(fin_r, _, _)| *fin_r == r)
+        {
+            return true;
+        }
+        if is_precommit {
+            self.seen_precommits.contains_key(&r)
+        } else {
+            self.seen_prevotes.contains_key(&r)
+        }
+    }
+
+    /// Prune ancient in-memory prevote/precommit rounds far behind `self.round` (`I5`),
+    /// preserving the recent rounds window (`>= self.round.saturating_sub(16)`), the WAL-locked
+    /// round, finality-relevant rounds, and the highest `PrevoteQC` round.
+    pub(super) fn prune_stale_vote_rounds(&mut self, wal: &ConsensusWal) {
+        let min_keep = self.round.saturating_sub(MAX_RETAINED_PAST_ROUNDS);
+        if min_keep == 0 {
+            return;
+        }
+        let locked_round = wal.get_lock(self.cfg.height).map(|l| l.locked_round);
+        let pf_round = self.pending_finality.as_ref().map(|(r, _, _)| *r);
+        let fin_round = self.last_finalized_cert.as_ref().map(|(r, _, _)| *r);
+        let quorum = self.cfg.quorum;
+        let highest_pv_qc_round = self.seen_prevotes.iter().rev().find_map(|(&r, by_h)| {
+            by_h.iter()
+                .any(|(h_opt, by_w)| h_opt.is_some() && by_w.len() >= quorum)
+                .then_some(r)
+        });
+
+        let keep_prevote_round = |r: u32| -> bool {
+            r >= min_keep
+                || locked_round == Some(r)
+                || pf_round == Some(r)
+                || fin_round == Some(r)
+                || highest_pv_qc_round == Some(r)
+        };
+
+        self.seen_prevotes.retain(|&r, _| keep_prevote_round(r));
+        self.prevotes_by_witness
+            .retain(|&(r, _), _| keep_prevote_round(r));
+
+        let mut kept_pc_rounds = BTreeSet::new();
+        self.seen_precommits.retain(|&r, by_h| {
+            let keep = r >= min_keep
+                || locked_round == Some(r)
+                || pf_round == Some(r)
+                || fin_round == Some(r)
+                || by_h
+                    .iter()
+                    .any(|(h_opt, by_w)| h_opt.is_some() && by_w.len() >= quorum);
+            if keep {
+                kept_pc_rounds.insert(r);
+            }
+            keep
+        });
+        self.precommits_by_witness
+            .retain(|&(r, _), _| kept_pc_rounds.contains(&r));
+
+        self.early_requested_proposals
+            .retain(|&(r, _)| keep_prevote_round(r));
+        self.prevote_qc_requested
+            .retain(|&(r, _), _| keep_prevote_round(r));
+        self.finality_requested
+            .retain(|&(r, _), _| kept_pc_rounds.contains(&r) || pf_round == Some(r));
+        self.reported_double_signs
+            .retain(|&(_, r, _)| keep_prevote_round(r) || kept_pc_rounds.contains(&r));
     }
 
     fn record_higher_round_witness_and_maybe_skip(&mut self, step: u8, vote: &Vote) -> bool {
@@ -484,6 +579,8 @@ impl BftEngine {
                 ));
                 return Ok(());
             }
+            self.last_finalized_cert = Some((r, hh, fc.clone()));
+            self.finality_observed = true;
             self.pending_finality = None;
             self.finalized_hash = Some(hh);
             self.step = BftStep::Finalized;

@@ -1,7 +1,7 @@
 //! Transaction header, role-tiered manifest shape, signature, 64-slot sequence window,
 //! N07 conflict, balance reservation, and `W(w)` admission validation (`SPEC-05 §3.2`).
 
-use lemmarium_crypto::verify_auth_sig;
+use lemmarium_crypto::{AuthPubKey, Hash32, verify_auth_sig};
 use lemmarium_protocol::bundles::wallet_concurrency_window;
 use lemmarium_protocol::cbor::CanonicalCbor;
 use lemmarium_protocol::consensus::{consume_window64, resolve_wallet_pubkey};
@@ -177,21 +177,22 @@ fn validate_manifest_shape_and_roles(
     Ok(())
 }
 
-/// Complete role-tiered size, canonicalization, static escape, namespace, lock, consensus
-/// precondition, N07 seq, reserved balance, W(w) concurrency & signature check (`SPEC-05 §3.2`, `P3C-02`, `P3C-06`).
-pub(super) fn validate_rpc_tx_common(
-    core: &NodeCore,
+/// Pre-computed stateless header/envelope sizes and `tx_cid` produced off-lock (`C1`).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PrevalidatedRpcTx {
+    pub(super) tx_cid: Hash32,
+    pub(super) hdr_bytes: usize,
+    pub(super) env_bytes: usize,
+}
+
+/// Phase 0 pure CPU/RAM transaction validation executed strictly OUTSIDE `node.core.lock()` (`C1`):
+/// checks network/version/0xF0 rules, canonical CBOR header/envelope sizing, role-tiered manifest
+/// shape, Zstd decompression, SHA-256/`chunk_root`, Lean canonicalization, and static escape scans.
+pub(super) fn prevalidate_rpc_tx_stateless(
     expected_network: Network,
     header: &TxHeader,
     blobs_zstd: &[Vec<u8>],
-    allow_unsigned_draft: bool,
-    warnings: &mut Vec<String>,
-) -> Result<Lemma, RpcTxError> {
-    let h = core.store.latest_height();
-    let h_next = h + 1;
-    let is_compile = header.payload_head.is_compile_tx();
-
-    // 1. Network / version / 0xF0 production prohibition / block_ref anchoring (`-32003`, `-32001`)
+) -> Result<PrevalidatedRpcTx, RpcTxError> {
     if matches!(header.payload_head, TxPayloadHead::DevnetAirdrop { .. })
         && expected_network.is_production()
     {
@@ -214,6 +215,105 @@ pub(super) fn validate_rpc_tx_common(
             stderr_preview: None,
         });
     }
+
+    let tx_cid = header.tx_cid();
+    let hdr_bytes = header.encode_canonical().len();
+    let env_bytes = TxEnvelope {
+        header: header.clone(),
+        blobs: blobs_zstd.to_vec(),
+    }
+    .encode_canonical()
+    .len();
+
+    let is_compile = header.payload_head.is_compile_tx();
+    validate_manifest_shape_and_roles(header, blobs_zstd)?;
+    validate_blobs_zstd_and_escapes(header.payload_head.content_manifest(), blobs_zstd, is_compile)?;
+
+    Ok(PrevalidatedRpcTx {
+        tx_cid,
+        hdr_bytes,
+        env_bytes,
+    })
+}
+
+/// Snapshot cached on-chain wallet pubkey and active `enabled_sig_algs` under a brief read lock so
+/// cryptographic signature verification runs strictly OUTSIDE `node.core.lock()` (`C1`).
+pub(super) fn snapshot_wallet_pk_and_sig_algs(
+    core: &NodeCore,
+    header: &TxHeader,
+) -> (Option<AuthPubKey>, Vec<u8>) {
+    let h = core.store.latest_height();
+    let params_eff = if header.payload_head.is_compile_tx() {
+        core.store.params_at(header.block_ref)
+    } else {
+        core.store.params_at(h + 1)
+    };
+    let cached_pk = core
+        .store
+        .get_leaf(StateTreeId::Gas, &key_hash32(PREFIX_WALLET, &header.sender))
+        .and_then(|r| WalletLeaf::decode_canonical(&r).ok())
+        .and_then(|w| w.auth_pubkey_opt);
+    (cached_pk, params_eff.enabled_sig_algs)
+}
+
+/// Verify wallet pubkey resolution & `TxHeader` signature strictly OUTSIDE `node.core.lock()` (`C1`).
+pub(super) fn verify_rpc_tx_signature_off_lock(
+    header: &TxHeader,
+    tx_cid: &Hash32,
+    cached_wallet_pk: Option<&AuthPubKey>,
+    enabled_sig_algs: &[u8],
+    allow_unsigned_draft: bool,
+    warnings: &mut Vec<String>,
+) -> Result<bool, RpcTxError> {
+    match resolve_wallet_pubkey(
+        &header.sender,
+        cached_wallet_pk,
+        header.sender_pubkey_opt.as_ref(),
+    ) {
+        Ok(pk) => {
+            if let Err(e) = verify_auth_sig(&pk, tx_cid, &header.sig, enabled_sig_algs) {
+                if allow_unsigned_draft {
+                    warnings.push("unsigned_or_draft_signature_skipped".to_string());
+                    Ok(false)
+                } else {
+                    Err(RpcTxError::BadTxOrSource {
+                        message: format!("invalid TxHeader signature: {e}"),
+                        stderr_preview: None,
+                    })
+                }
+            } else {
+                Ok(true)
+            }
+        }
+        Err(e) => {
+            if allow_unsigned_draft {
+                warnings.push(format!("draft_pubkey_warning: {e}"));
+                Ok(false)
+            } else {
+                Err(RpcTxError::BadTxOrSource {
+                    message: format!("wallet pubkey resolution failed: {e}"),
+                    stderr_preview: None,
+                })
+            }
+        }
+    }
+}
+
+/// Fast stateful in-memory/SQLite admission checks executed under `node.core.lock()` AFTER
+/// `prevalidate_rpc_tx_stateless` and `verify_rpc_tx_signature_off_lock` have already completed
+/// off-lock (`SPEC-05 §3.2`, `P3C-02`, `P3C-06`, `C1`).
+pub(super) fn validate_rpc_tx_stateful(
+    core: &NodeCore,
+    header: &TxHeader,
+    preval: &PrevalidatedRpcTx,
+    allow_unsigned_draft: bool,
+    sig_verified: bool,
+) -> Result<Lemma, RpcTxError> {
+    let h = core.store.latest_height();
+    let h_next = h + 1;
+    let is_compile = header.payload_head.is_compile_tx();
+
+    // 1. Tip anchoring, recovery boundary & inclusion window checks
     if header.block_ref > h {
         return Err(RpcTxError::BadTxOrSource {
             message: format!("block_ref {} is in the future (tip {h})", header.block_ref),
@@ -254,75 +354,42 @@ pub(super) fn validate_rpc_tx_common(
         });
     }
 
-    // 2. Role-tiered size gating (`SPEC-05 §3.2 #2`, `-32013 PAYLOAD_TOO_LARGE`)
-    let hdr_bytes = header.encode_canonical().len();
-    if hdr_bytes > params_eff.max_tx_header_bytes {
+    // 2. Role-tiered size gating against active params (`SPEC-05 §3.2 #2`, `-32013 PAYLOAD_TOO_LARGE`)
+    if preval.hdr_bytes > params_eff.max_tx_header_bytes {
         return Err(RpcTxError::PayloadTooLarge(format!(
             "TxHeader {} B exceeds {} B limit",
-            hdr_bytes, params_eff.max_tx_header_bytes
+            preval.hdr_bytes, params_eff.max_tx_header_bytes
         )));
     }
-    let env_est = TxEnvelope {
-        header: header.clone(),
-        blobs: blobs_zstd.to_vec(),
-    }
-    .encode_canonical()
-    .len();
-    if env_est > params_eff.max_tx_envelope_bytes {
+    if preval.env_bytes > params_eff.max_tx_envelope_bytes {
         return Err(RpcTxError::PayloadTooLarge(format!(
             "TxEnvelope {} B exceeds {} B limit",
-            env_est, params_eff.max_tx_envelope_bytes
+            preval.env_bytes, params_eff.max_tx_envelope_bytes
         )));
     }
-
-    validate_manifest_shape_and_roles(header, blobs_zstd)?;
-    validate_blobs_zstd_and_escapes(header.payload_head.content_manifest(), blobs_zstd, is_compile)?;
+    if sig_verified && !params_eff.enabled_sig_algs.contains(&header.sig.alg_id) {
+        return Err(RpcTxError::BadTxOrSource {
+            message: format!(
+                "TxHeader signature algorithm {} is disabled at height {}",
+                header.sig.alg_id, h_next
+            ),
+            stderr_preview: None,
+        });
+    }
 
     // 3. Shared compile tx consensus preconditions (`cu`, `foundation`, `deps_lock`) + per-action checks
     if is_compile {
         validate_compile_tx_preconditions(core, header, &params_eff)?;
     }
 
-    // 4. Wallet lookup, pubkey/signature check, 64-slot window, N07 seq lock & W(w) cap
+    // 4. Wallet lookup, 64-slot window, N07 seq lock & W(w) cap
     let wallet = core
         .store
         .get_leaf(StateTreeId::Gas, &key_hash32(PREFIX_WALLET, &header.sender))
         .and_then(|r| WalletLeaf::decode_canonical(&r).ok())
         .unwrap_or_default();
 
-    let tx_cid = header.tx_cid();
-    let mut sig_verified = false;
-    match resolve_wallet_pubkey(
-        &header.sender,
-        wallet.auth_pubkey_opt.as_ref(),
-        header.sender_pubkey_opt.as_ref(),
-    ) {
-        Ok(pk) => {
-            if let Err(e) = verify_auth_sig(&pk, &tx_cid, &header.sig, &params_eff.enabled_sig_algs)
-            {
-                if allow_unsigned_draft {
-                    warnings.push("unsigned_or_draft_signature_skipped".to_string());
-                } else {
-                    return Err(RpcTxError::BadTxOrSource {
-                        message: format!("invalid TxHeader signature: {e}"),
-                        stderr_preview: None,
-                    });
-                }
-            } else {
-                sig_verified = true;
-            }
-        }
-        Err(e) => {
-            if allow_unsigned_draft {
-                warnings.push(format!("draft_pubkey_warning: {e}"));
-            } else {
-                return Err(RpcTxError::BadTxOrSource {
-                    message: format!("wallet pubkey resolution failed: {e}"),
-                    stderr_preview: None,
-                });
-            }
-        }
-    }
+    let tx_cid = preval.tx_cid;
 
     // 64-slot sliding sequence window check
     if let Err(e) = consume_window64(wallet.base_seq, wallet.bitmap, header.seq_num) {

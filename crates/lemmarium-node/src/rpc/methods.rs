@@ -36,13 +36,13 @@ pub(super) async fn dispatch_single_http_rpc(node: &LiveNodeHandle, obj: Map<Str
     let res = match method.as_str() {
         "lmr_getStatus" => rpc_get_status(node, &params).await,
         "lmr_getPeers" => rpc_get_peers(node, &params).await,
-        "lmr_preflightTx" => rpc_preflight_tx(node, &params),
+        "lmr_preflightTx" => rpc_preflight_tx(node, &params).await,
         "lmr_sendTx" => rpc_send_tx(node, &params).await,
         "lmr_getTx" => rpc_get_tx(node, &params),
         "lmr_getAccount" => rpc_get_account(node, &params),
-        "lmr_getGoal" => rpc_get_goal(node, &params),
+        "lmr_getGoal" => rpc_get_goal(node, &params).await,
         "lmr_getStub" => rpc_get_stub(node, &params),
-        "lmr_getSource" => rpc_get_source(node, &params),
+        "lmr_getSource" => rpc_get_source(node, &params).await,
         "lmr_getBlocks" => rpc_get_blocks(node, &params).await,
         "lmr_getBundleManifest" => rpc_get_bundle_manifest(node, &params),
         other => Err(RpcError::method_not_found(other)),
@@ -241,12 +241,12 @@ fn decode_tx_input(
     Ok((header, blobs, allow_draft_and_utf8))
 }
 
-fn rpc_preflight_tx(
+async fn rpc_preflight_tx(
     node: &LiveNodeHandle,
     params: &Map<String, Value>,
 ) -> Result<Value, RpcError> {
     let (header, blobs, allow_draft) = decode_tx_input(params, true)?;
-    let res = node.preflight_tx(&header, &blobs, allow_draft);
+    let res = node.preflight_tx_async(header, blobs, allow_draft).await;
     let error_opt = res.error_opt.map(|e| RpcError::from(e).to_error_object());
     Ok(json!({
         "ok": res.ok,
@@ -313,14 +313,18 @@ fn rpc_get_account(
     }))
 }
 
-fn rpc_get_goal(node: &LiveNodeHandle, params: &Map<String, Value>) -> Result<Value, RpcError> {
+async fn rpc_get_goal(
+    node: &LiveNodeHandle,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcError> {
     deny_unknown_keys(params, &["goal_id"])?;
     let goal_id = req_str(params, "goal_id")?;
     if goal_id.is_empty() || goal_id.len() > 256 {
         return Err(RpcError::invalid_params("goal_id must be 1..=256 bytes"));
     }
     let Some(g) = node
-        .goal_info(goal_id)
+        .goal_info_async(goal_id.to_string())
+        .await
         .map_err(RpcError::internal_error)?
     else {
         return Err(RpcError::not_found(format!("goal '{goal_id}' not found")));
@@ -397,12 +401,16 @@ fn rpc_get_stub(node: &LiveNodeHandle, params: &Map<String, Value>) -> Result<Va
     }))
 }
 
-fn rpc_get_source(node: &LiveNodeHandle, params: &Map<String, Value>) -> Result<Value, RpcError> {
+async fn rpc_get_source(
+    node: &LiveNodeHandle,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcError> {
     deny_unknown_keys(params, &["tx_cid", "blob_index"])?;
     let tx_cid = parse_hash32_hex(req_field(params, "tx_cid")?, "tx_cid")?;
     let blob_index = parse_u16_int(req_field(params, "blob_index")?, "blob_index")?;
     match node
-        .source_info(&tx_cid, blob_index)
+        .source_info_async(tx_cid, blob_index)
+        .await
         .map_err(RpcError::internal_error)?
     {
         SourceInfoOutcome::Hit {

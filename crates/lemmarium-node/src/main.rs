@@ -486,11 +486,20 @@ async fn run_standalone_node(
     // drop it right before handing long-lived ownership to `LiveP2pNode::start_with_verifier`.
     let preflight_lock = DataDirLock::acquire(&cfg.layout.data_dir)?;
 
+    let reward_wallet = reward_wallet_opt.ok_or_else(|| {
+        format!(
+            "missing required `reward_wallet` in '{}/node.json' (never auto-derived): run `lemmarium-node init --home {} --reward-wallet <YOUR_64_HEX_WALLET_ID>` or set `\"reward_wallet\"` in `config/node.json`",
+            cfg.layout.config_dir.display(),
+            cfg.layout.home_dir.display()
+        )
+    })?;
+    if reward_wallet == [0u8; 32] {
+        return Err("reward_wallet cannot be the all-zero burn address".into());
+    }
+
     let (auth_keypair, bls_secret, iroh_secret) =
         load_or_create_node_keys(&cfg.layout.home_dir, cfg.key_alg)?;
     let my_nid = auth_keypair.public_key().derive_node_id();
-    let reward_wallet = reward_wallet_opt
-        .unwrap_or_else(|| sha256(&[b"lemmarium-reward-wallet-".as_slice(), &my_nid].concat()));
 
     let (genesis, genesis_goals, params, bootstrap_cfg) = if cfg.devnet_single_node {
         let goals = vec![GenesisGoalEntry {
@@ -857,6 +866,64 @@ mod tests {
         let _ = fs::remove_dir_all(&home);
     }
 
+    #[tokio::test]
+    async fn standalone_startup_rejects_missing_or_zero_reward_wallet_i12() {
+        let home = temp_main_dir("missing_rw_i12");
+        let cfg_dir = home.join("config");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::write(
+            cfg_dir.join("node.json"),
+            r#"{ "listen": { "p2p_udp": "127.0.0.1:0" } }"#,
+        )
+        .unwrap();
+
+        let cli = Cli::try_parse_from([
+            "lemmarium-node",
+            "--devnet-single-node",
+            "--home",
+            home.to_str().unwrap(),
+        ])
+        .unwrap();
+        let cfg = resolve_runtime_config(&cli).unwrap();
+        let validated = validate_early_config(&cfg).unwrap();
+        assert!(validated.reward_wallet.is_none());
+        let err = run_standalone_node(
+            cfg,
+            validated.reward_wallet,
+            validated.trusted_checkpoint,
+            validated.verifier,
+        )
+        .await
+        .expect_err("standalone node without reward_wallet MUST fail closed (never derive black-hole wallet)");
+        assert!(
+            err.to_string().contains("missing required `reward_wallet`"),
+            "unexpected error: {err}"
+        );
+
+        fs::write(
+            cfg_dir.join("node.json"),
+            format!(
+                r#"{{ "reward_wallet": "{}", "listen": {{ "p2p_udp": "127.0.0.1:0" }} }}"#,
+                "00".repeat(32)
+            ),
+        )
+        .unwrap();
+        let cli_zero = Cli::try_parse_from([
+            "lemmarium-node",
+            "--devnet-single-node",
+            "--home",
+            home.to_str().unwrap(),
+        ])
+        .unwrap();
+        let cfg_zero = resolve_runtime_config(&cli_zero).unwrap();
+        let err_zero = validate_early_config(&cfg_zero)
+            .err()
+            .expect("all-zero reward_wallet in node.json MUST be rejected");
+        assert!(err_zero.contains("all-zero"), "unexpected error: {err_zero}");
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
     #[test]
     fn audit_41_bootstrap_backoff_ladder_and_success_reset() {
         let now = Instant::now();
@@ -1079,6 +1146,7 @@ mod tests {
         fs::write(
             cfg_dir1.join("node.json"),
             r#"{
+  "reward_wallet": "1111111111111111111111111111111111111111111111111111111111111111",
   "listen": { "p2p_udp": "127.0.0.1:0" },
   "runtime": { "round_timeout_ms": 1000, "max_run_secs": 1 }
 }"#,
@@ -1158,6 +1226,7 @@ mod tests {
             &node_cfg_path2,
             r#"{
   "network": "devnet",
+  "reward_wallet": "1111111111111111111111111111111111111111111111111111111111111111",
   "listen": { "p2p_udp": "127.0.0.1:0" },
   "runtime": { "round_timeout_ms": 1000, "max_height": 1, "max_run_secs": 4 }
 }"#,
@@ -1176,6 +1245,7 @@ mod tests {
             &node_cfg_path2,
             r#"{
   "network": "devnet",
+  "reward_wallet": "1111111111111111111111111111111111111111111111111111111111111111",
   "listen": { "p2p_udp": "127.0.0.1:0" },
   "runtime": { "round_timeout_ms": 1000, "max_height": 3, "max_run_secs": 5 }
 }"#,

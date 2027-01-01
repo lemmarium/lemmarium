@@ -504,9 +504,13 @@ impl SqliteChainStore {
             }
         }
         debug_assert_eq!(self.current_roots(), apply_res.delta.new_roots);
-        // #25: Enforce hot-node evictable SQLite disk budget & lookback-only roster retention!
-        if !self.is_archive {
-            self.prune_hot_storage_if_needed()?;
+        // #25 / I18: Enforce hot-node evictable SQLite disk budget & lookback-only roster retention
+        // as strictly best-effort post-commit work so a pruning error NEVER returns `Err` after
+        // SQLite `tx.commit()` has already succeeded (which would wrongly reset BFT finalization!).
+        if !self.is_archive
+            && let Err(e) = self.prune_hot_storage_if_needed()
+        {
+            eprintln!("WARN: post-commit hot-storage pruning failed at h={h}: {e}");
         }
         Ok(())
     }

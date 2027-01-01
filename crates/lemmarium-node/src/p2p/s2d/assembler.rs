@@ -41,7 +41,8 @@ pub(super) struct BlockAssembly {
 }
 
 impl BlockAssembly {
-    /// Preferred `shard_set_id`: `>= 2` endorsers first, then `orig_proposer_id`, then first seen.
+    /// Preferred `shard_set_id`: `>= 2` endorsers first, then `orig_proposer_id`, then highest
+    /// endorser count, then most verified shards.
     pub(super) fn preferred_shard_set(&self) -> Option<&ShardSetAssembly> {
         self.shard_sets
             .values()
@@ -49,6 +50,7 @@ impl BlockAssembly {
                 (
                     ss.endorsers.len() >= 2,
                     ss.endorsers.contains(&ss.announce.header.orig_proposer_id),
+                    ss.endorsers.len(),
                     ss.shards.len(),
                 )
             })
@@ -273,6 +275,10 @@ impl S2dAssembler {
             return Ok(ShardIngestOutcome::Duplicate);
         }
 
+        if entry.shard_sets.is_empty() {
+            return Err(StreamStatus::NotFound);
+        }
+
         let actual_hash = sha256(&push.shard_bytes);
         let idx = push.shard_index as usize;
         let matched_ssids: Vec<Hash32> = entry
@@ -287,7 +293,32 @@ impl S2dAssembler {
             .map(|(&ssid, _)| ssid)
             .collect();
         if matched_ssids.is_empty() {
-            return Err(StreamStatus::InvalidMsg);
+            // I17: Distinguish an unknown/untracked shard set (`NotFound`, benign) from a shard
+            // that actually fails hash/size verification against its own known announced set!
+            if let Some(ann) = &push.announce_opt {
+                let ssid = ann.shard_set_id();
+                if entry.shard_sets.contains_key(&ssid) {
+                    return Err(StreamStatus::InvalidMsg);
+                }
+                if entry.blacklisted_ssids.contains(&ssid) {
+                    return Err(StreamStatus::NotFound);
+                }
+                let matches_own_ann = s2d_fec_params(ann.body_cbor_len as usize)
+                    .ok()
+                    .is_some_and(|fec| {
+                        idx < ann.shard_hashes.len()
+                            && ann.shard_hashes[idx] == actual_hash
+                            && push.shard_bytes.len() == fec.shard_size
+                    });
+                return Err(if matches_own_ann {
+                    StreamStatus::NotFound
+                } else {
+                    StreamStatus::InvalidMsg
+                });
+            }
+            // Wire `BlockShardPush` with `announce_opt == None` does not carry `shard_set_id`;
+            // an unmatched shard may belong to a valid witness shard set not yet registered here.
+            return Err(StreamStatus::NotFound);
         }
 
         if push.shard_index < 32
@@ -460,18 +491,18 @@ impl S2dAssembler {
         })
     }
 
-    /// Fetch a verified shard from either completed blocks or active assembly for `0x7A(WANT_SHARD)`.
+    /// Fetch a verified shard from either completed (`body_hash`-verified) blocks or the
+    /// highest-confidence `preferred_shard_set` for `0x7A(WANT_SHARD)` (`I17`).
+    /// Never blindly returns a shard from an arbitrary lexicographically-first conflicting set.
     pub fn get_shard(&self, height: u64, hh: &Hash32, shard_index: u8) -> Option<Vec<u8>> {
         let entry = self.blocks.get(&(height, *hh))?;
         if let Some(all_shards) = &entry.completed {
             return all_shards.get(shard_index as usize).cloned();
         }
-        for ss in entry.shard_sets.values() {
-            if let Some(s) = ss.shards.get(&shard_index) {
-                return Some(s.clone());
-            }
-        }
-        None
+        entry
+            .preferred_shard_set()
+            .and_then(|ss| ss.shards.get(&shard_index))
+            .cloned()
     }
 
     pub fn debug_summary(&self) -> String {

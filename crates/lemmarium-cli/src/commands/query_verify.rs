@@ -826,7 +826,14 @@ pub(crate) fn verify_stub_payload_zero_trust(
     }))
 }
 
-/// Enforce fail-closed cryptographic trust anchoring for `stub --verify` (`R2C-01`).
+/// Enforce fail-closed cryptographic trust anchoring for `stub --verify` (`R2C-01`, `I8`).
+///
+/// Returns `(trust_anchor_label, cryptographically_anchored)`:
+/// - `("catalog_finality_quorum", true)`: full BFT `Q(W)` witness quorum signatures verified against local `--catalog`.
+/// - `("catalog_header_hash", true)`: header hash matched a verified local `--catalog` header.
+/// - `("unanchored_devnet_override", false)`: explicit Devnet-only `--allow-unanchored-devnet` override.
+/// - `("peer_rpc_unverified_crosscheck", false)`: `--peer-rpc` agreed on header hash & FinalityCert
+///   structure ONLY without verifying finality quorum signatures; caller MUST NOT mark `verified: true`!
 pub(crate) fn check_stub_trust_anchor(
     reported_net: Network,
     at_height: u64,
@@ -834,15 +841,12 @@ pub(crate) fn check_stub_trust_anchor(
     catalog_header_matched: bool,
     peer_header_matched: bool,
     allow_unanchored_devnet: bool,
-) -> Result<&'static str, String> {
+) -> Result<(&'static str, bool), String> {
     if finality_quorum_verified {
-        return Ok("catalog_finality_quorum");
+        return Ok(("catalog_finality_quorum", true));
     }
     if catalog_header_matched {
-        return Ok("catalog_header_hash");
-    }
-    if peer_header_matched {
-        return Ok("peer_rpc_header_crosscheck");
+        return Ok(("catalog_header_hash", true));
     }
     if allow_unanchored_devnet {
         if reported_net != Network::Devnet {
@@ -851,10 +855,13 @@ pub(crate) fn check_stub_trust_anchor(
                 network_to_str(reported_net)
             ));
         }
-        return Ok("unanchored_devnet_override");
+        return Ok(("unanchored_devnet_override", false));
+    }
+    if peer_header_matched {
+        return Ok(("peer_rpc_unverified_crosscheck", false));
     }
     Err(format!(
-        "SECURITY VIOLATION: BlockHeader #{at_height} is NOT cryptographically anchored; supply --catalog <dir> (synced to #{at_height} or #{}) or --peer-rpc <url> to verify header trust (or --allow-unanchored-devnet on devnet only)",
+        "SECURITY VIOLATION: BlockHeader #{at_height} is NOT cryptographically anchored; supply --catalog <dir> (synced to #{at_height} or #{}) to verify finality quorum / header trust (or --allow-unanchored-devnet on devnet only)",
         at_height.saturating_sub(1)
     ))
 }
@@ -1047,6 +1054,21 @@ pub(super) async fn run_light_stub_verification(
         if let Some(pfc_val) = pblk.get("finality_cert").filter(|v| !v.is_null()) {
             let pfc = parse_finality_cert(pfc_val)?;
             verify_finality_cert_structure(&peer_header, &pfc)?;
+            if let Some(ref cat) = catalog_ctx_opt
+                && let (Some(prev_roster), Some(prev_seed)) =
+                    (&cat.prev_roster_for_target, cat.prev_seed_at_target)
+            {
+                let params = cat.effective_params(prev_roster.len());
+                verify_finality_cert_quorum(
+                    reported_net,
+                    &chain_context_hash,
+                    &peer_header,
+                    &pfc,
+                    prev_roster,
+                    &prev_seed,
+                    &params,
+                )?;
+            }
         } else {
             return Err(format!(
                 "SECURITY VIOLATION: --peer-rpc Block #{at_height} missing finality_cert"
@@ -1075,8 +1097,9 @@ pub(super) async fn run_light_stub_verification(
         None
     };
 
-    // R2C-01: FAIL CLOSED unless `BlockHeader[at_height]` is cryptographically anchored!
-    let trust_anchor = check_stub_trust_anchor(
+    // R2C-01 / I8: FAIL CLOSED unless `BlockHeader[at_height]` is anchored (or explicit Devnet override /
+    // unverified peer cross-check, which MUST NEVER produce `verified: true`).
+    let (trust_anchor, cryptographically_anchored) = check_stub_trust_anchor(
         reported_net,
         at_height,
         finality_quorum_verified,
@@ -1084,6 +1107,13 @@ pub(super) async fn run_light_stub_verification(
         peer_header_matched,
         allow_unanchored_devnet,
     )?;
+    let peer_only_unverified = !cryptographically_anchored && !allow_unanchored_devnet;
+    if peer_only_unverified {
+        eprintln!(
+            "warning: BlockHeader #{at_height} matched --peer-rpc without finality quorum verification; marking verified=false (pass --catalog <dir> synced to >= #{} for cryptographic verification)",
+            at_height.saturating_sub(1)
+        );
+    }
 
     let now_utc = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1122,7 +1152,21 @@ pub(super) async fn run_light_stub_verification(
         anchor_opt.as_ref(),
     )?;
     if let Some(obj) = out.as_object_mut() {
+        if peer_only_unverified {
+            obj.insert("verified".into(), json!(false));
+            obj.insert(
+                "trust_warning".into(),
+                json!(format!(
+                    "UNVERIFIED: --peer-rpc matched BlockHeader #{at_height} header hash and FinalityCert structure only, without verifying cryptographic finality quorum signatures; supply --catalog <dir> (synced to >= #{}) for verified: true",
+                    at_height.saturating_sub(1)
+                )),
+            );
+        }
         obj.insert("trust_anchor".into(), json!(trust_anchor));
+        obj.insert(
+            "cryptographically_anchored".into(),
+            json!(cryptographically_anchored),
+        );
         obj.insert(
             "finality_quorum_verified".into(),
             json!(finality_quorum_verified),

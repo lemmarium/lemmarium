@@ -49,12 +49,17 @@ pub fn export_checkpoint_snapshot(
             .get_header_and_cert(h_cp)?
             .ok_or_else(|| StorageError::Protocol("missing anchor header/cert".into()))?;
         let hh = hdr.header_hash();
+        let recovery_bundle = store
+            .get_recoveries_sorted()
+            .into_iter()
+            .filter(|r| r.halt_block < h_cp)
+            .collect();
         (
             hh,
             SnapshotAnchorHeader::Block {
                 header: hdr,
                 finality_cert: fc,
-                recovery_bundle: store.get_recoveries_sorted(),
+                recovery_bundle,
             },
         )
     };

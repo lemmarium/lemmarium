@@ -85,7 +85,15 @@ pub(super) async fn execute_proof_command(command: Commands) -> Result<Value, St
                 .map_err(|e| format!("failed to read '{}': {e}", file.display()))?;
             let canon = canonicalize_lean_source(&raw_src)
                 .map_err(|e| format!("SPEC-02 §1 canonicalization failed: {e}"))?;
+            scan_static_escapes(&canon)
+                .map_err(|e| format!("SPEC-02 §2.1 static escape preflight failed: {e}"))?;
             let canon_bytes = canon.as_bytes();
+            if canon_bytes.is_empty() || canon_bytes.len() > MAX_BLOB_RAW_BYTES as usize {
+                return Err(format!(
+                    "0x01 proof source size {} B outside 1..={MAX_BLOB_RAW_BYTES} B",
+                    canon_bytes.len()
+                ));
+            }
             let (blob_zstd, _zstd_level) = compress_cli_wire_zstd(canon_bytes)?;
             let croot = chunk_root(canon_bytes).map_err(|e| e.to_string())?;
             let bref = ContentBlobRef {

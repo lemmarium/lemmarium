@@ -6,7 +6,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use iroh::{EndpointAddr, EndpointId, TransportAddr};
 use lemmarium_crypto::{Hash32, NodeId};
-use lemmarium_protocol::cbor::{CanonicalCbor, CborError, CborValue, decode_strict_cbor};
+use lemmarium_protocol::cbor::{
+    CanonicalCbor, CborError, CborValue, MAX_CBOR_DEPTH, decode_strict_cbor_with_limits,
+};
+
+use crate::p2p::wire::max_wire_cbor_items;
 
 use super::{
     MAX_DIRECT_ADDRS, MAX_PEER_DIR_ENTRIES, MAX_PEER_DIR_FRAME_BYTES, SignedEndpointRecord,
@@ -366,7 +370,8 @@ impl PeerDirectory {
         if bytes.len() > MAX_PEER_DIR_FRAME_BYTES {
             return Err(CborError::ConstraintViolation("peer dir batch exceeds limit"));
         }
-        let val = decode_strict_cbor(bytes)?;
+        let max_items = max_wire_cbor_items(bytes.len());
+        let val = decode_strict_cbor_with_limits(bytes, MAX_CBOR_DEPTH, max_items)?;
         let arr = val.as_array()?;
         let mut out = Vec::with_capacity(arr.len().min(MAX_PEER_DIR_ENTRIES));
         for item in arr.iter().take(MAX_PEER_DIR_ENTRIES) {

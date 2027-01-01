@@ -498,3 +498,97 @@ fn s2d_issue19_fallback_coalescing_prevents_4s_stacking_and_retriggers_on_finish
     assert!(!asm.is_fallback_in_flight(15, t4));
     assert!(asm.is_fallback_in_flight(16, t4));
 }
+
+#[test]
+fn i17_get_shard_prefers_preferred_set_and_unknown_shard_set_returns_not_found() {
+    let kp_prop = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x21; 32]).unwrap();
+    let kp_byz = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x22; 32]).unwrap();
+    let kp_other = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x23; 32]).unwrap();
+    let prop_id = kp_prop.public_key().derive_node_id();
+    let byz_id = kp_byz.public_key().derive_node_id();
+    let other_id = kp_other.public_key().derive_node_id();
+    let ctx = sha256(b"s2d-i17");
+
+    let blk = make_multi_shard_block(30, prop_id);
+    let hh = blk.header.header_hash();
+    let (honest_ann, honest_shards) =
+        build_announce_and_shards(&blk, prop_id, &kp_prop, Network::Devnet, &ctx).unwrap();
+    let fec = s2d_fec_params(honest_ann.body_cbor_len as usize).unwrap();
+    assert!(fec.k >= 3);
+
+    // Construct a conflicting poisoned shard set signed by `byz_id`
+    let bogus_raw = vec![0xDE; honest_ann.body_cbor_len as usize];
+    let (_, bogus_shards) = s2d_rs_encode(&bogus_raw).unwrap();
+    let mut poison_ann = honest_ann.clone();
+    poison_ann.shard_hashes = bogus_shards.iter().map(|s| sha256(s)).collect();
+    poison_ann.announce_signer_id = byz_id;
+
+    // Register BOTH poisoned set and honest proposer set
+    let mut asm = S2dAssembler::new(16);
+    asm.on_verified_announce(poison_ann, fec).unwrap();
+    asm.on_verified_announce(honest_ann.clone(), fec).unwrap();
+
+    // Feed shard 0 of the unpreferred poisoned set: `get_shard` MUST NOT serve it because
+    // `preferred_shard_set()` selects the honest proposer set!
+    let poison_push0 = BlockShardPush {
+        block_height: 30,
+        header_hash: hh,
+        shard_index: 0,
+        shard_bytes: bogus_shards[0].clone(),
+        announce_opt: None,
+    };
+    assert!(matches!(
+        asm.on_shard_push(byz_id, &poison_push0),
+        Ok(ShardIngestOutcome::StoredNew { .. })
+    ));
+    assert!(
+        asm.get_shard(30, &hh, 0).is_none(),
+        "get_shard must not leak a shard from an unpreferred conflicting shard set"
+    );
+
+    // Feed shard 0 of the honest proposer set -> `get_shard` serves the honest shard!
+    let honest_push0 = BlockShardPush {
+        block_height: 30,
+        header_hash: hh,
+        shard_index: 0,
+        shard_bytes: honest_shards[0].clone(),
+        announce_opt: None,
+    };
+    assert!(matches!(
+        asm.on_shard_push(prop_id, &honest_push0),
+        Ok(ShardIngestOutcome::StoredNew { .. })
+    ));
+    assert_eq!(asm.get_shard(30, &hh, 0).unwrap(), honest_shards[0]);
+
+    // Unknown shard set push (announce_opt == None, different shard bytes) -> NotFound (benign),
+    // NOT InvalidMsg (must not trigger record_peer_violation on honest relays)!
+    let unknown_raw = vec![0x77; honest_ann.body_cbor_len as usize];
+    let (_, unknown_shards) = s2d_rs_encode(&unknown_raw).unwrap();
+    let unknown_push = BlockShardPush {
+        block_height: 30,
+        header_hash: hh,
+        shard_index: 1,
+        shard_bytes: unknown_shards[1].clone(),
+        announce_opt: None,
+    };
+    assert_eq!(
+        asm.on_shard_push(other_id, &unknown_push).unwrap_err(),
+        StreamStatus::NotFound
+    );
+
+    // Corrupted shard explicitly paired with a known announced set (`announce_opt: Some(honest_ann)`)
+    // MUST still return `StreamStatus::InvalidMsg` (triggers protocol violation)!
+    let mut corrupt_bytes = honest_shards[1].clone();
+    corrupt_bytes[0] ^= 0xFF;
+    let corrupt_push = BlockShardPush {
+        block_height: 30,
+        header_hash: hh,
+        shard_index: 1,
+        shard_bytes: corrupt_bytes,
+        announce_opt: Some(honest_ann),
+    };
+    assert_eq!(
+        asm.on_shard_push(byz_id, &corrupt_push).unwrap_err(),
+        StreamStatus::InvalidMsg
+    );
+}

@@ -81,8 +81,14 @@ pub struct BftHeightConfig {
 /// Maximum future rounds accepted into vote/proposal maps ahead of `self.round` (`F-12` memory/DoS bound).
 pub const MAX_FUTURE_ROUND_WINDOW: u32 = 16;
 
+/// Maximum past rounds retained in vote maps behind `self.round` outside locked/finality rounds (`I5`).
+pub const MAX_RETAINED_PAST_ROUNDS: u32 = 16;
+
 /// Soft cap on cached distinct proposals per height before oldest unlocked proposals are evicted (`#02`).
 pub const MAX_CACHED_PROPOSALS_PER_HEIGHT: usize = 64;
+
+/// Hard total serialized byte cap across all cached proposals per height (`64 MiB`, `I4`).
+pub const MAX_PROPOSAL_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Maximum future wall-clock drift (`SPEC-01 §4.2`, `R2A-01`) allowed for fresh `0x61 BLOCK_PROPOSE`
 /// on production networks (`Mainnet | Testnet`).
@@ -121,6 +127,14 @@ pub struct BftEngine {
     /// Separate `0x65` pull target tracking for `FinalityCert` (`#37`).
     finality_requested: BTreeMap<(u32, Hash32), BTreeSet<NodeId>>,
     reported_double_signs: BTreeSet<(NodeId, u32, u8)>,
+    /// Tracked serialized byte sizes of cached proposals in `self.proposals` (`I4`).
+    proposal_sizes: BTreeMap<Hash32, usize>,
+    proposal_cache_bytes: usize,
+    /// Last finalized `(round, header_hash, FinalityCert)` observed at this height (`I6`),
+    /// retained across `reset_uncommitted_finalization()` so finality protection is never dropped.
+    last_finalized_cert: Option<(u32, Hash32, FinalityCert)>,
+    /// Latch set once a finalized block has been observed at this height (`I6`).
+    finality_observed: bool,
 }
 
 #[cfg(test)]

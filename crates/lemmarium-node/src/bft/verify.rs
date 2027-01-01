@@ -252,27 +252,20 @@ impl BftEngine {
     }
 
     pub(super) fn has_quorum_backing_for_hash(&self, hh: &Hash32) -> bool {
-        if self
-            .pending_finality
-            .as_ref()
-            .is_some_and(|(_, pf_h, _)| pf_h == hh)
+        if self.has_quorum_qc_backing(hh)
             || self.prevote_qc_requested.keys().any(|(_, h)| h == hh)
             || self.finality_requested.keys().any(|(_, h)| h == hh)
-            || self.early_requested_proposals.iter().any(|(_, h)| h == hh)
+            || self.early_requested_proposals.contains(&(self.round, *hh))
         {
             return true;
         }
+        // I4: Only allow `f + 1` early-pull backing for the CURRENT round; old-round `f + 1`
+        // prevotes must NEVER permanently exempt stale proposals or bypass the cache cap.
         let skip = self.round_skip_threshold();
-        if self.seen_prevotes.values().any(|by_h| {
-            by_h.get(&Some(*hh))
-                .is_some_and(|by_w| by_w.len() >= skip)
-        }) {
-            return true;
-        }
-        self.seen_precommits.values().any(|by_h| {
-            by_h.get(&Some(*hh))
-                .is_some_and(|by_w| by_w.len() >= self.cfg.quorum)
-        })
+        self.seen_prevotes
+            .get(&self.round)
+            .and_then(|by_h| by_h.get(&Some(*hh)))
+            .is_some_and(|by_w| by_w.len() >= skip)
     }
 
     pub(super) fn verify_prevote_qc(&self, qc: &PrevoteQc) -> bool {

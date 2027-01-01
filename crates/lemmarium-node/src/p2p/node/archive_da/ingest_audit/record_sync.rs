@@ -11,7 +11,7 @@ use lemmarium_crypto::{Hash32, NodeId, sha256};
 use lemmarium_protocol::cbor::{CanonicalCbor, CborValue, encode_cbor};
 use lemmarium_protocol::merkle::chunk_root;
 use lemmarium_protocol::types::{
-    ArchivableItem, BlockBody, CommitteeOutcome, SourceResponse, StreamStatus, TAG_SOURCE_RESPONSE,
+    ArchivableItem, BlockBody, SourceResponse, StreamStatus, TAG_SOURCE_RESPONSE,
     TAG_TX_RECORD_RESPONSE, TAG_WANT_SOURCE, TAG_WANT_TX_RECORD, TxExecutionRecord,
     TxRecordResponse, WantSource, WantTxRecord,
 };
@@ -23,9 +23,11 @@ use crate::storage::SqliteChainStore;
 use super::super::super::wire_server::get_or_connect_peer;
 use super::super::super::{NodeCore, NodeInner};
 use super::super::backfill_seal::maybe_seal_new_sectors_and_heartbeat;
-use super::super::{MAX_PENDING_RECORDS, MAX_STUB_LEAN_RAW_BYTES};
+use super::super::MAX_PENDING_RECORDS;
 use super::audit::maybe_emit_archive_audit_for_height;
-use super::record_ingest::{insert_tx_manifest_hash, verify_pulled_tx_record};
+use super::record_ingest::{
+    insert_tx_manifest_hash, verify_pulled_tx_record, verify_tx_record_auxiliary_zstd,
+};
 
 pub(in crate::p2p::node) fn spawn_post_commit_archive_tasks(
     node: &Arc<NodeInner>,
@@ -370,20 +372,11 @@ pub(in crate::p2p::node) async fn ensure_missing_tx_records(
                         .fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
-                if rec.outcome_cert.outcome.verdict_kind == CommitteeOutcome::VERDICT_PASS
-                    && let Some(expected_stub_cid) = rec.outcome_cert.outcome.stub_cid
-                {
-                    let stub_ok = rec
-                        .stub_lean_zstd
-                        .as_deref()
-                        .and_then(|z| decode_wire_zstd(z, MAX_STUB_LEAN_RAW_BYTES).ok())
-                        .is_some_and(|raw| sha256(&raw) == expected_stub_cid);
-                    if !stub_ok {
-                        node.metrics
-                            .invalid_tx_records_rejected
-                            .fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    }
+                if !verify_tx_record_auxiliary_zstd(&rec) {
+                    node.metrics
+                        .invalid_tx_records_rejected
+                        .fetch_add(1, Ordering::Relaxed);
+                    continue;
                 }
                 prechecked.push((cid, ch, rec));
             }

@@ -135,6 +135,7 @@ statement_file = "goals/square.lean"
         spec: spec_path,
         out: out_dir.clone(),
         generate_keys: false,
+        keys_dir: None,
         force: false,
     })
     .expect("external-pubkey testnet ceremony must succeed");
@@ -188,6 +189,7 @@ statement_file = "goals/square.lean"
         spec: main_spec,
         out: dir.join("dist-main"),
         generate_keys: true,
+        keys_dir: Some(dir.join("main-keys")),
         force: false,
     })
     .expect_err("mainnet must reject --generate-keys");
@@ -227,6 +229,7 @@ statement = "module\n@[expose] public def GoalStatement : Prop := by sorry\n"
         spec: spec_path,
         out: dir.join("out"),
         generate_keys: true,
+        keys_dir: Some(dir.join("keys")),
         force: false,
     })
     .expect_err("seed goal containing sorry must be rejected");
@@ -292,6 +295,7 @@ pubkey_file = "operators/seed-3.pub.json"
         spec: spec_path,
         out: out_dir.clone(),
         generate_keys: false,
+        keys_dir: None,
         force: false,
     })
     .expect("single-domain-entrypoint ceremony must succeed offline");

@@ -15,32 +15,85 @@ use self::fee_estimate::{
     estimate_tx_fee, is_active_rpc_status, reconcile_reserved_fees, record_reserved_fee,
     remove_reserved_fee,
 };
-use self::validate::validate_rpc_tx_common;
+use self::validate::{
+    prevalidate_rpc_tx_stateless, snapshot_wallet_pk_and_sig_algs, validate_rpc_tx_stateful,
+    verify_rpc_tx_signature_off_lock,
+};
 use super::{LiveNodeHandle, NodeEvent, PreflightResult, RpcTxError};
 
 const MAX_RPC_TRACKED: usize = 8192;
 
+fn preflight_err_result(
+    tx_cid: Hash32,
+    estimated_fee_lemma: u64,
+    warnings: Vec<String>,
+    err: RpcTxError,
+) -> PreflightResult {
+    let stderr_preview = match &err {
+        RpcTxError::BadTxOrSource { stderr_preview, .. } => stderr_preview.clone(),
+        _ => None,
+    };
+    PreflightResult {
+        ok: false,
+        estimated_fee_lemma,
+        tx_cid_opt: Some(tx_cid),
+        warnings,
+        error_opt: Some(err),
+        stderr_preview,
+    }
+}
+
 impl LiveNodeHandle {
     /// Stateless preflight inspection (`SPEC-05 §3.2 lmr_preflightTx`).
+    /// Runs Zstd decompression, Lean canonicalization, static escape scans, and wallet signature
+    /// verification strictly OUTSIDE `node.core.lock()` (`C1`).
     pub fn preflight_tx(
         &self,
         header: &TxHeader,
         blobs_zstd: &[Vec<u8>],
         allow_unsigned_draft: bool,
     ) -> PreflightResult {
-        let mut core = self.inner.core.lock().unwrap();
-        prune_expired_rpc_tracked(&mut core, &self.inner.event_tx);
-        let mut warnings = Vec::new();
         let tx_cid = header.tx_cid();
-        let estimated_fee_lemma = estimate_tx_fee(&core, header);
+        let mut warnings = Vec::new();
 
-        match validate_rpc_tx_common(
-            &core,
-            self.inner.network,
+        // Phase 0 (strictly off-lock): header structural checks, Zstd decode, canonicalize, static escapes
+        let preval = match prevalidate_rpc_tx_stateless(self.inner.network, header, blobs_zstd) {
+            Ok(p) => p,
+            Err(err) => return preflight_err_result(tx_cid, 0, warnings, err),
+        };
+
+        // Brief read lock: snapshot cached wallet pubkey, enabled sig algs & fee estimate
+        let (cached_pk, enabled_sig_algs, initial_fee_est) = {
+            let core = self.inner.core.lock().unwrap();
+            let (pk, algs) = snapshot_wallet_pk_and_sig_algs(&core, header);
+            let fee = estimate_tx_fee(&core, header);
+            (pk, algs, fee)
+        };
+
+        // Off-lock wallet pubkey resolution & cryptographic signature verification
+        let sig_verified = match verify_rpc_tx_signature_off_lock(
             header,
-            blobs_zstd,
+            &preval.tx_cid,
+            cached_pk.as_ref(),
+            &enabled_sig_algs,
             allow_unsigned_draft,
             &mut warnings,
+        ) {
+            Ok(v) => v,
+            Err(err) => return preflight_err_result(tx_cid, initial_fee_est, warnings, err),
+        };
+
+        // Brief stateful lock: fast in-memory/SQLite balance, seq, N07, W(w) & precondition checks
+        let mut core = self.inner.core.lock().unwrap();
+        prune_expired_rpc_tracked(&mut core, &self.inner.event_tx);
+        let estimated_fee_lemma = estimate_tx_fee(&core, header);
+
+        match validate_rpc_tx_stateful(
+            &core,
+            header,
+            &preval,
+            allow_unsigned_draft,
+            sig_verified,
         ) {
             Ok(_) => PreflightResult {
                 ok: true,
@@ -50,32 +103,103 @@ impl LiveNodeHandle {
                 error_opt: None,
                 stderr_preview: None,
             },
-            Err(err) => {
-                let stderr_preview = match &err {
-                    RpcTxError::BadTxOrSource { stderr_preview, .. } => stderr_preview.clone(),
-                    _ => None,
-                };
-                PreflightResult {
-                    ok: false,
-                    estimated_fee_lemma,
-                    tx_cid_opt: Some(tx_cid),
-                    warnings,
-                    error_opt: Some(err),
-                    stderr_preview,
-                }
-            }
+            Err(err) => preflight_err_result(tx_cid, estimated_fee_lemma, warnings, err),
+        }
+    }
+
+    /// Offload `lmr_preflightTx` Zstd/canonicalization/static-escape/signature work onto a Tokio
+    /// blocking thread (`C1`).
+    pub async fn preflight_tx_async(
+        &self,
+        header: TxHeader,
+        blobs_zstd: Vec<Vec<u8>>,
+        allow_unsigned_draft: bool,
+    ) -> PreflightResult {
+        let this = self.clone();
+        let tx_cid = header.tx_cid();
+        match tokio::task::spawn_blocking(move || {
+            this.preflight_tx(&header, &blobs_zstd, allow_unsigned_draft)
+        })
+        .await
+        {
+            Ok(res) => res,
+            Err(e) => preflight_err_result(
+                tx_cid,
+                0,
+                Vec::new(),
+                RpcTxError::BadTxOrSource {
+                    message: format!("preflight_tx blocking task failed: {e}"),
+                    stderr_preview: None,
+                },
+            ),
         }
     }
 
     /// Strict `SPEC-05 §3.2 lmr_sendTx` admission, `N07` sequence lock & live QUIC broadcast!
+    /// Decompresses Zstd blobs, canonicalizes Lean source, scans static escapes, and verifies the
+    /// wallet signature strictly OUTSIDE `node.core.lock()` (`C1`).
     pub async fn submit_rpc_tx(
         &self,
         env: TxEnvelope,
     ) -> Result<(Hash32, &'static str), RpcTxError> {
-        let tx_cid = env.header.tx_cid();
+        let network = self.inner.network;
         let is_compile = env.header.payload_head.is_compile_tx();
 
-        // Phase 1: Atomic N07 idempotency / conflict / W(w) / reserve / full validation under lock
+        // Phase 0A (strictly off-lock on blocking thread): structural checks, Zstd decode,
+        // SHA-256/chunk_root, Lean canonicalization, and static escape scan!
+        let (env, preval) = tokio::task::spawn_blocking(move || {
+            let p = prevalidate_rpc_tx_stateless(network, &env.header, &env.blobs)?;
+            Ok::<_, RpcTxError>((env, p))
+        })
+        .await
+        .map_err(|e| RpcTxError::BadTxOrSource {
+            message: format!("tx prevalidation blocking task failed: {e}"),
+            stderr_preview: None,
+        })??;
+        let tx_cid = preval.tx_cid;
+
+        // Phase 0B (microsecond lock): check halt/idempotency and snapshot wallet pubkey + sig algs
+        let (cached_pk, enabled_sig_algs) = {
+            let core = self.inner.core.lock().unwrap();
+            let h = core.store.latest_height();
+            let params_next = core.store.params_at(h + 1);
+            let roster = core.store.roster_at(h).unwrap_or_default();
+            if bft_quorum_for_roster(network, &params_next, roster.len()).is_none() {
+                return Err(RpcTxError::ChainHalted(
+                    "chain halted: insufficient independent roster seats".into(),
+                ));
+            }
+            if core.rpc_tracked.contains_key(&tx_cid)
+                || core.pending_records.contains_key(&tx_cid)
+                || core.pending_ledger_txs.iter().any(|t| t.tx_cid() == tx_cid)
+                || core.pending_disputes.iter().any(|t| t.tx_cid() == tx_cid)
+                || core.store.get_tx_index(&tx_cid).ok().flatten().is_some()
+            {
+                return Ok((tx_cid, "ALREADY_KNOWN"));
+            }
+            snapshot_wallet_pk_and_sig_algs(&core, &env.header)
+        };
+
+        // Phase 0C (strictly off-lock on blocking thread): verify wallet signature!
+        let env = tokio::task::spawn_blocking(move || {
+            let mut warnings = Vec::new();
+            verify_rpc_tx_signature_off_lock(
+                &env.header,
+                &tx_cid,
+                cached_pk.as_ref(),
+                &enabled_sig_algs,
+                false,
+                &mut warnings,
+            )?;
+            Ok::<_, RpcTxError>(env)
+        })
+        .await
+        .map_err(|e| RpcTxError::BadTxOrSource {
+            message: format!("tx signature verification blocking task failed: {e}"),
+            stderr_preview: None,
+        })??;
+
+        // Phase 1: Brief atomic N07 idempotency / conflict / W(w) / reserve / state admission under lock
         {
             let mut core = self.inner.core.lock().unwrap();
             prune_expired_rpc_tracked(&mut core, &self.inner.event_tx);
@@ -83,7 +207,7 @@ impl LiveNodeHandle {
             let h_next = h + 1;
             let params_next = core.store.params_at(h_next);
             let roster = core.store.roster_at(h).unwrap_or_default();
-            if bft_quorum_for_roster(self.inner.network, &params_next, roster.len()).is_none() {
+            if bft_quorum_for_roster(network, &params_next, roster.len()).is_none() {
                 return Err(RpcTxError::ChainHalted(
                     "chain halted: insufficient independent roster seats".into(),
                 ));
@@ -120,15 +244,8 @@ impl LiveNodeHandle {
                 }
             }
 
-            let mut warnings = Vec::new();
-            let required_fee = validate_rpc_tx_common(
-                &core,
-                self.inner.network,
-                &env.header,
-                &env.blobs,
-                false,
-                &mut warnings,
-            )?;
+            let required_fee =
+                validate_rpc_tx_stateful(&core, &env.header, &preval, false, true)?;
 
             // Record N07 `(sender, seq_num)` lock until `block_ref + inclusion_window`
             let window_params = if is_compile {

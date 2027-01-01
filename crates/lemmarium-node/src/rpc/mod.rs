@@ -48,10 +48,12 @@ use crate::rpc::strict_json::{deny_unknown_keys, parse_strict_json, parse_strict
 
 pub use self::metrics::{MetricsServerHandle, start_metrics_server};
 use self::methods::dispatch_single_http_rpc;
-pub(crate) use self::rate_limit::{IpRateLimiter, PeerConnInfo, prescreen_json_limits};
+pub(crate) use self::rate_limit::{
+    IpRateLimiter, PeerConnInfo, prescreen_json_limits, resolve_client_ip,
+};
 use self::rate_limit::{
-    BoundedTcpListener, MAX_HTTP_HEADER_BYTES, RATE_LIMIT_BURST, RATE_LIMIT_REFILL_PER_SEC,
-    TCP_HEADER_DEADLINE,
+    BoundedTcpListener, ConnGuard, ConnTracker, MAX_HTTP_HEADER_BYTES, RATE_LIMIT_BURST,
+    RATE_LIMIT_REFILL_PER_SEC, TCP_HEADER_DEADLINE,
 };
 use self::ws::handle_ws_upgrade;
 
@@ -76,6 +78,7 @@ struct RpcAppState {
     node: LiveNodeHandle,
     next_sub_id: Arc<AtomicU64>,
     rate_limiter: IpRateLimiter,
+    client_conns: ConnTracker,
 }
 
 /// Handle to a running public HTTP/WS RPC server.
@@ -190,6 +193,7 @@ pub async fn start_public_rpc_server(
         node,
         next_sub_id: Arc::new(AtomicU64::new(1)),
         rate_limiter: IpRateLimiter::new(RATE_LIMIT_BURST, RATE_LIMIT_REFILL_PER_SEC),
+        client_conns: ConnTracker::new(MAX_GLOBAL_RPC_CONNS, MAX_PER_IP_RPC_CONNS),
     };
 
     // EXACTLY 4 public routes (`SPEC-05 §2.1`), ZERO admin routes!
@@ -229,8 +233,13 @@ pub async fn start_public_rpc_server(
 async fn handle_health(
     State(state): State<RpcAppState>,
     ConnectInfo(peer): ConnectInfo<PeerConnInfo>,
+    headers: HeaderMap,
 ) -> Response {
-    if !state.rate_limiter.allow(peer.0.ip(), 1) {
+    let client_ip = resolve_client_ip(peer.0.ip(), &headers);
+    let Some(_conn_guard) = state.client_conns.try_acquire_per_client(client_ip) else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    if !state.rate_limiter.allow(client_ip, 1) {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
     let Ok(st) = tokio::time::timeout(RPC_HTTP_TIMEOUT, state.node.status_snapshot()).await else {
@@ -261,9 +270,14 @@ async fn handle_health(
 async fn handle_bundle_chunk(
     State(state): State<RpcAppState>,
     ConnectInfo(peer): ConnectInfo<PeerConnInfo>,
+    headers: HeaderMap,
     Path((kind_str, height_str, index_str)): Path<(String, String, String)>,
 ) -> Response {
-    if !state.rate_limiter.allow(peer.0.ip(), 1) {
+    let client_ip = resolve_client_ip(peer.0.ip(), &headers);
+    let Some(_conn_guard) = state.client_conns.try_acquire_per_client(client_ip) else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    if !state.rate_limiter.allow(client_ip, 1) {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
     let Some(kind) = BundleKind::parse(&kind_str) else {
@@ -310,10 +324,17 @@ async fn handle_bundle_chunk(
 async fn handle_json_rpc_post(
     State(state): State<RpcAppState>,
     ConnectInfo(peer): ConnectInfo<PeerConnInfo>,
+    headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let peer_ip = peer.0.ip();
-    if !state.rate_limiter.allow(peer_ip, 1) {
+    let client_ip = resolve_client_ip(peer.0.ip(), &headers);
+    let Some(_conn_guard) = state.client_conns.try_acquire_per_client(client_ip) else {
+        return json_ok_response(
+            RpcError::rate_limited("per-IP concurrent RPC limit exceeded")
+                .to_rpc_envelope(Value::Null),
+        );
+    };
+    if !state.rate_limiter.allow(client_ip, 1) {
         return json_ok_response(
             RpcError::rate_limited("RPC rate limit exceeded").to_rpc_envelope(Value::Null),
         );
@@ -387,7 +408,7 @@ async fn handle_json_rpc_post(
                         .to_rpc_envelope(Value::Null),
                     );
                 }
-                if items.len() > 1 && !state.rate_limiter.allow(peer_ip, items.len() - 1) {
+                if items.len() > 1 && !state.rate_limiter.allow(client_ip, items.len() - 1) {
                     return json_ok_response(
                         RpcError::rate_limited("RPC batch rate limit exceeded")
                             .to_rpc_envelope(Value::Null),

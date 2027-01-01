@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use lemmarium_crypto::{AuthKeypair, AuthSig, Hash32, NodeId, verify_auth_sig};
+use lemmarium_protocol::cbor::CanonicalCbor;
 use lemmarium_protocol::types::{
     Block, BlockBody, BlockHeader, BlockPropose, ProposeEvidence, Vote, WantProposal,
 };
@@ -12,6 +13,7 @@ use crate::wal::{ConsensusWal, WAL_STEP_PREVOTE, WalError};
 
 use super::{
     BftAction, BftEngine, BftStep, MAX_CACHED_PROPOSALS_PER_HEIGHT, MAX_FUTURE_ROUND_WINDOW,
+    MAX_PROPOSAL_CACHE_BYTES,
 };
 
 impl BftEngine {
@@ -321,7 +323,10 @@ impl BftEngine {
                 ));
                 return Ok(actions);
             }
-            self.admit_proposal_bounded(hh, propose.clone(), true, wal);
+            let prop_bytes = propose.encode_canonical().len();
+            self.admit_proposal_bounded(hh, propose.clone(), prop_bytes, true, true, wal);
+            self.last_finalized_cert = Some((pf_round, hh, pf_cert.clone()));
+            self.finality_observed = true;
             self.pending_finality = None;
             self.finalized_hash = Some(hh);
             self.step = BftStep::Finalized;
@@ -345,10 +350,15 @@ impl BftEngine {
             return Ok(actions);
         }
 
-        // #02: If cache is full (`>= 64`) and this is neither current-round nor quorum-backed
-        // and no unlocked old proposal can be evicted, reject BEFORE running expensive `verify_block`.
-        if self.proposals.len() >= MAX_CACHED_PROPOSALS_PER_HEIGHT
-            && !self.proposals.contains_key(&hh)
+        // #02 / I4: If cache is full (`>= 64` entries or `> MAX_PROPOSAL_CACHE_BYTES`) and this is
+        // neither current-round nor quorum-backed and no unprotected proposal can be evicted,
+        // reject BEFORE running expensive `verify_block`.
+        let prop_bytes = propose.encode_canonical().len();
+        let is_cached = self.proposals.contains_key(&hh);
+        let over_count = !is_cached && self.proposals.len() >= MAX_CACHED_PROPOSALS_PER_HEIGHT;
+        let over_bytes = !is_cached
+            && self.proposal_cache_bytes.saturating_add(prop_bytes) > MAX_PROPOSAL_CACHE_BYTES;
+        if (over_count || over_bytes)
             && !quorum_backed
             && propose.round != self.round
             && !self.has_evictable_proposal(wal)
@@ -361,8 +371,11 @@ impl BftEngine {
             return Ok(actions);
         }
 
-        // #02: Evict oldest unlocked proposals before inserting so >64 rounds never stall convergence!
-        self.admit_proposal_bounded(hh, propose.clone(), quorum_backed, wal);
+        // #02 / I4: Evict oldest unprotected proposals to enforce both count and total byte caps!
+        if !self.admit_proposal_bounded(hh, propose.clone(), prop_bytes, quorum_backed, false, wal)
+        {
+            return Ok(actions);
+        }
 
         // Check if any already-seen >= Q(W) prevotes (including late 0x65 pull!) can now update lock
         self.try_complete_prevote_qc_for_hash(hh, keypair, wal, &mut actions)?;
@@ -444,6 +457,9 @@ impl BftEngine {
             }
             return Vec::new();
         }
+        self.last_finalized_cert =
+            Some((block.finality_cert.round, hh, block.finality_cert.clone()));
+        self.finality_observed = true;
         self.pending_finality = None;
         self.finalized_hash = Some(hh);
         self.step = BftStep::Finalized;
@@ -453,16 +469,19 @@ impl BftEngine {
     fn find_oldest_evictable_proposal(&self, wal: &ConsensusWal) -> Option<Hash32> {
         let locked_hash = wal.get_lock(self.cfg.height).map(|l| l.locked_hash);
         let pending_fin_hash = self.pending_finality.as_ref().map(|(_, h, _)| *h);
+        let last_fin_hash = self.last_finalized_cert.as_ref().map(|(_, h, _)| *h);
         let current_round_hash = self.proposals_by_round.get(&self.round).copied();
         self.proposals
             .iter()
             .filter(|(cand_hh, prop)| {
                 let cand_hh = **cand_hh;
+                // I4: Protect ONLY WAL-locked, current-round, and pending/observed finality
+                // proposals from eviction — NEVER permanently exempt stale `f + 1` prevoted entries!
                 prop.round != self.round
                     && current_round_hash != Some(cand_hh)
                     && locked_hash != Some(cand_hh)
                     && pending_fin_hash != Some(cand_hh)
-                    && !self.has_quorum_backing_for_hash(&cand_hh)
+                    && last_fin_hash != Some(cand_hh)
             })
             .min_by_key(|(cand_hh, prop)| (prop.round, **cand_hh))
             .map(|(cand_hh, _)| *cand_hh)
@@ -472,29 +491,75 @@ impl BftEngine {
         self.find_oldest_evictable_proposal(wal).is_some()
     }
 
+    fn remove_cached_proposal(&mut self, victim: &Hash32) {
+        self.proposals.remove(victim);
+        if let Some(sz) = self.proposal_sizes.remove(victim) {
+            self.proposal_cache_bytes = self.proposal_cache_bytes.saturating_sub(sz);
+        }
+        self.proposals_by_round.retain(|_, h| h != victim);
+    }
+
     fn admit_proposal_bounded(
         &mut self,
         hh: Hash32,
         propose: BlockPropose,
+        prop_bytes: usize,
         quorum_backed: bool,
+        is_pending_finality: bool,
         wal: &ConsensusWal,
-    ) {
-        if !self.proposals.contains_key(&hh) {
-            while self.proposals.len() >= MAX_CACHED_PROPOSALS_PER_HEIGHT {
+    ) -> bool {
+        let prop_round = propose.round;
+        let is_essential = is_pending_finality || quorum_backed || prop_round == self.round;
+        if let Some(&old_bytes) = self.proposal_sizes.get(&hh) {
+            let delta = prop_bytes.saturating_sub(old_bytes);
+            if delta > 0 {
+                while self.proposal_cache_bytes.saturating_add(delta) > MAX_PROPOSAL_CACHE_BYTES {
+                    let Some(victim) = self.find_oldest_evictable_proposal(wal) else {
+                        break;
+                    };
+                    if victim == hh {
+                        break;
+                    }
+                    self.remove_cached_proposal(&victim);
+                }
+            }
+            if !is_essential
+                && self.proposal_cache_bytes.saturating_add(delta) > MAX_PROPOSAL_CACHE_BYTES
+            {
+                return false;
+            }
+            self.proposal_cache_bytes = self
+                .proposal_cache_bytes
+                .saturating_sub(old_bytes)
+                .saturating_add(prop_bytes);
+            self.proposal_sizes.insert(hh, prop_bytes);
+            self.proposals.insert(hh, propose);
+        } else {
+            while self.proposals.len() >= MAX_CACHED_PROPOSALS_PER_HEIGHT
+                || self.proposal_cache_bytes.saturating_add(prop_bytes) > MAX_PROPOSAL_CACHE_BYTES
+            {
                 let Some(victim) = self.find_oldest_evictable_proposal(wal) else {
                     break;
                 };
-                self.proposals.remove(&victim);
-                self.proposals_by_round.retain(|_, h| *h != victim);
+                self.remove_cached_proposal(&victim);
             }
+            if !is_essential
+                && (self.proposals.len() >= MAX_CACHED_PROPOSALS_PER_HEIGHT
+                    || self.proposal_cache_bytes.saturating_add(prop_bytes)
+                        > MAX_PROPOSAL_CACHE_BYTES)
+            {
+                return false;
+            }
+            self.proposals.insert(hh, propose);
+            self.proposal_sizes.insert(hh, prop_bytes);
+            self.proposal_cache_bytes = self.proposal_cache_bytes.saturating_add(prop_bytes);
         }
-        let prop_round = propose.round;
-        self.proposals.insert(hh, propose);
         if quorum_backed {
             self.proposals_by_round.insert(prop_round, hh);
         } else {
             self.proposals_by_round.entry(prop_round).or_insert(hh);
         }
+        true
     }
 
     pub(super) fn emit_expandable_proposal_request(

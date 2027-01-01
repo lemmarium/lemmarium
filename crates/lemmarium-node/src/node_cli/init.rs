@@ -12,6 +12,8 @@
 //! 3. **Pure Execution (`lemmarium-node --home <DIR>`)**: strictly reads `<home>/config/` + `<home>/keys/`
 //!    and writes runtime state into `<home>/data/`.
 
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -140,20 +142,120 @@ pub(crate) fn default_genesis_url(network: NetworkArg) -> String {
     format!("{DEFAULT_NETWORKS_BASE_URL}/{}/", network_arg_str(network))
 }
 
+fn is_loopback_http_authority(rest: &str) -> bool {
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((v6_host, tail)) = after_open.split_once(']') else {
+            return false;
+        };
+        let port_ok = tail.is_empty()
+            || tail
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+        return v6_host.eq_ignore_ascii_case("::1") && port_ok;
+    }
+    let (host, port_ok) = match authority.split_once(':') {
+        Some((h, p)) => (h, !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())),
+        None => (authority, true),
+    };
+    port_ok && (host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1")
+}
+
+/// Validate `--genesis-url` transport security (`I11`):
+/// - Production networks (`Mainnet | Testnet`) strictly require `https://`.
+/// - `Devnet` requires `https://` by default and allows plaintext `http://` ONLY for loopback
+///   local testing (`127.0.0.1`, `localhost`, `[::1]`).
+pub(crate) fn validate_genesis_base_url(
+    base_url: &str,
+    network: Network,
+) -> Result<String, String> {
+    let base = base_url.trim().trim_end_matches('/');
+    if let Some(rest) = base.strip_prefix("https://") {
+        let authority = rest.split('/').next().unwrap_or("");
+        if authority.is_empty() {
+            return Err(format!("invalid --genesis-url '{base_url}' (missing host)"));
+        }
+        return Ok(base.to_string());
+    }
+    if let Some(rest) = base.strip_prefix("http://") {
+        if network.is_production() {
+            return Err(format!(
+                "SECURITY VIOLATION: plaintext http:// --genesis-url '{base_url}' is forbidden on {network:?}; use https://"
+            ));
+        }
+        if !is_loopback_http_authority(rest) {
+            return Err(format!(
+                "SECURITY VIOLATION: plaintext http:// --genesis-url '{base_url}' is only permitted for loopback Devnet testing (127.0.0.1 / localhost / [::1]); use https://"
+            ));
+        }
+        return Ok(base.to_string());
+    }
+    Err(format!(
+        "invalid --genesis-url '{base_url}' (must start with https://)"
+    ))
+}
+
+fn build_curl_args(url: &str, dest: &Path) -> Vec<OsString> {
+    let mut args = vec![OsString::from("-fsSL")];
+    if url.starts_with("https://") {
+        // I11: Forbid protocol downgrade redirects (e.g. https:// -> http:// or file://).
+        args.extend([
+            OsString::from("--proto"),
+            OsString::from("=https"),
+            OsString::from("--proto-redir"),
+            OsString::from("=https"),
+        ]);
+    } else {
+        args.extend([
+            OsString::from("--proto"),
+            OsString::from("=http"),
+            OsString::from("--proto-redir"),
+            OsString::from("=http"),
+        ]);
+    }
+    args.extend([
+        OsString::from("--retry"),
+        OsString::from("3"),
+        OsString::from("--retry-delay"),
+        OsString::from("2"),
+        OsString::from("-A"),
+        OsString::from("lemmarium-node/1.0"),
+        OsString::from("-o"),
+        dest.as_os_str().to_os_string(),
+        OsString::from(url),
+    ]);
+    args
+}
+
+fn verify_staged_artifacts_against_sums(
+    dir: &Path,
+    files: &[&str],
+    sums: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    for fname in files {
+        let Some(exp_hex) = sums.get(*fname) else {
+            return Err(format!(
+                "SECURITY VIOLATION: SHA256SUMS.txt is missing required checksum entry for '{fname}'"
+            ));
+        };
+        let bytes = fs::read(dir.join(fname))
+            .map_err(|e| format!("read staged {fname}: {e}"))?;
+        let actual_hex = hex::encode(sha256(&bytes));
+        if actual_hex != *exp_hex {
+            return Err(format!(
+                "SECURITY VIOLATION: SHA-256 mismatch for '{fname}' (expected {exp_hex}, got {actual_hex})"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn curl_download_file(url: &str, dest: &Path, required: bool) -> Result<bool, String> {
     let status = Command::new("curl")
-        .args([
-            "-fsSL",
-            "--retry",
-            "3",
-            "--retry-delay",
-            "2",
-            "-A",
-            "lemmarium-node/1.0",
-            "-o",
-        ])
-        .arg(dest)
-        .arg(url)
+        .args(build_curl_args(url, dest))
         .status()
         .map_err(|e| format!("failed to invoke `curl` to download '{url}': {e}"))?;
     if status.success() {
@@ -169,13 +271,12 @@ fn curl_download_file(url: &str, dest: &Path, required: bool) -> Result<bool, St
     }
 }
 
-fn verify_and_install_genesis_from_url(base_url: &str, cfg_dir: &Path) -> Result<(), String> {
-    let base = base_url.trim().trim_end_matches('/');
-    if !base.starts_with("http://") && !base.starts_with("https://") {
-        return Err(format!(
-            "invalid --genesis-url '{base_url}' (must start with http:// or https://)"
-        ));
-    }
+fn verify_and_install_genesis_from_url(
+    base_url: &str,
+    network: Network,
+    cfg_dir: &Path,
+) -> Result<(), String> {
+    let base = validate_genesis_base_url(base_url, network)?;
 
     let tmp_dir = std::env::temp_dir().join(format!(
         "lemmarium_init_genesis_{}",
@@ -187,15 +288,21 @@ fn verify_and_install_genesis_from_url(base_url: &str, cfg_dir: &Path) -> Result
 
     let result = (|| -> Result<(), String> {
         eprintln!("[lemmarium-node init] Fetching public genesis bundle from {base}/ ...");
+        // I11: `SHA256SUMS.txt` is MANDATORY for remote genesis bootstrap (fail closed!).
         let sums_path = tmp_dir.join("SHA256SUMS.txt");
-        let expected_sums =
-            if curl_download_file(&format!("{base}/SHA256SUMS.txt"), &sums_path, false)? {
-                let txt = fs::read_to_string(&sums_path)
-                    .map_err(|e| format!("read SHA256SUMS.txt: {e}"))?;
-                Some(parse_sha256sums(&txt)?)
-            } else {
-                None
-            };
+        curl_download_file(&format!("{base}/SHA256SUMS.txt"), &sums_path, true).map_err(|e| {
+            format!(
+                "SECURITY VIOLATION: remote genesis bootstrap requires '{base}/SHA256SUMS.txt': {e}"
+            )
+        })?;
+        let txt = fs::read_to_string(&sums_path)
+            .map_err(|e| format!("read SHA256SUMS.txt: {e}"))?;
+        let expected_sums = parse_sha256sums(&txt)?;
+        if expected_sums.is_empty() {
+            return Err(format!(
+                "SECURITY VIOLATION: remote '{base}/SHA256SUMS.txt' contains no checksum entries"
+            ));
+        }
 
         let mut downloaded: Vec<&str> = Vec::new();
         let has_cbor = curl_download_file(
@@ -214,10 +321,11 @@ fn verify_and_install_genesis_from_url(base_url: &str, cfg_dir: &Path) -> Result
         if has_json {
             downloaded.push("genesis.json");
         }
+        let goals_required = expected_sums.contains_key("genesis-goals.cbor.zst");
         if curl_download_file(
             &format!("{base}/genesis-goals.cbor.zst"),
             &tmp_dir.join("genesis-goals.cbor.zst"),
-            false,
+            goals_required,
         )? {
             downloaded.push("genesis-goals.cbor.zst");
         }
@@ -228,20 +336,8 @@ fn verify_and_install_genesis_from_url(base_url: &str, cfg_dir: &Path) -> Result
         )?;
         downloaded.push("bootstrap.toml");
 
-        if let Some(sums) = expected_sums {
-            for fname in &downloaded {
-                if let Some(exp_hex) = sums.get(*fname) {
-                    let bytes = fs::read(tmp_dir.join(fname))
-                        .map_err(|e| format!("read staged {fname}: {e}"))?;
-                    let actual_hex = hex::encode(sha256(&bytes));
-                    if actual_hex != *exp_hex {
-                        return Err(format!(
-                            "SECURITY VIOLATION: SHA-256 mismatch for '{fname}' (expected {exp_hex}, got {actual_hex})"
-                        ));
-                    }
-                }
-            }
-        }
+        // I11: Every installed remote artifact MUST have a matching entry in `SHA256SUMS.txt`!
+        verify_staged_artifacts_against_sums(&tmp_dir, &downloaded, &expected_sums)?;
 
         fs::create_dir_all(cfg_dir)
             .map_err(|e| format!("failed to create config dir '{}': {e}", cfg_dir.display()))?;
@@ -296,9 +392,12 @@ fn copy_local_genesis_dir(src_dir: &Path, dst_dir: &Path) -> Result<(), String> 
         if !s.is_file() {
             continue;
         }
-        if let Some(ref sums) = expected_sums
-            && let Some(exp_hex) = sums.get(fname)
-        {
+        if let Some(ref sums) = expected_sums {
+            let Some(exp_hex) = sums.get(fname) else {
+                return Err(format!(
+                    "SECURITY VIOLATION: SHA256SUMS.txt in --genesis-dir omits installed artifact '{fname}'"
+                ));
+            };
             let bytes = fs::read(&s).map_err(|e| format!("read '{}': {e}", s.display()))?;
             let actual_hex = hex::encode(sha256(&bytes));
             if actual_hex != *exp_hex {
@@ -447,7 +546,7 @@ pub(crate) fn run_init_cli(args: &InitArgs) -> Result<InitSummary, String> {
                 .genesis_url
                 .clone()
                 .unwrap_or_else(|| default_genesis_url(args.network));
-            verify_and_install_genesis_from_url(&url, &layout.config_dir)?;
+            verify_and_install_genesis_from_url(&url, args.network.into(), &layout.config_dir)?;
         }
     }
 
@@ -506,7 +605,7 @@ pub(crate) fn run_init_cli(args: &InitArgs) -> Result<InitSummary, String> {
         &layout,
         args.alg,
         None,
-        Some(reward_wallet),
+        reward_wallet,
         args.archive,
         &args.direct_addrs,
         Some(&pub_path),
@@ -721,6 +820,88 @@ mod tests {
         fs::write(pub_dir.join("bootstrap.toml"), boot_txt).unwrap();
         let err = run_init_cli(&init_args).expect_err("tampered --genesis-dir must fail SHA256SUMS");
         assert!(err.contains("SHA-256 mismatch"), "unexpected err: {err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn init_enforces_https_only_proto_redir_and_mandatory_sha256sums_i11() {
+        // 1. Mainnet & Testnet reject ALL plaintext http:// URLs (even loopback!)
+        for net in [Network::Mainnet, Network::Testnet] {
+            assert!(
+                validate_genesis_base_url("http://r2.lemmarium.org/networks/mainnet/", net)
+                    .unwrap_err()
+                    .contains("SECURITY VIOLATION")
+            );
+            assert!(
+                validate_genesis_base_url("http://127.0.0.1:8080/", net)
+                    .unwrap_err()
+                    .contains("SECURITY VIOLATION")
+            );
+            assert_eq!(
+                validate_genesis_base_url("https://r2.lemmarium.org/networks/mainnet/", net)
+                    .unwrap(),
+                "https://r2.lemmarium.org/networks/mainnet"
+            );
+        }
+
+        // 2. Devnet allows http:// ONLY for loopback (rejecting non-loopback and userinfo spoofing)
+        assert!(validate_genesis_base_url("http://127.0.0.1:8080/devnet/", Network::Devnet).is_ok());
+        assert!(validate_genesis_base_url("http://localhost:8080/devnet/", Network::Devnet).is_ok());
+        assert!(validate_genesis_base_url("http://[::1]:8080/devnet/", Network::Devnet).is_ok());
+        assert!(
+            validate_genesis_base_url("http://evil.example.com/devnet/", Network::Devnet)
+                .unwrap_err()
+                .contains("SECURITY VIOLATION")
+        );
+        assert!(
+            validate_genesis_base_url("http://127.0.0.1@evil.example.com/devnet/", Network::Devnet)
+                .unwrap_err()
+                .contains("SECURITY VIOLATION")
+        );
+        assert!(validate_genesis_base_url("file:///etc/passwd", Network::Devnet).is_err());
+
+        // 3. `build_curl_args` locks HTTPS URLs to `--proto =https --proto-redir =https`
+        let https_args: Vec<String> = build_curl_args(
+            "https://r2.lemmarium.org/networks/mainnet/genesis.cbor",
+            Path::new("out.cbor"),
+        )
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        assert!(https_args.windows(2).any(|w| w == ["--proto", "=https"]));
+        assert!(
+            https_args
+                .windows(2)
+                .any(|w| w == ["--proto-redir", "=https"])
+        );
+
+        // 4. `verify_staged_artifacts_against_sums` fails closed if ANY downloaded file is omitted
+        let dir = temp_init_dir("i11_sums");
+        fs::write(dir.join("genesis.cbor"), b"gen-bytes").unwrap();
+        fs::write(dir.join("bootstrap.toml"), b"boot-bytes").unwrap();
+        let mut sums = BTreeMap::new();
+        sums.insert(
+            "genesis.cbor".to_string(),
+            hex::encode(sha256(b"gen-bytes")),
+        );
+        let omit_err = verify_staged_artifacts_against_sums(
+            &dir,
+            &["genesis.cbor", "bootstrap.toml"],
+            &sums,
+        )
+        .expect_err("omitted artifact in SHA256SUMS.txt MUST fail closed");
+        assert!(
+            omit_err.contains("SECURITY VIOLATION") && omit_err.contains("bootstrap.toml"),
+            "unexpected err: {omit_err}"
+        );
+
+        sums.insert(
+            "bootstrap.toml".to_string(),
+            hex::encode(sha256(b"boot-bytes")),
+        );
+        verify_staged_artifacts_against_sums(&dir, &["genesis.cbor", "bootstrap.toml"], &sums)
+            .expect("complete matching SHA256SUMS.txt must pass");
 
         let _ = fs::remove_dir_all(&dir);
     }

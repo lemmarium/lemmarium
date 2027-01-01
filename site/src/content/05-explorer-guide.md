@@ -18,7 +18,7 @@ flowchart LR
 
 ```bash
 sudo lemmarium-node init --home /var/lib/lemmarium --network devnet --reward-wallet <你的64位冷钱包地址> --archive
-sudo lemmarium-node --home /var/lib/lemmarium
+sudo systemctl enable --now lemmarium-node
 ```
 
 本地验证指标输出：

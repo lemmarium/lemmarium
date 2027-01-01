@@ -11,8 +11,9 @@ use lemmarium_protocol::cbor::{CanonicalCbor, encode_cbor};
 use lemmarium_protocol::types::{BlockPropose, FinalityCert, PrevoteQc, Vote};
 
 use super::{
-    ConsensusWal, WAL_STEP_PRECOMMIT, WAL_STEP_PREVOTE, WAL_STEP_PROPOSE, WalContext, WalError,
-    WalLockEntry, WalPendingFinalityEntry, WalProposalEntry, WalRecord, WalVoteEntry,
+    ConsensusWal, WAL_SOFT_COMPACT_BYTES, WAL_STEP_PRECOMMIT, WAL_STEP_PREVOTE, WAL_STEP_PROPOSE,
+    WalContext, WalError, WalLockEntry, WalPendingFinalityEntry, WalProposalEntry, WalRecord,
+    WalVoteEntry,
 };
 
 impl ConsensusWal {
@@ -39,6 +40,11 @@ impl ConsensusWal {
     /// Highest consensus height ever signed/recorded by this WAL (survives `truncate_committed_through`).
     pub fn max_signed_height(&self) -> u64 {
         self.max_signed_height
+    }
+
+    /// Total framed WAL bytes currently committed (tracked both on disk and in memory).
+    pub fn committed_bytes(&self) -> u64 {
+        self.committed_bytes
     }
 
     /// Cleanly archive/replace an old-domain WAL on authorized social recovery so the node can
@@ -161,6 +167,9 @@ impl ConsensusWal {
             proposal_hash,
             propose_cbor: propose.encode_canonical(),
         };
+        if self.committed_bytes >= WAL_SOFT_COMPACT_BYTES {
+            let _ = self.compact_superseded_nil_votes(height, round.saturating_sub(16));
+        }
         self.append_record_durable(&WalRecord::Proposal(entry.clone()))?;
         self.proposals.insert((height, round), entry);
         self.max_signed_height = self.max_signed_height.max(height);
@@ -199,6 +208,9 @@ impl ConsensusWal {
             header_hash,
             finality_cert,
         };
+        if self.committed_bytes >= WAL_SOFT_COMPACT_BYTES {
+            let _ = self.compact_superseded_nil_votes(height, round.saturating_sub(16));
+        }
         self.append_record_durable(&WalRecord::PendingFinality(entry.clone()))?;
         self.pending_finality.insert(height, entry);
         self.max_signed_height = self.max_signed_height.max(height);
@@ -248,6 +260,9 @@ impl ConsensusWal {
             voted_hash_opt,
             vote_cbor: vote.encode_canonical(),
         };
+        if self.committed_bytes >= WAL_SOFT_COMPACT_BYTES {
+            let _ = self.compact_superseded_nil_votes(height, round.saturating_sub(16));
+        }
         self.append_record_durable(&WalRecord::Vote(entry.clone()))?;
         self.votes.insert((height, round, step), entry);
         self.max_signed_height = self.max_signed_height.max(height);
@@ -290,10 +305,68 @@ impl ConsensusWal {
             locked_qc,
             locked_propose_cbor,
         };
+        if self.committed_bytes >= WAL_SOFT_COMPACT_BYTES {
+            let _ = self.compact_superseded_nil_votes(height, locked_round.saturating_sub(16));
+        }
         self.append_record_durable(&WalRecord::Lock(entry.clone()))?;
         self.locks.insert(height, entry);
         self.max_signed_height = self.max_signed_height.max(height);
         Ok(true)
+    }
+
+    /// Compact superseded uncommitted `NIL` votes at `height` strictly below `keep_round` (`I5`),
+    /// preserving all other heights, locked proposals/rounds, pending finality, own proposals,
+    /// non-NIL (`Some(H)`) equivocation-relevant votes, and the highest signed round at `height`.
+    ///
+    /// Rewrites the WAL atomically ONLY if at least one superseded NIL vote is removed, and
+    /// mutates in-memory state ONLY after durable disk replacement succeeds.
+    pub fn compact_superseded_nil_votes(
+        &mut self,
+        height: u64,
+        keep_round: u32,
+    ) -> Result<usize, WalError> {
+        let locked_round = self.locks.get(&height).map(|l| l.locked_round);
+        let highest_vote_round = self
+            .votes
+            .keys()
+            .filter(|(h, _, _)| *h == height)
+            .map(|(_, r, _)| *r)
+            .max();
+        let effective_keep = highest_vote_round.map_or(keep_round, |hr| keep_round.min(hr));
+        let is_removable = |&(h, r, _): &(u64, u32, u8), v: &WalVoteEntry| -> bool {
+            h == height
+                && r < effective_keep
+                && v.voted_hash_opt.is_none()
+                && locked_round != Some(r)
+        };
+        if !self.votes.iter().any(|(k, v)| is_removable(k, v)) {
+            return Ok(0);
+        }
+
+        let next_votes: BTreeMap<(u64, u32, u8), WalVoteEntry> = self
+            .votes
+            .iter()
+            .filter(|&(k, v)| !is_removable(k, v))
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
+        let removed = self.votes.len().saturating_sub(next_votes.len());
+
+        let (new_bytes, new_seq) = Self::write_snapshot_atomic(
+            self.path.as_deref(),
+            self.context,
+            &next_votes,
+            &self.locks,
+            &self.proposals,
+            &self.pending_finality,
+            self.max_signed_height,
+            self.committed_bytes,
+            self.committed_seq,
+        )?;
+        self.votes = next_votes;
+        self.committed_bytes = new_bytes;
+        self.committed_seq = new_seq;
+        self.next_seq = new_seq.saturating_add(1);
+        Ok(removed)
     }
 
     /// Step 2 of `SPEC-03 §3.2`: idempotently purge all WAL records with `height <= committed_height`.

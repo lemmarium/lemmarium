@@ -12,7 +12,7 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.event.release.tag_name || github.event.inputs.tag || github.ref_name }}
@@ -37,20 +37,30 @@ jobs:
 
       - name: Resolve release tag
         id: meta
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name || github.event.inputs.tag || github.ref_name }}
         run: |
-          TAG="${{ github.event.release.tag_name || github.event.inputs.tag || github.ref_name }}"
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9][A-Za-z0-9._-]*$ ]]; then
+            echo "ERROR: invalid release tag: '${RELEASE_TAG}'" >&2
+            exit 1
+          fi
+          printf 'tag=%s\n' "$RELEASE_TAG" >> "$GITHUB_OUTPUT"
 
       - name: Build release binaries
         run: cargo build --release --locked --bin lemmarium-node --bin lemmarium-genesis --bin lemmarium-cli --bin lemmascan
 
       - name: Package node, coordinator genesis tool & standalone CLI archives
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          TAG="${{ steps.meta.outputs.tag }}"
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9][A-Za-z0-9._-]*$ ]]; then
+            echo "ERROR: invalid release tag: '${RELEASE_TAG}'" >&2
+            exit 1
+          fi
           mkdir -p dist
 
           # 1. Full node bundle (`install-node.sh` — regular operators only; does NOT bundle `lemmarium-genesis`)
-          NODE_STAGE="lemmarium-node-${TAG}-x86_64-linux"
+          NODE_STAGE="lemmarium-node-${RELEASE_TAG}-x86_64-linux"
           mkdir -p "${NODE_STAGE}/bin"
           cp target/release/lemmarium-node target/release/lemmarium-cli target/release/lemmascan "${NODE_STAGE}/bin/"
           chmod 0755 "${NODE_STAGE}/bin/"*
@@ -61,24 +71,24 @@ jobs:
           cp deploy/systemd/lemmarium-node.service deploy/systemd/lemmascan.service "${NODE_STAGE}/deploy/systemd/"
           cp deploy/scripts/healthcheck.sh "${NODE_STAGE}/deploy/scripts/"
           chmod 0755 "${NODE_STAGE}/deploy/scripts/healthcheck.sh"
-          tar --use-compress-program="zstd -T0 -19" -cf "dist/lemmarium-node-${TAG}-x86_64-linux.tar.zst" "${NODE_STAGE}"
+          tar --use-compress-program="zstd -T0 -19" -cf "dist/lemmarium-node-${RELEASE_TAG}-x86_64-linux.tar.zst" "${NODE_STAGE}"
 
           # 2. Standalone coordinator genesis & ceremony tool (`lemmarium-genesis`)
-          GEN_STAGE="lemmarium-genesis-${TAG}-x86_64-linux"
+          GEN_STAGE="lemmarium-genesis-${RELEASE_TAG}-x86_64-linux"
           mkdir -p "${GEN_STAGE}"
           cp target/release/lemmarium-genesis "${GEN_STAGE}/lemmarium-genesis"
           chmod 0755 "${GEN_STAGE}/lemmarium-genesis"
-          tar -czf "dist/lemmarium-genesis-${TAG}-x86_64-linux.tar.gz" "${GEN_STAGE}"
+          tar -czf "dist/lemmarium-genesis-${RELEASE_TAG}-x86_64-linux.tar.gz" "${GEN_STAGE}"
 
           # 3. Standalone researcher CLI bundle (`install-cli.sh`)
-          CLI_STAGE="lemmarium-cli-${TAG}-x86_64-linux"
+          CLI_STAGE="lemmarium-cli-${RELEASE_TAG}-x86_64-linux"
           mkdir -p "${CLI_STAGE}"
           cp target/release/lemmarium-cli "${CLI_STAGE}/lemmarium-cli"
           chmod 0755 "${CLI_STAGE}/lemmarium-cli"
           cp -a harness "${CLI_STAGE}/harness"
           rm -rf "${CLI_STAGE}/harness/build" "${CLI_STAGE}/harness/.lake" "${CLI_STAGE}/harness/tests"
           find "${CLI_STAGE}/harness" -type d -name '__pycache__' -exec rm -rf {} + 2>/dev/null || true
-          tar -czf "dist/lemmarium-cli-${TAG}-x86_64-linux.tar.gz" "${CLI_STAGE}"
+          tar -czf "dist/lemmarium-cli-${RELEASE_TAG}-x86_64-linux.tar.gz" "${CLI_STAGE}"
 
       - uses: actions/upload-artifact@v7
         with:
@@ -99,8 +109,14 @@ jobs:
       - name: Resolve release tag
         id: meta
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name || github.event.inputs.tag || github.ref_name }}
         run: |
-          $tag = "${{ github.event.release.tag_name || github.event.inputs.tag || github.ref_name }}"
+          $tag = $env:RELEASE_TAG
+          if ($tag -notmatch '^v[0-9][A-Za-z0-9._-]*$') {
+            Write-Error "Invalid release tag: '$tag'"
+            exit 1
+          }
           Add-Content -Path $env:GITHUB_OUTPUT -Value "tag=$tag"
 
       - name: Build lemmarium-cli.exe
@@ -108,8 +124,14 @@ jobs:
 
       - name: Package Windows CLI zip
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          $tag = "${{ steps.meta.outputs.tag }}"
+          $tag = $env:RELEASE_TAG
+          if ($tag -notmatch '^v[0-9][A-Za-z0-9._-]*$') {
+            Write-Error "Invalid release tag: '$tag'"
+            exit 1
+          }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           $stage = "lemmarium-cli-$tag-x86_64-windows"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
@@ -125,6 +147,8 @@ jobs:
     name: Publish GitHub Release & Mirror to R2
     needs: [build-linux-x86_64, build-windows-x86_64]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -137,40 +161,51 @@ jobs:
           merge-multiple: true
 
       - name: Generate SHA256SUMS.txt, latest.json & copy installer scripts
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name || github.event.inputs.tag || github.ref_name }}
+          GH_REPOSITORY: ${{ github.repository }}
         run: |
-          TAG="${{ github.event.release.tag_name || github.event.inputs.tag || github.ref_name }}"
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9][A-Za-z0-9._-]*$ ]]; then
+            echo "ERROR: invalid release tag: '${RELEASE_TAG}'" >&2
+            exit 1
+          fi
           cp deploy/scripts/install-cli.sh release-assets/install-cli.sh
           cp deploy/scripts/install-cli.ps1 release-assets/install-cli.ps1
           cp deploy/scripts/install-node.sh release-assets/install-node.sh
           (
             cd release-assets
-            sha256sum lemmarium-* > SHA256SUMS.txt
+            sha256sum lemmarium-* install-node.sh install-cli.sh install-cli.ps1 > SHA256SUMS.txt
           )
-          cat > release-assets/latest.json <<EOF
-          {
-            "version": "${TAG}",
-            "published_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
-            "repository": "https://github.com/${{ github.repository }}"
-          }
-          EOF
+          jq -n \
+            --arg v "$RELEASE_TAG" \
+            --arg published_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg repo "https://github.com/${GH_REPOSITORY}" \
+            '{version: $v, published_at: $published_at, repository: $repo}' \
+            > release-assets/latest.json
           cat release-assets/SHA256SUMS.txt
 
       - name: Upload assets to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || github.event.inputs.tag || github.ref_name }}
         run: |
-          TAG="${{ github.event.release.tag_name || github.event.inputs.tag || github.ref_name }}"
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" release-assets/* --clobber
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9][A-Za-z0-9._-]*$ ]]; then
+            echo "ERROR: invalid release tag: '${RELEASE_TAG}'" >&2
+            exit 1
+          fi
+          # Omit --clobber so already-published release assets cannot be silently overwritten.
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" release-assets/*
           else
-            gh release create "${TAG}" release-assets/* \
-              --title "Lemmarium ${TAG}" \
+            gh release create "$RELEASE_TAG" release-assets/* \
+              --title "Lemmarium ${RELEASE_TAG}" \
               --generate-notes
           fi
 
       - name: Mirror release & installer scripts to Cloudflare R2 (opt-in via vars.PUBLISH_RELEASES_TO_R2 == 'true')
         if: ${{ vars.PUBLISH_RELEASES_TO_R2 == 'true' }}
         env:
+          RELEASE_TAG: ${{ github.event.release.tag_name || github.event.inputs.tag || github.ref_name }}
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
@@ -179,14 +214,17 @@ jobs:
           AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
           R2_BUCKET: ${{ secrets.R2_BUCKET || 'lemmarium' }}
         run: |
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9][A-Za-z0-9._-]*$ ]]; then
+            echo "ERROR: invalid release tag: '${RELEASE_TAG}'" >&2
+            exit 1
+          fi
           if [[ -z "${R2_ACCOUNT_ID}" || -z "${AWS_ACCESS_KEY_ID}" || -z "${AWS_SECRET_ACCESS_KEY}" ]]; then
             echo "Skipping R2 mirror: R2_ACCOUNT_ID / R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY not configured."
             exit 0
           fi
           R2_ENDPOINT="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
-          TAG="${{ github.event.release.tag_name || github.event.inputs.tag || github.ref_name }}"
           # Versioned release assets (immutable)
-          aws s3 cp release-assets/ "s3://${R2_BUCKET}/releases/${TAG}/" \
+          aws s3 cp release-assets/ "s3://${R2_BUCKET}/releases/${RELEASE_TAG}/" \
             --recursive --exclude "install-*" --exclude "latest.json" \
             --endpoint-url "${R2_ENDPOINT}" \
             --cache-control "public, max-age=31536000, immutable"

@@ -32,6 +32,7 @@ if str(REPO_ROOT) not in sys.path:
 from tools.canonicalize import enc_cbor, sha256_file, sha256_hex
 from tools.package_foundation import (
     TARGET_TRIPLE,
+    _merkle_root_spec01,
     compute_tree_manifest,
     validate_rel_posix_path,
 )
@@ -87,6 +88,8 @@ def _download_foundation(url: str, dst: Path) -> None:
             "-o",
             str(dst),
         ]
+        if url.startswith("https://"):
+            cmd.extend(["--proto", "=https", "--proto-redir", "=https"])
         if sys.stderr.isatty():
             cmd.append("--progress-bar")
         else:
@@ -98,6 +101,143 @@ def _download_foundation(url: str, dst: Path) -> None:
     req = urllib.request.Request(url, headers={"User-Agent": "lemmarium-installer/1.0"})
     with urllib.request.urlopen(req, timeout=120) as resp, dst.open("wb") as out_f:
         shutil.copyfileobj(resp, out_f, length=1024 * 1024)
+
+
+def _compute_manifest_cbor_sha256(manifest: dict, files_root: str, records: list[dict]) -> str:
+    manifest_cbor = enc_cbor([
+        manifest["version"],
+        manifest["foundation"],
+        [],
+        manifest["lean_toolchain"],
+        manifest["mathlib_git_commit"],
+        0,
+        {
+            TARGET_TRIPLE: [
+                manifest["loader_mode"],
+                bytes.fromhex(files_root),
+                [[r["path"], r["size"], bytes.fromhex(r["sha256"])] for r in records],
+            ]
+        },
+    ])
+    return sha256_hex(manifest_cbor)
+
+
+def resolve_verify_manifest_pin(
+    install_dir: Path,
+    expected_manifest_sha256: str | None = None,
+) -> str:
+    """Resolve the pinned `mathlib_manifest_sha256` for verification, failing closed on unknown foundations."""
+    if expected_manifest_sha256 is not None:
+        pin = expected_manifest_sha256.lower().strip()
+        if not pin:
+            raise ValueError("expected_manifest_sha256 cannot be empty")
+        return pin
+    install_dir = install_dir.resolve()
+    man_path = install_dir / "foundation-manifest.json"
+    if not man_path.is_file():
+        raise FileNotFoundError(f"Missing foundation-manifest.json in {install_dir}")
+    manifest = json.loads(man_path.read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict):
+        raise ValueError("Invalid foundation-manifest.json: expected JSON object")
+    raw_found = manifest.get("foundation")
+    if raw_found is None or (isinstance(raw_found, str) and not raw_found.strip()):
+        found_id = DEFAULT_FOUNDATION_ID
+    elif isinstance(raw_found, str):
+        found_id = raw_found.strip()
+    else:
+        raise ValueError(f"Invalid 'foundation' field in foundation-manifest.json: {raw_found!r}")
+    official = OFFICIAL_FOUNDATIONS.get(found_id)
+    if official is None:
+        raise ValueError(
+            f"Unknown foundation {found_id!r} has no built-in official pin "
+            f"(known: {', '.join(sorted(OFFICIAL_FOUNDATIONS))}); "
+            "pass --expected-manifest-sha256 explicitly to verify a custom foundation"
+        )
+    return official["manifest_sha256"]
+
+
+def verify_foundation_manifest_fast(
+    install_dir: Path,
+    expected_manifest_sha256: str | None = None,
+) -> dict:
+    """Fast (~0.25s) manifest + Merkle + official pin + critical harness/import-map integrity check.
+
+    Verifies `foundation-manifest.json` against the built-in `OFFICIAL_FOUNDATIONS` pin (or explicit
+    override), recomputes its `files_merkle_root` and canonical CBOR `mathlib_manifest_sha256`, and
+    verifies `import_arts_bwrap.json` plus all `harness-build/` files on disk 1-to-1 against the
+    pinned manifest without hashing all 36,583 `.olean` files on every `ExecStartPre` restart.
+    """
+    install_dir = install_dir.resolve()
+    pinned_sha = resolve_verify_manifest_pin(install_dir, expected_manifest_sha256=expected_manifest_sha256)
+    man_path = install_dir / "foundation-manifest.json"
+    manifest = json.loads(man_path.read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict):
+        raise ValueError("Invalid foundation-manifest.json: expected JSON object")
+    records = manifest.get("files")
+    if not isinstance(records, list):
+        raise ValueError("Invalid foundation-manifest.json: missing 'files' list")
+    if len(records) != int(manifest.get("file_count", -1)):
+        raise ValueError(f"file_count mismatch: list={len(records)}, manifest={manifest.get('file_count')}")
+
+    prev_path_bytes: bytes | None = None
+    merkle_items: list[tuple[bytes, bytes]] = []
+    expected_critical: dict[str, tuple[int, str]] = {}
+    for r in records:
+        if not isinstance(r, dict):
+            raise ValueError("Invalid file record in foundation-manifest.json")
+        rel = r["path"]
+        if not isinstance(rel, str):
+            raise ValueError(f"Invalid record path in foundation-manifest.json: {rel!r}")
+        validate_rel_posix_path(rel)
+        path_bytes = rel.encode("utf-8")
+        if prev_path_bytes is not None and path_bytes <= prev_path_bytes:
+            raise ValueError(f"Unsorted or duplicate path in foundation-manifest.json: {rel!r}")
+        prev_path_bytes = path_bytes
+        sz = int(r["size"])
+        fsha = str(r["sha256"]).lower()
+        merkle_items.append((path_bytes, enc_cbor([sz, bytes.fromhex(fsha)])))
+        if rel == "import_arts_bwrap.json" or rel.startswith("harness-build/"):
+            expected_critical[rel] = (sz, fsha)
+
+    files_root = _merkle_root_spec01(merkle_items).hex()
+    if files_root != manifest.get("files_merkle_root"):
+        raise ValueError(
+            f"files_merkle_root mismatch: computed={files_root}, manifest={manifest.get('files_merkle_root')}"
+        )
+    computed_msha = _compute_manifest_cbor_sha256(manifest, files_root, records)
+    if computed_msha != manifest.get("mathlib_manifest_sha256"):
+        raise ValueError(
+            f"mathlib_manifest_sha256 mismatch: computed={computed_msha}, manifest={manifest.get('mathlib_manifest_sha256')}"
+        )
+    if computed_msha != pinned_sha:
+        raise ValueError(f"Pinned manifest mismatch: computed={computed_msha}, expected={pinned_sha}")
+
+    crit_records, _, _ = compute_tree_manifest(
+        install_dir,
+        ("harness-build", "import_arts_bwrap.json"),
+        ignore_rel=HOST_DERIVED_FILES,
+    )
+    actual_critical = {r["path"]: (r["size"], r["sha256"]) for r in crit_records}
+    if actual_critical != expected_critical:
+        missing = sorted(set(expected_critical) - set(actual_critical))
+        extra = sorted(set(actual_critical) - set(expected_critical))
+        changed = sorted(
+            k for k in (set(expected_critical) & set(actual_critical))
+            if actual_critical[k] != expected_critical[k]
+        )
+        raise ValueError(
+            f"Critical foundation files mismatch vs pinned manifest: missing={missing}, extra={extra}, changed={changed}"
+        )
+
+    return {
+        "ok": True,
+        "install_dir": str(install_dir),
+        "foundation": manifest["foundation"],
+        "file_count": len(records),
+        "files_merkle_root": files_root,
+        "mathlib_manifest_sha256": computed_msha,
+        "critical_files_verified": len(actual_critical),
+    }
 
 
 def verify_installed_foundation(install_dir: Path, expected_manifest_sha256: str | None = None) -> dict:
@@ -118,30 +258,24 @@ def verify_installed_foundation(install_dir: Path, expected_manifest_sha256: str
         )
     if len(records) != int(manifest.get("file_count", -1)):
         raise ValueError(f"file_count mismatch: computed={len(records)}, manifest={manifest.get('file_count')}")
-    manifest_cbor = enc_cbor([
-        manifest["version"],
-        manifest["foundation"],
-        [],
-        manifest["lean_toolchain"],
-        manifest["mathlib_git_commit"],
-        0,
-        {
-            TARGET_TRIPLE: [
-                manifest["loader_mode"],
-                bytes.fromhex(files_root),
-                [[r["path"], r["size"], bytes.fromhex(r["sha256"])] for r in records],
-            ]
-        },
-    ])
-    computed_msha = sha256_hex(manifest_cbor)
+    computed_msha = _compute_manifest_cbor_sha256(manifest, files_root, records)
     if computed_msha != manifest.get("mathlib_manifest_sha256"):
         raise ValueError(
             f"mathlib_manifest_sha256 mismatch: computed={computed_msha}, manifest={manifest.get('mathlib_manifest_sha256')}"
         )
-    if expected_manifest_sha256 and computed_msha != expected_manifest_sha256.lower().strip():
-        raise ValueError(
-            f"Pinned manifest mismatch: computed={computed_msha}, expected={expected_manifest_sha256}"
-        )
+    effective_expected = expected_manifest_sha256
+    if effective_expected is None:
+        official = OFFICIAL_FOUNDATIONS.get(str(manifest.get("foundation", "")))
+        if official is not None:
+            effective_expected = official["manifest_sha256"]
+    if effective_expected is not None:
+        pin = effective_expected.lower().strip()
+        if not pin:
+            raise ValueError("expected_manifest_sha256 cannot be empty")
+        if computed_msha != pin:
+            raise ValueError(
+                f"Pinned manifest mismatch: computed={computed_msha}, expected={effective_expected}"
+            )
     return {
         "ok": True,
         "install_dir": str(install_dir),
@@ -154,14 +288,19 @@ def verify_installed_foundation(install_dir: Path, expected_manifest_sha256: str
 
 
 def _chmod_readonly_tree(root: Path) -> None:
-    for dirpath, _, filenames in os.walk(root):
+    if not root.exists():
+        return
+    for dirpath, _, filenames in os.walk(root, topdown=False):
         for fn in filenames:
             p = Path(dirpath) / fn
             try:
-                mode = p.stat().st_mode
-                p.chmod(mode & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
+                p.chmod(0o444)
             except OSError:
                 pass
+        try:
+            os.chmod(dirpath, 0o555)
+        except OSError:
+            pass
 
 
 def _make_writable_for_rm(root: Path) -> None:
@@ -302,6 +441,7 @@ def install_foundation(
 
         if lock_readonly:
             _chmod_readonly_tree(staging / "ro_mathlib")
+            _chmod_readonly_tree(staging / "harness-build")
 
         # Atomic swap (SPEC-04 §3.2): keep backup until new dir is in place
         backup = dest_dir.parent / f".{dest_dir.name}.old.{os.getpid()}"
@@ -340,11 +480,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--expected-manifest-sha256", default=None, help="Pinned SPEC-04 mathlib_manifest_sha256 (auto-pinned for official R2 mirror)")
     ap.add_argument("--lean-bin", default=None)
     ap.add_argument("--verify-only", action="store_true", help="Verify an already-installed --dest directory")
-    ap.add_argument("--no-readonly", action="store_true", help="Do not chmod a-w on ro_mathlib")
+    ap.add_argument("--no-readonly", action="store_true", help="Do not lock ro_mathlib and harness-build read-only")
     args = ap.parse_args(argv)
 
     if args.verify_only:
-        res = verify_installed_foundation(Path(args.dest), expected_manifest_sha256=args.expected_manifest_sha256)
+        dest_path = Path(args.dest)
+        expected_manifest = resolve_verify_manifest_pin(
+            dest_path,
+            expected_manifest_sha256=args.expected_manifest_sha256,
+        )
+        res = verify_installed_foundation(dest_path, expected_manifest_sha256=expected_manifest)
         print(json.dumps(res, indent=2), flush=True)
         return 0
     source = args.source

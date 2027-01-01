@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use axum::Router;
 use axum::extract::{ConnectInfo, Path as AxumPath, Query, State};
-use axum::http::{HeaderValue, Method, Request, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -136,11 +136,63 @@ async fn cors_middleware(
     resp
 }
 
-fn check_rate(state: &ApiState, peer: SocketAddr, cost: f64) -> Option<Response> {
-    if !state.rate_limiter.allow(peer.ip(), cost) {
+fn is_loopback_peer(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+/// Extract the effective client IP for per-IP rate limiting and Devnet faucet cooldowns (`I3`).
+///
+/// Honors `CF-Connecting-IP` (preferred if valid IP) or the rightmost valid IP in
+/// `X-Forwarded-For` ONLY when the direct TCP peer (`ConnectInfo<SocketAddr>`) is loopback.
+/// For any non-loopback TCP peer, proxy headers are ALWAYS ignored to prevent IP spoofing.
+pub(crate) fn extract_client_ip(peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
+    let peer_ip = peer.ip();
+    if !is_loopback_peer(peer_ip) {
+        return peer_ip;
+    }
+    let mut cf_last_valid: Option<IpAddr> = None;
+    for val in headers.get_all("cf-connecting-ip") {
+        if let Ok(s) = val.to_str()
+            && let Ok(ip) = s.trim().parse::<IpAddr>()
+        {
+            cf_last_valid = Some(ip);
+        }
+    }
+    if let Some(ip) = cf_last_valid {
+        return ip;
+    }
+    let mut xff_last_valid: Option<IpAddr> = None;
+    for val in headers.get_all("x-forwarded-for") {
+        if let Ok(s) = val.to_str() {
+            for part in s.split(',') {
+                if let Ok(ip) = part.trim().parse::<IpAddr>() {
+                    xff_last_valid = Some(ip);
+                }
+            }
+        }
+    }
+    xff_last_valid.unwrap_or(peer_ip)
+}
+
+fn check_rate_ip(state: &ApiState, client_ip: IpAddr, cost: f64) -> Option<Response> {
+    if !state.rate_limiter.allow(client_ip, cost) {
         return Some(err_json(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded"));
     }
     None
+}
+
+fn check_rate(
+    state: &ApiState,
+    peer: SocketAddr,
+    headers: &HeaderMap,
+    cost: f64,
+) -> Option<Response> {
+    check_rate_ip(state, extract_client_ip(peer, headers), cost)
 }
 
 fn err_json(code: StatusCode, msg: impl Into<String>) -> Response {
@@ -182,8 +234,9 @@ async fn handle_health(State(state): State<ApiState>) -> Response {
 async fn handle_status(
     State(state): State<ApiState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
 ) -> Response {
-    if let Some(r) = check_rate(&state, peer, 1.0) {
+    if let Some(r) = check_rate(&state, peer, &headers, 1.0) {
         return r;
     }
     let (synced_height, latest_header_hash, counts) = {
@@ -230,9 +283,10 @@ struct BlocksQuery {
 async fn handle_list_blocks(
     State(state): State<ApiState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Query(q): Query<BlocksQuery>,
 ) -> Response {
-    if let Some(r) = check_rate(&state, peer, 1.0) {
+    if let Some(r) = check_rate(&state, peer, &headers, 1.0) {
         return r;
     }
     let limit = q.limit.unwrap_or(20).clamp(1, MAX_PAGE_LIMIT);
@@ -246,9 +300,10 @@ async fn handle_list_blocks(
 async fn handle_get_block(
     State(state): State<ApiState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     AxumPath(height): AxumPath<u64>,
 ) -> Response {
-    if let Some(r) = check_rate(&state, peer, 1.0) {
+    if let Some(r) = check_rate(&state, peer, &headers, 1.0) {
         return r;
     }
     match state.db.lock().unwrap().get_block(height) {
@@ -269,9 +324,10 @@ struct TxsQuery {
 async fn handle_list_txs(
     State(state): State<ApiState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Query(q): Query<TxsQuery>,
 ) -> Response {
-    if let Some(r) = check_rate(&state, peer, 1.0) {
+    if let Some(r) = check_rate(&state, peer, &headers, 1.0) {
         return r;
     }
     let limit = q.limit.unwrap_or(20).clamp(1, MAX_PAGE_LIMIT);
@@ -292,9 +348,10 @@ async fn handle_list_txs(
 async fn handle_get_tx(
     State(state): State<ApiState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     AxumPath(tx_cid): AxumPath<String>,
 ) -> Response {
-    if let Some(r) = check_rate(&state, peer, 1.0) {
+    if let Some(r) = check_rate(&state, peer, &headers, 1.0) {
         return r;
     }
     if let Err(e) = parse_hash32_str(&tx_cid, "tx_cid") {
@@ -332,9 +389,10 @@ struct GoalsQuery {
 async fn handle_list_goals(
     State(state): State<ApiState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Query(q): Query<GoalsQuery>,
 ) -> Response {
-    if let Some(r) = check_rate(&state, peer, 1.0) {
+    if let Some(r) = check_rate(&state, peer, &headers, 1.0) {
         return r;
     }
     let limit = q.limit.unwrap_or(25).clamp(1, MAX_PAGE_LIMIT);
@@ -362,9 +420,10 @@ async fn handle_list_goals(
 async fn handle_get_goal(
     State(state): State<ApiState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     AxumPath(goal_id): AxumPath<String>,
 ) -> Response {
-    if let Some(r) = check_rate(&state, peer, 1.0) {
+    if let Some(r) = check_rate(&state, peer, &headers, 1.0) {
         return r;
     }
     let gid = goal_id.trim_start_matches('/');
@@ -399,9 +458,10 @@ struct StubsQuery {
 async fn handle_list_stubs(
     State(state): State<ApiState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Query(q): Query<StubsQuery>,
 ) -> Response {
-    if let Some(r) = check_rate(&state, peer, 1.0) {
+    if let Some(r) = check_rate(&state, peer, &headers, 1.0) {
         return r;
     }
     let limit = q.limit.unwrap_or(25).clamp(1, MAX_PAGE_LIMIT);
@@ -427,9 +487,10 @@ async fn handle_list_stubs(
 async fn handle_get_stub(
     State(state): State<ApiState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     AxumPath(key): AxumPath<String>,
 ) -> Response {
-    if let Some(r) = check_rate(&state, peer, 1.0) {
+    if let Some(r) = check_rate(&state, peer, &headers, 1.0) {
         return r;
     }
     let indexed = match state.db.lock().unwrap().get_stub(&key) {
@@ -461,9 +522,10 @@ struct RosterQuery {
 async fn handle_list_roster(
     State(state): State<ApiState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Query(q): Query<RosterQuery>,
 ) -> Response {
-    if let Some(r) = check_rate(&state, peer, 1.0) {
+    if let Some(r) = check_rate(&state, peer, &headers, 1.0) {
         return r;
     }
     let nodes = match state
@@ -509,9 +571,10 @@ async fn handle_list_roster(
 async fn handle_get_account(
     State(state): State<ApiState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     AxumPath(wallet_id): AxumPath<String>,
 ) -> Response {
-    if let Some(r) = check_rate(&state, peer, 1.0) {
+    if let Some(r) = check_rate(&state, peer, &headers, 1.0) {
         return r;
     }
     if let Err(e) = parse_hash32_str(&wallet_id, "wallet_id") {
@@ -543,27 +606,30 @@ async fn handle_get_account(
 async fn handle_get_source_default(
     State(state): State<ApiState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     AxumPath(tx_cid): AxumPath<String>,
 ) -> Response {
-    serve_source(&state, peer, &tx_cid, 0).await
+    serve_source(&state, peer, &headers, &tx_cid, 0).await
 }
 
 async fn handle_get_source_idx(
     State(state): State<ApiState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     AxumPath((tx_cid, blob_index)): AxumPath<(String, u16)>,
 ) -> Response {
-    serve_source(&state, peer, &tx_cid, blob_index).await
+    serve_source(&state, peer, &headers, &tx_cid, blob_index).await
 }
 
 async fn serve_source(
     state: &ApiState,
     peer: SocketAddr,
+    headers: &HeaderMap,
     tx_cid: &str,
     blob_index: u16,
 ) -> Response {
     // Heavier rate-limit cost for source reads to protect Archive DA node
-    if let Some(r) = check_rate(state, peer, 3.0) {
+    if let Some(r) = check_rate(state, peer, headers, 3.0) {
         return r;
     }
     if let Err(e) = parse_hash32_str(tx_cid, "tx_cid") {
@@ -599,9 +665,10 @@ struct SearchQuery {
 async fn handle_search(
     State(state): State<ApiState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Query(q): Query<SearchQuery>,
 ) -> Response {
-    if let Some(r) = check_rate(&state, peer, 2.0) {
+    if let Some(r) = check_rate(&state, peer, &headers, 2.0) {
         return r;
     }
     let term = q.q.unwrap_or_default();
@@ -622,9 +689,10 @@ struct FeesQuery {
 async fn handle_fee_series(
     State(state): State<ApiState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Query(q): Query<FeesQuery>,
 ) -> Response {
-    if let Some(r) = check_rate(&state, peer, 1.0) {
+    if let Some(r) = check_rate(&state, peer, &headers, 1.0) {
         return r;
     }
     let limit = q.limit.unwrap_or(64).clamp(1, 256);
@@ -642,14 +710,16 @@ struct FaucetRequest {
 async fn handle_faucet(
     State(state): State<ApiState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     axum::Json(req): axum::Json<FaucetRequest>,
 ) -> Response {
-    if let Some(r) = check_rate(&state, peer, 5.0) {
+    let client_ip = extract_client_ip(peer, &headers);
+    if let Some(r) = check_rate_ip(&state, client_ip, 5.0) {
         return r;
     }
     match state
         .faucet
-        .request_airdrop(&state.upstream, peer.ip(), &req.wallet_id)
+        .request_airdrop(&state.upstream, client_ip, &req.wallet_id)
         .await
     {
         Ok(val) => (StatusCode::OK, axum::Json(val)).into_response(),
@@ -657,5 +727,87 @@ async fn handle_faucet(
             let status = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
             err_json(status, msg)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::header::HeaderName;
+
+    #[test]
+    fn extract_client_ip_honors_loopback_proxy_headers_and_ignores_non_loopback_spoofing() {
+        let cf_hdr = HeaderName::from_static("cf-connecting-ip");
+        let xff_hdr = HeaderName::from_static("x-forwarded-for");
+
+        let loopback_v4: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let loopback_v6: SocketAddr = "[::1]:50000".parse().unwrap();
+        let loopback_v4_mapped: SocketAddr = "[::ffff:127.0.0.1]:50000".parse().unwrap();
+        let remote_v4: SocketAddr = "198.51.100.9:44444".parse().unwrap();
+        let remote_v6: SocketAddr = "[2001:db8::99]:44444".parse().unwrap();
+
+        // 1. Loopback peer: CF-Connecting-IP preferred over X-Forwarded-For when valid
+        let mut h = HeaderMap::new();
+        h.insert(cf_hdr.clone(), HeaderValue::from_static("203.0.113.10"));
+        h.insert(
+            xff_hdr.clone(),
+            HeaderValue::from_static("198.51.100.1, 198.51.100.2"),
+        );
+        assert_eq!(
+            extract_client_ip(loopback_v4, &h),
+            "203.0.113.10".parse::<IpAddr>().unwrap()
+        );
+
+        // 2. Loopback peer: invalid CF-Connecting-IP falls back to rightmost valid X-Forwarded-For
+        let mut h_bad_cf = HeaderMap::new();
+        h_bad_cf.insert(cf_hdr.clone(), HeaderValue::from_static("not-an-ip"));
+        h_bad_cf.insert(
+            xff_hdr.clone(),
+            HeaderValue::from_static("10.0.0.1, 198.51.100.22, bogus"),
+        );
+        assert_eq!(
+            extract_client_ip(loopback_v4, &h_bad_cf),
+            "198.51.100.22".parse::<IpAddr>().unwrap()
+        );
+
+        // 3. Loopback IPv6 peer with multiple X-Forwarded-For header lines -> picks rightmost valid IP
+        let mut h_multi_xff = HeaderMap::new();
+        h_multi_xff.append(
+            xff_hdr.clone(),
+            HeaderValue::from_static("1.2.3.4, 5.6.7.8"),
+        );
+        h_multi_xff.append(
+            xff_hdr.clone(),
+            HeaderValue::from_static("203.0.113.77, invalid"),
+        );
+        assert_eq!(
+            extract_client_ip(loopback_v6, &h_multi_xff),
+            "203.0.113.77".parse::<IpAddr>().unwrap()
+        );
+
+        // 4. Loopback IPv4-mapped IPv6 peer honors IPv6 CF-Connecting-IP
+        let mut h_v6 = HeaderMap::new();
+        h_v6.insert(
+            cf_hdr.clone(),
+            HeaderValue::from_static("2001:db8:abcd:1234::7"),
+        );
+        assert_eq!(
+            extract_client_ip(loopback_v4_mapped, &h_v6),
+            "2001:db8:abcd:1234::7".parse::<IpAddr>().unwrap()
+        );
+
+        // 5. Loopback peer with no proxy headers falls back to peer.ip()
+        assert_eq!(
+            extract_client_ip(loopback_v4, &HeaderMap::new()),
+            loopback_v4.ip()
+        );
+
+        // 6. Non-loopback IPv4 peer MUST IGNORE spoofed CF-Connecting-IP & X-Forwarded-For!
+        assert_eq!(extract_client_ip(remote_v4, &h), remote_v4.ip());
+        assert_eq!(extract_client_ip(remote_v4, &h_multi_xff), remote_v4.ip());
+
+        // 7. Non-loopback IPv6 peer MUST IGNORE spoofed CF-Connecting-IP & X-Forwarded-For!
+        assert_eq!(extract_client_ip(remote_v6, &h), remote_v6.ip());
+        assert_eq!(extract_client_ip(remote_v6, &h_multi_xff), remote_v6.ip());
     }
 }

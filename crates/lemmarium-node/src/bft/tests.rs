@@ -331,7 +331,22 @@ fn bft_same_round_conflicting_finality_cert_and_retry_behavior() {
             .is_empty()
     );
     eng.reset_uncommitted_finalization();
-    assert_eq!(eng.step, BftStep::Propose);
+    // I6: Resetting uncommitted finalization MUST retain finality protection in `Precommit`
+    // so timeouts never sign NIL and `retry_pending_finality_request()` keeps retrying!
+    assert_eq!(eng.step, BftStep::Precommit);
+    assert!(eng.is_awaiting_finality());
+    assert!(eng.pending_finality.is_some());
+    assert!(eng.retry_pending_finality_request().is_some());
+    let mut wal_retry = ConsensusWal::in_memory();
+    assert!(
+        eng.on_round_timeout(0, &kps[3], &mut wal_retry)
+            .unwrap()
+            .is_empty(),
+        "round timeout after reset_uncommitted_finalization MUST NOT sign NIL or advance round"
+    );
+    assert_eq!(eng.round, 0);
+    assert!(wal_retry.get_vote(eng.cfg.height, 0, WAL_STEP_PREVOTE).is_none());
+    assert!(wal_retry.get_vote(eng.cfg.height, 0, WAL_STEP_PRECOMMIT).is_none());
     let retry = eng.on_finalized_block(blk_a, |_, _| true);
     assert!(matches!(retry.as_slice(), [BftAction::FinalizeBlock(_)]));
 
@@ -967,4 +982,132 @@ fn bft_verified_prevotes_for_relay_and_safety_halt_reason_audit_20_38() {
     assert_eq!(eng.step, BftStep::SafetyHalted);
     assert_eq!(eng.safety_halt_reason(), Some("manual audit halt"));
     assert!(eng.verified_prevotes_for_relay(10).is_empty());
+}
+
+/// Audit I4: >64 rounds where EVERY round's proposal has `f + 1` prevotes MUST still stay bounded
+/// at `<= MAX_CACHED_PROPOSALS_PER_HEIGHT` (64), AND large proposals MUST obey `MAX_PROPOSAL_CACHE_BYTES`!
+#[test]
+fn bft_proposal_cache_evicts_old_f_plus_1_prevoted_and_enforces_byte_cap_i4() {
+    let (kps, cfg) = make_witness_set(4); // W=4, Q=3, f+1=2
+    let body = BlockBody::default();
+    let mut wal = ConsensusWal::in_memory();
+    let mut eng = BftEngine::new(cfg.witnesses[3], cfg.clone(), &wal);
+
+    // Lock on round 0's proposal so we confirm WAL lock is NEVER evicted!
+    let hdr0 = make_header(&cfg, cfg.witnesses[0], 0, 100, &body);
+    let hh0 = hdr0.header_hash();
+    let prop0 = sign_propose(&cfg, &kps[0], 0, hdr0, body.clone(), None);
+    eng.on_propose(prop0, &kps[3], &mut wal, |_, _| true).unwrap();
+    for i in 0..3 {
+        let v = sign_vote(&cfg, &kps[i], 0, WAL_STEP_PREVOTE, Some(hh0));
+        eng.on_prevote(v, &kps[3], &mut wal).unwrap();
+    }
+    assert!(wal.get_lock(cfg.height).is_some());
+
+    // Advance through 80 rounds where EVERY proposal receives `f + 1 = 2` prevotes!
+    for r in 1..=80u32 {
+        eng.on_round_timeout(r - 1, &kps[3], &mut wal).unwrap();
+        let p_idx = (r as usize) % cfg.witnesses.len();
+        let hdr = make_header(&cfg, cfg.witnesses[p_idx], r, 2_000 + r as u64, &body);
+        let hh = hdr.header_hash();
+        let prop = sign_propose(&cfg, &kps[p_idx], r, hdr, body.clone(), None);
+        // Send f+1 = 2 prevotes BEFORE admitting proposal to exercise both early_requested & seen_prevotes!
+        for i in 0..2 {
+            let v = sign_vote(&cfg, &kps[i], r, WAL_STEP_PREVOTE, Some(hh));
+            eng.on_prevote(v, &kps[3], &mut wal).unwrap();
+        }
+        eng.on_propose(prop, &kps[3], &mut wal, |_, _| true).unwrap();
+        assert!(
+            eng.proposals.len() <= MAX_CACHED_PROPOSALS_PER_HEIGHT,
+            "proposals cache bypassed 64-entry cap at round {r}: len={}",
+            eng.proposals.len()
+        );
+        assert!(eng.proposals.contains_key(&hh0), "WAL lock must remain cached");
+    }
+    assert!(
+        eng.proposals_by_round.contains_key(&80),
+        "current round proposal must remain cached"
+    );
+
+    // Part 2: Hard total byte cap (`MAX_PROPOSAL_CACHE_BYTES = 64 MiB`) triggers eviction well before 64 entries!
+    let mut wal_big = ConsensusWal::in_memory();
+    let mut eng_big = BftEngine::new(cfg.witnesses[3], cfg.clone(), &wal_big);
+    let big_sig = vec![0xABu8; 4 * 1024 * 1024]; // ~4 MiB per proposal
+    for r in 0..20u32 {
+        if r > 0 {
+            eng_big.on_round_timeout(r - 1, &kps[3], &mut wal_big).unwrap();
+        }
+        let p_idx = (r as usize) % cfg.witnesses.len();
+        let mut hdr = make_header(&cfg, cfg.witnesses[p_idx], r, 5_000 + r as u64, &body);
+        hdr.proposer_bls_reveal.sig_bytes = big_sig.clone();
+        let prop = sign_propose(&cfg, &kps[p_idx], r, hdr, body.clone(), None);
+        eng_big
+            .on_propose(prop, &kps[3], &mut wal_big, |_, _| true)
+            .unwrap();
+        assert!(
+            eng_big.proposal_cache_bytes() <= MAX_PROPOSAL_CACHE_BYTES,
+            "proposal_cache_bytes {} exceeded hard 64 MiB cap at round {r}",
+            eng_big.proposal_cache_bytes()
+        );
+    }
+    assert!(
+        eng_big.proposals.len() <= 16,
+        "expected byte-cap eviction to hold <= 16 x 4 MiB proposals, got {}",
+        eng_big.proposals.len()
+    );
+    assert!(eng_big.proposals_by_round.contains_key(&19));
+}
+
+/// Audit I5: Stalled height prunes ancient prevote/precommit rounds far behind `self.round`
+/// while preserving the WAL-locked round and recent `[round - 16 ..= round]` window.
+#[test]
+fn bft_prunes_ancient_vote_rounds_on_stalled_height_keeping_lock_and_window_i5() {
+    let (kps, cfg) = make_witness_set(4);
+    let body = BlockBody::default();
+    let mut wal = ConsensusWal::in_memory();
+    let mut eng = BftEngine::new(cfg.witnesses[3], cfg.clone(), &wal);
+
+    // Lock at round 0 so we verify round 0 is preserved across pruning!
+    let hdr0 = make_header(&cfg, cfg.witnesses[0], 0, 100, &body);
+    let hh0 = hdr0.header_hash();
+    let prop0 = sign_propose(&cfg, &kps[0], 0, hdr0, body.clone(), None);
+    eng.on_propose(prop0, &kps[3], &mut wal, |_, _| true).unwrap();
+    for i in 0..3 {
+        let v = sign_vote(&cfg, &kps[i], 0, WAL_STEP_PREVOTE, Some(hh0));
+        eng.on_prevote(v, &kps[3], &mut wal).unwrap();
+    }
+    assert!(wal.get_lock(cfg.height).is_some());
+
+    // Simulate 60 stalled rounds with NIL prevotes & precommits in every round
+    for r in 0..60u32 {
+        for i in 0..2 {
+            let pv = sign_vote(&cfg, &kps[i], r, WAL_STEP_PREVOTE, None);
+            let pc = sign_vote(&cfg, &kps[i], r, WAL_STEP_PRECOMMIT, None);
+            eng.on_prevote(pv, &kps[3], &mut wal).unwrap();
+            eng.on_precommit(pc, &kps[3], &mut wal).unwrap();
+        }
+        eng.on_round_timeout(r, &kps[3], &mut wal).unwrap();
+    }
+    assert_eq!(eng.round, 60);
+
+    // Ancient unlocked rounds (e.g. 1..=43) MUST be pruned while lock (0) and recent window (44..=60) stay!
+    assert!(eng.seen_prevotes.contains_key(&0), "locked round 0 must be preserved");
+    assert!(eng.seen_prevotes.contains_key(&44), "round - 16 boundary must be preserved");
+    assert!(!eng.seen_prevotes.contains_key(&10), "ancient round 10 must be pruned");
+    assert!(!eng.seen_precommits.contains_key(&10), "ancient precommit round 10 must be pruned");
+    assert!(
+        eng.seen_prevotes.len() <= (MAX_RETAINED_PAST_ROUNDS as usize) + 3,
+        "seen_prevotes grew unboundedly: {}",
+        eng.seen_prevotes.len()
+    );
+    assert!(
+        eng.seen_precommits.len() <= (MAX_RETAINED_PAST_ROUNDS as usize) + 3,
+        "seen_precommits grew unboundedly: {}",
+        eng.seen_precommits.len()
+    );
+
+    // Late ancient vote from round 10 MUST be ignored rather than re-populating pruned maps!
+    let ancient_pv = sign_vote(&cfg, &kps[2], 10, WAL_STEP_PREVOTE, None);
+    assert!(eng.on_prevote(ancient_pv, &kps[3], &mut wal).unwrap().is_empty());
+    assert!(!eng.seen_prevotes.contains_key(&10));
 }

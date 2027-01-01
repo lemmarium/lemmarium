@@ -39,6 +39,19 @@ OOMScoreAdjust=-500
 UMask=0077
 Delegate=yes
 
+# Least-privilege systemd hardening live-verified on Ubuntu 26.04 with bwrap (`--unshare-all --proc /proc`)
+# + seccomp + Delegate=yes cgroup v2 (`kernel.apparmor_restrict_unprivileged_userns=1` preserved).
+# Note: `ProtectKernelTunables` and `ProtectKernelLogs` are intentionally omitted because over-mounting
+# `/proc/*` triggers Linux `mnt_already_visible` and blocks `bwrap --proc /proc` inside userns.
+NoNewPrivileges=yes
+ProtectSystem=strict
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelModules=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+ReadWritePaths=/var/lib/lemmarium
+
 Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=30s

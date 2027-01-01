@@ -19,7 +19,7 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use clap::{Args, ValueEnum};
-use lemmarium_crypto::sha256;
+use lemmarium_crypto::{Hash32, sha256};
 use lemmarium_common::fs_utils::atomic_write_file;
 use lemmarium_common::strict_json::parse_hash32_str;
 use lemmarium_protocol::bundles::{scan_static_escapes, validate_module_namespace};
@@ -119,7 +119,7 @@ pub(crate) struct CheckArgs {
     #[arg(long)]
     pub(crate) local: bool,
 
-    /// Path to Lemmarium Lean harness directory (defaults to `LEMMARIUM_HARNESS_DIR` or `./harness`)
+    /// Path to Lemmarium Lean harness directory (defaults to `LEMMARIUM_HARNESS_DIR` or installed runtime harness)
     #[arg(long)]
     pub(crate) harness_dir: Option<PathBuf>,
 
@@ -393,32 +393,80 @@ pub(crate) fn recommend_cu(heartbeats_raw: u64) -> u16 {
     cu.clamp(1, MAX_TX_CU_V1 as u128) as u16
 }
 
-pub(crate) fn resolve_cli_harness_dir(cli_opt: Option<&Path>) -> PathBuf {
+fn is_valid_harness_dir(dir: &Path) -> bool {
+    dir.join("verifier").join("cli.py").is_file()
+}
+
+/// Safe harness directory resolution (`I9`):
+/// 1. Explicit `--harness-dir` flag
+/// 2. `$LEMMARIUM_HARNESS_DIR`
+/// 3. `/opt/lemmarium/harness`
+/// 4. `~/.local/share/lemmarium-runtime/harness`
+/// 5. Executable-sibling `harness` or `../harness`
+///
+/// Untrusted `./harness` in the current working directory is NEVER loaded implicitly.
+pub(crate) fn resolve_cli_harness_dir_with(
+    cli_opt: Option<&Path>,
+    env_opt: Option<&str>,
+    system_dir: &Path,
+    home_dir_opt: Option<&Path>,
+    exe_path_opt: Option<&Path>,
+) -> Result<PathBuf, String> {
     if let Some(p) = cli_opt {
-        return p.to_path_buf();
+        return Ok(p.to_path_buf());
     }
-    if let Ok(env_p) = std::env::var("LEMMARIUM_HARNESS_DIR")
-        && !env_p.trim().is_empty()
-    {
-        return PathBuf::from(env_p);
+    if let Some(env_p) = env_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(PathBuf::from(env_p));
     }
-    let cwd_harness = PathBuf::from("harness");
-    if cwd_harness.join("verifier").join("cli.py").is_file() {
-        return cwd_harness;
+    if is_valid_harness_dir(system_dir) {
+        return Ok(system_dir.to_path_buf());
     }
-    if let Ok(exe) = std::env::current_exe()
+    if let Some(home) = home_dir_opt {
+        let user_runtime = home
+            .join(".local")
+            .join("share")
+            .join("lemmarium-runtime")
+            .join("harness");
+        if is_valid_harness_dir(&user_runtime) {
+            return Ok(user_runtime);
+        }
+    }
+    if let Some(exe) = exe_path_opt
+        && exe.is_absolute()
         && let Some(exe_dir) = exe.parent()
     {
-        for cand in [
-            exe_dir.join("harness"),
-            exe_dir.parent().map(|p| p.join("harness")).unwrap_or_default(),
-        ] {
-            if !cand.as_os_str().is_empty() && cand.join("verifier").join("cli.py").is_file() {
-                return cand;
+        let sibling = exe_dir.join("harness");
+        if is_valid_harness_dir(&sibling) {
+            return Ok(sibling);
+        }
+        if let Some(parent) = exe_dir.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let parent_harness = parent.join("harness");
+            if is_valid_harness_dir(&parent_harness) {
+                return Ok(parent_harness);
             }
         }
     }
-    cwd_harness
+    Err(
+        "lemmarium-harness not found in installed runtime paths (/opt/lemmarium/harness, ~/.local/share/lemmarium-runtime/harness, or executable-sibling harness); pass --harness-dir <PATH>, set LEMMARIUM_HARNESS_DIR, or install the Lemmarium runtime"
+            .into(),
+    )
+}
+
+pub(crate) fn resolve_cli_harness_dir(cli_opt: Option<&Path>) -> Result<PathBuf, String> {
+    let env_val = std::env::var("LEMMARIUM_HARNESS_DIR").ok();
+    let home_dir = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    let exe_path = std::env::current_exe().ok();
+    resolve_cli_harness_dir_with(
+        cli_opt,
+        env_val.as_deref(),
+        Path::new("/opt/lemmarium/harness"),
+        home_dir.as_deref(),
+        exe_path.as_deref(),
+    )
 }
 
 pub(crate) fn resolve_cli_foundation_dir(cli_opt: Option<&Path>) -> Option<PathBuf> {
@@ -431,6 +479,159 @@ pub(crate) fn resolve_cli_foundation_dir(cli_opt: Option<&Path>) -> Option<PathB
         return Some(PathBuf::from(env_p));
     }
     None
+}
+
+fn parse_optional_cid_field(val_opt: Option<&Value>, label: &str) -> Result<Option<Hash32>, String> {
+    match val_opt {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| format!("SECURITY VIOLATION: {label} must be a 64-hex string"))?;
+            Ok(Some(parse_hash32_str(s.trim(), label)?))
+        }
+    }
+}
+
+/// Verify content integrity (`SHA256(stub_lean_utf8) == stub_cid`) of an RPC `lmr_getStub`
+/// response before passing it into local Lean verification (`I8`).
+pub(crate) fn verify_rpc_dep_stub_response(
+    root_cid: &Hash32,
+    tx_cid_hex: &str,
+    resp: &Value,
+) -> Result<(String, String), String> {
+    if let Some(got_cid) = parse_optional_cid_field(resp.get("tx_cid_opt"), "tx_cid_opt")?
+        && &got_cid != root_cid
+    {
+        return Err(format!(
+            "SECURITY VIOLATION: RPC lmr_getStub({tx_cid_hex}) tx_cid_opt {} != requested {}",
+            hex::encode(got_cid),
+            hex::encode(root_cid)
+        ));
+    }
+    if let Some(st) = resp.get("state_status").and_then(Value::as_str)
+        && matches!(st, "REVOKED" | "TAINTED" | "UNKNOWN")
+    {
+        return Err(format!(
+            "SECURITY VIOLATION: RPC lmr_getStub({tx_cid_hex}) returned non-healthy status '{st}'"
+        ));
+    }
+    let stub_lean = resp
+        .get("stub_lean_utf8_opt")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("RPC lmr_getStub({tx_cid_hex}) returned no stub_lean_utf8_opt"))?;
+
+    let resp_patch_cid =
+        parse_optional_cid_field(resp.get("active_patch_cid_opt"), "active_patch_cid_opt")?;
+    let stub_leaf_opt = resp.get("stub_leaf_opt").filter(|v| !v.is_null());
+    let leaf_patch_cid = match stub_leaf_opt {
+        Some(leaf) => parse_optional_cid_field(
+            leaf.get("active_patch_cid_opt"),
+            "stub_leaf_opt.active_patch_cid_opt",
+        )?,
+        None => None,
+    };
+    if stub_leaf_opt.is_some() && leaf_patch_cid != resp_patch_cid {
+        return Err(format!(
+            "SECURITY VIOLATION: RPC lmr_getStub({tx_cid_hex}) active_patch_cid_opt mismatches stub_leaf_opt.active_patch_cid_opt"
+        ));
+    }
+
+    let (expected_stub_cid, active_hex) = if let Some(patch_cid) = leaf_patch_cid.or(resp_patch_cid)
+    {
+        let patch_leaf = resp
+            .get("patch_stub_leaf_opt")
+            .filter(|v| !v.is_null())
+            .ok_or_else(|| {
+                format!(
+                    "SECURITY VIOLATION: RPC lmr_getStub({tx_cid_hex}) missing patch_stub_leaf_opt for patched stub"
+                )
+            })?;
+        let patch_stub_cid = parse_optional_cid_field(
+            patch_leaf.get("stub_cid_opt"),
+            "patch_stub_leaf_opt.stub_cid_opt",
+        )?
+        .ok_or_else(|| {
+            format!(
+                "SECURITY VIOLATION: RPC lmr_getStub({tx_cid_hex}) missing patch_stub_leaf_opt.stub_cid_opt"
+            )
+        })?;
+        (patch_stub_cid, hex::encode(patch_cid))
+    } else if let Some(leaf) = stub_leaf_opt {
+        let leaf_stub_cid = parse_optional_cid_field(
+            leaf.get("stub_cid_opt"),
+            "stub_leaf_opt.stub_cid_opt",
+        )?
+        .ok_or_else(|| {
+            format!(
+                "SECURITY VIOLATION: RPC lmr_getStub({tx_cid_hex}) missing stub_leaf_opt.stub_cid_opt"
+            )
+        })?;
+        (leaf_stub_cid, hex::encode(root_cid))
+    } else if resp.get("state_status").and_then(Value::as_str) == Some("PRECONFIRMED") {
+        let pre_stub_cid = parse_optional_cid_field(
+            resp.pointer("/preconfirm_record_opt/outcome_cert/outcome/stub_cid"),
+            "preconfirm_record_opt.outcome_cert.outcome.stub_cid",
+        )?
+        .ok_or_else(|| {
+            format!(
+                "SECURITY VIOLATION: RPC lmr_getStub({tx_cid_hex}) PRECONFIRMED response missing outcome.stub_cid"
+            )
+        })?;
+        (pre_stub_cid, hex::encode(root_cid))
+    } else {
+        return Err(format!(
+            "SECURITY VIOLATION: RPC lmr_getStub({tx_cid_hex}) missing stub_leaf_opt.stub_cid_opt"
+        ));
+    };
+
+    let actual_stub_cid = sha256(stub_lean.as_bytes());
+    if actual_stub_cid != expected_stub_cid {
+        return Err(format!(
+            "SECURITY VIOLATION: RPC lmr_getStub({tx_cid_hex}) SHA256(stub_lean_utf8) {} != expected stub_cid {}",
+            hex::encode(actual_stub_cid),
+            hex::encode(expected_stub_cid)
+        ));
+    }
+
+    Ok((stub_lean.to_string(), active_hex))
+}
+
+/// Verify content integrity (`SHA256(statement_utf8) == goal_leaf.statement_cid`) of an RPC
+/// `lmr_getGoal` response before passing it into local Lean verification (`I8`).
+pub(crate) fn verify_rpc_goal_statement_response(
+    goal_id: &str,
+    resp: &Value,
+) -> Result<String, String> {
+    if let Some(got_gid) = resp.get("goal_id").and_then(Value::as_str)
+        && got_gid != goal_id
+    {
+        return Err(format!(
+            "SECURITY VIOLATION: RPC lmr_getGoal('{goal_id}') returned mismatched goal_id '{got_gid}'"
+        ));
+    }
+    let stmt = resp
+        .get("statement_utf8_opt")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("RPC lmr_getGoal('{goal_id}') returned no statement_utf8_opt"))?;
+    let expected_cid = parse_optional_cid_field(
+        resp.pointer("/goal_leaf/statement_cid"),
+        "goal_leaf.statement_cid",
+    )?
+    .ok_or_else(|| {
+        format!(
+            "SECURITY VIOLATION: RPC lmr_getGoal('{goal_id}') missing goal_leaf.statement_cid"
+        )
+    })?;
+    let actual_cid = sha256(stmt.as_bytes());
+    if actual_cid != expected_cid {
+        return Err(format!(
+            "SECURITY VIOLATION: RPC lmr_getGoal('{goal_id}') SHA256(statement_utf8) {} != goal_leaf.statement_cid {}",
+            hex::encode(actual_cid),
+            hex::encode(expected_cid)
+        ));
+    }
+    Ok(stmt.to_string())
 }
 
 async fn resolve_dep_stub_json(
@@ -458,16 +659,9 @@ async fn resolve_dep_stub_json(
                 json!({ "tx_cid": hex::encode(root_cid), "include_stub": true, "include_proof": false }),
             )
             .await?;
-        let stub_lean = resp
-            .get("stub_lean_utf8_opt")
-            .and_then(Value::as_str)
-            .ok_or_else(|| format!("RPC lmr_getStub({tx_cid_hex}) returned no stub_lean_utf8_opt"))?;
-        let active_hex = resp
-            .get("active_patch_cid_opt")
-            .and_then(Value::as_str)
-            .unwrap_or(tx_cid_hex);
+        let (stub_lean, active_hex) = verify_rpc_dep_stub_response(&root_cid, tx_cid_hex, &resp)?;
         let axioms: Vec<String> = match client
-            .call("lmr_getTx", json!({ "tx_cid": active_hex }))
+            .call("lmr_getTx", json!({ "tx_cid": &active_hex }))
             .await
         {
             Ok(tx_resp) => tx_resp
@@ -516,9 +710,7 @@ async fn resolve_goal_statement(
         let resp = client
             .call("lmr_getGoal", json!({ "goal_id": goal_id }))
             .await?;
-        if let Some(stmt) = resp.get("statement_utf8_opt").and_then(Value::as_str) {
-            return Ok(stmt.to_string());
-        }
+        return verify_rpc_goal_statement_response(goal_id, &resp);
     }
     Err(format!(
         "Cannot resolve open goal '{goal_id}': pass --goal-file <FILE.lean>, --catalog <DIR>, or --rpc <URL>"
@@ -636,7 +828,7 @@ pub(crate) async fn run_check_cli(args: CheckArgs) -> Result<Value, String> {
 
     // 5. `--local`: Invoke real Lean 4.36.0 `lemmarium-harness` `verifier.cli --backend sandbox`!
     let canon_src = canon_res.expect("preflight_ok guarantees canon_res");
-    let harness_dir = resolve_cli_harness_dir(args.harness_dir.as_deref());
+    let harness_dir = resolve_cli_harness_dir(args.harness_dir.as_deref())?;
     let cli_py = harness_dir.join("verifier").join("cli.py");
     if !cli_py.is_file() {
         return Err(format!(
@@ -921,5 +1113,265 @@ mod tests {
         assert!(diags.iter().any(|d| d.code == "UMBRELLA_IMPORT" && d.line == 1));
         assert!(diags.iter().any(|d| d.code == "UNANNOTATED_THEOREM" && d.line == 2));
         assert!(diags.iter().any(|d| d.code == "FORBIDDEN_SORRY" && d.line == 3));
+    }
+
+    #[test]
+    fn i9_harness_resolution_ignores_cwd_and_follows_safe_precedence() {
+        let root = std::env::temp_dir().join(format!(
+            "lemmarium_cli_i9_harness_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+
+        let touch_cli = |dir: &Path| {
+            let p = dir.join("verifier").join("cli.py");
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, "# stub\n").unwrap();
+        };
+
+        let explicit_dir = root.join("explicit_harness");
+        let env_dir = root.join("env_harness");
+        let sys_dir = root.join("opt_lemmarium_harness");
+        let home_dir = root.join("fake_home");
+        let user_runtime_dir = home_dir
+            .join(".local")
+            .join("share")
+            .join("lemmarium-runtime")
+            .join("harness");
+        let exe_parent = root.join("install");
+        let exe_bin_dir = exe_parent.join("bin");
+        let exe_path = exe_bin_dir.join("lemmarium-cli");
+        let exe_sibling = exe_bin_dir.join("harness");
+        let exe_parent_harness = exe_parent.join("harness");
+        let missing_dir = root.join("does_not_exist");
+
+        touch_cli(&sys_dir);
+        touch_cli(&user_runtime_dir);
+        touch_cli(&exe_sibling);
+        touch_cli(&exe_parent_harness);
+
+        // 1. Explicit --harness-dir wins over everything
+        assert_eq!(
+            resolve_cli_harness_dir_with(
+                Some(explicit_dir.as_path()),
+                Some(env_dir.to_str().unwrap()),
+                &sys_dir,
+                Some(home_dir.as_path()),
+                Some(exe_path.as_path()),
+            )
+            .unwrap(),
+            explicit_dir
+        );
+        // 2. $LEMMARIUM_HARNESS_DIR wins over system / user / exe paths
+        assert_eq!(
+            resolve_cli_harness_dir_with(
+                None,
+                Some(env_dir.to_str().unwrap()),
+                &sys_dir,
+                Some(home_dir.as_path()),
+                Some(exe_path.as_path()),
+            )
+            .unwrap(),
+            env_dir
+        );
+        // 3. System /opt/lemmarium/harness wins over user runtime and exe sibling
+        assert_eq!(
+            resolve_cli_harness_dir_with(
+                None,
+                Some("   "),
+                &sys_dir,
+                Some(home_dir.as_path()),
+                Some(exe_path.as_path()),
+            )
+            .unwrap(),
+            sys_dir
+        );
+        // 4. ~/.local/share/lemmarium-runtime/harness wins over exe sibling
+        assert_eq!(
+            resolve_cli_harness_dir_with(
+                None,
+                None,
+                &missing_dir,
+                Some(home_dir.as_path()),
+                Some(exe_path.as_path()),
+            )
+            .unwrap(),
+            user_runtime_dir
+        );
+        // 5a. Executable-sibling `harness` wins over `../harness`
+        assert_eq!(
+            resolve_cli_harness_dir_with(
+                None,
+                None,
+                &missing_dir,
+                Some(missing_dir.as_path()),
+                Some(exe_path.as_path()),
+            )
+            .unwrap(),
+            exe_sibling
+        );
+        // 5b. Executable `../harness` used when sibling `harness` absent
+        let _ = fs::remove_dir_all(&exe_sibling);
+        assert_eq!(
+            resolve_cli_harness_dir_with(
+                None,
+                None,
+                &missing_dir,
+                Some(missing_dir.as_path()),
+                Some(exe_path.as_path()),
+            )
+            .unwrap(),
+            exe_parent_harness
+        );
+        // 6. When none of 1..=5 exist, MUST return Err — NEVER fall back to CWD `./harness`!
+        let missing_exe = missing_dir.join("bin").join("lemmarium-cli");
+        let err = resolve_cli_harness_dir_with(
+            None,
+            None,
+            &missing_dir,
+            Some(missing_dir.as_path()),
+            Some(missing_exe.as_path()),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("--harness-dir") && err.contains("LEMMARIUM_HARNESS_DIR"),
+            "expected actionable missing-harness error, got: {err}"
+        );
+        // 7. Relative exe path MUST NOT synthesize relative `./harness`
+        assert!(
+            resolve_cli_harness_dir_with(
+                None,
+                None,
+                &missing_dir,
+                Some(missing_dir.as_path()),
+                Some(Path::new("bin/lemmarium-cli")),
+            )
+            .is_err()
+        );
+        // 8. Even if CWD contains `./harness/verifier/cli.py`, default lookup never returns relative `./harness`
+        if std::env::var_os("LEMMARIUM_HARNESS_DIR").is_none()
+            && let Ok(resolved) = resolve_cli_harness_dir(None)
+        {
+            assert_ne!(resolved, PathBuf::from("harness"));
+            assert_ne!(resolved, PathBuf::from("./harness"));
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn i8_rpc_goal_and_dep_stub_verify_sha256_cids_and_fail_closed() {
+        // 1. lmr_getGoal verification
+        let stmt = "module\n@[expose] public def GoalStatement : Prop := True\n";
+        let stmt_cid = hex::encode(sha256(stmt.as_bytes()));
+        let valid_goal = json!({
+            "goal_id": "devnet/g1",
+            "goal_leaf": { "statement_cid": stmt_cid },
+            "statement_utf8_opt": stmt,
+        });
+        assert_eq!(
+            verify_rpc_goal_statement_response("devnet/g1", &valid_goal).unwrap(),
+            stmt
+        );
+
+        // Tampered statement -> MUST fail closed
+        let mut tampered_goal = valid_goal.clone();
+        tampered_goal["statement_utf8_opt"] =
+            json!("module\n@[expose] public def GoalStatement : Prop := False\n");
+        let err = verify_rpc_goal_statement_response("devnet/g1", &tampered_goal).unwrap_err();
+        assert!(
+            err.contains("SECURITY VIOLATION") && err.contains("statement_cid"),
+            "expected statement_cid mismatch, got: {err}"
+        );
+
+        // Missing statement_cid -> MUST fail closed
+        let missing_cid_goal = json!({
+            "goal_id": "devnet/g1",
+            "goal_leaf": {},
+            "statement_utf8_opt": stmt,
+        });
+        assert!(
+            verify_rpc_goal_statement_response("devnet/g1", &missing_cid_goal)
+                .unwrap_err()
+                .contains("SECURITY VIOLATION")
+        );
+
+        // 2. lmr_getStub verification (unpatched FINALIZED)
+        let root_cid = sha256(b"dep-root");
+        let root_hex = hex::encode(root_cid);
+        let stub_body = "-- stub\naxiom dep_ok : True\n";
+        let stub_cid = hex::encode(sha256(stub_body.as_bytes()));
+        let valid_stub = json!({
+            "tx_cid_opt": root_hex,
+            "state_status": "FINALIZED",
+            "active_patch_cid_opt": null,
+            "stub_leaf_opt": {
+                "stub_cid_opt": stub_cid,
+                "active_patch_cid_opt": null,
+            },
+            "stub_lean_utf8_opt": stub_body,
+        });
+        let (got_stub, got_active) =
+            verify_rpc_dep_stub_response(&root_cid, &root_hex, &valid_stub).unwrap();
+        assert_eq!(got_stub, stub_body);
+        assert_eq!(got_active, root_hex);
+
+        // Tampered stub body -> MUST fail closed
+        let mut tampered_stub = valid_stub.clone();
+        tampered_stub["stub_lean_utf8_opt"] = json!("-- evil\naxiom dep_ok : False\n");
+        let err = verify_rpc_dep_stub_response(&root_cid, &root_hex, &tampered_stub).unwrap_err();
+        assert!(
+            err.contains("SECURITY VIOLATION") && err.contains("stub_cid"),
+            "expected stub_cid mismatch, got: {err}"
+        );
+
+        // Missing stub_leaf_opt -> MUST fail closed
+        let missing_leaf_stub = json!({
+            "tx_cid_opt": root_hex,
+            "state_status": "FINALIZED",
+            "stub_lean_utf8_opt": stub_body,
+        });
+        assert!(
+            verify_rpc_dep_stub_response(&root_cid, &root_hex, &missing_leaf_stub)
+                .unwrap_err()
+                .contains("SECURITY VIOLATION")
+        );
+
+        // 3. Patched HEALED stub verifies against patch_stub_leaf_opt.stub_cid_opt
+        let patch_cid = sha256(b"dep-patch");
+        let patch_hex = hex::encode(patch_cid);
+        let patch_body = "-- patched stub\naxiom dep_ok : True\n";
+        let patch_stub_cid = hex::encode(sha256(patch_body.as_bytes()));
+        let healed_stub = json!({
+            "tx_cid_opt": root_hex,
+            "state_status": "HEALED",
+            "active_patch_cid_opt": patch_hex,
+            "stub_leaf_opt": {
+                "stub_cid_opt": stub_cid,
+                "active_patch_cid_opt": patch_hex,
+            },
+            "patch_stub_leaf_opt": {
+                "stub_cid_opt": patch_stub_cid,
+                "active_patch_cid_opt": null,
+            },
+            "stub_lean_utf8_opt": patch_body,
+        });
+        let (got_patch_stub, got_patch_active) =
+            verify_rpc_dep_stub_response(&root_cid, &root_hex, &healed_stub).unwrap();
+        assert_eq!(got_patch_stub, patch_body);
+        assert_eq!(got_patch_active, patch_hex);
+
+        // Tampered HEALED stub body -> MUST fail closed
+        let mut tampered_healed = healed_stub;
+        tampered_healed["stub_lean_utf8_opt"] = json!(stub_body);
+        assert!(
+            verify_rpc_dep_stub_response(&root_cid, &root_hex, &tampered_healed)
+                .unwrap_err()
+                .contains("SECURITY VIOLATION")
+        );
     }
 }

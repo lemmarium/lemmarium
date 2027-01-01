@@ -285,6 +285,79 @@ pub fn verify_tx_execution_record_for_pool(
 
     let (foundation, cu_declared) =
         validate_compile_tx_structure(hdr, outcome, history, &params_ref)?;
+
+    // I7: Validate auxiliary `goal_statements_zstd` / `stub_lean_zstd` structural binding & wire
+    // size bounds. (Full Zstd decompression & SHA-256 `content_cid` matching run in `lemmarium-node`
+    // because `lemmarium-protocol` is `#![no_std]` with no Zstd dependency.)
+    const MAX_RECORD_GOAL_STMT_ZSTD_BYTES: usize = 65_536;
+    const MAX_RECORD_SUBGOALS_TOTAL_ZSTD_BYTES: usize = 160 * 1024;
+    if outcome.verdict_kind == CommitteeOutcome::VERDICT_PASS {
+        match &hdr.payload_head {
+            TxPayloadHead::GoalCreate { .. } => {
+                if record.stub_lean_zstd.is_some() {
+                    return Err(BlockError::ProtocolRule(
+                        "0x20 GoalCreate PASS must have null stub_lean_zstd",
+                    ));
+                }
+                if record.goal_statements_zstd.len() != 1 {
+                    return Err(BlockError::ProtocolRule(
+                        "0x20 GoalCreate PASS must carry exactly 1 goal_statements_zstd blob",
+                    ));
+                }
+                let z = &record.goal_statements_zstd[0];
+                if z.is_empty() || z.len() > MAX_RECORD_GOAL_STMT_ZSTD_BYTES {
+                    return Err(BlockError::ProtocolRule(
+                        "0x20 GoalCreate PASS goal_statements_zstd[0] empty or exceeds 64 KiB cap",
+                    ));
+                }
+            }
+            TxPayloadHead::GoalDecompose { subgoals, .. } => {
+                if record.stub_lean_zstd.is_some() {
+                    return Err(BlockError::ProtocolRule(
+                        "0x22 GoalDecompose PASS must have null stub_lean_zstd",
+                    ));
+                }
+                if record.goal_statements_zstd.len() != subgoals.len() {
+                    return Err(BlockError::ProtocolRule(
+                        "0x22 GoalDecompose PASS goal_statements_zstd count != subgoals.len()",
+                    ));
+                }
+                let mut total_zstd = 0usize;
+                for z in &record.goal_statements_zstd {
+                    if z.is_empty() || z.len() > MAX_RECORD_GOAL_STMT_ZSTD_BYTES {
+                        return Err(BlockError::ProtocolRule(
+                            "0x22 GoalDecompose PASS goal_statements_zstd blob empty or exceeds 64 KiB cap",
+                        ));
+                    }
+                    total_zstd = total_zstd.saturating_add(z.len());
+                }
+                if total_zstd > MAX_RECORD_SUBGOALS_TOTAL_ZSTD_BYTES {
+                    return Err(BlockError::ProtocolRule(
+                        "0x22 GoalDecompose PASS aggregate goal_statements_zstd exceeds 160 KiB cap",
+                    ));
+                }
+            }
+            _ => {
+                if !record.goal_statements_zstd.is_empty() {
+                    return Err(BlockError::ProtocolRule(
+                        "non-goal-creating TxExecutionRecord must have empty goal_statements_zstd",
+                    ));
+                }
+            }
+        }
+    } else {
+        if !record.goal_statements_zstd.is_empty() {
+            return Err(BlockError::ProtocolRule(
+                "REJECT TxExecutionRecord must have empty goal_statements_zstd",
+            ));
+        }
+        if record.stub_lean_zstd.is_some() {
+            return Err(BlockError::ProtocolRule(
+                "REJECT TxExecutionRecord must have null stub_lean_zstd",
+            ));
+        }
+    }
+
     let expected_vh = outcome.calc_verdict_hash(network, &history.genesis_hash(), foundation);
     if outcome.verdict_hash != expected_vh {
         return Err(BlockError::ProtocolRule("TxExecutionRecord verdict_hash mismatch"));
@@ -856,4 +929,344 @@ pub fn verify_node_control_envelope(
     verify_auth_sig(&leaf.auth_pubkey, &digest, &env.sig, &params_h.enabled_sig_algs)
         .map_err(|_| BlockError::InvalidSignature("0x31/0x32 NodeControlEnvelope sig"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::string::String;
+    use alloc::vec;
+    use lemmarium_crypto::{AuthKeypair, BlsSecretKey, SIG_ALG_ED25519, sha256};
+
+    use crate::LEMMA_PER_QED;
+    use crate::executor::HistoricalBlockMeta;
+    use crate::merkle::merkle_root;
+    use crate::params::{GenesisConfig, GenesisSeed, ProtocolParams};
+    use crate::state_leaves::{MemStateStore, PREFIX_WALLET, RosterNodeLeaf, WalletLeaf};
+    use crate::types::{
+        CommitteeAttestation, CommitteeOutcomeCert, ContentBlobRef, Network, RecoveryTuple,
+        SubgoalHeadSpec,
+    };
+
+    struct PoolTestHistory {
+        net: Network,
+        gh: Hash32,
+        metas: BTreeMap<u64, HistoricalBlockMeta>,
+        rosters: BTreeMap<u64, BTreeMap<NodeId, RosterNodeLeaf>>,
+        params: ProtocolParams,
+    }
+
+    impl BlockHistoryView for PoolTestHistory {
+        fn network(&self) -> Network {
+            self.net
+        }
+        fn genesis_hash(&self) -> Hash32 {
+            self.gh
+        }
+        fn active_chain_hash(&self, _height: u64) -> Hash32 {
+            self.gh
+        }
+        fn block_meta(&self, height: u64) -> Option<HistoricalBlockMeta> {
+            self.metas.get(&height).cloned()
+        }
+        fn roster_at(&self, height: u64) -> Option<BTreeMap<NodeId, RosterNodeLeaf>> {
+            self.rosters.get(&height).cloned()
+        }
+        fn archivable_list_len(&self, _height: u64) -> u64 {
+            0
+        }
+        fn recovery_for_block(&self, _height: u64) -> Option<&RecoveryTuple> {
+            None
+        }
+        fn params_at(&self, _height: u64) -> ProtocolParams {
+            self.params.clone()
+        }
+        fn active_foundations_at(&self, _height: u64) -> Vec<String> {
+            vec!["mathlib-v4.36.0".into()]
+        }
+    }
+
+    fn setup_pool_fixture() -> (
+        Vec<(NodeId, AuthKeypair)>,
+        MemStateStore,
+        PoolTestHistory,
+        AuthKeypair,
+    ) {
+        let params = ProtocolParams::devnet_v1();
+        let mut nodes = Vec::new();
+        let mut seeds = Vec::new();
+        for i in 0u8..4 {
+            let mut s1 = [0u8; 32];
+            s1[0] = i + 1;
+            s1[1] = 0xD1;
+            let kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &s1).unwrap();
+            let mut s2 = [0u8; 32];
+            s2[0] = i + 1;
+            s2[1] = 0xD2;
+            let bls = BlsSecretKey::keygen_ietf(&s2, b"").unwrap();
+            let nid = kp.public_key().derive_node_id();
+            seeds.push(GenesisSeed {
+                auth_pubkey: kp.public_key(),
+                seed_pubkey: bls.public_key(),
+                reward_wallet: sha256(&[0xE0, i]),
+                is_archive: true,
+            });
+            nodes.push((nid, kp));
+        }
+        seeds.sort_by_key(GenesisSeed::node_id);
+        let genesis = GenesisConfig {
+            version: 1,
+            network: Network::Devnet,
+            genesis_seed: [0x17; 32],
+            initial_foundation: "mathlib-v4.36.0".into(),
+            mathlib_manifest_sha256: [0x22; 32],
+            genesis_seeds: seeds,
+            genesis_goals_merkle_root: merkle_root(&[]),
+            devnet_overrides: None,
+        };
+        let (mut store, roots0) = MemStateStore::from_genesis(&genesis, &[], &params).unwrap();
+        let gh = genesis.genesis_hash();
+        let r0 = load_roster_map(&store);
+        let mut metas = BTreeMap::new();
+        metas.insert(
+            0,
+            HistoricalBlockMeta {
+                header_hash: roots0.genesis_state_hash,
+                timestamp_utc: 0,
+                next_block_seed: [0x17; 32],
+                next_base_rate: 1_000_000,
+                next_ema_base_rate: 1_000_000,
+                next_transfer_fee_lemma: 2_000_000,
+            },
+        );
+        let mut rosters = BTreeMap::new();
+        rosters.insert(0, r0);
+        let author = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x77; 32]).unwrap();
+        let pk = author.public_key();
+        let wid = pk.derive_wallet_id();
+        store.put(
+            StateTreeId::Gas,
+            key_hash32(PREFIX_WALLET, &wid),
+            WalletLeaf {
+                balance: 50 * LEMMA_PER_QED,
+                base_seq: 0,
+                bitmap: 0,
+                auth_pubkey_opt: Some(pk),
+            }
+            .encode_canonical(),
+        );
+        let hist = PoolTestHistory {
+            net: Network::Devnet,
+            gh,
+            metas,
+            rosters,
+            params,
+        };
+        (nodes, store, hist, author)
+    }
+
+    fn sign_record(
+        nodes: &[(NodeId, AuthKeypair)],
+        hist: &PoolTestHistory,
+        author: &AuthKeypair,
+        payload_head: TxPayloadHead,
+        verdict_kind: u8,
+        reject_kind: u8,
+        goal_statements_zstd: Vec<Vec<u8>>,
+    ) -> TxExecutionRecord {
+        let mut hdr = TxHeader {
+            version: 1,
+            network: Network::Devnet,
+            chain_context_hash: hist.gh,
+            sender: author.wallet_id(),
+            sender_pubkey_opt: None,
+            seq_num: 1,
+            block_ref: 0,
+            payload_head,
+            sig: author.sign_deterministic(&[0u8; 32]).unwrap(),
+        };
+        let tx_cid = hdr.tx_cid();
+        hdr.sig = author.sign_deterministic(&tx_cid).unwrap();
+        let found = hdr.payload_head.foundation_opt().unwrap();
+        let mut outcome = CommitteeOutcome {
+            tx_cid,
+            block_ref: 0,
+            verdict_kind,
+            reject_kind,
+            verdict_hash: [0u8; 32],
+            stub_cid: None,
+            goal_match: 0,
+            matched_decl: None,
+            used_dep_cids: vec![],
+            transitive_axioms: vec![],
+            exported_decls: vec![],
+        };
+        outcome.verdict_hash = outcome.calc_verdict_hash(Network::Devnet, &hist.gh, found);
+        let (pool, req) = select_committee(
+            &hist.rosters[&0],
+            &hist.metas[&0].next_block_seed,
+            0,
+            &hdr.sender,
+            hdr.seq_num,
+            found,
+            0,
+            Network::Devnet,
+            &hist.params,
+        )
+        .unwrap();
+        let mut chosen: Vec<NodeId> = pool.into_iter().take(req).collect();
+        chosen.sort();
+        let oh = outcome.outcome_hash();
+        let mut atts = Vec::new();
+        for nid in chosen {
+            let (_, kp) = nodes.iter().find(|(id, _)| *id == nid).unwrap();
+            let mut att = CommitteeAttestation {
+                checker_node_id: nid,
+                nonce: sha256(&nid),
+                heartbeats_raw: 1_000,
+                sig: kp.sign_deterministic(&[0u8; 32]).unwrap(),
+            };
+            let dig = att.reveal_digest(Network::Devnet, &hist.gh, &tx_cid, 0, &oh);
+            att.sig = kp.sign_deterministic(&dig).unwrap();
+            atts.push(att);
+        }
+        TxExecutionRecord {
+            tx_header: hdr,
+            outcome_cert: CommitteeOutcomeCert {
+                attempt: 0,
+                outcome,
+                attestations: atts,
+            },
+            stub_lean_zstd: None,
+            goal_statements_zstd,
+        }
+    }
+
+    #[test]
+    fn i7_pool_verify_enforces_goal_statements_zstd_count_and_bounds() {
+        let (nodes, store, hist, author) = setup_pool_fixture();
+
+        let gc_payload = TxPayloadHead::GoalCreate {
+            goal_id: "G_i7".into(),
+            title: "I7 Test Goal".into(),
+            foundation: "mathlib-v4.36.0".into(),
+            deps_lock: BTreeMap::new(),
+            compute_units: 1,
+            priority_tip_lemma: 0,
+            initial_escrow_lemma: 2 * LEMMA_PER_QED,
+            content_manifest: vec![ContentBlobRef {
+                role: 2,
+                cid: sha256(b"def G : Prop := True\n"),
+                raw_bytes: 21,
+                chunk_root: sha256(b"def G : Prop := True\n"),
+            }],
+        };
+
+        // Valid 0x20 GoalCreate PASS with 1 non-empty blob succeeds
+        let ok_gc = sign_record(
+            &nodes,
+            &hist,
+            &author,
+            gc_payload.clone(),
+            CommitteeOutcome::VERDICT_PASS,
+            0,
+            vec![vec![0x28, 0xb5, 0x2f, 0xfd]],
+        );
+        assert!(verify_tx_execution_record_for_pool(&store, &hist, &ok_gc, 1).is_ok());
+
+        // Missing, empty, duplicate, or oversized goal_statements_zstd on 0x20 PASS MUST fail
+        for bad_stmts in [
+            vec![],
+            vec![vec![]],
+            vec![vec![1, 2], vec![3, 4]],
+            vec![vec![0xAA; 65_537]],
+        ] {
+            let mut bad = ok_gc.clone();
+            bad.goal_statements_zstd = bad_stmts;
+            assert!(verify_tx_execution_record_for_pool(&store, &hist, &bad, 1).is_err());
+        }
+
+        // REJECT record carrying non-empty goal_statements_zstd MUST fail; empty succeeds
+        let bad_rej = sign_record(
+            &nodes,
+            &hist,
+            &author,
+            gc_payload.clone(),
+            CommitteeOutcome::VERDICT_REJECT,
+            CommitteeOutcome::REJECT_TYPE_ERROR,
+            vec![vec![1, 2, 3]],
+        );
+        assert!(verify_tx_execution_record_for_pool(&store, &hist, &bad_rej, 1).is_err());
+        let ok_rej = sign_record(
+            &nodes,
+            &hist,
+            &author,
+            gc_payload,
+            CommitteeOutcome::VERDICT_REJECT,
+            CommitteeOutcome::REJECT_TYPE_ERROR,
+            vec![],
+        );
+        assert!(verify_tx_execution_record_for_pool(&store, &hist, &ok_rej, 1).is_ok());
+
+        // 0x22 GoalDecompose PASS with 2 subgoals requires exactly 2 non-empty blobs
+        let dec_payload = TxPayloadHead::GoalDecompose {
+            parent_goal_id: "G_parent".into(),
+            foundation: "mathlib-v4.36.0".into(),
+            bridge_weight_bps: 2_000,
+            subgoals: vec![
+                SubgoalHeadSpec {
+                    goal_id: "G_sub1".into(),
+                    weight_bps: 4_000,
+                },
+                SubgoalHeadSpec {
+                    goal_id: "G_sub2".into(),
+                    weight_bps: 4_000,
+                },
+            ],
+            sincerity_deposit_lemma: 5 * LEMMA_PER_QED,
+            compute_units: 1,
+            priority_tip_lemma: 0,
+            deps_lock: BTreeMap::new(),
+            content_manifest: vec![
+                ContentBlobRef {
+                    role: 3,
+                    cid: sha256(b"bridge"),
+                    raw_bytes: 6,
+                    chunk_root: sha256(b"bridge"),
+                },
+                ContentBlobRef {
+                    role: 4,
+                    cid: sha256(b"sub1"),
+                    raw_bytes: 4,
+                    chunk_root: sha256(b"sub1"),
+                },
+                ContentBlobRef {
+                    role: 4,
+                    cid: sha256(b"sub2"),
+                    raw_bytes: 4,
+                    chunk_root: sha256(b"sub2"),
+                },
+            ],
+        };
+        let ok_dec = sign_record(
+            &nodes,
+            &hist,
+            &author,
+            dec_payload.clone(),
+            CommitteeOutcome::VERDICT_PASS,
+            0,
+            vec![vec![1, 2, 3], vec![4, 5, 6]],
+        );
+        assert!(verify_tx_execution_record_for_pool(&store, &hist, &ok_dec, 1).is_ok());
+        let bad_dec = sign_record(
+            &nodes,
+            &hist,
+            &author,
+            dec_payload,
+            CommitteeOutcome::VERDICT_PASS,
+            0,
+            vec![vec![1, 2, 3]],
+        );
+        assert!(verify_tx_execution_record_for_pool(&store, &hist, &bad_dec, 1).is_err());
+    }
 }

@@ -37,6 +37,10 @@ if str(REPO_ROOT) not in sys.path:
 
 from tools import canonicalize as canon
 from tools.build_harness import MODULES_TOPO
+from tools.install_foundation import (
+    verify_foundation_manifest_fast,
+    verify_installed_foundation,
+)
 from tools.sandbox_runner import (
     DEFAULT_LEAN_TSTACK_KIB,
     DEFAULT_MAX_REC_DEPTH,
@@ -382,11 +386,38 @@ def run_doctor(
             ah = json.loads(arts_host_p.read_text(encoding="utf-8"))
             ab = json.loads(arts_bwrap_p.read_text(encoding="utf-8"))
             manifest_info = ""
+            manifest_err: str | None = None
             fman = Path(paths["foundation_root"]) / "foundation-manifest.json"
             if fman.is_file():
-                fm = json.loads(fman.read_text(encoding="utf-8"))
-                manifest_info = f", manifest_root={str(fm.get('files_merkle_root', ''))[:16]}..."
-            if len(ah) > 1000 and len(ah) == len(ab):
+                try:
+                    mres = verify_foundation_manifest_fast(Path(paths["foundation_root"]))
+                    if run_bench:
+                        mres = verify_installed_foundation(
+                            Path(paths["foundation_root"]),
+                            expected_manifest_sha256=mres["mathlib_manifest_sha256"],
+                        )
+                        manifest_info = (
+                            f", manifest_sha256={mres['mathlib_manifest_sha256'][:16]}... "
+                            f"(full {mres['file_count']}-file Merkle verified)"
+                        )
+                    else:
+                        manifest_info = (
+                            f", manifest_sha256={mres['mathlib_manifest_sha256'][:16]}... "
+                            "(pinned manifest verified)"
+                        )
+                except Exception as exc:
+                    manifest_err = str(exc)
+            if manifest_err is not None:
+                checks.append(
+                    _item(
+                        "stripped_mathlib",
+                        "FAIL",
+                        f"SECURITY VIOLATION: foundation-manifest.json integrity check failed: {manifest_err}",
+                        fatal=True,
+                        remediation="Reinstall verified Stripped Mathlib foundation pack via `tools/install_foundation.py`.",
+                    )
+                )
+            elif len(ah) > 1000 and len(ah) == len(ab):
                 mathlib_ok = True
                 checks.append(
                     _item(

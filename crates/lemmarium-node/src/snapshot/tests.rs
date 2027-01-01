@@ -756,3 +756,213 @@ fn snapshot_import_enforces_monotonic_floor_equal_height_idempotency_and_hash_co
     );
     assert!(src.get_block(5).unwrap().is_some());
 }
+
+#[test]
+fn snapshot_export_at_recovery_tip_height_filters_halt_block_ge_h_cp_i19() {
+    use lemmarium_crypto::sha256;
+    use lemmarium_protocol::executor::{build_recovery_view, select_witnesses};
+    use lemmarium_protocol::snapshot::{SnapshotAnchorHeader, verify_snapshot_payload};
+    use lemmarium_protocol::types::RecoveryTuple;
+
+    struct NodeCred {
+        nid: lemmarium_crypto::NodeId,
+        kp: AuthKeypair,
+        bls: BlsSecretKey,
+        reward_wallet: lemmarium_crypto::WalletId,
+    }
+
+    let mut nodes: Vec<NodeCred> = (0..4u8)
+        .map(|i| {
+            let s = 0x51u8.wrapping_add(i);
+            let kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[s; 32]).unwrap();
+            let bls = BlsSecretKey::keygen_ietf(&[s.wrapping_add(30); 32], b"snap-i19").unwrap();
+            let nid = kp.public_key().derive_node_id();
+            let reward_wallet = sha256(&[b"wallet-i19-".as_slice(), &[s][..]].concat());
+            NodeCred {
+                nid,
+                kp,
+                bls,
+                reward_wallet,
+            }
+        })
+        .collect();
+    nodes.sort_by_key(|n| n.nid);
+
+    let genesis_seeds: Vec<GenesisSeed> = nodes
+        .iter()
+        .map(|n| GenesisSeed {
+            auth_pubkey: n.kp.public_key(),
+            seed_pubkey: n.bls.public_key(),
+            reward_wallet: n.reward_wallet,
+            is_archive: true,
+        })
+        .collect();
+
+    let mut params = ProtocolParams::devnet_v1();
+    params.blocks_per_epoch = 4;
+    params.reward_bucket_blocks = 1;
+    params.archive_audit_interval_blocks = 100;
+    let lips = LipRegistry::new();
+
+    let genesis = GenesisConfig {
+        version: 1,
+        network: Network::Devnet,
+        genesis_seed: [0x61; 32],
+        initial_foundation: "mathlib-v4.36.0".into(),
+        mathlib_manifest_sha256: [0x62; 32],
+        genesis_seeds: genesis_seeds.clone(),
+        genesis_goals_merkle_root: merkle_root(&[]),
+        devnet_overrides: None,
+    };
+
+    let produce_block = |store: &mut SqliteChainStore| -> Block {
+        let h = store.latest_height() + 1;
+        let params_h = store.params_at(h);
+        let prev_meta = store.block_meta(h - 1).unwrap();
+        let prev_roster = store.roster_at(h - 1).unwrap();
+        let effective_pre_roster = if let Some(rec) = store.recovery_for_block(h) {
+            let foundations = store.active_foundations_at(rec.halt_block);
+            build_recovery_view(store, rec, &prev_roster, &foundations, &params_h).unwrap()
+        } else {
+            prev_roster
+        };
+        let witnesses =
+            select_witnesses(&effective_pre_roster, &prev_meta.next_block_seed, h, &params_h);
+        let proposer_nid = witnesses[0];
+        let proposer = nodes.iter().find(|n| n.nid == proposer_nid).unwrap();
+        let ctx = store.active_chain_hash(h);
+        let reveal = proposer.bls.sign_pop(&bls_seed_reveal_digest(
+            store.network(),
+            &ctx,
+            h,
+            &prev_meta.next_block_seed,
+        ));
+        let empty_recs = BTreeMap::new();
+        let (hdr, built_body, _) = build_candidate_block(
+            store,
+            store,
+            &lips,
+            h,
+            proposer_nid,
+            0,
+            1_700_000_000 + h * 60,
+            reveal,
+            BlockBody::default(),
+            &empty_recs,
+            false,
+        )
+        .unwrap();
+        let apply_res = apply_block(store, store, &lips, &hdr, &built_body, &empty_recs).unwrap();
+        let hh = hdr.header_hash();
+        let mut precommits = Vec::new();
+        for &wid in &witnesses {
+            let wnode = nodes.iter().find(|n| n.nid == wid).unwrap();
+            let vote = Vote {
+                block_height: h,
+                round: 0,
+                header_hash_opt: Some(hh),
+                witness_id: wid,
+                sig: wnode.kp.sign_deterministic(&[0u8; 32]).unwrap(),
+            };
+            let sig = wnode
+                .kp
+                .sign_deterministic(&vote.precommit_digest(store.network(), &ctx))
+                .unwrap();
+            precommits.push((wid, sig));
+        }
+        precommits.sort_by_key(|(nid, _)| *nid);
+        let block = Block {
+            header: hdr,
+            body: built_body,
+            finality_cert: FinalityCert {
+                round: 0,
+                precommits,
+            },
+        };
+        store
+            .commit_block_atomic(&block, &empty_recs, &apply_res)
+            .unwrap();
+        block
+    };
+
+    let mut src =
+        SqliteChainStore::open_in_memory(&genesis, &[], params.clone(), lips.clone()).unwrap();
+    let _blk1 = produce_block(&mut src);
+    let blk2 = produce_block(&mut src);
+    assert_eq!(src.latest_height(), 2);
+
+    // Register a social recovery anchored at tip `halt_block == 2`.
+    let rec2 = RecoveryTuple {
+        version: 1,
+        network: Network::Devnet,
+        prev_chain_hash: src.genesis_hash(),
+        halt_block: 2,
+        halt_block_hash: blk2.header.header_hash(),
+        recovery_seeds: genesis_seeds,
+    };
+    src.register_recovery(rec2.clone()).unwrap();
+
+    // Exporting at `h_cp == 2` MUST omit `halt_block == 2` so `verify_snapshot_payload` passes!
+    let (man2, chunks2) = export_checkpoint_snapshot(&src, None, 65_536).unwrap();
+    let msha2 = man2.manifest_sha256();
+    let payload2 = verify_snapshot_payload(
+        &man2,
+        &msha2,
+        src.network(),
+        &src.genesis_hash(),
+        &src.genesis_seed(),
+        &src.genesis_roster_root(),
+        &chunks2,
+        src.base_params(),
+        src.lips(),
+    )
+    .expect("snapshot exported at recovery tip h_cp=2 must verify cleanly");
+    match payload2.anchor_header {
+        SnapshotAnchorHeader::Block {
+            recovery_bundle, ..
+        } => {
+            assert!(
+                recovery_bundle.is_empty(),
+                "recovery with halt_block == h_cp must be filtered out"
+            );
+        }
+        SnapshotAnchorHeader::Genesis { .. } => panic!("expected Block anchor at h_cp=2"),
+    }
+
+    let mut dst2 =
+        SqliteChainStore::open_in_memory(&genesis, &[], params.clone(), lips.clone()).unwrap();
+    import_checkpoint_snapshot(&mut dst2, &man2, &msha2, &chunks2)
+        .expect("import at recovery tip h_cp=2 must succeed");
+    assert_eq!(dst2.latest_height(), 2);
+
+    // Advancing to post-recovery height `h_cp == 3` MUST include `halt_block == 2` and verify!
+    let _blk3 = produce_block(&mut src);
+    let (man3, chunks3) = export_checkpoint_snapshot(&src, None, 65_536).unwrap();
+    let msha3 = man3.manifest_sha256();
+    let payload3 = verify_snapshot_payload(
+        &man3,
+        &msha3,
+        src.network(),
+        &src.genesis_hash(),
+        &src.genesis_seed(),
+        &src.genesis_roster_root(),
+        &chunks3,
+        src.base_params(),
+        src.lips(),
+    )
+    .expect("snapshot exported at post-recovery height h_cp=3 must verify cleanly");
+    match payload3.anchor_header {
+        SnapshotAnchorHeader::Block {
+            recovery_bundle, ..
+        } => {
+            assert_eq!(recovery_bundle, vec![rec2]);
+        }
+        SnapshotAnchorHeader::Genesis { .. } => panic!("expected Block anchor at h_cp=3"),
+    }
+
+    let mut dst3 = SqliteChainStore::open_in_memory(&genesis, &[], params, lips).unwrap();
+    import_checkpoint_snapshot(&mut dst3, &man3, &msha3, &chunks3)
+        .expect("import at post-recovery height h_cp=3 must succeed");
+    assert_eq!(dst3.latest_height(), 3);
+    assert_eq!(dst3.current_roots(), src.current_roots());
+}

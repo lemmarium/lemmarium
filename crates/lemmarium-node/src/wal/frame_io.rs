@@ -11,8 +11,8 @@ use lemmarium_crypto::{Hash32, sha256};
 use lemmarium_protocol::cbor::{CanonicalCbor, encode_cbor};
 
 use super::{
-    ConsensusWal, MAX_WAL_FRAME_BYTES, WAL_BODY_DOMAIN, WAL_FRAME_MAGIC, WAL_HDR_DOMAIN,
-    WAL_HWM_DOMAIN, WAL_HWM_LEN, WAL_HWM_MAGIC, WalContext, WalError, WalLockEntry,
+    ConsensusWal, MAX_WAL_FRAME_BYTES, MAX_WAL_TOTAL_BYTES, WAL_BODY_DOMAIN, WAL_FRAME_MAGIC,
+    WAL_HDR_DOMAIN, WAL_HWM_DOMAIN, WAL_HWM_LEN, WAL_HWM_MAGIC, WalContext, WalError, WalLockEntry,
     WalPendingFinalityEntry, WalProposalEntry, WalRecord, WalVoteEntry,
 };
 
@@ -57,21 +57,7 @@ fn compute_hwm_mac(magic: &[u8; 4], committed_bytes: u64, committed_seq: u64) ->
 }
 
 impl ConsensusWal {
-    pub(super) fn read_hwm(path: &Path) -> Result<Option<(u64, u64)>, WalError> {
-        let hp = hwm_path(path);
-        let hp_tmp = atomic_tmp_path(&hp);
-        if !hp.exists() && hp_tmp.exists() {
-            fs::rename(&hp_tmp, &hp).map_err(|e| WalError::Io(e.to_string()))?;
-            sync_parent_dir(&hp).map_err(|e| WalError::Io(e.to_string()))?;
-        }
-        if !hp.exists() {
-            return Ok(None);
-        }
-        let mut raw = Vec::new();
-        File::open(&hp)
-            .map_err(|e| WalError::Io(e.to_string()))?
-            .read_to_end(&mut raw)
-            .map_err(|e| WalError::Io(e.to_string()))?;
+    fn parse_hwm_bytes(raw: &[u8]) -> Result<(u64, u64), WalError> {
         if raw.len() != WAL_HWM_LEN {
             return Err(WalError::CorruptWal(format!(
                 "corrupt WAL HWM file length {}",
@@ -88,7 +74,36 @@ impl ConsensusWal {
         if compute_hwm_mac(&magic, committed_bytes, committed_seq) != mac {
             return Err(WalError::CorruptWal("WAL HWM MAC mismatch".into()));
         }
-        Ok(Some((committed_bytes, committed_seq)))
+        Ok((committed_bytes, committed_seq))
+    }
+
+    pub(super) fn read_hwm(path: &Path) -> Result<Option<(u64, u64)>, WalError> {
+        let hp = hwm_path(path);
+        let hp_tmp = atomic_tmp_path(&hp);
+        if !hp.exists() && hp_tmp.exists() {
+            // N2: Validate `.hwm.tmp` length, magic, and MAC BEFORE promoting it!
+            // If power loss truncated `.hwm.tmp`, remove it and fall back cleanly to WAL replay.
+            let tmp_valid = fs::read(&hp_tmp)
+                .ok()
+                .and_then(|raw| Self::parse_hwm_bytes(&raw).ok())
+                .is_some();
+            if tmp_valid {
+                fs::rename(&hp_tmp, &hp).map_err(|e| WalError::Io(e.to_string()))?;
+                sync_parent_dir(&hp).map_err(|e| WalError::Io(e.to_string()))?;
+            } else {
+                let _ = fs::remove_file(&hp_tmp);
+                let _ = sync_parent_dir(&hp);
+            }
+        }
+        if !hp.exists() {
+            return Ok(None);
+        }
+        let mut raw = Vec::new();
+        File::open(&hp)
+            .map_err(|e| WalError::Io(e.to_string()))?
+            .read_to_end(&mut raw)
+            .map_err(|e| WalError::Io(e.to_string()))?;
+        Ok(Some(Self::parse_hwm_bytes(&raw)?))
     }
 
     pub(super) fn write_hwm_atomic(
@@ -136,13 +151,23 @@ impl ConsensusWal {
 
     pub(super) fn append_record_durable(&mut self, rec: &WalRecord) -> Result<(), WalError> {
         let seq = self.next_seq;
+        let mut frame = Vec::new();
+        Self::write_framed_record(&mut frame, seq, rec)?;
+        let frame_len = frame.len() as u64;
         let Some(path) = self.path.clone() else {
+            let new_bytes = self.committed_bytes.saturating_add(frame_len);
+            if new_bytes > MAX_WAL_TOTAL_BYTES {
+                return Err(WalError::CapacityExceeded {
+                    current_bytes: self.committed_bytes,
+                    attempted_bytes: frame_len,
+                    limit_bytes: MAX_WAL_TOTAL_BYTES,
+                });
+            }
             self.next_seq = seq.saturating_add(1);
+            self.committed_bytes = new_bytes;
             self.committed_seq = seq;
             return Ok(());
         };
-        let mut frame = Vec::new();
-        Self::write_framed_record(&mut frame, seq, rec)?;
 
         let existed = path.exists();
         let mut f = OpenOptions::new()
@@ -154,6 +179,14 @@ impl ConsensusWal {
             .metadata()
             .map_err(|e| WalError::Io(e.to_string()))?
             .len();
+        let new_bytes = orig_len.saturating_add(frame_len);
+        if new_bytes > MAX_WAL_TOTAL_BYTES {
+            return Err(WalError::CapacityExceeded {
+                current_bytes: orig_len,
+                attempted_bytes: frame_len,
+                limit_bytes: MAX_WAL_TOTAL_BYTES,
+            });
+        }
         if let Err(e) = f.write_all(&frame).and_then(|()| f.sync_all()) {
             let _ = f.set_len(orig_len);
             let _ = f.sync_all();
@@ -162,7 +195,6 @@ impl ConsensusWal {
         if !existed {
             sync_parent_dir(&path).map_err(|e| WalError::Io(e.to_string()))?;
         }
-        let new_bytes = orig_len.saturating_add(frame.len() as u64);
         Self::write_hwm_atomic(&path, new_bytes, seq)?;
         self.next_seq = seq.saturating_add(1);
         self.committed_bytes = new_bytes;
@@ -226,6 +258,13 @@ impl ConsensusWal {
         }
 
         let new_bytes = buf.len() as u64;
+        if new_bytes > MAX_WAL_TOTAL_BYTES {
+            return Err(WalError::CapacityExceeded {
+                current_bytes: prev_committed_bytes,
+                attempted_bytes: new_bytes,
+                limit_bytes: MAX_WAL_TOTAL_BYTES,
+            });
+        }
         let new_seq = seq;
         let Some(path) = path_opt else {
             return Ok((new_bytes, new_seq));

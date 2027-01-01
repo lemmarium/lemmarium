@@ -38,10 +38,16 @@ pub struct CeremonyArgs {
     #[arg(short = 'o', long, default_value = "./genesis")]
     pub out: PathBuf,
 
-    /// Generate fresh CSPRNG `0600` `<out>/nodes/<name>/keys/node.key.json` for nodes without
-    /// external `pubkey_file` / inline pubkeys (Devnet/staging ONLY; strictly forbidden on Mainnet)
+    /// Generate fresh CSPRNG `0600` `<keys-dir>/<name>/keys/node.key.json` for nodes without
+    /// external `pubkey_file` / inline pubkeys (Devnet-only; strictly forbidden on Testnet/Mainnet
+    /// and requires `--keys-dir <DIR>` outside `--out`)
     #[arg(short = 'g', long)]
     pub generate_keys: bool,
+
+    /// External output directory for Devnet `--generate-keys` private `0600` keystores
+    /// (required when `--generate-keys` is set; MUST be strictly outside `--out`)
+    #[arg(long)]
+    pub keys_dir: Option<PathBuf>,
 
     /// Allow overwriting existing genesis artifacts inside `--out`
     #[arg(short = 'f', long)]

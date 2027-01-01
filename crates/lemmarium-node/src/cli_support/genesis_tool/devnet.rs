@@ -242,20 +242,25 @@ pub fn run_devnet_cli(args: &DevnetArgs) -> Result<InitNetworkManifest, String> 
     atomic_write_file(&spec_path, spec.as_bytes())
         .map_err(|e| format!("failed to write {}: {e}", spec_path.display()))?;
 
+    let keys_staging_dir = args.out.join(".keys-staging");
+    if keys_staging_dir.exists() {
+        let _ = fs::remove_dir_all(&keys_staging_dir);
+    }
+
     let manifest = run_ceremony_cli(&CeremonyArgs {
         spec: spec_path.clone(),
         out: public_dir.clone(),
         generate_keys: true,
+        keys_dir: Some(keys_staging_dir.clone()),
         force: args.force,
     })?;
 
-    // Separate private `0600` keystores out of `public/nodes/` into `<out>/keys/seed-*.key.json`
-    // so `<out>/public/` is 100% public and safe to upload straight to R2 `networks/devnet/`!
+    // Separate private `0600` keystores from external staging into `<out>/keys/seed-*.key.json`
+    // so `<out>/public/` NEVER touches a private key at any point and is safe for R2 upload!
     fs::create_dir_all(&keys_dir)
         .map_err(|e| format!("failed to create {}: {e}", keys_dir.display()))?;
     for i in 0..args.nodes {
-        let src = public_dir
-            .join("nodes")
+        let src = keys_staging_dir
             .join(format!("seed-{i}"))
             .join("keys")
             .join("node.key.json");
@@ -266,12 +271,11 @@ pub fn run_devnet_cli(args: &DevnetArgs) -> Result<InitNetworkManifest, String> 
         zeroize_bytes(&mut raw);
         write_res?;
     }
-    let tmp_nodes_dir = public_dir.join("nodes");
-    if tmp_nodes_dir.exists() {
-        fs::remove_dir_all(&tmp_nodes_dir).map_err(|e| {
+    if keys_staging_dir.exists() {
+        fs::remove_dir_all(&keys_staging_dir).map_err(|e| {
             format!(
                 "failed to clean temporary private key directory {}: {e}",
-                tmp_nodes_dir.display()
+                keys_staging_dir.display()
             )
         })?;
     }

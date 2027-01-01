@@ -1410,7 +1410,7 @@ def dispatch_json_request(verifier: ProofVerifier, payload: dict, stub_out: str 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Lemmarium harness-protocol-v1 pluggable verifier CLI")
-    ap.add_argument("--backend", choices=("mock", "sandbox", "shadow", "shadow-nanoda"), default="mock")
+    ap.add_argument("--backend", choices=("mock", "sandbox", "shadow", "shadow-nanoda"), default="sandbox")
     ap.add_argument("--request-file", help="Path to v1 JSON request (defaults to stdin)")
     ap.add_argument("--stub-out", help="Optional sidecar file path to write emitted Stub.lean (for verify_file)")
     ap.add_argument("--no-prescreen", action="store_true")

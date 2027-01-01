@@ -387,3 +387,22 @@ fn signed_endpoint_record_carries_signed_semver_and_aggregates_roster_versions()
     dir.touch_last_seen(&ghost, seen0 + 9999);
     assert_eq!(dir.last_seen_unix_ms(&ghost), None);
 }
+
+#[test]
+fn c2_peer_dir_decode_batch_rejects_null_array_heap_amplification() {
+    use lemmarium_protocol::cbor::CborError;
+
+    // 256 KiB canonical CBOR array of `0xf6` nulls within MAX_PEER_DIR_FRAME_BYTES
+    let count: usize = MAX_PEER_DIR_FRAME_BYTES - 5;
+    let mut payload = Vec::with_capacity(5 + count);
+    payload.push(0x9a);
+    payload.extend_from_slice(&(count as u32).to_be_bytes());
+    payload.resize(5 + count, 0xf6);
+
+    let err = PeerDirectory::decode_batch(&payload)
+        .expect_err("256 KiB CBOR null array MUST be rejected by bounded item limit");
+    assert!(
+        matches!(err, CborError::ItemBudgetExceeded(_)),
+        "expected ItemBudgetExceeded, got {err:?}"
+    );
+}

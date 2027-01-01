@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use lemmarium_crypto::{Hash32, NodeId, sha256, verify_auth_sig};
-use lemmarium_protocol::cbor::CanonicalCbor;
+use lemmarium_protocol::cbor::{CanonicalCbor, MAX_CBOR_DEPTH, decode_strict_cbor_with_limits};
 use lemmarium_protocol::consensus::resolve_wallet_pubkey;
 use lemmarium_protocol::executor::{
     BlockHistoryView, select_committee, verify_da_receipt, verify_tx_execution_record_for_pool,
@@ -19,8 +19,11 @@ use lemmarium_protocol::types::{
     TAG_COMMITTEE_REJECT, TAG_DA_RECEIPT, TxExecutionRecord, TxPayloadHead,
 };
 
-use crate::archive::{decode_wire_zstd, sign_da_receipt};
+use crate::archive::{
+    MAX_GOAL_STMT_RAW_BYTES, MAX_WIRE_ZSTD_BYTES, decode_wire_zstd, sign_da_receipt,
+};
 use crate::p2p::rpc_bridge::NodeEvent;
+use crate::p2p::wire::max_wire_cbor_items;
 use crate::storage::SqliteChainStore;
 
 use super::super::super::wire_server::{get_or_connect_peer, send_one_way_typed_timeout};
@@ -39,10 +42,110 @@ pub(in crate::p2p::node) async fn handle_gossip_tx_bytes(node: Arc<NodeInner>, b
     if tag != TAG_COMMITTEE_CONFIRM && tag != TAG_COMMITTEE_REJECT {
         return;
     }
-    let Ok(record) = TxExecutionRecord::decode_canonical(&bytes[1..]) else {
+    let payload = &bytes[1..];
+    let Ok(val) = decode_strict_cbor_with_limits(
+        payload,
+        MAX_CBOR_DEPTH,
+        max_wire_cbor_items(payload.len()),
+    ) else {
+        return;
+    };
+    let Ok(record) = TxExecutionRecord::from_cbor(&val) else {
         return;
     };
     ingest_committee_record(node, record).await;
+}
+
+/// Cryptographically verify `TxExecutionRecord` auxiliary Zstd blobs (`stub_lean_zstd` and
+/// `goal_statements_zstd`) strictly against `outcome.stub_cid` and `tx_header.payload_head`
+/// `content_manifest` (`I7`). Pure CPU check safe to run pre-lock!
+pub(in crate::p2p::node::archive_da) fn verify_tx_record_auxiliary_zstd(
+    record: &TxExecutionRecord,
+) -> bool {
+    let is_pass = record.outcome_cert.outcome.verdict_kind == CommitteeOutcome::VERDICT_PASS;
+
+    if is_pass {
+        if let Some(expected_stub_cid) = record.outcome_cert.outcome.stub_cid {
+            let Some(ref z) = record.stub_lean_zstd else {
+                return false;
+            };
+            let Ok(raw) = decode_wire_zstd(z, MAX_STUB_LEAN_RAW_BYTES) else {
+                return false;
+            };
+            if sha256(&raw) != expected_stub_cid {
+                return false;
+            }
+        } else if record.stub_lean_zstd.is_some() {
+            return false;
+        }
+    } else if record.stub_lean_zstd.is_some() {
+        return false;
+    }
+
+    if !is_pass {
+        return record.goal_statements_zstd.is_empty();
+    }
+
+    match &record.tx_header.payload_head {
+        TxPayloadHead::GoalCreate {
+            content_manifest, ..
+        } => {
+            if content_manifest.len() != 1
+                || content_manifest[0].role != 2
+                || record.goal_statements_zstd.len() != 1
+            {
+                return false;
+            }
+            let bref = &content_manifest[0];
+            let z = &record.goal_statements_zstd[0];
+            if bref.raw_bytes == 0
+                || (bref.raw_bytes as usize) > MAX_GOAL_STMT_RAW_BYTES
+                || z.len() > MAX_WIRE_ZSTD_BYTES
+            {
+                return false;
+            }
+            let Ok(raw) = decode_wire_zstd(z, bref.raw_bytes as usize) else {
+                return false;
+            };
+            raw.len() == bref.raw_bytes as usize && sha256(&raw) == bref.cid
+        }
+        TxPayloadHead::GoalDecompose {
+            subgoals,
+            content_manifest,
+            ..
+        } => {
+            if content_manifest.len() != 1 + subgoals.len()
+                || record.goal_statements_zstd.len() != subgoals.len()
+            {
+                return false;
+            }
+            let mut total_raw = 0usize;
+            for (bref, z) in content_manifest[1..]
+                .iter()
+                .zip(record.goal_statements_zstd.iter())
+            {
+                if bref.role != 4
+                    || bref.raw_bytes == 0
+                    || (bref.raw_bytes as usize) > MAX_GOAL_STMT_RAW_BYTES
+                    || z.len() > MAX_WIRE_ZSTD_BYTES
+                {
+                    return false;
+                }
+                let Ok(raw) = decode_wire_zstd(z, bref.raw_bytes as usize) else {
+                    return false;
+                };
+                if raw.len() != bref.raw_bytes as usize || sha256(&raw) != bref.cid {
+                    return false;
+                }
+                total_raw = total_raw.saturating_add(raw.len());
+                if total_raw > 131_072 {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => record.goal_statements_zstd.is_empty(),
+    }
 }
 
 pub(in crate::p2p::node) async fn ingest_committee_record(
@@ -55,28 +158,12 @@ pub(in crate::p2p::node) async fn ingest_committee_record(
     let is_pass = record.outcome_cert.outcome.verdict_kind == CommitteeOutcome::VERDICT_PASS;
     let manifest = record.tx_header.payload_head.content_manifest().to_vec();
 
-    // Cryptographic admission gate BEFORE mutating `pending_records` or promoting `0x77` staging!
-    if is_pass
-        && let Some(expected_stub_cid) = record.outcome_cert.outcome.stub_cid
-    {
-        let Some(ref z) = record.stub_lean_zstd else {
-            node.metrics
-                .invalid_tx_records_rejected
-                .fetch_add(1, Ordering::Relaxed);
-            return;
-        };
-        let Ok(raw) = decode_wire_zstd(z, MAX_STUB_LEAN_RAW_BYTES) else {
-            node.metrics
-                .invalid_tx_records_rejected
-                .fetch_add(1, Ordering::Relaxed);
-            return;
-        };
-        if sha256(&raw) != expected_stub_cid {
-            node.metrics
-                .invalid_tx_records_rejected
-                .fetch_add(1, Ordering::Relaxed);
-            return;
-        }
+    // Cryptographic admission gate BEFORE mutating `pending_records` or promoting `0x77` staging (`I7`)!
+    if !verify_tx_record_auxiliary_zstd(&record) {
+        node.metrics
+            .invalid_tx_records_rejected
+            .fetch_add(1, Ordering::Relaxed);
+        return;
     }
 
     let cert_hash = record.outcome_cert.cert_hash();
@@ -336,6 +423,9 @@ pub(super) fn verify_pulled_tx_record(
     network: Network,
     rec: &TxExecutionRecord,
 ) -> bool {
+    if !verify_tx_record_auxiliary_zstd(rec) {
+        return false;
+    }
     let h_next = store.latest_height() + 1;
     if verify_tx_execution_record_for_pool(store, store, rec, h_next).is_ok() {
         return true;

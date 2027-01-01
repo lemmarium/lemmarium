@@ -14,8 +14,8 @@ use lemmarium_crypto::{Hash32, NodeId};
 use lemmarium_protocol::cbor::CanonicalCbor;
 use lemmarium_protocol::executor::BlockHistoryView;
 use lemmarium_protocol::types::{
-    GOSSIP_BLK_MAX_MESSAGE_BYTES, GOSSIP_MIN_SUBSCRIPTION_CAPACITY, GOSSIP_TX_MAX_MESSAGE_BYTES,
-    GenesisReady, RecoveryTuple, WIRE_ALPN, gossip_blk_topic_id, gossip_tx_topic_id,
+    GOSSIP_BLK_MAX_MESSAGE_BYTES, GOSSIP_TX_MAX_MESSAGE_BYTES, GenesisReady, RecoveryTuple,
+    WIRE_ALPN, gossip_blk_topic_id, gossip_tx_topic_id,
 };
 use lemmarium_verifier::{MockVerifier, ProofVerifier};
 use tokio::sync::{Notify, RwLock, Semaphore, broadcast};
@@ -44,11 +44,25 @@ use super::{
     committee_disputes, driver, wire_server,
 };
 
+/// Tight per-topic `iroh-gossip` internal subscription ring capacities (`C3`) bounding buffered
+/// unconsumed gossip frames before byte-weighted worker queues take over.
+const GOSSIP_BLK_SUBSCRIPTION_CAPACITY: usize = 128;
+const GOSSIP_TX_SUBSCRIPTION_CAPACITY: usize = 128;
+
 impl LiveP2pNode {
+    /// Devnet/SimNet test convenience wrapper backed by `MockVerifier`.
+    /// Production callers (`Mainnet` / `Testnet`) MUST call `start_with_verifier*` explicitly.
     pub async fn start(
         cfg: LiveNodeConfig,
         bootstrap_gossip_peers: Vec<EndpointId>,
     ) -> Result<Self, String> {
+        #[cfg(not(test))]
+        if cfg.genesis.network.is_production() {
+            return Err(
+                "LiveP2pNode::start uses MockVerifier and is forbidden on Mainnet/Testnet; call start_with_verifier* explicitly"
+                    .into(),
+            );
+        }
         Self::start_with_verifier(cfg, bootstrap_gossip_peers, Arc::new(MockVerifier::new())).await
     }
 
@@ -262,7 +276,7 @@ impl LiveP2pNode {
             .subscribe_with_opts(
                 blk_tid,
                 JoinOptions::with_bootstrap(bootstrap_gossip_peers.clone())
-                    .with_subscription_capacity(GOSSIP_MIN_SUBSCRIPTION_CAPACITY),
+                    .with_subscription_capacity(GOSSIP_BLK_SUBSCRIPTION_CAPACITY),
             )
             .await
             .map_err(|e| e.to_string())?;
@@ -270,7 +284,7 @@ impl LiveP2pNode {
             .subscribe_with_opts(
                 tx_tid,
                 JoinOptions::with_bootstrap(bootstrap_gossip_peers)
-                    .with_subscription_capacity(GOSSIP_MIN_SUBSCRIPTION_CAPACITY),
+                    .with_subscription_capacity(GOSSIP_TX_SUBSCRIPTION_CAPACITY),
             )
             .await
             .map_err(|e| e.to_string())?;

@@ -7,7 +7,7 @@ use lemmarium_protocol::merkle::chunk_root;
 use lemmarium_protocol::state_leaves::PREFIX_GAS_SINGLETON;
 use lemmarium_protocol::types::{Block, BlockBody, BlockHeader, FinalityCert, TxExecutionRecord};
 
-use crate::archive::{SourceLookupOutcome, decode_wire_zstd};
+use crate::archive::{ArchiveDaStore, SourceLookupPlan, decode_wire_zstd};
 use crate::bundles::{BundleKind, BundleLookupError, BundleManifest};
 use crate::p2p::node::NodeCore;
 use crate::storage::StateLeafMutation;
@@ -22,29 +22,37 @@ impl LiveNodeHandle {
         tx_cid: &Hash32,
         blob_index: u16,
     ) -> Result<SourceInfoOutcome, String> {
-        let core = self.inner.core.lock().unwrap();
-        let item_opt = core
-            .store
-            .get_archivable_item_by_key(tx_cid, blob_index)
-            .map_err(|e| e.to_string())?;
-        let known_in_index = item_opt.is_some();
+        // C1: Hold `node.core` ONLY to fetch the archivable index row and immutable read plan;
+        // run Sloth-256 decryption, Zstd decode, `chunk_root`, and UTF-8 validation off-lock!
+        let (item_opt, plan) = {
+            let core = self.inner.core.lock().unwrap();
+            let item_opt = core
+                .store
+                .get_archivable_item_by_key(tx_cid, blob_index)
+                .map_err(|e| e.to_string())?;
+            let known_in_index = item_opt.is_some();
+            let plan = core
+                .archive
+                .prepare_source_lookup_plan(tx_cid, blob_index, known_in_index)
+                .map_err(|e| e.to_string())?;
+            (item_opt, plan)
+        };
 
-        match core
-            .archive
-            .serve_want_source(tx_cid, blob_index, known_in_index)
-            .map_err(|e| e.to_string())?
-        {
-            SourceLookupOutcome::Hit(resp) => {
-                let raw = match resp.blob_zstd {
-                    Some(z) => {
-                        let cap = item_opt
-                            .as_ref()
-                            .map(|i| i.raw_bytes as usize)
-                            .unwrap_or(262_144);
-                        decode_wire_zstd(&z, cap).map_err(|e| e.to_string())?
-                    }
-                    None => return Ok(SourceInfoOutcome::NotFound),
-                };
+        match plan {
+            SourceLookupPlan::Read(read_plan) => {
+                let raw = ArchiveDaStore::execute_blob_read_plan(&read_plan)
+                    .map_err(|e| e.to_string())?;
+                let cap = item_opt
+                    .as_ref()
+                    .map(|i| i.raw_bytes as usize)
+                    .unwrap_or(262_144);
+                if raw.len() > cap {
+                    return Err(format!(
+                        "archived source blob {} B exceeds expected {} B cap",
+                        raw.len(),
+                        cap
+                    ));
+                }
                 let (content_role, raw_bytes, croot) = if let Some(it) = item_opt {
                     (it.content_role, it.raw_bytes, it.chunk_root)
                 } else {
@@ -65,7 +73,7 @@ impl LiveNodeHandle {
                     source_utf8,
                 })
             }
-            SourceLookupOutcome::Evicted(_) => {
+            SourceLookupPlan::Evicted => {
                 let Some(it) = item_opt else {
                     return Ok(SourceInfoOutcome::NotFound);
                 };
@@ -77,8 +85,21 @@ impl LiveNodeHandle {
                     chunk_root: it.chunk_root,
                 })
             }
-            SourceLookupOutcome::NotFound => Ok(SourceInfoOutcome::NotFound),
+            SourceLookupPlan::NotFound => Ok(SourceInfoOutcome::NotFound),
         }
+    }
+
+    /// Offload `lmr_getSource` SQLite lookup + off-lock Sloth-256 / Zstd / UTF-8 decoding onto a
+    /// Tokio blocking thread (`C1`).
+    pub async fn source_info_async(
+        &self,
+        tx_cid: Hash32,
+        blob_index: u16,
+    ) -> Result<SourceInfoOutcome, String> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || this.source_info(&tx_cid, blob_index))
+            .await
+            .map_err(|e| format!("source_info blocking task failed: {e}"))?
     }
 
     pub fn blocks_range(
@@ -96,8 +117,7 @@ impl LiveNodeHandle {
                 count.min(64)
             }
         };
-        let core = self.inner.core.lock().unwrap();
-        let latest = core.store.latest_height();
+        let latest = self.inner.core.lock().unwrap().store.latest_height();
         let start = match from_height_opt {
             Some(h) => h,
             None => latest,
@@ -114,10 +134,16 @@ impl LiveNodeHandle {
         let mut blocks = Vec::new();
         let mut cur = start;
 
+        // C1: Acquire `node.core` ONLY per height to extract stored block/record/delta rows,
+        // releasing the lock BEFORE Zstd stub/goal decompression, hashing, and size estimation!
         while blocks.len() < effective_count && cur <= latest {
             let item = match detail {
                 BlockDetailMode::Headers => {
-                    let Some((header, finality_cert)) = core
+                    let Some((header, finality_cert)) = self
+                        .inner
+                        .core
+                        .lock()
+                        .unwrap()
                         .store
                         .get_header_and_cert(cur)
                         .map_err(|e| e.to_string())?
@@ -147,7 +173,14 @@ impl LiveNodeHandle {
                         header,
                         body,
                         finality_cert,
-                    }) = core.store.get_block(cur).map_err(|e| e.to_string())?
+                    }) = self
+                        .inner
+                        .core
+                        .lock()
+                        .unwrap()
+                        .store
+                        .get_block(cur)
+                        .map_err(|e| e.to_string())?
                     else {
                         break;
                     };
@@ -171,21 +204,25 @@ impl LiveNodeHandle {
                     }
                 }
                 BlockDetailMode::Results => {
-                    let Some((header, finality_cert)) = core
-                        .store
-                        .get_header_and_cert(cur)
-                        .map_err(|e| e.to_string())?
-                    else {
-                        break;
+                    let (header, finality_cert, records, deltas) = {
+                        let core = self.inner.core.lock().unwrap();
+                        let Some((header, finality_cert)) = core
+                            .store
+                            .get_header_and_cert(cur)
+                            .map_err(|e| e.to_string())?
+                        else {
+                            break;
+                        };
+                        let records = core
+                            .store
+                            .get_block_tx_records(cur)
+                            .map_err(|e| e.to_string())?;
+                        let deltas = core
+                            .store
+                            .get_block_state_deltas(cur)
+                            .map_err(|e| e.to_string())?;
+                        (header, finality_cert, records, deltas)
                     };
-                    let records = core
-                        .store
-                        .get_block_tx_records(cur)
-                        .map_err(|e| e.to_string())?;
-                    let deltas = core
-                        .store
-                        .get_block_state_deltas(cur)
-                        .map_err(|e| e.to_string())?;
                     let est: usize = estimate_header_and_cert_json_bytes(&header, &finality_cert)
                         .saturating_add(
                             records
@@ -212,22 +249,26 @@ impl LiveNodeHandle {
                     }
                 }
                 BlockDetailMode::Full => {
-                    let Some(Block {
-                        header,
-                        body,
-                        finality_cert,
-                    }) = core.store.get_block(cur).map_err(|e| e.to_string())?
-                    else {
-                        break;
+                    let (header, body, finality_cert, records, deltas) = {
+                        let core = self.inner.core.lock().unwrap();
+                        let Some(Block {
+                            header,
+                            body,
+                            finality_cert,
+                        }) = core.store.get_block(cur).map_err(|e| e.to_string())?
+                        else {
+                            break;
+                        };
+                        let records = core
+                            .store
+                            .get_block_tx_records(cur)
+                            .map_err(|e| e.to_string())?;
+                        let deltas = core
+                            .store
+                            .get_block_state_deltas(cur)
+                            .map_err(|e| e.to_string())?;
+                        (header, body, finality_cert, records, deltas)
                     };
-                    let records = core
-                        .store
-                        .get_block_tx_records(cur)
-                        .map_err(|e| e.to_string())?;
-                    let deltas = core
-                        .store
-                        .get_block_state_deltas(cur)
-                        .map_err(|e| e.to_string())?;
                     let est: usize = estimate_header_and_cert_json_bytes(&header, &finality_cert)
                         .saturating_add(estimate_body_json_bytes(&body))
                         .saturating_add(

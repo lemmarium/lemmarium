@@ -1601,3 +1601,55 @@ fn audit_25_hot_node_prunes_block_bodies_and_deduplicates_historical_rosters_whi
     )
     .expect("checkpoint snapshot exported from pruned hot node must verify cleanly");
 }
+
+#[cfg(unix)]
+#[test]
+fn sqlite_store_open_restricts_parent_dir_0700_and_db_files_0600_n8() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let base_tmp = unique_storage_tmp_dir("n8_perms");
+    let data_dir = base_tmp.join("private_data");
+    let db_path = data_dir.join("state.sqlite");
+
+    let kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0xB1; 32]).unwrap();
+    let bls = BlsSecretKey::keygen_ietf(&[0xB2; 32], b"n8-perms").unwrap();
+    let mut params_cfg = ProtocolParams::devnet_v1();
+    params_cfg.allow_single_node_bootstrap = true;
+    let lips = LipRegistry::new();
+    let genesis = GenesisConfig {
+        version: 1,
+        network: Network::Devnet,
+        genesis_seed: [0x61; 32],
+        initial_foundation: "mathlib-v4.36.0".into(),
+        mathlib_manifest_sha256: [0x62; 32],
+        genesis_seeds: vec![GenesisSeed {
+            auth_pubkey: kp.public_key(),
+            seed_pubkey: bls.public_key(),
+            reward_wallet: [0x63; 32],
+            is_archive: true,
+        }],
+        genesis_goals_merkle_root: merkle_root(&[]),
+        devnet_overrides: None,
+    };
+
+    let store = SqliteChainStore::open(&db_path, &genesis, &[], params_cfg, lips).unwrap();
+
+    let dir_mode = std::fs::metadata(&data_dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(dir_mode, 0o700, "created data dir must have mode 0700");
+
+    let db_mode = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(db_mode, 0o600, "state.sqlite must have mode 0600");
+
+    for suffix in ["-wal", "-shm"] {
+        let mut os = db_path.as_os_str().to_os_string();
+        os.push(suffix);
+        let sidecar = std::path::PathBuf::from(os);
+        if sidecar.is_file() {
+            let m = std::fs::metadata(&sidecar).unwrap().permissions().mode() & 0o777;
+            assert_eq!(m, 0o600, "SQLite sidecar {suffix} must have mode 0600");
+        }
+    }
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&base_tmp);
+}

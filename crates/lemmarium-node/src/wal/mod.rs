@@ -25,6 +25,10 @@ pub const WAL_STEP_PREVOTE: u8 = 1;
 pub const WAL_STEP_PRECOMMIT: u8 = 2;
 /// Hard ceiling on a single WAL frame payload (`16 MiB`, plenty for 8 MiB `0x61` + QC).
 pub const MAX_WAL_FRAME_BYTES: usize = 16 * 1024 * 1024;
+/// Hard ceiling on total WAL size (`64 MiB`), failing closed with `WalError::CapacityExceeded` (`I5`).
+pub const MAX_WAL_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+/// Soft WAL byte threshold (`4 MiB`) triggering automatic compaction of superseded NIL votes (`I5`).
+pub const WAL_SOFT_COMPACT_BYTES: u64 = 4 * 1024 * 1024;
 
 /// WAL v2 frame header layout:
 /// `magic[4] = b"LWAL" || seq_be[8] || len_be[4] || hdr_tag[8] || payload[len] || body_mac[32]`
@@ -93,6 +97,11 @@ pub enum WalError {
     ContextMismatch {
         expected: Box<WalContext>,
         found: Box<WalContext>,
+    },
+    CapacityExceeded {
+        current_bytes: u64,
+        attempted_bytes: u64,
+        limit_bytes: u64,
     },
     Io(String),
     CorruptWal(String),

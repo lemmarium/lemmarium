@@ -466,3 +466,140 @@ fn wal_persists_own_proposal_and_pending_finality_across_restart_audit_35_36() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wal_truncated_or_corrupt_hwm_tmp_recovers_cleanly_and_valid_tmp_promotes_n2() {
+    let dir = unique_tmp_dir("n2_hwm_tmp");
+    let wal_path = dir.join("consensus.wal");
+    let hp = hwm_path(&wal_path);
+    let hp_tmp = atomic_tmp_path(&hp);
+    let kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x55; 32]).unwrap();
+    let h1 = sha256(b"n2-hwm-h1");
+
+    {
+        let mut wal = ConsensusWal::open_and_recover(&wal_path, 0).unwrap();
+        let v = make_vote(&kp, 9, 0, Some(h1));
+        wal.record_vote_before_send(9, 0, WAL_STEP_PREVOTE, Some(h1), || v)
+            .unwrap();
+    }
+    let valid_hwm = fs::read(&hp).unwrap();
+
+    // 1. Truncated / corrupt `.hwm.tmp` with missing `.hwm` MUST be discarded and fall back to WAL replay!
+    let mut bad_mac = valid_hwm.clone();
+    bad_mac[30] ^= 0xFF;
+    let corrupt_cases: [&[u8]; 4] = [&[], &valid_hwm[..10], b"XXXXtruncated", &bad_mac];
+    for bad in corrupt_cases {
+        let _ = fs::remove_file(&hp);
+        fs::write(&hp_tmp, bad).unwrap();
+        let recovered = ConsensusWal::open_and_recover(&wal_path, 0)
+            .expect("truncated/corrupt .hwm.tmp must NOT brick startup");
+        assert!(recovered.get_vote(9, 0, WAL_STEP_PREVOTE).is_some());
+        assert!(!hp_tmp.exists(), "invalid .hwm.tmp must be cleaned up");
+        assert!(hp.exists(), "WAL replay must recreate a valid .hwm");
+    }
+
+    // 2. Intact valid `.hwm.tmp` with missing `.hwm` MUST promote cleanly!
+    fs::remove_file(&hp).unwrap();
+    fs::write(&hp_tmp, &valid_hwm).unwrap();
+    let promoted = ConsensusWal::open_and_recover(&wal_path, 0).unwrap();
+    assert!(promoted.get_vote(9, 0, WAL_STEP_PREVOTE).is_some());
+    assert!(hp.exists());
+    assert!(!hp_tmp.exists());
+
+    // 3. Truncated `.wal.tmp` with missing `.wal` and NO `.hwm` cleans up cleanly!
+    let fresh_wal = dir.join("fresh.wal");
+    let fresh_tmp = atomic_tmp_path(&fresh_wal);
+    fs::write(&fresh_tmp, b"LWAL\x00\x00truncated").unwrap();
+    let opened = ConsensusWal::open_and_recover(&fresh_wal, 0)
+        .expect("torn .wal.tmp without HWM must be cleaned up");
+    assert!(!fresh_tmp.exists());
+    assert_eq!(opened.max_signed_height(), 0);
+
+    // 4. Truncated `.wal.tmp` with missing `.wal` AND non-zero `.hwm` MUST fail closed!
+    let lost_wal = dir.join("lost.wal");
+    let lost_tmp = atomic_tmp_path(&lost_wal);
+    fs::write(hwm_path(&lost_wal), &valid_hwm).unwrap();
+    fs::write(&lost_tmp, b"LWAL\x00\x00truncated").unwrap();
+    assert!(matches!(
+        ConsensusWal::open_and_recover(&lost_wal, 0),
+        Err(WalError::CorruptWal(_))
+    ));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wal_compacts_superseded_nil_votes_and_enforces_hard_capacity_cap_i5() {
+    use super::MAX_WAL_TOTAL_BYTES;
+
+    let dir = unique_tmp_dir("i5_compact");
+    let wal_path = dir.join("stalled.wal");
+    let kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x56; 32]).unwrap();
+    let h_non_nil = sha256(b"i5-non-nil");
+    let h_lock = sha256(b"i5-lock");
+
+    {
+        let mut wal = ConsensusWal::open_and_recover(&wal_path, 4).unwrap();
+        // Round 1: non-NIL vote (equivocation-relevant -> MUST survive compaction!)
+        wal.record_vote_before_send(5, 1, WAL_STEP_PREVOTE, Some(h_non_nil), || {
+            make_vote(&kp, 5, 1, Some(h_non_nil))
+        })
+        .unwrap();
+        // Round 2: WAL lock + NIL precommit (locked round -> MUST survive compaction!)
+        let prop2 = make_propose(&kp, 5, 2, 1_700_000_010);
+        let qc2 = PrevoteQc {
+            locked_round: 2,
+            header_hash: h_lock,
+            votes: vec![],
+        };
+        wal.update_lock_monotonic(5, 2, h_lock, qc2, prop2.encode_canonical())
+            .unwrap();
+        wal.record_vote_before_send(5, 2, WAL_STEP_PRECOMMIT, None, || {
+            make_vote(&kp, 5, 2, None)
+        })
+        .unwrap();
+
+        // Rounds 3..=40: stalled timeout NIL prevotes + NIL precommits
+        for r in 3..=40u32 {
+            wal.record_vote_before_send(5, r, WAL_STEP_PREVOTE, None, || {
+                make_vote(&kp, 5, r, None)
+            })
+            .unwrap();
+            wal.record_vote_before_send(5, r, WAL_STEP_PRECOMMIT, None, || {
+                make_vote(&kp, 5, r, None)
+            })
+            .unwrap();
+        }
+        let bytes_before = wal.committed_bytes();
+        let removed = wal.compact_superseded_nil_votes(5, 30).unwrap();
+        // Rounds 3..=29 => 27 rounds * 2 steps = 54 superseded NIL votes removed!
+        assert_eq!(removed, 54);
+        assert!(wal.committed_bytes() < bytes_before);
+
+        // Non-NIL vote (r=1), locked round vote & lock (r=2), and recent/highest rounds (30..=40) MUST remain!
+        assert!(wal.get_vote(5, 1, WAL_STEP_PREVOTE).is_some());
+        assert!(wal.get_lock(5).is_some());
+        assert!(wal.get_vote(5, 2, WAL_STEP_PRECOMMIT).is_some());
+        assert!(wal.get_vote(5, 3, WAL_STEP_PREVOTE).is_none());
+        assert!(wal.get_vote(5, 29, WAL_STEP_PRECOMMIT).is_none());
+        assert!(wal.get_vote(5, 30, WAL_STEP_PREVOTE).is_some());
+        assert!(wal.get_vote(5, 40, WAL_STEP_PRECOMMIT).is_some());
+    }
+
+    // Reopening from disk preserves compacted records cleanly
+    let reopened = ConsensusWal::open_and_recover(&wal_path, 4).unwrap();
+    assert!(reopened.get_vote(5, 1, WAL_STEP_PREVOTE).is_some());
+    assert!(reopened.get_lock(5).is_some());
+    assert!(reopened.get_vote(5, 40, WAL_STEP_PRECOMMIT).is_some());
+    assert!(reopened.get_vote(5, 10, WAL_STEP_PREVOTE).is_none());
+
+    // Hard capacity cap fails closed with `WalError::CapacityExceeded`
+    let mut mem_wal = ConsensusWal::in_memory();
+    mem_wal.committed_bytes = MAX_WAL_TOTAL_BYTES;
+    let err = mem_wal.record_vote_before_send(6, 0, WAL_STEP_PREVOTE, None, || {
+        make_vote(&kp, 6, 0, None)
+    });
+    assert!(matches!(err, Err(WalError::CapacityExceeded { .. })));
+
+    let _ = fs::remove_dir_all(&dir);
+}

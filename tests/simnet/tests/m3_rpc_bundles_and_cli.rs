@@ -1907,6 +1907,7 @@ async fn test_m3_rpc_03_standalone_lemmarium_node_binary_startup_flags_and_cli_e
             r#"{{
   "network": "devnet",
   "storage_mode": "archive",
+  "reward_wallet": "1111111111111111111111111111111111111111111111111111111111111111",
   "preflight": false,
   "listen": {{
     "p2p_udp": "127.0.0.1:0",

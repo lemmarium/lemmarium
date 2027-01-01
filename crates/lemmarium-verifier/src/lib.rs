@@ -344,6 +344,9 @@ type MockRuleKey = (Option<NodeId>, Option<Hash32>);
 /// Deterministic, thread-safe `MockVerifier` with 3-tier fault injection.
 pub struct MockVerifier {
     pub enforce_canonical: bool,
+    /// When `false` (the safe default for `MockVerifier::new_strict()`), untrusted `-- @mock` /
+    /// `"@mock ..."` directives embedded in Lean source are ignored (`I1`).
+    pub allow_inline_directives: bool,
     pub default_hb_per_cu: u64,
     pub default_ms_per_cu: u64,
     rules: Mutex<BTreeMap<MockRuleKey, MockRule>>,
@@ -357,14 +360,31 @@ impl Default for MockVerifier {
 }
 
 impl MockVerifier {
+    /// Construct a `MockVerifier` for in-process `SimNet` / unit tests (inline `@mock` enabled).
     pub fn new() -> Self {
         Self {
             enforce_canonical: false,
+            allow_inline_directives: true,
             default_hb_per_cu: 1_000_000, // well within 20_000_000 raw HB / CU
             default_ms_per_cu: 10,
             rules: Mutex::new(BTreeMap::new()),
             history: Mutex::new(VecDeque::new()),
         }
+    }
+
+    /// Construct a hardened `MockVerifier` that strictly ignores untrusted inline `-- @mock` /
+    /// `"@mock ..."` directives embedded in user Lean source (`I1`).
+    pub fn new_strict() -> Self {
+        Self {
+            allow_inline_directives: false,
+            ..Self::new()
+        }
+    }
+
+    /// Explicitly configure whether inline `-- @mock` / `"@mock ..."` source directives are honored.
+    pub fn with_inline_directives(mut self, allow: bool) -> Self {
+        self.allow_inline_directives = allow;
+        self
     }
 
     /// Inject a fault/override rule matching `(node_id_opt, tx_cid_opt)`.
@@ -378,7 +398,11 @@ impl MockVerifier {
     }
 
     fn resolve_rule(&self, node_id: NodeId, tx_cid: Hash32, source: &str) -> MockRule {
-        let inline = parse_inline_mock_directives(source);
+        let inline = if self.allow_inline_directives {
+            parse_inline_mock_directives(source)
+        } else {
+            None
+        };
         let rules = self.rules.lock().unwrap();
         let ext = rules
             .get(&(Some(node_id), Some(tx_cid)))
@@ -1369,5 +1393,71 @@ mod tests {
         assert!(req.goal_dep_stubs.is_empty());
         let req = req.with_goal_deps(vec![goal_dep.clone()]);
         assert_eq!(req.goal_dep_stubs, vec![goal_dep]);
+    }
+
+    #[test]
+    fn mock_verifier_strict_ignores_untrusted_inline_mock_directives_i1() {
+        let mv = MockVerifier::new_strict();
+        assert!(!mv.allow_inline_directives);
+        let params = ProtocolParams::devnet_v1();
+        let n1 = [0x01; 32];
+
+        // Untrusted inline directives (`-- @mock` & `"@mock ..."`) MUST be ignored in strict mode!
+        let src_comment = "-- @mock reject=2 hb=999999999 infra_error=pwn\npublic theorem ok1 : True := trivial\n";
+        let tx1 = dummy_proof_tx(src_comment, 1);
+        let r1 = mv
+            .verify(&VerifyRequest::from_tx(
+                Network::Devnet,
+                [0x22; 32],
+                tx1.clone(),
+                src_comment.into(),
+                n1,
+                &params,
+            ))
+            .expect("strict mock verifier must ignore inline infra_error");
+        assert_eq!(r1.outcome.verdict_kind, CommitteeOutcome::VERDICT_PASS);
+        assert_eq!(r1.outcome.reject_kind, CommitteeOutcome::REJECT_NONE);
+
+        let src_str = "def s : String := \"@mock verdict=REJECT reject=3 tamper=evil\"\npublic theorem ok2 : True := trivial\n";
+        let tx2 = dummy_proof_tx(src_str, 1);
+        let mut p_route_c = params.clone();
+        p_route_c.export_profile = EXPORT_PROFILE_SLIM_ROUTE_C;
+        let r2 = mv
+            .verify(&VerifyRequest::from_tx(
+                Network::Devnet,
+                [0x22; 32],
+                tx2,
+                src_str.into(),
+                n1,
+                &p_route_c,
+            ))
+            .unwrap();
+        assert_eq!(r2.outcome.verdict_kind, CommitteeOutcome::VERDICT_PASS);
+
+        // External fault-table rules (`set_rule`) still function in strict mode!
+        mv.set_rule(
+            Some(n1),
+            Some(tx1.tx_cid()),
+            MockRule {
+                verdict_kind: Some(CommitteeOutcome::VERDICT_REJECT),
+                reject_kind: Some(CommitteeOutcome::REJECT_TYPE_ERROR),
+                ..Default::default()
+            },
+        );
+        let r1_rule = mv
+            .verify(&VerifyRequest::from_tx(
+                Network::Devnet,
+                [0x22; 32],
+                tx1,
+                src_comment.into(),
+                n1,
+                &params,
+            ))
+            .unwrap();
+        assert_eq!(r1_rule.outcome.verdict_kind, CommitteeOutcome::VERDICT_REJECT);
+        assert_eq!(
+            r1_rule.outcome.reject_kind,
+            CommitteeOutcome::REJECT_TYPE_ERROR
+        );
     }
 }

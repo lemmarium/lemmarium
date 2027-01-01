@@ -7,7 +7,15 @@
 #
 # Tip: With Cloudflare Orange Cloud enabled, set Cloudflare SSL/TLS mode to "Full (strict)" and either
 # let Caddy obtain a Let's Encrypt cert over HTTP-01 (port 80 open) or use a Cloudflare Origin Certificate
-# (`tls /etc/caddy/cf-origin.pem /etc/caddy/cf-origin.key`).
+# (`tls /etc/caddy/cf-origin.pem /etc/caddy/cf-origin.key`), and lock host firewall ports 80/443 to
+# Cloudflare IP ranges so direct clients cannot forge `CF-Connecting-IP`.
+#
+# SECURITY NOTE (direct Caddy WITHOUT Cloudflare Orange Cloud):
+#   `lemmarium-node` and `lemmascan` honor `CF-Connecting-IP` from loopback proxies before `X-Forwarded-For`.
+#   If you expose Caddy directly to the Internet without Cloudflare, strip client-supplied `CF-Connecting-IP`:
+#     reverse_proxy 127.0.0.1:31416 {
+#         header_up -CF-Connecting-IP
+#     }
 
 # 1. Public JSON-RPC 2.0 + WebSocket (/ws) + Bundle endpoint for `lemmarium-cli`
 #    Built-in defaults: `devnet-api.lemmarium.org` (Devnet), `testnet-api.lemmarium.org` (Testnet),

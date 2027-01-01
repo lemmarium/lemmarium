@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use clap::Args;
-use lemmarium_crypto::{SIG_ALG_ED25519, SIG_ALG_ML_DSA_44, WalletId, sha256};
+use lemmarium_crypto::{SIG_ALG_ED25519, SIG_ALG_ML_DSA_44, WalletId};
 use lemmarium_node::cli_support::keys::{load_or_create_node_keys, validate_bootstrap_addr_str};
 use lemmarium_node::cli_support::{KeyAlgArg, PublicOperatorIdentity};
 use lemmarium_node::rpc::strict_json::parse_hash32_str;
@@ -32,9 +32,10 @@ pub(crate) struct KeygenArgs {
     #[arg(long)]
     pub(crate) name: Option<String>,
 
-    /// Optional 32-byte `WalletId` hex address for rewards (defaults to deterministic wallet derived from `node_id`)
+    /// Required 64-hex `WalletId` receiving block/committee/archive rewards
+    /// (generate offline first via `lemmarium-cli wallet new` -> `lemmarium-cli wallet info`)
     #[arg(long)]
-    pub(crate) reward_wallet: Option<String>,
+    pub(crate) reward_wallet: String,
 
     /// Mark this node as an Archive DA node (`is_archive = true`) in the exported public descriptor
     #[arg(long)]
@@ -56,17 +57,21 @@ pub(crate) fn ensure_node_identity_and_export(
     layout: &NodeHomeLayout,
     alg: KeyAlgArg,
     name: Option<String>,
-    reward_wallet_opt: Option<WalletId>,
+    reward_wallet: WalletId,
     is_archive: bool,
     raw_direct_addrs: &[String],
     out_pub: Option<&Path>,
 ) -> Result<PublicOperatorIdentity, String> {
+    if reward_wallet == [0u8; 32] {
+        return Err(
+            "--reward-wallet cannot be the all-zero burn address; generate a real wallet first via `lemmarium-cli wallet new`"
+                .into(),
+        );
+    }
     let (auth, bls, iroh_sk) = load_or_create_node_keys(&layout.home_dir, alg)?;
     let auth_pk = auth.public_key();
     let seed_pk = bls.public_key();
     let nid = auth_pk.derive_node_id();
-    let reward_wallet = reward_wallet_opt
-        .unwrap_or_else(|| sha256(&[b"lemmarium-reward-wallet-".as_slice(), &nid].concat()));
     let alg_name = match auth_pk.alg_id {
         SIG_ALG_ML_DSA_44 => "mldsa44",
         SIG_ALG_ED25519 => "ed25519",
@@ -112,16 +117,19 @@ pub(crate) fn ensure_node_identity_and_export(
 }
 
 pub(crate) fn run_keygen_cli(args: &KeygenArgs) -> Result<PublicOperatorIdentity, String> {
-    let reward_wallet_opt = match &args.reward_wallet {
-        Some(raw) => Some(parse_hash32_str(raw.trim(), "--reward-wallet")?),
-        None => None,
-    };
+    let reward_wallet = parse_hash32_str(args.reward_wallet.trim(), "--reward-wallet")?;
+    if reward_wallet == [0u8; 32] {
+        return Err(
+            "--reward-wallet cannot be the all-zero burn address; generate a real wallet first via `lemmarium-cli wallet new`"
+                .into(),
+        );
+    }
     let layout = NodeHomeLayout::from_home(resolve_home_dir(args.home.as_deref()));
     let pub_doc = ensure_node_identity_and_export(
         &layout,
         args.alg,
         args.name.clone(),
-        reward_wallet_opt,
+        reward_wallet,
         args.archive,
         &args.direct_addrs,
         args.out_pub.as_deref(),
@@ -138,4 +146,68 @@ pub(crate) fn run_keygen_cli(args: &KeygenArgs) -> Result<PublicOperatorIdentity
         .map_err(|e| format!("failed to serialize public identity JSON: {e}"))?;
     println!("{pretty}");
     Ok(pub_doc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::node_cli::{Cli, NodeCommand};
+    use clap::Parser;
+
+    #[test]
+    fn keygen_requires_non_zero_reward_wallet_i12() {
+        let dir = std::env::temp_dir().join(format!(
+            "lemmarium_keygen_i12_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Missing `--reward-wallet` MUST be rejected at CLI parse time
+        assert!(
+            Cli::try_parse_from(["lemmarium-node", "keygen", "--home", dir.to_str().unwrap()])
+                .is_err(),
+            "lemmarium-node keygen without --reward-wallet must be rejected"
+        );
+
+        // All-zero burn address MUST be rejected
+        let zero = "00".repeat(32);
+        let cli_zero = Cli::try_parse_from([
+            "lemmarium-node",
+            "keygen",
+            "--home",
+            dir.to_str().unwrap(),
+            "--reward-wallet",
+            &zero,
+        ])
+        .unwrap();
+        let Some(NodeCommand::Keygen(args_zero)) = cli_zero.command else {
+            panic!("expected Keygen subcommand");
+        };
+        assert!(run_keygen_cli(&args_zero).is_err());
+
+        // Valid `--reward-wallet` succeeds and exports zero-private-key public JSON
+        let good_wallet = "cd".repeat(32);
+        let out_pub = dir.join("op.pub.json");
+        let cli_ok = Cli::try_parse_from([
+            "lemmarium-node",
+            "keygen",
+            "--home",
+            dir.to_str().unwrap(),
+            "--reward-wallet",
+            &good_wallet,
+            "--out-pub",
+            out_pub.to_str().unwrap(),
+        ])
+        .unwrap();
+        let Some(NodeCommand::Keygen(args_ok)) = cli_ok.command else {
+            panic!("expected Keygen subcommand");
+        };
+        let pub_id = run_keygen_cli(&args_ok).expect("keygen with valid wallet must succeed");
+        assert_eq!(pub_id.reward_wallet, good_wallet);
+        let txt = fs::read_to_string(&out_pub).unwrap();
+        assert!(!txt.contains("seed_hex"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

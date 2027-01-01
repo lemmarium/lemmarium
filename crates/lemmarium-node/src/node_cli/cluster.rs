@@ -259,7 +259,7 @@ pub(crate) fn run_cluster_command(args: ClusterArgs) -> Result<(), Box<dyn std::
         rt_builder.max_blocking_threads((wt * 4).clamp(4, 16));
     }
     let rt = rt_builder.build()?;
-    let verifier: Arc<dyn ProofVerifier> = Arc::new(MockVerifier::new());
+    let verifier: Arc<dyn ProofVerifier> = Arc::new(MockVerifier::new_strict());
     rt.block_on(run_cluster_node(args, verifier))
 }
 

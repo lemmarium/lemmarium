@@ -215,26 +215,25 @@ impl NodeHomeLayout {
         if is_valid_harness(&legacy_home_harness) {
             return legacy_home_harness;
         }
-        let cwd_harness = PathBuf::from("harness");
-        if is_valid_harness(&cwd_harness) {
-            return cwd_harness;
-        }
-        if let Ok(exe) = std::env::current_exe()
-            && let Some(exe_dir) = exe.parent()
-        {
-            for cand in [
-                exe_dir.join("harness"),
-                exe_dir
-                    .parent()
-                    .map(|p| p.join("harness"))
-                    .unwrap_or_default(),
-            ] {
-                if !cand.as_os_str().is_empty() && is_valid_harness(&cand) {
+        if let Ok(cwd) = std::env::current_dir() {
+            for ancestor in cwd.ancestors().take(4) {
+                let cand = ancestor.join("harness");
+                if is_valid_harness(&cand) {
                     return cand;
                 }
             }
         }
-        cwd_harness
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(exe_dir) = exe.parent()
+        {
+            for ancestor in exe_dir.ancestors().take(5) {
+                let cand = ancestor.join("harness");
+                if is_valid_harness(&cand) {
+                    return cand;
+                }
+            }
+        }
+        PathBuf::from("harness")
     }
 
     /// Resolve shared read-only Stripped Mathlib foundation directory:
@@ -542,15 +541,10 @@ impl NodeRuntimeConfig {
         self.storage_mode == StorageModeArg::Archive
     }
 
+    /// Resolve effective verifier backend (`I1`): ALWAYS defaults to `VerifierBackendArg::Sandbox`
+    /// on all networks (including Devnet) so omitting `verifier.backend` never silently falls back to `Mock`.
     pub(crate) fn effective_verifier(&self) -> VerifierBackendArg {
-        self.verifier.unwrap_or_else(|| {
-            let network: Network = self.network.into();
-            if network.is_production() {
-                VerifierBackendArg::Sandbox
-            } else {
-                VerifierBackendArg::Mock
-            }
-        })
+        self.verifier.unwrap_or(VerifierBackendArg::Sandbox)
     }
 
     pub(crate) fn effective_use_bwrap(&self) -> bool {

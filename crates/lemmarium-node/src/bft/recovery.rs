@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use lemmarium_crypto::{Hash32, NodeId, verify_auth_sig};
+use lemmarium_crypto::{AuthSig, Hash32, NodeId, verify_auth_sig};
 use lemmarium_protocol::cbor::CanonicalCbor;
 use lemmarium_protocol::types::{FinalityCert, Vote, WantProposal};
 
@@ -18,6 +18,8 @@ impl BftEngine {
             && cfg.quorum <= cfg.witnesses.len();
         let mut proposals = BTreeMap::new();
         let mut proposals_by_round = BTreeMap::new();
+        let mut proposal_sizes = BTreeMap::new();
+        let mut proposal_cache_bytes = 0usize;
         let mut seen_prevotes: RoundVoteMap = BTreeMap::new();
         let mut seen_precommits: RoundVoteMap = BTreeMap::new();
         let mut prevotes_by_witness: BTreeMap<(u32, NodeId), Vec<Option<Hash32>>> = BTreeMap::new();
@@ -77,7 +79,10 @@ impl BftEngine {
                 proposals_by_round
                     .entry(prop.round)
                     .or_insert(lock.locked_hash);
+                let sz = lock.locked_propose_cbor.len();
                 proposals.insert(lock.locked_hash, prop);
+                proposal_sizes.insert(lock.locked_hash, sz);
+                proposal_cache_bytes = proposal_cache_bytes.saturating_add(sz);
                 round = round.max(lock.locked_round);
 
                 // Seed verified lock PrevoteQC votes so relay & conflict detection have them immediately.
@@ -111,7 +116,14 @@ impl BftEngine {
                     && prop.header.header_hash() == p_entry.proposal_hash
                     && Self::validate_propose_precheck_with_cfg(&cfg, &prop)
                 {
-                    proposals.entry(p_entry.proposal_hash).or_insert(prop.clone());
+                    if let std::collections::btree_map::Entry::Vacant(e) =
+                        proposals.entry(p_entry.proposal_hash)
+                    {
+                        let sz = p_entry.propose_cbor.len();
+                        e.insert(prop.clone());
+                        proposal_sizes.insert(p_entry.proposal_hash, sz);
+                        proposal_cache_bytes = proposal_cache_bytes.saturating_add(sz);
+                    }
                     proposals_by_round
                         .entry(prop.round)
                         .or_insert(p_entry.proposal_hash);
@@ -232,6 +244,10 @@ impl BftEngine {
             prevote_qc_requested: BTreeMap::new(),
             finality_requested: BTreeMap::new(),
             reported_double_signs: BTreeSet::new(),
+            proposal_sizes,
+            proposal_cache_bytes,
+            last_finalized_cert: None,
+            finality_observed: false,
         }
     }
 
@@ -239,11 +255,16 @@ impl BftEngine {
         self.cfg.witnesses.contains(&self.node_id)
     }
 
+    /// Total serialized bytes currently held in `self.proposals` (`I4`).
+    pub fn proposal_cache_bytes(&self) -> usize {
+        self.proposal_cache_bytes
+    }
+
     /// Returns `true` iff `>= Q(W)` non-nil precommits have already been collected for a block
-    /// whose payload has not yet been finalized (`#36`). While true, this witness MUST NOT sign
-    /// any further `PREVOTE` or `PRECOMMIT` (including `NIL`) or propose new candidates.
+    /// whose payload has not yet been committed (`#36`, `I6`). While true, this witness MUST NOT
+    /// sign any further `PREVOTE` or `PRECOMMIT` (including `NIL`) or propose new candidates.
     pub fn is_awaiting_finality(&self) -> bool {
-        self.pending_finality.is_some()
+        (self.pending_finality.is_some() || self.finality_observed)
             && self.step != BftStep::Finalized
             && self.step != BftStep::SafetyHalted
     }
@@ -274,7 +295,7 @@ impl BftEngine {
             return None;
         }
         let (r, hh, fc) = self.pending_finality.as_ref()?;
-        if self.proposals.contains_key(hh) {
+        if !self.finality_observed && self.proposals.contains_key(hh) {
             return None;
         }
         let mut targets: Vec<NodeId> = fc
@@ -348,11 +369,43 @@ impl BftEngine {
     }
 
     /// Roll back an uncommitted `BftStep::Finalized` transition (e.g., if `commit_block_atomic`
-    /// fails transiently after `on_finalized_block` returned `FinalizeBlock`, `F-03`).
+    /// fails transiently after `on_finalized_block` returned `FinalizeBlock`, `F-03`, `I6`).
+    ///
+    /// Retains/rebuilds `pending_finality` and transitions to `BftStep::Precommit` with
+    /// `finality_observed = true` so `is_awaiting_finality()` stays `true`, round timeouts NEVER
+    /// sign `PREVOTE(NIL)`/`PRECOMMIT(NIL)`, and `retry_pending_finality_request()` keeps retrying!
     pub fn reset_uncommitted_finalization(&mut self) {
         if self.step == BftStep::Finalized {
+            let restored_pf = self.last_finalized_cert.clone().or_else(|| {
+                let hh = self.finalized_hash?;
+                self.seen_precommits.iter().rev().find_map(|(&r, by_h)| {
+                    let by_w = by_h.get(&Some(hh))?;
+                    if by_w.len() >= self.cfg.quorum {
+                        let mut precommits: Vec<(NodeId, AuthSig)> = by_w
+                            .values()
+                            .map(|v| (v.witness_id, v.sig.clone()))
+                            .collect();
+                        precommits.sort_by_key(|(nid, _)| *nid);
+                        Some((
+                            r,
+                            hh,
+                            FinalityCert {
+                                round: r,
+                                precommits,
+                            },
+                        ))
+                    } else {
+                        None
+                    }
+                })
+            });
             self.finalized_hash = None;
-            self.step = BftStep::Propose;
+            if let Some((pf_r, pf_h, pf_fc)) = restored_pf {
+                self.finality_requested.remove(&(pf_r, pf_h));
+                self.pending_finality = Some((pf_r, pf_h, pf_fc));
+            }
+            self.finality_observed = true;
+            self.step = BftStep::Precommit;
         }
     }
 

@@ -1197,12 +1197,14 @@ impl ProofVerifier for HarnessIpcVerifier {
         })?;
 
         let mut cmd = Command::new(&self.cfg.python_bin);
-        cmd.current_dir(&self.cfg.harness_dir).args([
-            "-m",
-            "verifier.cli",
-            "--backend",
-            self.cfg.backend.as_cli_str(),
-        ]);
+        cmd.current_dir(&self.cfg.harness_dir)
+            .env_remove("LEMMARIUM_ALLOW_INLINE_MOCK")
+            .args([
+                "-m",
+                "verifier.cli",
+                "--backend",
+                self.cfg.backend.as_cli_str(),
+            ]);
         if let Some(fdir) = &self.cfg.foundation_dir {
             cmd.env("LEMMARIUM_FOUNDATION_DIR", fdir);
         }

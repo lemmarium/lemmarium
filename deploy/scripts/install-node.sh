@@ -40,6 +40,7 @@ readonly FOUNDATION_SHA256="dce0392cfefadc7ce6628ebacd2fa1f76627392d8972ef89c87d
 readonly FOUNDATION_MANIFEST_SHA256="d6eb8e7211d2fe816e2fda3b84ad374cdcf4b90827a6a6829cf46e39619d5c8e"
 readonly LEAN_R2_URL="https://r2.lemmarium.org/toolchains/lean-4.36.0-linux.tar.zst"
 readonly LEAN_GH_URL="https://github.com/leanprover/lean4/releases/download/v4.36.0/lean-4.36.0-linux.tar.zst"
+readonly LEAN_SHA256="2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb"
 
 VERSION=""
 FROM_SOURCE=""
@@ -118,9 +119,43 @@ if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
 fi
 if [[ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]] && \
    [[ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" == "1" ]]; then
-  echo "[install-node] Enabling unprivileged userns for bubblewrap sandbox..."
-  sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 >/dev/null
-  echo "kernel.apparmor_restrict_unprivileged_userns = 0" > /etc/sysctl.d/99-lemmarium-bwrap.conf
+  _bwrap_unpriv_ok() {
+    if command -v runuser >/dev/null 2>&1 && id -u nobody >/dev/null 2>&1; then
+      runuser -u nobody -- bwrap --unshare-all --proc /proc --dev /dev --ro-bind / / /usr/bin/true >/dev/null 2>&1
+    else
+      bwrap --unshare-all --proc /proc --dev /dev --ro-bind / / /usr/bin/true >/dev/null 2>&1
+    fi
+  }
+  if _bwrap_unpriv_ok; then
+    echo "[install-node] Existing AppArmor policy already permits unprivileged bwrap userns (kernel.apparmor_restrict_unprivileged_userns=1 preserved)."
+  else
+    _profile_ok=0
+    if command -v apparmor_parser >/dev/null 2>&1 && [[ -d /etc/apparmor.d ]]; then
+      echo "[install-node] Installing scoped AppArmor userns profile /etc/apparmor.d/lemmarium-bwrap..."
+      cat > /etc/apparmor.d/lemmarium-bwrap <<'EOF'
+abi <abi/4.0>,
+include <tunables/global>
+
+profile lemmarium-bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+}
+EOF
+      chmod 0644 /etc/apparmor.d/lemmarium-bwrap
+      if apparmor_parser -r /etc/apparmor.d/lemmarium-bwrap >/dev/null 2>&1 && _bwrap_unpriv_ok; then
+        _profile_ok=1
+        echo "[install-node] Loaded /etc/apparmor.d/lemmarium-bwrap (kernel.apparmor_restrict_unprivileged_userns=1 preserved)."
+      else
+        echo "WARN: /etc/apparmor.d/lemmarium-bwrap did not enable bwrap --unshare-all; unloading profile." >&2
+        apparmor_parser -R /etc/apparmor.d/lemmarium-bwrap >/dev/null 2>&1 || true
+        rm -f /etc/apparmor.d/lemmarium-bwrap
+      fi
+    fi
+    if [[ "$_profile_ok" -ne 1 ]] && ! _bwrap_unpriv_ok; then
+      echo "WARN: falling back to kernel.apparmor_restrict_unprivileged_userns=0 for bwrap userns." >&2
+      sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 >/dev/null
+      echo "kernel.apparmor_restrict_unprivileged_userns = 0" > /etc/sysctl.d/99-lemmarium-bwrap.conf
+    fi
+  fi
 fi
 
 # 3. Prepare system-wide directories & dedicated `lemmarium` service account
@@ -164,7 +199,7 @@ else
     for url in \
       "https://api.github.com/repos/${GH_REPO}/releases/latest" \
       "https://api.github.com/repos/${GH_REPO}/releases?per_page=1"; do
-      if json="$(curl -fsSL -A "lemmarium-installer/1.0" "$url" 2>/dev/null)"; then
+      if json="$(curl --proto '=https' --proto-redir '=https' -fsSL -A "lemmarium-installer/1.0" "$url" 2>/dev/null)"; then
         tag="$(printf '%s' "$json" | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' | awk -F'"' 'NR==1 { print $4 }' || true)"
         if [[ -n "$tag" ]]; then
           printf '%s' "$tag"
@@ -172,7 +207,7 @@ else
         fi
       fi
     done
-    if json="$(curl -fsSL -A "lemmarium-installer/1.0" "${R2_BASE}/releases/latest.json" 2>/dev/null)"; then
+    if json="$(curl --proto '=https' --proto-redir '=https' -fsSL -A "lemmarium-installer/1.0" "${R2_BASE}/releases/latest.json" 2>/dev/null)"; then
       tag="$(printf '%s' "$json" | grep -oE '"version"[[:space:]]*:[[:space:]]*"[^"]*"' | awk -F'"' 'NR==1 { print $4 }' || true)"
       if [[ -n "$tag" ]]; then
         printf '%s' "$tag"
@@ -188,11 +223,11 @@ else
     local out="$2"
     local gh_url="https://github.com/${GH_REPO}/releases/download/${VERSION}/${name}"
     local r2_url="${R2_BASE}/releases/${VERSION}/${name}"
-    if curl -fL --retry 3 --retry-delay 2 -A "lemmarium-installer/1.0" -sS -o "$out" "$gh_url" 2>/dev/null; then
+    if curl --proto '=https' --proto-redir '=https' -fL --retry 3 --retry-delay 2 -A "lemmarium-installer/1.0" -sS -o "$out" "$gh_url" 2>/dev/null; then
       return 0
     fi
     echo "[install-node] Falling back to R2 mirror for ${name}..." >&2
-    curl -fL --retry 3 --retry-delay 2 -A "lemmarium-installer/1.0" -sS -o "$out" "$r2_url"
+    curl --proto '=https' --proto-redir '=https' -fL --retry 3 --retry-delay 2 -A "lemmarium-installer/1.0" -sS -o "$out" "$r2_url"
   }
 
   [[ -z "$VERSION" ]] && VERSION="$(resolve_latest_version)"
@@ -259,7 +294,7 @@ fi
 if [[ -f "${DEPLOY_SRC}/systemd/lemmascan.service" ]]; then
   cp -f "${DEPLOY_SRC}/systemd/lemmascan.service" "$SCAN_UNIT_DST"
 else
-  curl -fsSL -A "lemmarium-installer/1.0" "${RAW_MAIN}/deploy/systemd/lemmascan.service" -o "$SCAN_UNIT_DST"
+  curl --proto '=https' --proto-redir '=https' -fsSL -A "lemmarium-installer/1.0" "${RAW_MAIN}/deploy/systemd/lemmascan.service" -o "$SCAN_UNIT_DST"
 fi
 sed -i 's/\${LEMMASCAN_EXTRA_ARGS}/\$LEMMASCAN_EXTRA_ARGS/g' "$SCAN_UNIT_DST"
 
@@ -270,12 +305,18 @@ if [[ -x "$LEAN_BIN" ]]; then
   echo "[install-node] Reusing existing Lean 4.36.0 at ${LEAN_BIN}"
 else
   TMP_LEAN="${TMP_DIR}/lean-4.36.0-linux.tar.zst"
-  if curl -fL --retry 3 --retry-delay 2 -A "lemmarium-installer/1.0" -o "$TMP_LEAN" "$LEAN_GH_URL" 2>/dev/null; then
+  if curl --proto '=https' --proto-redir '=https' -fL --retry 3 --retry-delay 2 -A "lemmarium-installer/1.0" -o "$TMP_LEAN" "$LEAN_GH_URL" 2>/dev/null; then
     echo "[install-node] Downloaded Lean 4.36.0 from official GitHub Release."
   else
     echo "[install-node] Falling back to R2 mirror for Lean 4.36.0..."
-    curl -fL --retry 3 --retry-delay 2 -A "lemmarium-installer/1.0" -o "$TMP_LEAN" "$LEAN_R2_URL"
+    curl --proto '=https' --proto-redir '=https' -fL --retry 3 --retry-delay 2 -A "lemmarium-installer/1.0" -o "$TMP_LEAN" "$LEAN_R2_URL"
   fi
+  ACTUAL_LEAN_SHA="$(sha256sum "$TMP_LEAN" | awk '{print tolower($1)}')"
+  if [[ "$ACTUAL_LEAN_SHA" != "$LEAN_SHA256" ]]; then
+    echo "SECURITY VIOLATION: SHA-256 mismatch for lean-4.36.0-linux.tar.zst (expected ${LEAN_SHA256}, got ${ACTUAL_LEAN_SHA})." >&2
+    exit 1
+  fi
+  echo "[install-node] Verified Lean 4.36.0 SHA-256 (${ACTUAL_LEAN_SHA:0:16}...)."
   mkdir -p "$LEAN_DIR"
   tar --use-compress-program=zstd -xf "$TMP_LEAN" -C "$LEAN_DIR" --strip-components=1
 fi

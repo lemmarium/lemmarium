@@ -9,7 +9,7 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::extract::connect_info::ConnectInfo;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
@@ -26,9 +26,9 @@ use crate::rpc::strict_json::{
 };
 
 use super::{
-    MAX_JSON_DEPTH, MAX_JSON_NODES, MAX_WS_HEADER_BACKFILL, MAX_WS_SUBS_PER_CONN,
+    ConnGuard, MAX_JSON_DEPTH, MAX_JSON_NODES, MAX_WS_HEADER_BACKFILL, MAX_WS_SUBS_PER_CONN,
     MAX_WS_TEXT_FRAME_BYTES, PeerConnInfo, RpcAppState, is_terminal_tx_status, parse_rpc_envelope,
-    prescreen_json_limits,
+    prescreen_json_limits, resolve_client_ip,
 };
 
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
@@ -39,15 +39,19 @@ pub(super) async fn handle_ws_upgrade(
     ws: WebSocketUpgrade,
     State(state): State<RpcAppState>,
     ConnectInfo(peer): ConnectInfo<PeerConnInfo>,
+    headers: HeaderMap,
 ) -> Response {
-    let peer_ip = peer.0.ip();
-    if !state.rate_limiter.allow(peer_ip, 1) {
+    let client_ip = resolve_client_ip(peer.0.ip(), &headers);
+    let Some(conn_guard) = state.client_conns.try_acquire_per_client(client_ip) else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    if !state.rate_limiter.allow(client_ip, 1) {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
     // Enforce exact 16 KiB WebSocket frame & message cap at transport layer (`SPEC-05`, `P3C-05`)!
     ws.max_message_size(MAX_WS_TEXT_FRAME_BYTES)
         .max_frame_size(MAX_WS_TEXT_FRAME_BYTES)
-        .on_upgrade(move |socket| run_ws_session(socket, state, peer_ip))
+        .on_upgrade(move |socket| run_ws_session(socket, state, client_ip, conn_guard))
 }
 
 enum WsSub {
@@ -133,7 +137,12 @@ where
     frames
 }
 
-async fn run_ws_session(socket: WebSocket, state: RpcAppState, peer_ip: IpAddr) {
+async fn run_ws_session(
+    socket: WebSocket,
+    state: RpcAppState,
+    peer_ip: IpAddr,
+    _conn_guard: ConnGuard,
+) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     // Dedicated header broadcast channel (`P3C-10`) prevents tx-status bursts from starving header subs!
     let mut header_events = state.node.subscribe_header_events();

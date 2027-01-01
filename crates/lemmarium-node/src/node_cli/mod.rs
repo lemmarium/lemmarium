@@ -163,7 +163,12 @@ pub(crate) fn build_verifier_from_config(
         ));
     }
     let backend = match effective {
-        VerifierBackendArg::Mock => return Ok(Arc::new(MockVerifier::new())),
+        VerifierBackendArg::Mock => {
+            eprintln!(
+                "[WARN][SECURITY] verifier.backend='mock' explicitly enabled on {network:?}; proofs are NOT Lean-verified (inline @mock directives disabled)"
+            );
+            return Ok(Arc::new(MockVerifier::new_strict()));
+        }
         VerifierBackendArg::Sandbox => HarnessBackend::Sandbox,
         VerifierBackendArg::ShadowNanoda => HarnessBackend::ShadowNanoda,
         VerifierBackendArg::Shadow => HarnessBackend::Shadow,
@@ -219,7 +224,15 @@ pub(crate) fn validate_early_config(cfg: &NodeRuntimeConfig) -> Result<Validated
         return Err("--devnet-single-node is ONLY allowed with --network devnet".into());
     }
     let reward_wallet = match &cfg.reward_wallet {
-        Some(hex_str) => Some(parse_hash32_str(hex_str.trim(), "reward_wallet")?),
+        Some(hex_str) => {
+            let parsed = parse_hash32_str(hex_str.trim(), "reward_wallet")?;
+            if parsed == [0u8; 32] {
+                return Err(
+                    "reward_wallet cannot be the all-zero burn address; pass a real WalletId from `lemmarium-cli wallet new`".into(),
+                );
+            }
+            Some(parsed)
+        }
         None => None,
     };
     let trusted_cp = match &cfg.trusted_checkpoint {
@@ -387,8 +400,9 @@ mod tests {
     }
 
     #[test]
-    fn devnet_defaults_to_mock_and_checkpoint_sync_mode_fails_closed() {
+    fn devnet_defaults_to_sandbox_and_checkpoint_sync_mode_fails_closed() {
         let home = temp_home_dir("cp");
+        let layout = NodeHomeLayout::from_home(&home);
         let cli_dev = Cli::try_parse_from([
             "lemmarium-node",
             "--home",
@@ -398,8 +412,22 @@ mod tests {
         ])
         .unwrap();
         let cfg_dev = resolve_runtime_config(&cli_dev).unwrap();
-        assert_eq!(cfg_dev.effective_verifier(), VerifierBackendArg::Mock);
+        // I1: ALL networks (including Devnet) MUST default to Sandbox when `verifier.backend` is unset!
+        assert_eq!(cfg_dev.effective_verifier(), VerifierBackendArg::Sandbox);
         assert!(validate_early_config(&cfg_dev).is_ok());
+
+        // Explicit Devnet mock uses `MockVerifier::new_strict()` (ignores untrusted inline `@mock`).
+        let file_mock = NodeConfigFile {
+            network: Some(NetworkArg::Devnet),
+            verifier: NodeVerifierConfig {
+                backend: Some(VerifierBackendArg::Mock),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let cfg_mock = merge_cli_and_file_config(layout, &Cli::default_empty(), file_mock);
+        assert_eq!(cfg_mock.effective_verifier(), VerifierBackendArg::Mock);
+        assert!(validate_early_config(&cfg_mock).is_ok());
 
         let cp_anchor = format!("10:{}", "ab".repeat(32));
         let cli_cp = Cli::try_parse_from([

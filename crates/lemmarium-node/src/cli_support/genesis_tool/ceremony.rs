@@ -5,7 +5,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use iroh::{EndpointId, RelayUrl};
-use lemmarium_crypto::{AuthPubKey, Hash32, SeedPubKey};
+use lemmarium_crypto::{
+    AuthPubKey, DEFAULT_ENABLED_SEED_ALGS, Hash32, SeedPubKey, validate_seed_pubkey,
+};
 use lemmarium_protocol::LEMMA_PER_QED;
 use lemmarium_protocol::bundles::scan_static_escapes;
 use lemmarium_protocol::cbor::CanonicalCbor;
@@ -14,7 +16,6 @@ use lemmarium_protocol::merkle::merkle_root;
 use lemmarium_protocol::params::{
     DevnetOverrides, GenesisConfig, GenesisGoalEntry, GenesisSeed,
 };
-use lemmarium_protocol::types::Network;
 
 use crate::cli_support::keys::{
     TomlValue, load_or_create_node_keys, parse_hex_bytes, parse_network_str, parse_network_u64,
@@ -58,7 +59,7 @@ fn resolve_ceremony_node_identity(
     ctx: &str,
     name: &str,
     spec_dir: &Path,
-    out_dir: &Path,
+    keys_dir: Option<&Path>,
     generate_keys: bool,
     direct_addrs: &mut Vec<String>,
 ) -> Result<(AuthPubKey, SeedPubKey, EndpointId, Hash32, bool, bool), String> {
@@ -105,6 +106,8 @@ fn resolve_ceremony_node_identity(
             seed_alg_id: desc.seed_pubkey.0,
             pk_bytes: parse_hex_bytes(&desc.seed_pubkey.1, "pubkey_file.seed_pubkey")?,
         };
+        validate_seed_pubkey(&seed_pk, DEFAULT_ENABLED_SEED_ALGS)
+            .map_err(|e| format!("{ctx} pubkey_file has invalid seed_pubkey: {e}"))?;
         let ep_id: EndpointId = desc
             .endpoint_id
             .trim()
@@ -158,6 +161,8 @@ fn resolve_ceremony_node_identity(
             seed_alg_id: s_alg,
             pk_bytes: s_bytes,
         };
+        validate_seed_pubkey(&seed_pk, DEFAULT_ENABLED_SEED_ALGS)
+            .map_err(|e| format!("{ctx} has invalid seed_pubkey: {e}"))?;
         let ep_str = tbl
             .get("endpoint_id")
             .ok_or_else(|| format!("{ctx} missing 'endpoint_id'"))?
@@ -204,10 +209,27 @@ fn resolve_ceremony_node_identity(
         if rw == [0u8; 32] {
             return Err(format!("{ctx}.reward_wallet cannot be the all-zero burn address"));
         }
-        let node_data_dir = out_dir.join("nodes").join(name);
+        let keys_root = keys_dir.ok_or_else(|| {
+            "SECURITY VIOLATION: --generate-keys requires --keys-dir <DIR> outside --out".to_string()
+        })?;
+        let node_data_dir = keys_root.join(name);
+        fs::create_dir_all(&node_data_dir).map_err(|e| {
+            format!(
+                "failed to create key staging dir '{}': {e}",
+                node_data_dir.display()
+            )
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(keys_root, fs::Permissions::from_mode(0o700));
+            let _ = fs::set_permissions(&node_data_dir, fs::Permissions::from_mode(0o700));
+        }
         let (auth_kp, bls_sk, iroh_sk) = load_or_create_node_keys(&node_data_dir, alg)?;
         let auth_pk = auth_kp.public_key();
         let seed_pk = bls_sk.public_key();
+        validate_seed_pubkey(&seed_pk, DEFAULT_ENABLED_SEED_ALGS)
+            .map_err(|e| format!("{ctx} generated invalid seed_pubkey: {e}"))?;
         let arch = match tbl.get("is_archive") {
             Some(v) => v.as_bool(&format!("{ctx}.is_archive"))?,
             None => false,
@@ -414,6 +436,70 @@ fn parse_single_goal_table(
     })
 }
 
+fn normalize_path_for_containment(path: &Path) -> Result<PathBuf, String> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("failed to resolve current directory: {e}"))?
+            .join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    let mut tail = Vec::new();
+    let mut probe = normalized.as_path();
+    while !probe.exists() {
+        let Some(name) = probe.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = probe.parent() else {
+            break;
+        };
+        probe = parent;
+    }
+    let mut base = if probe.exists() {
+        fs::canonicalize(probe).unwrap_or_else(|_| probe.to_path_buf())
+    } else {
+        probe.to_path_buf()
+    };
+    for part in tail.into_iter().rev() {
+        base.push(part);
+    }
+    Ok(base)
+}
+
+fn scan_ceremony_out_dir_for_private_key_leaks(out_dir: &Path) -> Result<(), String> {
+    if out_dir.join("nodes").exists() {
+        return Err(format!(
+            "SECURITY VIOLATION: private key staging directory '{}' found inside public ceremony output directory",
+            out_dir.join("nodes").display()
+        ));
+    }
+    let entries = fs::read_dir(out_dir)
+        .map_err(|e| format!("failed to scan output directory '{}': {e}", out_dir.display()))?;
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.ends_with(".key.json") || name_str == "keys" {
+            return Err(format!(
+                "SECURITY VIOLATION: private key artifact '{}' found inside public ceremony output directory '{}'",
+                name_str,
+                out_dir.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn run_ceremony_cli(args: &CeremonyArgs) -> Result<InitNetworkManifest, String> {
     let spec_bytes = read_file_bounded(&args.spec, MAX_NETWORK_SPEC_BYTES, "network spec")?;
     let spec_text = std::str::from_utf8(&spec_bytes)
@@ -452,13 +538,30 @@ pub fn run_ceremony_cli(args: &CeremonyArgs) -> Result<InitNetworkManifest, Stri
         _ => return Err("network spec missing 'network' (devnet|testnet|mainnet)".into()),
     };
 
-    if args.generate_keys && network == Network::Mainnet {
-        return Err(
-            "SECURITY VIOLATION: --generate-keys is forbidden for mainnet ceremonies; \
+    if args.generate_keys && network.is_production() {
+        return Err(format!(
+            "SECURITY VIOLATION: --generate-keys is strictly forbidden for {network:?} ceremonies (Devnet-only); \
              each operator must run `lemmarium-node keygen` locally and submit only their public descriptor"
-                .into(),
-        );
+        ));
     }
+
+    let validated_keys_dir = if args.generate_keys {
+        let kdir = args.keys_dir.as_deref().ok_or_else(|| {
+            "SECURITY VIOLATION: --generate-keys requires explicit --keys-dir <DIR> outside --out so private keys are never written into the public ceremony directory".to_string()
+        })?;
+        let norm_out = normalize_path_for_containment(&args.out)?;
+        let norm_keys = normalize_path_for_containment(kdir)?;
+        if norm_keys.starts_with(&norm_out) || norm_out.starts_with(&norm_keys) {
+            return Err(format!(
+                "SECURITY VIOLATION: --keys-dir '{}' must not overlap with public ceremony --out '{}'",
+                kdir.display(),
+                args.out.display()
+            ));
+        }
+        Some(kdir)
+    } else {
+        None
+    };
 
     if !args.force {
         for protected in ["genesis.cbor", "genesis.json", "genesis-goals.cbor.zst"] {
@@ -474,6 +577,7 @@ pub fn run_ceremony_cli(args: &CeremonyArgs) -> Result<InitNetworkManifest, Stri
 
     fs::create_dir_all(&args.out)
         .map_err(|e| format!("failed to create output dir {}: {e}", args.out.display()))?;
+    scan_ceremony_out_dir_for_private_key_leaks(&args.out)?;
 
     let initial_foundation = doc
         .get("initial_foundation")
@@ -581,6 +685,8 @@ pub fn run_ceremony_cli(args: &CeremonyArgs) -> Result<InitNetworkManifest, Stri
     }
 
     let mut seen_names = BTreeSet::new();
+    let mut seen_node_ids: BTreeSet<Hash32> = BTreeSet::new();
+    let mut seen_seed_pubkeys: BTreeSet<(u8, Vec<u8>)> = BTreeSet::new();
     let mut seeds: Vec<GenesisSeed> = Vec::new();
     let mut node_summaries: Vec<ResolvedNodeSummary> = Vec::with_capacity(nodes_arr.len());
 
@@ -637,12 +743,23 @@ pub fn run_ceremony_cli(args: &CeremonyArgs) -> Result<InitNetworkManifest, Stri
                 &ctx,
                 &name,
                 spec_dir,
-                &args.out,
+                validated_keys_dir,
                 args.generate_keys,
                 &mut direct_addrs,
             )?;
 
         let nid = auth_pubkey.derive_node_id();
+        if !seen_node_ids.insert(nid) {
+            return Err(format!(
+                "duplicate node_id '{}' in [[nodes]] (at {ctx} '{name}')",
+                hex::encode(nid)
+            ));
+        }
+        if !seen_seed_pubkeys.insert((seed_pubkey.seed_alg_id, seed_pubkey.pk_bytes.clone())) {
+            return Err(format!(
+                "duplicate seed_pubkey in [[nodes]] (at {ctx} '{name}')"
+            ));
+        }
         if is_seed {
             seeds.push(GenesisSeed {
                 auth_pubkey,
@@ -755,7 +872,7 @@ pub fn run_ceremony_cli(args: &CeremonyArgs) -> Result<InitNetworkManifest, Stri
         .validate_with_goals(&goals)
         .map_err(|e| format!("GenesisConfig::validate_with_goals failed: {e:?}"))?;
 
-    write_and_verify_network_artifacts(NetworkArtifactsInput {
+    let manifest = write_and_verify_network_artifacts(NetworkArtifactsInput {
         out_dir: &args.out,
         genesis: &genesis,
         goals: &goals,
@@ -764,5 +881,211 @@ pub fn run_ceremony_cli(args: &CeremonyArgs) -> Result<InitNetworkManifest, Stri
         mathlib_mirrors: &mathlib_mirrors,
         default_rpc_urls: &default_rpc_urls,
         node_summaries,
-    })
+    })?;
+    scan_ceremony_out_dir_for_private_key_leaks(&args.out)?;
+    Ok(manifest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lemmarium_crypto::{AuthKeypair, BlsSecretKey, SIG_ALG_ED25519, sha256};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static CEREMONY_SEC_CTR: AtomicU64 = AtomicU64::new(0);
+
+    fn tmp_ceremony_sec_dir(tag: &str) -> PathBuf {
+        let n = CEREMONY_SEC_CTR.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "lemmarium_ceremony_i12_{tag}_{}_{}",
+            std::process::id(),
+            n
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn ceremony_forbids_generate_keys_on_testnet_validates_seed_pubkey_dedups_node_id_and_scans_leaks_i12() {
+        let dir = tmp_ceremony_sec_dir("checks");
+        let mh = hex::encode(sha256(b"mathlib-i12"));
+        let seed_hex = hex::encode(sha256(b"seed-i12"));
+
+        // 1. Testnet MUST forbid `--generate-keys` (Devnet-only!)
+        let test_spec = dir.join("testnet-genkeys.toml");
+        fs::write(
+            &test_spec,
+            format!(
+                "network = \"testnet\"\ngenesis_seed = \"sha256:{seed_hex}\"\nmathlib_manifest_sha256 = \"sha256:{mh}\"\n[[nodes]]\nname = \"t0\"\n"
+            ),
+        )
+        .unwrap();
+        let err = run_ceremony_cli(&CeremonyArgs {
+            spec: test_spec,
+            out: dir.join("out-testnet-genkeys"),
+            generate_keys: true,
+            keys_dir: Some(dir.join("ext-keys")),
+            force: false,
+        })
+        .expect_err("testnet must forbid --generate-keys");
+        assert!(err.contains("SECURITY VIOLATION"), "unexpected err: {err}");
+
+        // 1b. Devnet `--generate-keys` without `--keys-dir` or with `--keys-dir` inside `--out` MUST fail
+        let dev_gen_spec = dir.join("dev-genkeys.toml");
+        fs::write(
+            &dev_gen_spec,
+            format!(
+                "network = \"devnet\"\nmathlib_manifest_sha256 = \"sha256:{mh}\"\n[devnet_overrides]\nallow_single_node_bootstrap = true\n[[nodes]]\nname = \"d0\"\nreward_wallet = \"{}\"\n",
+                "aa".repeat(32)
+            ),
+        )
+        .unwrap();
+        let no_kdir_err = run_ceremony_cli(&CeremonyArgs {
+            spec: dev_gen_spec.clone(),
+            out: dir.join("out-dev-no-kdir"),
+            generate_keys: true,
+            keys_dir: None,
+            force: false,
+        })
+        .expect_err("devnet --generate-keys without --keys-dir must fail");
+        assert!(no_kdir_err.contains("--keys-dir"), "unexpected err: {no_kdir_err}");
+
+        let overlap_out = dir.join("out-dev-overlap");
+        let overlap_err = run_ceremony_cli(&CeremonyArgs {
+            spec: dev_gen_spec,
+            out: overlap_out.clone(),
+            generate_keys: true,
+            keys_dir: Some(overlap_out.join("nested-keys")),
+            force: false,
+        })
+        .expect_err("overlapping --keys-dir inside --out must fail");
+        assert!(
+            overlap_err.contains("SECURITY VIOLATION"),
+            "unexpected err: {overlap_err}"
+        );
+
+        // 2. Invalid `seed_pubkey` (all-zero invalid BLS G1 point) MUST be rejected
+        let kp0 = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0x11; 32]).unwrap();
+        let ep0 = iroh::SecretKey::from_bytes(&[0x21; 32]).public();
+        let rw = "aa".repeat(32);
+        let bad_seed_spec = dir.join("bad-seed.toml");
+        fs::write(
+            &bad_seed_spec,
+            format!(
+                r#"
+network = "devnet"
+mathlib_manifest_sha256 = "sha256:{mh}"
+[devnet_overrides]
+allow_single_node_bootstrap = true
+[[nodes]]
+name = "n0"
+auth_pubkey = [1, "{auth_pk}"]
+seed_pubkey = [1, "{bad_bls}"]
+endpoint_id = "{ep0}"
+reward_wallet = "{rw}"
+"#,
+                auth_pk = hex::encode(&kp0.public_key().pk_bytes),
+                bad_bls = "00".repeat(48),
+            ),
+        )
+        .unwrap();
+        let bad_seed_err = run_ceremony_cli(&CeremonyArgs {
+            spec: bad_seed_spec,
+            out: dir.join("out-bad-seed"),
+            generate_keys: false,
+            keys_dir: None,
+            force: false,
+        })
+        .expect_err("invalid seed_pubkey must be rejected");
+        assert!(
+            bad_seed_err.contains("invalid seed_pubkey"),
+            "unexpected err: {bad_seed_err}"
+        );
+
+        // 3. Duplicate `node_id` across two `[[nodes]]` entries MUST be rejected
+        let bls0 = BlsSecretKey::keygen_ietf(&[0x31; 32], b"i12-0").unwrap();
+        let bls1 = BlsSecretKey::keygen_ietf(&[0x32; 32], b"i12-1").unwrap();
+        let ep1 = iroh::SecretKey::from_bytes(&[0x22; 32]).public();
+        let dup_spec = dir.join("dup-nid.toml");
+        fs::write(
+            &dup_spec,
+            format!(
+                r#"
+network = "devnet"
+mathlib_manifest_sha256 = "sha256:{mh}"
+[devnet_overrides]
+allow_single_node_bootstrap = true
+[[nodes]]
+name = "n0"
+auth_pubkey = [1, "{auth_pk}"]
+seed_pubkey = [1, "{bls0_pk}"]
+endpoint_id = "{ep0}"
+reward_wallet = "{rw}"
+[[nodes]]
+name = "n1"
+auth_pubkey = [1, "{auth_pk}"]
+seed_pubkey = [1, "{bls1_pk}"]
+endpoint_id = "{ep1}"
+reward_wallet = "{rw}"
+"#,
+                auth_pk = hex::encode(&kp0.public_key().pk_bytes),
+                bls0_pk = hex::encode(&bls0.public_key().pk_bytes),
+                bls1_pk = hex::encode(&bls1.public_key().pk_bytes),
+            ),
+        )
+        .unwrap();
+        let dup_err = run_ceremony_cli(&CeremonyArgs {
+            spec: dup_spec,
+            out: dir.join("out-dup-nid"),
+            generate_keys: false,
+            keys_dir: None,
+            force: false,
+        })
+        .expect_err("duplicate node_id must be rejected");
+        assert!(
+            dup_err.contains("duplicate node_id"),
+            "unexpected err: {dup_err}"
+        );
+
+        // 4. Pre-existing private key artifact inside `out_dir` MUST be rejected
+        let leak_out = dir.join("out-leak");
+        fs::create_dir_all(&leak_out).unwrap();
+        fs::write(leak_out.join("leaked.key.json"), "{}").unwrap();
+        let ok_spec = dir.join("ok-spec.toml");
+        fs::write(
+            &ok_spec,
+            format!(
+                r#"
+network = "devnet"
+mathlib_manifest_sha256 = "sha256:{mh}"
+[devnet_overrides]
+allow_single_node_bootstrap = true
+[[nodes]]
+name = "n0"
+auth_pubkey = [1, "{auth_pk}"]
+seed_pubkey = [1, "{bls0_pk}"]
+endpoint_id = "{ep0}"
+reward_wallet = "{rw}"
+"#,
+                auth_pk = hex::encode(&kp0.public_key().pk_bytes),
+                bls0_pk = hex::encode(&bls0.public_key().pk_bytes),
+            ),
+        )
+        .unwrap();
+        let leak_err = run_ceremony_cli(&CeremonyArgs {
+            spec: ok_spec,
+            out: leak_out,
+            generate_keys: false,
+            keys_dir: None,
+            force: false,
+        })
+        .expect_err("private key artifact in ceremony out_dir must fail leak scan");
+        assert!(
+            leak_err.contains("SECURITY VIOLATION"),
+            "unexpected err: {leak_err}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -220,3 +220,131 @@ fn push_0x77_receipt_read_accepts_receipt_and_clean_eof_but_rejects_wrong_tag_an
     );
     assert!(decode_0x77_receipt_read(Err(WireIoError::Timeout)).is_err());
 }
+
+#[test]
+fn i7_rejects_tampered_goal_statements_zstd_in_tx_execution_record() {
+    use lemmarium_protocol::merkle::chunk_root;
+    use lemmarium_protocol::types::{ContentBlobRef, SubgoalHeadSpec};
+
+    use crate::archive::encode_wire_zstd;
+
+    use super::ingest_audit::verify_tx_record_auxiliary_zstd;
+
+    let stmt_a = b"def GoalI7 : Prop := True\n";
+    let stmt_tampered = b"def GoalI7 : Prop := Fals\n"; // exact same length, different SHA-256!
+    assert_eq!(stmt_a.len(), stmt_tampered.len());
+    let z_a = encode_wire_zstd(stmt_a).unwrap();
+    let z_tampered = encode_wire_zstd(stmt_tampered).unwrap();
+
+    // 1. Valid 0x20 GoalCreate PASS record with matching goal_statements_zstd
+    let mut gc_rec = dummy_tx_record(10);
+    gc_rec.tx_header.payload_head = TxPayloadHead::GoalCreate {
+        goal_id: "G_i7_node".into(),
+        title: "I7 Node Goal".into(),
+        foundation: "mathlib-v4.36.0".into(),
+        deps_lock: BTreeMap::new(),
+        compute_units: 1,
+        priority_tip_lemma: 0,
+        initial_escrow_lemma: 1_000_000,
+        content_manifest: vec![ContentBlobRef {
+            role: 2,
+            cid: sha256(stmt_a),
+            raw_bytes: stmt_a.len() as u32,
+            chunk_root: chunk_root(stmt_a).unwrap(),
+        }],
+    };
+    gc_rec.outcome_cert.outcome.tx_cid = gc_rec.tx_header.tx_cid();
+    gc_rec.goal_statements_zstd = vec![z_a.clone()];
+    assert!(verify_tx_record_auxiliary_zstd(&gc_rec));
+
+    // Tampered goal statement bytes (valid Zstd, same raw length, mismatched content_cid) -> REJECTED!
+    let mut tampered = gc_rec.clone();
+    tampered.goal_statements_zstd = vec![z_tampered.clone()];
+    assert!(!verify_tx_record_auxiliary_zstd(&tampered));
+
+    // Corrupt Zstd, missing blob, or extra blob -> REJECTED!
+    let mut corrupt = gc_rec.clone();
+    corrupt.goal_statements_zstd = vec![vec![0xDE, 0xAD, 0xBE, 0xEF]];
+    assert!(!verify_tx_record_auxiliary_zstd(&corrupt));
+
+    let mut missing = gc_rec.clone();
+    missing.goal_statements_zstd.clear();
+    assert!(!verify_tx_record_auxiliary_zstd(&missing));
+
+    let mut extra = gc_rec.clone();
+    extra.goal_statements_zstd.push(z_a.clone());
+    assert!(!verify_tx_record_auxiliary_zstd(&extra));
+
+    // 2. Valid 0x22 GoalDecompose PASS record with 2 subgoals
+    let bridge = b"theorem bridge : True := trivial\n";
+    let sub1 = b"def Sub1 : Prop := True\n";
+    let sub2 = b"def Sub2 : Prop := True\n";
+    let z_sub1 = encode_wire_zstd(sub1).unwrap();
+    let z_sub2 = encode_wire_zstd(sub2).unwrap();
+
+    let mut dec_rec = dummy_tx_record(11);
+    dec_rec.tx_header.payload_head = TxPayloadHead::GoalDecompose {
+        parent_goal_id: "G_i7_node".into(),
+        foundation: "mathlib-v4.36.0".into(),
+        bridge_weight_bps: 2_000,
+        subgoals: vec![
+            SubgoalHeadSpec {
+                goal_id: "G_sub1".into(),
+                weight_bps: 4_000,
+            },
+            SubgoalHeadSpec {
+                goal_id: "G_sub2".into(),
+                weight_bps: 4_000,
+            },
+        ],
+        sincerity_deposit_lemma: 1_000_000,
+        compute_units: 1,
+        priority_tip_lemma: 0,
+        deps_lock: BTreeMap::new(),
+        content_manifest: vec![
+            ContentBlobRef {
+                role: 3,
+                cid: sha256(bridge),
+                raw_bytes: bridge.len() as u32,
+                chunk_root: chunk_root(bridge).unwrap(),
+            },
+            ContentBlobRef {
+                role: 4,
+                cid: sha256(sub1),
+                raw_bytes: sub1.len() as u32,
+                chunk_root: chunk_root(sub1).unwrap(),
+            },
+            ContentBlobRef {
+                role: 4,
+                cid: sha256(sub2),
+                raw_bytes: sub2.len() as u32,
+                chunk_root: chunk_root(sub2).unwrap(),
+            },
+        ],
+    };
+    dec_rec.outcome_cert.outcome.tx_cid = dec_rec.tx_header.tx_cid();
+    dec_rec.goal_statements_zstd = vec![z_sub1.clone(), z_sub2.clone()];
+    assert!(verify_tx_record_auxiliary_zstd(&dec_rec));
+
+    // Swapping subgoal statements breaks content_cid match -> REJECTED!
+    let mut swapped = dec_rec.clone();
+    swapped.goal_statements_zstd = vec![z_sub2, z_sub1.clone()];
+    assert!(!verify_tx_record_auxiliary_zstd(&swapped));
+
+    // Tampering subgoal[1] -> REJECTED!
+    let mut bad_sub = dec_rec.clone();
+    bad_sub.goal_statements_zstd = vec![z_sub1, z_tampered];
+    assert!(!verify_tx_record_auxiliary_zstd(&bad_sub));
+
+    // 3. Non-goal-creating tx (ProofSubmit) or REJECT carrying non-empty goal_statements_zstd -> REJECTED!
+    let mut ps_rec = dummy_tx_record(12);
+    ps_rec.goal_statements_zstd = vec![z_a.clone()];
+    assert!(!verify_tx_record_auxiliary_zstd(&ps_rec));
+
+    let mut rej_rec = gc_rec;
+    rej_rec.outcome_cert.outcome.verdict_kind = CommitteeOutcome::VERDICT_REJECT;
+    rej_rec.outcome_cert.outcome.reject_kind = CommitteeOutcome::REJECT_TYPE_ERROR;
+    assert!(!verify_tx_record_auxiliary_zstd(&rej_rec));
+    rej_rec.goal_statements_zstd.clear();
+    assert!(verify_tx_record_auxiliary_zstd(&rej_rec));
+}

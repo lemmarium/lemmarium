@@ -91,8 +91,45 @@ impl SqliteChainStore {
         base_params: ProtocolParams,
         lips: LipRegistry,
     ) -> Result<Self, StorageError> {
+        let path = path.as_ref();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+                && !parent.exists()
+            {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| StorageError::Protocol(format!("create db parent dir: {e}")))?;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+        }
         let conn = Connection::open(path)?;
-        Self::setup_connection(conn, genesis, goals, base_params, lips)
+        #[cfg(unix)]
+        Self::restrict_sqlite_file_permissions(path);
+        let store = Self::setup_connection(conn, genesis, goals, base_params, lips)?;
+        #[cfg(unix)]
+        Self::restrict_sqlite_file_permissions(path);
+        Ok(store)
+    }
+
+    #[cfg(unix)]
+    fn restrict_sqlite_file_permissions(db_path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let mode_0600 = std::fs::Permissions::from_mode(0o600);
+        let mut wal_os = db_path.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        let mut shm_os = db_path.as_os_str().to_os_string();
+        shm_os.push("-shm");
+        for p in [
+            db_path.to_path_buf(),
+            std::path::PathBuf::from(wal_os),
+            std::path::PathBuf::from(shm_os),
+        ] {
+            if std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file()) {
+                let _ = std::fs::set_permissions(&p, mode_0600.clone());
+            }
+        }
     }
 
     /// Open an in-memory SQLite DB (`:memory:`) with the exact same schema & ACID transactions.

@@ -464,3 +464,97 @@ fn prometheus_metrics_exposition_renders_expected_gauges_and_counters() {
     assert!(body.contains("# TYPE lemmarium_chain_height gauge\n"));
     assert!(body.contains("# TYPE lemmarium_blocks_committed_total counter\n"));
 }
+
+#[test]
+fn i3_trusted_proxy_real_ip_and_loopback_conn_limits() {
+    use std::net::{IpAddr, Ipv6Addr};
+
+    let loopback_v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let loopback_v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    let direct_public = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
+
+    // 1. Non-loopback TCP peer MUST ignore proxy headers completely (anti-spoofing)
+    let mut spoofed = HeaderMap::new();
+    spoofed.insert("cf-connecting-ip", HeaderValue::from_static("203.0.113.5"));
+    spoofed.insert(
+        "x-forwarded-for",
+        HeaderValue::from_static("10.0.0.1, 203.0.113.9"),
+    );
+    assert_eq!(resolve_client_ip(direct_public, &spoofed), direct_public);
+
+    // 2. Loopback TCP peer prefers valid `cf-connecting-ip` over `x-forwarded-for`
+    assert_eq!(
+        resolve_client_ip(loopback_v4, &spoofed),
+        IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5))
+    );
+    assert_eq!(
+        resolve_client_ip(loopback_v6, &spoofed),
+        IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5))
+    );
+
+    // 3. Without valid `cf-connecting-ip`, loopback peer uses the rightmost valid `x-forwarded-for`
+    let mut xff_only = HeaderMap::new();
+    xff_only.insert("cf-connecting-ip", HeaderValue::from_static("not-an-ip"));
+    xff_only.append(
+        "x-forwarded-for",
+        HeaderValue::from_static("192.0.2.1, 192.0.2.2"),
+    );
+    xff_only.append("x-forwarded-for", HeaderValue::from_static("203.0.113.42"));
+    assert_eq!(
+        resolve_client_ip(loopback_v4, &xff_only),
+        IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42))
+    );
+
+    // 4. Loopback TCP peer with no valid proxy headers falls back to loopback TCP IP
+    assert_eq!(resolve_client_ip(loopback_v4, &HeaderMap::new()), loopback_v4);
+
+    // 5. ConnTracker TCP accept (`try_acquire`): non-loopback capped at MAX_PER_IP_RPC_CONNS,
+    //    while loopback proxy allows > MAX_PER_IP_RPC_CONNS up to MAX_GLOBAL_RPC_CONNS!
+    let tcp_tracker = ConnTracker::new(64, MAX_PER_IP_RPC_CONNS);
+    let mut direct_guards = Vec::new();
+    for _ in 0..MAX_PER_IP_RPC_CONNS {
+        direct_guards.push(
+            tcp_tracker
+                .try_acquire(direct_public)
+                .expect("direct peer within per-IP cap"),
+        );
+    }
+    assert!(
+        tcp_tracker.try_acquire(direct_public).is_none(),
+        "direct non-loopback peer MUST be capped at MAX_PER_IP_RPC_CONNS"
+    );
+    drop(direct_guards);
+
+    let mut proxy_guards = Vec::new();
+    for _ in 0..(MAX_PER_IP_RPC_CONNS * 2) {
+        proxy_guards.push(
+            tcp_tracker
+                .try_acquire(loopback_v4)
+                .expect("loopback proxy MUST NOT be capped at 16 connections"),
+        );
+    }
+    drop(proxy_guards);
+
+    // 6. Per-real-client-IP tracker (`try_acquire_per_client`) strictly enforces MAX_PER_IP_RPC_CONNS
+    //    per resolved client IP while allowing distinct clients concurrently!
+    let client_tracker = ConnTracker::new(64, MAX_PER_IP_RPC_CONNS);
+    let client_a = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
+    let client_b = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 11));
+    let mut a_guards = Vec::new();
+    for _ in 0..MAX_PER_IP_RPC_CONNS {
+        a_guards.push(
+            client_tracker
+                .try_acquire_per_client(client_a)
+                .expect("client_a within per-client cap"),
+        );
+    }
+    assert!(
+        client_tracker.try_acquire_per_client(client_a).is_none(),
+        "single real client IP behind proxy MUST be capped at MAX_PER_IP_RPC_CONNS"
+    );
+    assert!(
+        client_tracker.try_acquire_per_client(client_b).is_some(),
+        "distinct proxied client IP must still be admitted"
+    );
+    drop(a_guards);
+}

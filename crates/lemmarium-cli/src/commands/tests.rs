@@ -701,26 +701,28 @@ fn r2c01_stub_trust_anchor_fails_closed_without_anchor_and_forbids_override_on_p
     assert!(check_stub_trust_anchor(Network::Testnet, 10, false, false, false, false).is_err());
     assert!(check_stub_trust_anchor(Network::Devnet, 10, false, false, false, false).is_err());
 
-    // `--allow-unanchored-devnet` is STRICTLY FORBIDDEN on Mainnet and Testnet!
+    // `--allow-unanchored-devnet` is STRICTLY FORBIDDEN on Mainnet and Testnet (even with `--peer-rpc`)!
     assert!(check_stub_trust_anchor(Network::Mainnet, 10, false, false, false, true).is_err());
     assert!(check_stub_trust_anchor(Network::Testnet, 10, false, false, false, true).is_err());
+    assert!(check_stub_trust_anchor(Network::Mainnet, 10, false, false, true, true).is_err());
     assert_eq!(
         check_stub_trust_anchor(Network::Devnet, 10, false, false, false, true).unwrap(),
-        "unanchored_devnet_override"
+        ("unanchored_devnet_override", false)
     );
 
-    // Any cryptographic trust anchor succeeds on Mainnet!
+    // Cryptographic trust anchors (`catalog_finality_quorum` / `catalog_header_hash`) return `anchored = true`!
     assert_eq!(
         check_stub_trust_anchor(Network::Mainnet, 10, true, false, false, false).unwrap(),
-        "catalog_finality_quorum"
+        ("catalog_finality_quorum", true)
     );
     assert_eq!(
         check_stub_trust_anchor(Network::Mainnet, 10, false, true, false, false).unwrap(),
-        "catalog_header_hash"
+        ("catalog_header_hash", true)
     );
+    // I8: Unauthenticated `--peer-rpc` header match without finality quorum / catalog is NOT cryptographically anchored!
     assert_eq!(
         check_stub_trust_anchor(Network::Mainnet, 10, false, false, true, false).unwrap(),
-        "peer_rpc_header_crosscheck"
+        ("peer_rpc_unverified_crosscheck", false)
     );
 }
 
@@ -885,7 +887,9 @@ async fn r2c01_stub_verify_peer_rpc_crosschecks_header_hash_and_stubs_merkle_roo
         "expected peer header mismatch rejection, got: {err}"
     );
 
-    // 3. Matching --peer-rpc SUCCEEDS with peer_header_matched=true!
+    // 3. I8: Matching `--peer-rpc` WITHOUT `--catalog` / finality quorum verification MUST NOT mark
+    //    `verified: true` — it records `peer_header_matched: true`, `cryptographically_anchored: false`,
+    //    `verified: false`, and an explicit `trust_warning`!
     let ok = run_light_stub_verification(
         &primary,
         &StubQueryKey::TxCid(tx_cid),
@@ -899,9 +903,18 @@ async fn r2c01_stub_verify_peer_rpc_crosschecks_header_hash_and_stubs_merkle_roo
     )
     .await
     .unwrap();
-    assert_eq!(ok["verified"], true);
+    assert_eq!(ok["verified"], false);
+    assert_eq!(ok["cryptographically_anchored"], false);
+    assert_eq!(ok["finality_quorum_verified"], false);
     assert_eq!(ok["peer_header_matched"], true);
-    assert_eq!(ok["trust_anchor"], "peer_rpc_header_crosscheck");
+    assert_eq!(ok["trust_anchor"], "peer_rpc_unverified_crosscheck");
+    assert!(
+        ok["trust_warning"]
+            .as_str()
+            .unwrap()
+            .contains("finality quorum"),
+        "expected trust_warning explaining unverified finality quorum, got: {ok}"
+    );
 }
 
 #[tokio::test]
@@ -1534,4 +1547,120 @@ fn balance_output_compacts_cached_mldsa44_pubkey_by_default_and_formats_qed() {
         full["auth_pubkey_opt"]["bytes_hex"].as_str().unwrap().len(),
         2624
     );
+}
+
+#[tokio::test]
+async fn n4_submit_proof_rejects_static_escapes_and_oversized_source_before_touching_network() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use lemmarium_protocol::types::MAX_BLOB_RAW_BYTES;
+
+    use crate::wallet::WalletKeystore;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "lemmarium_cli_n4_submit_proof_{}_{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&tmp_dir).unwrap();
+
+    let wallet_path = tmp_dir.join("wallet.json");
+    let (ks, kp) = WalletKeystore::generate("ed25519", Some([0x59; 32])).unwrap();
+    ks.save_restricted(&wallet_path).unwrap();
+    let mod_name = format!("U_{}.N4Test", hex::encode(&kp.wallet_id()[..8]));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let touched_network = Arc::new(AtomicBool::new(false));
+    let touched_srv = Arc::clone(&touched_network);
+    let srv_handle = tokio::spawn(async move {
+        if let Ok((_stream, _)) = listener.accept().await {
+            touched_srv.store(true, Ordering::SeqCst);
+        }
+    });
+
+    // 1. Static escape token (`sorry`) MUST fail closed locally BEFORE touching the network!
+    let escape_file = tmp_dir.join("escape.lean");
+    fs::write(
+        &escape_file,
+        "module\npublic theorem bad : False := by\n  sorry\n",
+    )
+    .unwrap();
+    let err = execute(Commands::SubmitProof {
+        rpc: format!("http://{addr}"),
+        key: Some(wallet_path.clone()),
+        module: mod_name.clone(),
+        file: escape_file,
+        foundation: Some("mathlib-v4.36.0".into()),
+        cu: Some(1),
+        tip: 0,
+        deps: vec![],
+        goal_id: None,
+        target_decl: None,
+        commit_salt: None,
+        preflight_only: false,
+        wait: false,
+        network: None,
+        genesis_hash: None,
+        catalog: None,
+        peer_rpc: None,
+        allow_unanchored_devnet: true,
+    })
+    .await
+    .unwrap_err();
+    assert!(
+        err.contains("static escape preflight failed"),
+        "expected static escape preflight rejection, got: {err}"
+    );
+    assert!(
+        !touched_network.load(Ordering::SeqCst),
+        "submit-proof MUST NOT touch the network when static escape preflight fails"
+    );
+
+    // 2. Oversized canonical source (> MAX_BLOB_RAW_BYTES) MUST fail closed locally BEFORE touching the network!
+    let oversized_file = tmp_dir.join("oversized.lean");
+    let line = "public theorem ok : True := trivial\n";
+    let repeat_cnt = (MAX_BLOB_RAW_BYTES as usize / line.len()) + 16;
+    let mut big_src = String::from("module\n");
+    for _ in 0..repeat_cnt {
+        big_src.push_str(line);
+    }
+    fs::write(&oversized_file, big_src).unwrap();
+    let err = execute(Commands::SubmitProof {
+        rpc: format!("http://{addr}"),
+        key: Some(wallet_path),
+        module: mod_name,
+        file: oversized_file,
+        foundation: Some("mathlib-v4.36.0".into()),
+        cu: Some(1),
+        tip: 0,
+        deps: vec![],
+        goal_id: None,
+        target_decl: None,
+        commit_salt: None,
+        preflight_only: false,
+        wait: false,
+        network: None,
+        genesis_hash: None,
+        catalog: None,
+        peer_rpc: None,
+        allow_unanchored_devnet: true,
+    })
+    .await
+    .unwrap_err();
+    assert!(
+        err.contains("outside 1..="),
+        "expected oversized source rejection, got: {err}"
+    );
+    assert!(
+        !touched_network.load(Ordering::SeqCst),
+        "submit-proof MUST NOT touch the network when source exceeds MAX_BLOB_RAW_BYTES"
+    );
+
+    srv_handle.abort();
+    let _ = fs::remove_dir_all(&tmp_dir);
 }
