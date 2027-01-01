@@ -27,7 +27,7 @@ use crate::{attach_services, run_event_loop};
 use super::Cli;
 use super::config::{NodeConfigFile, NodeHomeLayout, merge_cli_and_file_config, resolve_home_dir};
 
-/// Hidden internal subcommand arguments for `lemmarium-node cluster` (`scripts/wsl_netns_*wan_stress.sh`).
+/// Hidden internal subcommand arguments for `lemmarium-node cluster` (local netns WAN stress harness).
 #[derive(Args, Debug, Clone)]
 pub(crate) struct ClusterArgs {
     /// Path to deterministic `cluster.json` topology file

@@ -191,8 +191,8 @@ lemmarium-cli stub --module "U_${WALLET_PREFIX}.MyProof" --catalog "$CATALOG" --
 
 ## Cold-Path Pointers (Read Only When Needed)
 
-- **Create / Sponsor / Decompose Goals (`0x20` / `0x21` / `0x22`)**: `lemmarium-cli goal-create --help`, `goal-sponsor --help`, `goal-decompose --help`, or see `deploy/RESEARCHER-QUICKSTART.md` §5.2–5.3.
-- **Heal Tainted / Revoked Upstream Lemma (`0x03 PROOF_PATCH`)**: `lemmarium-cli check --mode proof-patch --patch-target <ROOT_TX_CID> --local --strict` → `lemmarium-cli submit-patch`; see `deploy/RESEARCHER-QUICKSTART.md` §5.4 and `specs/SPEC-01-PROTOCOL.md` §4.3.
-- **Challenge Unsound Proof (`0x02 PROOF_CHALLENGE`)**: `lemmarium-cli proof-challenge --kind <unsound-reverify|axiom-violation|counterexample|soundness-witness|wrongful-reject> --target-tx-cid <TX_CID> --wait`; see `deploy/RESEARCHER-QUICKSTART.md` §5.5.
+- **Create / Sponsor / Decompose Goals (`0x20` / `0x21` / `0x22`)**: `lemmarium-cli goal-create --help`, `goal-sponsor --help`, `goal-decompose --help`, or see `site/src/content/03-researcher-guide.md`.
+- **Heal Tainted / Revoked Upstream Lemma (`0x03 PROOF_PATCH`)**: `lemmarium-cli check --mode proof-patch --patch-target <ROOT_TX_CID> --local --strict` → `lemmarium-cli submit-patch`; see `site/src/content/03-researcher-guide.md` and `specs/SPEC-01-PROTOCOL.md` §4.3.
+- **Challenge Unsound Proof (`0x02 PROOF_CHALLENGE`)**: `lemmarium-cli proof-challenge --kind <unsound-reverify|axiom-violation|counterexample|soundness-witness|wrongful-reject> --target-tx-cid <TX_CID> --wait`; see `site/src/content/03-researcher-guide.md`.
 - **Fetch Verified Archival Source (`lmr_getSource`)**: `lemmarium-cli source <TX_CID> <BLOB_IDX> --out source.lean`.
 - **Full CLI Flags & RPC Spec**: `crates/lemmarium-cli/src/main.rs` and `specs/SPEC-05-RPC-AND-CLIENT.md`.

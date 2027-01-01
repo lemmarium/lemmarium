@@ -75,7 +75,7 @@ pub(crate) enum NodeCommand {
     Doctor(doctor::DoctorArgs),
     /// Generate or inspect persistent `0600` `<home>/keys/node.key.json` and export public ceremony descriptor
     Keygen(keygen::KeygenArgs),
-    /// Internal multi-process WAN cluster benchmark runner (`scripts/wsl_netns_*wan_stress.sh`)
+    /// Internal multi-process WAN cluster benchmark runner (local netns WAN stress harness)
     #[command(hide = true)]
     Cluster(cluster::ClusterArgs),
 }

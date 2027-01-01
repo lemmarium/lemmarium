@@ -49,9 +49,12 @@ jobs:
           cp target/release/lemmarium-node target/release/lemmarium-cli target/release/lemmascan "${NODE_STAGE}/bin/"
           chmod 0755 "${NODE_STAGE}/bin/"*
           cp -a harness "${NODE_STAGE}/harness"
-          rm -rf "${NODE_STAGE}/harness/build" "${NODE_STAGE}/harness/.lake"
+          rm -rf "${NODE_STAGE}/harness/build" "${NODE_STAGE}/harness/.lake" "${NODE_STAGE}/harness/tests"
           find "${NODE_STAGE}/harness" -type d -name '__pycache__' -exec rm -rf {} + 2>/dev/null || true
-          cp -a deploy "${NODE_STAGE}/deploy"
+          mkdir -p "${NODE_STAGE}/deploy/systemd" "${NODE_STAGE}/deploy/scripts"
+          cp deploy/systemd/lemmarium-node.service deploy/systemd/lemmarium-node-user.service "${NODE_STAGE}/deploy/systemd/"
+          cp deploy/scripts/healthcheck.sh "${NODE_STAGE}/deploy/scripts/"
+          chmod 0755 "${NODE_STAGE}/deploy/scripts/healthcheck.sh"
           tar --use-compress-program="zstd -T0 -19" -cf "dist/lemmarium-node-${TAG}-x86_64-linux.tar.zst" "${NODE_STAGE}"
 
           # 2. Standalone coordinator genesis & ceremony tool (`lemmarium-genesis`)
@@ -67,7 +70,7 @@ jobs:
           cp target/release/lemmarium-cli "${CLI_STAGE}/lemmarium-cli"
           chmod 0755 "${CLI_STAGE}/lemmarium-cli"
           cp -a harness "${CLI_STAGE}/harness"
-          rm -rf "${CLI_STAGE}/harness/build" "${CLI_STAGE}/harness/.lake"
+          rm -rf "${CLI_STAGE}/harness/build" "${CLI_STAGE}/harness/.lake" "${CLI_STAGE}/harness/tests"
           find "${CLI_STAGE}/harness" -type d -name '__pycache__' -exec rm -rf {} + 2>/dev/null || true
           tar -czf "dist/lemmarium-cli-${TAG}-x86_64-linux.tar.gz" "${CLI_STAGE}"
 

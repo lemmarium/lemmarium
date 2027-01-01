@@ -49,7 +49,7 @@ lemmascan --init-config /etc/lemmarium/lemmascan.json
 lemmascan --config /etc/lemmarium/lemmascan.json --enable-devnet-faucet
 ```
 
-> 生产环境可直接参考 `deploy/systemd/lemmascan.service`、`deploy/systemd/lemmascan.json.example`、`deploy/systemd/lemmascan.env.example` 与 `deploy/caddy/Caddyfile.example` 配置自动签发 HTTPS 证书与反代。
+> 生产环境可直接参考 `deploy/systemd/lemmascan.service` 与 `deploy/caddy/Caddyfile.example` 配置自动签发 HTTPS 证书与反代（配置文件由上方的 `lemmascan --init-config` 直接生成）。
 > **安全保障**：`--enable-devnet-faucet` 会在启动与调用时校验上游链身份，非 `devnet` 网络将被协议级拒绝。
 
 ### 核心 REST API 端点一览（`/api/v1/*`）
