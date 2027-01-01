@@ -16,6 +16,12 @@
 | **AI Agent 开发者** | [Agent Skills 接入指南](#/skills) | 一键把 `lemmarium-cli` 与 `lemmarium-operator` 两套模块化 `SKILL.md` 挂载到 Claude Code / Codex / Cursor / OpenClaw |
 | **协议研究者 / 审计者** | [技术白皮书](#/whitepaper) · [规范与形式化验证索引](#/specs) | 深入阅读完整数学公式推导、`SPEC-01..05` 规范、锁定黄金向量与 97 条 0-sorry Lean 4.36.0 形式化证明 |
 
+### 实时公共 Devnet 入口（开箱即体验）
+
+- **公共 RPC / WebSocket**：`https://devnet-api.lemmarium.org`（`lemmarium-cli` 默认内置，无需手配 `--rpc`）
+- **LemmaScan 区块链浏览器**：[lemmarium.github.io/lemmascan-web](https://lemmarium.github.io/lemmascan-web/)（默认直连 `https://devnet-scan.lemmarium.org`，可浏览实时区块、92 道官方悬赏题与节点名册）
+- **创世包与 Mathlib 镜像（R2）**：`https://r2.lemmarium.org/networks/devnet/` · `https://r2.lemmarium.org/mathlib/v4.36.0/`
+
 ---
 
 ## 六大核心原语一览

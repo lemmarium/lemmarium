@@ -13,7 +13,13 @@
 
 ---
 
-## 设计原则：热路径精简 + 冷路径指针
+## 设计原则：四层渐进加载（`Skill → Doc → Spec → Source`）
+
+为了兼顾人类读者（简洁操作手册）与 AI Agent（低 Token 精准执行），整个文档体系按四层严格分层：
+
+```text
+Skill (SKILL.md 高频热路径与铁律) ──▶ Doc (本站简明操作手册) ──▶ Spec (SPEC-01..05 权威规范) ──▶ Source (Rust / Lean 源码)
+```
 
 1. **热路径自包含（90% 高频动作直接照抄执行）**：不让 Agent 每次查半天代码才知道 `--catalog`、`--local --strict`、`admin sign-register` 怎么拼，所有核心命令与参数均与 Rust `clap` 源码 100% 对齐。
 2. **铁律置顶（Hard Rules First）**：把最容易烧费或导致灾难的红线放在文件最顶部（例如“严禁未经 `check --local --strict` 直接上链”、“严禁两台机器共用同一份 `node.key.json` 触发双签罚没”、“严禁在公网验证节点存放 `wallet.json` 私钥”）。

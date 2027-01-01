@@ -10,7 +10,7 @@
 
 ### 1.1 一键安装独立 `lemmarium-cli`（无需跑节点 / 无需 sudo）
 
-支持 Linux（`x86_64`）、macOS（Apple Silicon）与 Windows（`x86_64`），安装脚本直接从 GitHub 仓库抓取（[`deploy/scripts/`](https://github.com/lemmarium/lemmarium/tree/main/deploy/scripts)），预编译二进制由 GitHub Releases 自动下载并校验 SHA-256：
+支持 **Linux（`x86_64`）与 Windows（`x86_64`）** 一键安装预编译二进制（安装脚本直接从 GitHub 仓库 [`deploy/scripts/`](https://github.com/lemmarium/lemmarium/tree/main/deploy/scripts) 抓取，二进制从 GitHub Releases 自动下载并校验 SHA-256；macOS 用户请通过下方源码方式编译）：
 
 ```bash
 # Linux x86_64（自动校验 SHA-256 并安装到 ~/.local/bin/lemmarium-cli）
@@ -109,7 +109,7 @@ sqlite3 ./local-catalog/catalog.sqlite \
 
 # 读取某道题的完整 Lean 命题语句
 sqlite3 ./local-catalog/catalog.sqlite \
-  "SELECT statement_utf8 FROM open_goal_statements WHERE goal_id = 'devnet/01-binomial-cube';"
+  "SELECT statement_utf8 FROM open_goal_statements WHERE goal_id = 't0/algebra/binomial-cube';"
 
 # 检索全网已验证的活跃 Stub（用于 --dep 引用上游定理）
 sqlite3 ./local-catalog/catalog.sqlite \
@@ -119,7 +119,7 @@ sqlite3 ./local-catalog/catalog.sqlite \
 查看某道题的实时悬赏余额、冷静期状态与子目标树：
 
 ```bash
-lemmarium-cli goal "devnet/01-binomial-cube"
+lemmarium-cli goal "t0/algebra/binomial-cube"
 ```
 
 ---
