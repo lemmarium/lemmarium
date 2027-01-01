@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
+if [ -z "${BASH_VERSION:-}" ]; then
+  echo "ERROR: please pipe this installer to 'bash' (not 'sh'), e.g.:" >&2
+  echo "  curl -sSfL https://raw.githubusercontent.com/lemmarium/lemmarium/main/deploy/scripts/install-cli.sh | bash" >&2
+  exit 1
+fi
 set -euo pipefail
 
 # Lemmarium Standalone CLI Installer for Linux x86_64 (Researchers / AI Provers)
 #
 # Usage:
-#   curl -sSfL https://raw.githubusercontent.com/lemmarium/lemmarium/main/deploy/scripts/install-cli.sh | sh
-#   curl -sSfL https://raw.githubusercontent.com/lemmarium/lemmarium/main/deploy/scripts/install-cli.sh | sh -s -- --with-foundation
-#   curl -sSfL https://raw.githubusercontent.com/lemmarium/lemmarium/main/deploy/scripts/install-cli.sh | sh -s -- --version v1.0.0-rc.17
+#   curl -sSfL https://raw.githubusercontent.com/lemmarium/lemmarium/main/deploy/scripts/install-cli.sh | bash
+#   curl -sSfL https://raw.githubusercontent.com/lemmarium/lemmarium/main/deploy/scripts/install-cli.sh | bash -s -- --with-foundation
+#   curl -sSfL https://raw.githubusercontent.com/lemmarium/lemmarium/main/deploy/scripts/install-cli.sh | bash -s -- --version v1.0.0-rc.17
 #
 # Installs ONLY `lemmarium-cli` (no validator daemon, no systemd, no root/sudo required).
 # For Linux x86_64 validator / Archive DA nodes, use `install-node.sh` instead.

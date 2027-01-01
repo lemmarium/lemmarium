@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+if [ -z "${BASH_VERSION:-}" ]; then
+  echo "ERROR: please pipe this installer to 'bash' (not 'sh'), e.g.:" >&2
+  echo "  curl -sSfL https://raw.githubusercontent.com/lemmarium/lemmarium/main/deploy/scripts/install-node.sh | sudo bash" >&2
+  exit 1
+fi
 set -euo pipefail
 
 # Lemmarium Shared Read-Only Runtime & Binary Installer for Linux x86_64
@@ -18,10 +23,10 @@ set -euo pipefail
 #
 # Usage:
 #   # Production VPS / Ubuntu 26.04 LTS KVM (system-wide install, recommended):
-#   curl -sSfL https://raw.githubusercontent.com/lemmarium/lemmarium/main/deploy/scripts/install-node.sh | sudo sh
+#   curl -sSfL https://raw.githubusercontent.com/lemmarium/lemmarium/main/deploy/scripts/install-node.sh | sudo bash
 #
 #   # Rootless / WSL2 user-mode install:
-#   curl -sSfL https://raw.githubusercontent.com/lemmarium/lemmarium/main/deploy/scripts/install-node.sh | sh
+#   curl -sSfL https://raw.githubusercontent.com/lemmarium/lemmarium/main/deploy/scripts/install-node.sh | bash
 #
 #   # Install from a local source checkout (after `cargo build --release --locked`):
 #   sudo bash deploy/scripts/install-node.sh --from-source .

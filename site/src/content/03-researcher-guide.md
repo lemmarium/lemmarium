@@ -13,11 +13,11 @@
 支持 Linux（`x86_64`）、macOS（Apple Silicon）与 Windows（`x86_64`），安装脚本直接从 GitHub 仓库抓取（[`deploy/scripts/`](https://github.com/lemmarium/lemmarium/tree/main/deploy/scripts)），预编译二进制由 GitHub Releases 自动下载并校验 SHA-256：
 
 ```bash
-# Linux / macOS（自动校验 SHA-256 并安装到 ~/.local/bin/lemmarium-cli）
-curl -sSfL https://raw.githubusercontent.com/lemmarium/lemmarium/main/deploy/scripts/install-cli.sh | sh
+# Linux x86_64（自动校验 SHA-256 并安装到 ~/.local/bin/lemmarium-cli）
+curl -sSfL https://raw.githubusercontent.com/lemmarium/lemmarium/main/deploy/scripts/install-cli.sh | bash
 
 # Linux x86_64 若想顺带一键装好 471.8 MiB Mathlib 本地验真底座（供 check --local 使用）：
-curl -sSfL https://raw.githubusercontent.com/lemmarium/lemmarium/main/deploy/scripts/install-cli.sh | sh -s -- --with-foundation
+curl -sSfL https://raw.githubusercontent.com/lemmarium/lemmarium/main/deploy/scripts/install-cli.sh | bash -s -- --with-foundation
 ```
 
 ```powershell

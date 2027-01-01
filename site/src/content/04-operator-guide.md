@@ -29,10 +29,10 @@
 
 ```bash
 # 生产服务器系统级安装：仅装只读二进制 (/usr/local/bin) 与共享验证底座 (/opt/lemmarium/{lean-v4.36.0, harness, foundation}) + systemd 模板
-curl -sSfL https://raw.githubusercontent.com/lemmarium/lemmarium/main/deploy/scripts/install-node.sh | sudo sh
+curl -sSfL https://raw.githubusercontent.com/lemmarium/lemmarium/main/deploy/scripts/install-node.sh | sudo bash
 
 # 非 root / WSL2 用户模式（装入 ~/.local/bin 与 ~/.local/share/lemmarium-runtime/）：
-curl -sSfL https://raw.githubusercontent.com/lemmarium/lemmarium/main/deploy/scripts/install-node.sh | sh
+curl -sSfL https://raw.githubusercontent.com/lemmarium/lemmarium/main/deploy/scripts/install-node.sh | bash
 ```
 
 > **三层清晰解耦**：`install-node.sh` **只装只读软件与共享底座，绝不碰 `<home>`、不生密钥、不写 `node.json`、也不启动任何服务**。

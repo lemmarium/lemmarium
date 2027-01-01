@@ -21,7 +21,7 @@ Use this skill when acting as a **researcher, wallet user, or autonomous Lean 4.
 ## Hot Path 1: Install CLI, Wallet, Balance & Transfer
 
 > Install standalone CLI without running a node:
-> - Linux / macOS: `curl -sSfL https://raw.githubusercontent.com/lemmarium/lemmarium/main/deploy/scripts/install-cli.sh | sh` (add `-s -- --with-foundation` on Linux `x86_64` for local `check --local`)
+> - Linux `x86_64`: `curl -sSfL https://raw.githubusercontent.com/lemmarium/lemmarium/main/deploy/scripts/install-cli.sh | bash` (add `-s -- --with-foundation` for local `check --local`)
 > - Windows PowerShell: `irm https://raw.githubusercontent.com/lemmarium/lemmarium/main/deploy/scripts/install-cli.ps1 | iex`
 >
 > Defaults: current release defaults to **`devnet`** (`https://devnet-api.lemmarium.org`); switch persistently with `lemmarium-cli network mainnet` (`https://mainnet-api.lemmarium.org`), `lemmarium-cli network testnet` (`https://testnet-api.lemmarium.org`), `lemmarium-cli network devnet`, or `lemmarium-cli network local` (`http://127.0.0.1:31416`). Precedence: `--rpc` > `LEMMARIUM_RPC` > `LEMMARIUM_NETWORK` > `~/.lemmarium/config.json` > `devnet`. Wallet defaults to `LEMMARIUM_WALLET` or `~/.lemmarium/wallet.json`.
