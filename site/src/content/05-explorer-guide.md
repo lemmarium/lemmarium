@@ -38,19 +38,20 @@ curl -s http://127.0.0.1:31418/metrics \
 
 `lemmascan` 作为 Archive DA 节点的独立 Sidecar 运行：它默认通过 `127.0.0.1:31416` 订阅实时块头并索引全部区块、交易、悬赏题面、活跃存根与节点花名册到独立的 WAL SQLite（`explorer.sqlite`），并用受控内存 LRU 缓存（在 `lemmascan.json` 的 `source_cache_mb` 中配置）加速不可变源码 `lmr_getSource` 读取。
 
+`install-node.sh` 已自动将 `/usr/local/bin/lemmascan`、`/etc/systemd/system/lemmascan.service` 与 `/var/lib/lemmascan` 安装到系统空间。只需两行命令即可启动常驻 Sidecar：
+
 ```bash
-# 编译 lemmascan
-cargo build --release --locked --bin lemmascan
+# 1. 生成声明式配置文件（默认连 127.0.0.1:31416，监听 127.0.0.1:8080，数据目录 /var/lib/lemmascan）
+sudo lemmascan --init-config /etc/lemmarium/lemmascan.json
+#    （可选：Devnet 需开放网页水龙头时，将配置内 faucet.enabled 改为 true）
 
-# 生成声明式配置文件（含 source_cache_mb、rate_limit_rps、poll_interval_ms、faucet 等调优项）
-lemmascan --init-config /etc/lemmarium/lemmascan.json
-
-# 启动无头 API 服务（默认监听 127.0.0.1:8080，--rpc 默认 http://127.0.0.1:31416）
-lemmascan --config /etc/lemmarium/lemmascan.json --enable-devnet-faucet
+# 2. 启动并设置开机自启
+sudo systemctl enable --now lemmascan
+sudo journalctl -u lemmascan -f
 ```
 
-> 生产环境可直接参考 `deploy/systemd/lemmascan.service` 与 `deploy/caddy/Caddyfile.example` 配置自动签发 HTTPS 证书与反代（配置文件由上方的 `lemmascan --init-config` 直接生成）。
-> **安全保障**：`--enable-devnet-faucet` 会在启动与调用时校验上游链身份，非 `devnet` 网络将被协议级拒绝。
+> 生产环境可直接参考 `deploy/caddy/Caddyfile.example` 配置自动签发 HTTPS 证书与反代至 `devnet-scan.lemmarium.org`（源码编译方式：`cargo build --release --locked --bin lemmascan`）。
+> **安全保障**：`faucet.enabled = true` / `--enable-devnet-faucet` 会在启动与调用时校验上游链身份，非 `devnet` 网络将被协议级拒绝。
 
 ### 核心 REST API 端点一览（`/api/v1/*`）
 

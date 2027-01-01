@@ -25,11 +25,12 @@ Minimum host profile:
 - **Archive DA Node**: 4–8 cores, 8–16 GiB RAM (16 GiB recommended if co-hosting `lemmascan`), 250 GiB–1 TB+ NVMe SSD.
 
 ```bash
-# Shared read-only runtime installer ONLY: installs binaries (/usr/local/bin), Lean 4.36.0,
-# harness, R2 Stripped Mathlib v4.36.0 into `/opt/lemmarium/` (or `~/.local/share/lemmarium-runtime/`
-# for user mode), and systemd unit. NEVER touches `<home>`, generates keys, or starts a node.
+# System-wide read-only runtime installer: installs binaries (/usr/local/bin/{lemmarium-node,
+# lemmarium-cli, lemmascan}), Lean 4.36.0, harness, R2 Stripped Mathlib v4.36.0 into `/opt/lemmarium/`,
+# enables linger for `lemmarium` (cgroup v2), and installs both systemd units
+# (`/etc/systemd/system/{lemmarium-node.service, lemmascan.service}`). NEVER touches `/var/lib/lemmarium`
+# or starts any service.
 curl -sSfL https://raw.githubusercontent.com/lemmarium/lemmarium/main/deploy/scripts/install-node.sh | sudo bash
-# Rootless/WSL2 user mode: omit `sudo`.
 # Local source build alternative: `cargo build --release --locked --bin lemmarium-node --bin lemmarium-cli --bin lemmascan && sudo bash deploy/scripts/install-node.sh --from-source .`
 ```
 

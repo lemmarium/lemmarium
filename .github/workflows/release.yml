@@ -58,7 +58,7 @@ jobs:
           rm -rf "${NODE_STAGE}/harness/build" "${NODE_STAGE}/harness/.lake" "${NODE_STAGE}/harness/tests"
           find "${NODE_STAGE}/harness" -type d -name '__pycache__' -exec rm -rf {} + 2>/dev/null || true
           mkdir -p "${NODE_STAGE}/deploy/systemd" "${NODE_STAGE}/deploy/scripts"
-          cp deploy/systemd/lemmarium-node.service deploy/systemd/lemmarium-node-user.service "${NODE_STAGE}/deploy/systemd/"
+          cp deploy/systemd/lemmarium-node.service deploy/systemd/lemmascan.service "${NODE_STAGE}/deploy/systemd/"
           cp deploy/scripts/healthcheck.sh "${NODE_STAGE}/deploy/scripts/"
           chmod 0755 "${NODE_STAGE}/deploy/scripts/healthcheck.sh"
           tar --use-compress-program="zstd -T0 -19" -cf "dist/lemmarium-node-${TAG}-x86_64-linux.tar.zst" "${NODE_STAGE}"

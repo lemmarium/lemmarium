@@ -25,26 +25,25 @@
 
 ## 2. 安装只读共享运行环境（`install-node.sh`）
 
-面向 **Linux `x86_64`** 验证节点与归档节点（脚本直接从 GitHub 仓库 [`deploy/scripts/install-node.sh`](https://github.com/lemmarium/lemmarium/blob/main/deploy/scripts/install-node.sh) 抓取，二进制从 GitHub Releases 下载并校验 SHA-256）：
+面向 **Linux `x86_64`** 验证节点、归档节点与 LemmaScan Sidecar（脚本直接从 GitHub 仓库 [`deploy/scripts/install-node.sh`](https://github.com/lemmarium/lemmarium/blob/main/deploy/scripts/install-node.sh) 抓取，二进制从 GitHub Releases 下载并校验 SHA-256，统一安装至系统空间并原生适配 `systemd`）：
 
 ```bash
-# 生产服务器系统级安装：仅装只读二进制 (/usr/local/bin) 与共享验证底座 (/opt/lemmarium/{lean-v4.36.0, harness, foundation}) + systemd 模板
+# 系统级一键安装：/usr/local/bin/{lemmarium-node, lemmarium-cli, lemmascan}
+# + 共享验证底座 /opt/lemmarium/{lean-v4.36.0, harness, foundation}
+# + systemd 服务模板 /etc/systemd/system/{lemmarium-node.service, lemmascan.service}
 curl -sSfL https://raw.githubusercontent.com/lemmarium/lemmarium/main/deploy/scripts/install-node.sh | sudo bash
-
-# 非 root / WSL2 用户模式（装入 ~/.local/bin 与 ~/.local/share/lemmarium-runtime/）：
-curl -sSfL https://raw.githubusercontent.com/lemmarium/lemmarium/main/deploy/scripts/install-node.sh | bash
 ```
 
-> **三层清晰解耦**：`install-node.sh` **只装只读软件与共享底座，绝不碰 `<home>`、不生密钥、不写 `node.json`、也不启动任何服务**。
+> **三层清晰解耦**：`install-node.sh` **只装只读软件、共享底座与 `systemd` 单元，绝不碰 `/var/lib/lemmarium`、不生密钥、不写 `node.json`、也不启动任何服务**。
 > - 从源码编译的开发者，运行 `cargo build --release --locked --bin lemmarium-node --bin lemmarium-cli --bin lemmascan` 后执行 `sudo bash deploy/scripts/install-node.sh --from-source .`。
 
 ---
 
 ## 3. 初始化节点实例、体检并启动（`lemmarium-node init` + `doctor` + `systemd`）
 
-### 3.1 单命令初始化 `<home>`（`config/`、`keys/`、`data/`）
+### 3.1 单命令初始化 `/var/lib/lemmarium`（`config/`、`keys/`、`data/`）
 
-`lemmarium-node init` 创建干净的 3 目录 `<home>`（root 默认 `/var/lib/lemmarium`，非 root 默认 `~/.lemmarium/node`），自动从 `https://r2.lemmarium.org/networks/<network>/`（或本地 `--genesis-dir`）拉取并校验 `SHA256SUMS.txt` 与公开创世，生成 `<home>/config/node.json`，保留已有或新建 `0600` `<home>/keys/node.key.json`，并导出零私钥 `<home>/config/node.pub.json`（**不自动启动**）：
+`lemmarium-node init` 创建干净的 3 目录 `/var/lib/lemmarium`，自动从 `https://r2.lemmarium.org/networks/<network>/`（或本地 `--genesis-dir`）拉取并校验 `SHA256SUMS.txt` 与公开创世，生成 `config/node.json`，保留已有或新建 `0600` `keys/node.key.json`，导出零私钥 `config/node.pub.json`，并自动将属主设为 `lemmarium:lemmarium`（**不自动启动**）：
 
 ```bash
 # 加入官方 Devnet（Archive DA 节点加 --archive；主网加 --network mainnet；离线创世加 --genesis-dir ./public）
