@@ -304,9 +304,26 @@ async fn sidecar_e2e_indexes_live_archive_node_serves_cors_api_source_lru_and_de
     let base = format!("http://{api_addr}");
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
 
-    // 3. Verify CORS + /api/v1/status + /api/v1/goals + /api/v1/stubs + /api/v1/search
+    // 3. Verify CORS + tiered Cache-Control headers (strict 1h ceiling) across endpoints
+    let assert_cc = |resp: &reqwest::Response, expected: &str, label: &str| {
+        let got = resp
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert_eq!(got, expected, "unexpected Cache-Control on {label}");
+    };
+    let health_resp = http.get(format!("{base}/api/v1/health")).send().await.unwrap();
+    assert_eq!(health_resp.status(), 200);
+    assert_cc(&health_resp, "no-store", "/api/v1/health");
+
     let st_resp = http.get(format!("{base}/api/v1/status")).send().await.unwrap();
     assert_eq!(st_resp.status(), 200);
+    assert_cc(
+        &st_resp,
+        "public, max-age=5, s-maxage=10, stale-while-revalidate=15",
+        "/api/v1/status",
+    );
     assert_eq!(
         st_resp
             .headers()
@@ -325,28 +342,77 @@ async fn sidecar_e2e_indexes_live_archive_node_serves_cors_api_source_lru_and_de
     assert!(st_json["counts"]["open_goals"].as_u64().unwrap() >= 1);
     assert_eq!(st_json["counts"]["active_stubs"].as_u64().unwrap(), 1);
 
-    let goals_json: Value = http
+    let goals_resp = http
         .get(format!("{base}/api/v1/goals?status=open"))
         .send()
         .await
-        .unwrap()
-        .json()
-        .await
         .unwrap();
+    assert_cc(
+        &goals_resp,
+        "public, max-age=15, s-maxage=60, stale-while-revalidate=60",
+        "/api/v1/goals",
+    );
+    let goals_json: Value = goals_resp.json().await.unwrap();
     assert!(goals_json["goals"]
         .as_array()
         .unwrap()
         .iter()
         .any(|g| g["goal_id"] == "devnet/welcome"));
 
-    let stubs_json: Value = http
+    let goal_detail_resp = http
+        .get(format!("{base}/api/v1/goals/devnet/welcome"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(goal_detail_resp.status(), 200);
+    assert_cc(
+        &goal_detail_resp,
+        "public, max-age=10, s-maxage=30, stale-while-revalidate=30",
+        "/api/v1/goals/{id}",
+    );
+
+    let missing_blk_resp = http
+        .get(format!("{base}/api/v1/blocks/999999999"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_blk_resp.status(), 404);
+    assert_cc(&missing_blk_resp, "no-store", "404 /api/v1/blocks/{h}");
+
+    let acct_resp = http
+        .get(format!(
+            "{base}/api/v1/account/{}",
+            hex::encode(user_kp.wallet_id())
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(acct_resp.status(), 200);
+    assert_cc(&acct_resp, "public, max-age=2, s-maxage=5", "/api/v1/account");
+
+    let fees_resp = http
+        .get(format!("{base}/api/v1/metrics/fees"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fees_resp.status(), 200);
+    assert_cc(
+        &fees_resp,
+        "public, max-age=15, s-maxage=60, stale-while-revalidate=60",
+        "/api/v1/metrics/fees",
+    );
+
+    let stubs_resp = http
         .get(format!("{base}/api/v1/stubs?status=active"))
         .send()
         .await
-        .unwrap()
-        .json()
-        .await
         .unwrap();
+    assert_cc(
+        &stubs_resp,
+        "public, max-age=15, s-maxage=60, stale-while-revalidate=60",
+        "/api/v1/stubs",
+    );
+    let stubs_json: Value = stubs_resp.json().await.unwrap();
     let stubs_arr = stubs_json["stubs"].as_array().unwrap();
     assert!(stubs_arr.iter().any(|s| s["orig_tx_cid"] == prf_cid));
     assert!(
@@ -399,14 +465,13 @@ async fn sidecar_e2e_indexes_live_archive_node_serves_cors_api_source_lru_and_de
         .unwrap();
     assert_eq!(st_after_goal["counts"]["active_stubs"].as_u64().unwrap(), 1);
 
-    let search_json: Value = http
+    let search_resp = http
         .get(format!("{base}/api/v1/search?q=welcome"))
         .send()
         .await
-        .unwrap()
-        .json()
-        .await
         .unwrap();
+    assert_cc(&search_resp, "public, max-age=10, s-maxage=15", "/api/v1/search");
+    let search_json: Value = search_resp.json().await.unwrap();
     assert!(!search_json["goals"].as_array().unwrap().is_empty());
 
     // 3b. Verify list_txs / block txs omit heavy `summary` (PQ sigs) by default, opt-in works,
@@ -441,14 +506,17 @@ async fn sidecar_e2e_indexes_live_archive_node_serves_cors_api_source_lru_and_de
             .all(|t| t.get("summary").is_some()),
         "include_summary=true must preserve summary"
     );
-    let tx_detail: Value = http
+    let tx_detail_resp = http
         .get(format!("{base}/api/v1/tx/{prf_cid}"))
         .send()
         .await
-        .unwrap()
-        .json()
-        .await
         .unwrap();
+    assert_cc(
+        &tx_detail_resp,
+        "public, max-age=5, s-maxage=10, stale-while-revalidate=20",
+        "/api/v1/tx/{cid}",
+    );
+    let tx_detail: Value = tx_detail_resp.json().await.unwrap();
     assert!(tx_detail["indexed"]["summary"].is_object());
     assert!(
         tx_detail["live"].get("execution_record_opt").is_none(),
@@ -456,14 +524,17 @@ async fn sidecar_e2e_indexes_live_archive_node_serves_cors_api_source_lru_and_de
     );
     assert!(tx_detail["live"]["status"].is_string());
     let blk_h = tx_detail["indexed"]["block_height"].as_str().unwrap();
-    let blk_detail: Value = http
+    let blk_detail_resp = http
         .get(format!("{base}/api/v1/blocks/{blk_h}"))
         .send()
         .await
-        .unwrap()
-        .json()
-        .await
         .unwrap();
+    assert_cc(
+        &blk_detail_resp,
+        "public, max-age=300, s-maxage=3600, stale-while-revalidate=60",
+        "/api/v1/blocks/{h}",
+    );
+    let blk_detail: Value = blk_detail_resp.json().await.unwrap();
     assert!(
         blk_detail["txs"]
             .as_array()
@@ -484,29 +555,35 @@ async fn sidecar_e2e_indexes_live_archive_node_serves_cors_api_source_lru_and_de
         stubs_arr.iter().all(|s| s.get("stub_lean_utf8").is_none()),
         "default /api/v1/stubs must omit stub_lean_utf8"
     );
-    let stub_detail: Value = http
+    let stub_detail_resp = http
         .get(format!("{base}/api/v1/stubs/{prf_cid}"))
         .send()
         .await
-        .unwrap()
-        .json()
-        .await
         .unwrap();
+    assert_cc(
+        &stub_detail_resp,
+        "public, max-age=10, s-maxage=30, stale-while-revalidate=30",
+        "/api/v1/stubs/{key}",
+    );
+    let stub_detail: Value = stub_detail_resp.json().await.unwrap();
     assert!(stub_detail["indexed"]["stub_lean_utf8"].is_string());
     assert!(
         stub_detail["live"]["stub_lean_utf8_opt"].is_null(),
         "indexed /api/v1/stubs/{{key}} should request include_stub=false from upstream"
     );
 
-    // 4. Verify immutable /api/v1/source LRU cache miss -> hit
-    let src1: Value = http
+    // 4. Verify /api/v1/source LRU cache miss -> hit and 1h Cache-Control ceiling
+    let src1_resp = http
         .get(format!("{base}/api/v1/source/{prf_cid}/0"))
         .send()
         .await
-        .unwrap()
-        .json()
-        .await
         .unwrap();
+    assert_cc(
+        &src1_resp,
+        "public, max-age=3600, s-maxage=3600",
+        "/api/v1/source",
+    );
+    let src1: Value = src1_resp.json().await.unwrap();
     assert_eq!(src1["cache_hit"], false);
     assert_eq!(src1["source_utf8"], lean_src);
 
@@ -544,14 +621,17 @@ async fn sidecar_e2e_indexes_live_archive_node_serves_cors_api_source_lru_and_de
             > 0
     );
 
-    let api_roster: Value = http
+    let roster_resp = http
         .get(format!("{base}/api/v1/roster"))
         .send()
         .await
-        .unwrap()
-        .json()
-        .await
         .unwrap();
+    assert_cc(
+        &roster_resp,
+        "public, max-age=5, s-maxage=10, stale-while-revalidate=15",
+        "/api/v1/roster",
+    );
+    let api_roster: Value = roster_resp.json().await.unwrap();
     let roster_arr = api_roster["roster"].as_array().unwrap();
     assert_eq!(roster_arr.len(), 1);
     assert_eq!(roster_arr[0]["node_id"], hex::encode(node.node_id()));
@@ -575,6 +655,7 @@ async fn sidecar_e2e_indexes_live_archive_node_serves_cors_api_source_lru_and_de
         .await
         .unwrap();
     assert_eq!(f1.status(), 200);
+    assert_cc(&f1, "no-store", "POST /api/v1/faucet 200");
     let f1_json: Value = f1.json().await.unwrap();
     assert_eq!(f1_json["ok"], true);
 
@@ -585,6 +666,7 @@ async fn sidecar_e2e_indexes_live_archive_node_serves_cors_api_source_lru_and_de
         .await
         .unwrap();
     assert_eq!(f2.status(), 429);
+    assert_cc(&f2, "no-store", "POST /api/v1/faucet 429");
 
     // 6. Verify live Prometheus /metrics and /health exporter on the node
     let metrics_resp = http

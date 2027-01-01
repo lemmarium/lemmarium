@@ -30,6 +30,9 @@ devnet-api.lemmarium.org {
 
 # 2. Headless LemmaScan REST API for static `lemmascan-web` (GitHub Pages / Cloudflare Pages)
 #    Built-in default in `lemmascan-web`: `https://devnet-scan.lemmarium.org`.
+#    Cloudflare Free CDN tip: add a Cache Rule matching `Hostname == devnet-scan.lemmarium.org`
+#    AND `URI Path starts with /api/v1/` -> "Eligible for cache" + "Use cache-control header if
+#    present, bypass cache if not" (lemmascan caps all TTLs at <= 3600s and marks errors/health/faucet `no-store`).
 devnet-scan.lemmarium.org {
     request_body {
         max_size 64KB

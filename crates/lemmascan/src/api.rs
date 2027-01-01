@@ -30,6 +30,29 @@ use crate::source_cache::SourceLruCache;
 const MAX_PAGE_LIMIT: usize = 100;
 const MAX_TRACKED_IPS: usize = 8192;
 
+// Tiered HTTP Cache-Control policies for browsers + Cloudflare CDN edge caching.
+// Hard ceiling is strictly 1 hour (3600s) across all endpoints so Devnet resets never leave
+// stale low-height blocks or artifacts pinned for days on edge POPs.
+const CACHE_NO_STORE: &str = "no-store";
+const CACHE_SOURCE_MAX_1H: &str = "public, max-age=3600, s-maxage=3600";
+const CACHE_BLOCK_DETAIL: &str = "public, max-age=300, s-maxage=3600, stale-while-revalidate=60";
+const CACHE_LIST_MEDIUM: &str = "public, max-age=15, s-maxage=60, stale-while-revalidate=60";
+const CACHE_DETAIL_MEDIUM: &str = "public, max-age=10, s-maxage=30, stale-while-revalidate=30";
+const CACHE_TX_DETAIL: &str = "public, max-age=5, s-maxage=10, stale-while-revalidate=20";
+const CACHE_FEED_SHORT: &str = "public, max-age=5, s-maxage=10, stale-while-revalidate=15";
+const CACHE_SEARCH: &str = "public, max-age=10, s-maxage=15";
+const CACHE_ACCOUNT: &str = "public, max-age=2, s-maxage=5";
+
+fn with_cache_control(mut resp: Response, policy: &'static str) -> Response {
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static(policy));
+    resp
+}
+
+fn json_cached(val: serde_json::Value, policy: &'static str) -> Response {
+    with_cache_control(axum::Json(val).into_response(), policy)
+}
+
 #[derive(Clone)]
 pub(crate) struct ApiRateLimiter {
     burst: f64,
@@ -196,11 +219,14 @@ fn check_rate(
 }
 
 fn err_json(code: StatusCode, msg: impl Into<String>) -> Response {
-    (
-        code,
-        axum::Json(json!({ "ok": false, "error": msg.into() })),
+    with_cache_control(
+        (
+            code,
+            axum::Json(json!({ "ok": false, "error": msg.into() })),
+        )
+            .into_response(),
+        CACHE_NO_STORE,
     )
-        .into_response()
 }
 
 async fn handle_health(State(state): State<ApiState>) -> Response {
@@ -213,22 +239,25 @@ async fn handle_health(State(state): State<ApiState>) -> Response {
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
-    (
-        code,
-        axum::Json(json!({
-            "ok": ok,
-            "service": "lemmascan",
-            "version": env!("CARGO_PKG_VERSION"),
-            "upstream_reachable": st.reachable,
-            "chain_halted": st.chain_halted,
-            "network": st.network,
-            "synced_height": synced_height.to_string(),
-            "upstream_height": st.upstream_height.to_string(),
-            "lag_blocks": lag.to_string(),
-            "last_error": st.last_error,
-        })),
+    with_cache_control(
+        (
+            code,
+            axum::Json(json!({
+                "ok": ok,
+                "service": "lemmascan",
+                "version": env!("CARGO_PKG_VERSION"),
+                "upstream_reachable": st.reachable,
+                "chain_halted": st.chain_halted,
+                "network": st.network,
+                "synced_height": synced_height.to_string(),
+                "upstream_height": st.upstream_height.to_string(),
+                "lag_blocks": lag.to_string(),
+                "last_error": st.last_error,
+            })),
+        )
+            .into_response(),
+        CACHE_NO_STORE,
     )
-        .into_response()
 }
 
 async fn handle_status(
@@ -248,30 +277,32 @@ async fn handle_status(
     };
     let st = state.status.lock().unwrap().clone();
     let faucet_active = state.faucet.is_enabled() && st.network.as_deref() == Some("devnet");
-    axum::Json(json!({
-        "service": "lemmascan",
-        "version": env!("CARGO_PKG_VERSION"),
-        "network": st.network,
-        "genesis_hash": st.genesis_hash,
-        "upstream_reachable": st.reachable,
-        "upstream_is_archive": st.is_archive,
-        "chain_halted": st.chain_halted,
-        "synced_height": synced_height.to_string(),
-        "upstream_height": st.upstream_height.to_string(),
-        "lag_blocks": st.upstream_height.saturating_sub(synced_height).to_string(),
-        "latest_header_hash": latest_header_hash,
-        "connected_peers": st.connected_peers,
-        "active_roster_count": st.active_roster_count,
-        "active_archive_count": st.active_archive_count,
-        "base_rate_lemma": st.base_rate_lemma,
-        "ema_base_rate_lemma": st.ema_base_rate_lemma,
-        "transfer_fee_lemma": st.transfer_fee_lemma,
-        "faucet_enabled": faucet_active,
-        "counts": counts,
-        "source_cache": state.source_cache.stats(),
-        "last_sync_ok_unix": st.last_sync_ok_unix.to_string(),
-    }))
-    .into_response()
+    json_cached(
+        json!({
+            "service": "lemmascan",
+            "version": env!("CARGO_PKG_VERSION"),
+            "network": st.network,
+            "genesis_hash": st.genesis_hash,
+            "upstream_reachable": st.reachable,
+            "upstream_is_archive": st.is_archive,
+            "chain_halted": st.chain_halted,
+            "synced_height": synced_height.to_string(),
+            "upstream_height": st.upstream_height.to_string(),
+            "lag_blocks": st.upstream_height.saturating_sub(synced_height).to_string(),
+            "latest_header_hash": latest_header_hash,
+            "connected_peers": st.connected_peers,
+            "active_roster_count": st.active_roster_count,
+            "active_archive_count": st.active_archive_count,
+            "base_rate_lemma": st.base_rate_lemma,
+            "ema_base_rate_lemma": st.ema_base_rate_lemma,
+            "transfer_fee_lemma": st.transfer_fee_lemma,
+            "faucet_enabled": faucet_active,
+            "counts": counts,
+            "source_cache": state.source_cache.stats(),
+            "last_sync_ok_unix": st.last_sync_ok_unix.to_string(),
+        }),
+        CACHE_FEED_SHORT,
+    )
 }
 
 #[derive(Deserialize)]
@@ -292,7 +323,7 @@ async fn handle_list_blocks(
     let limit = q.limit.unwrap_or(20).clamp(1, MAX_PAGE_LIMIT);
     let res = state.db.lock().unwrap().list_blocks(limit, q.before_height);
     match res {
-        Ok(blocks) => axum::Json(json!({ "blocks": blocks, "limit": limit })).into_response(),
+        Ok(blocks) => json_cached(json!({ "blocks": blocks, "limit": limit }), CACHE_FEED_SHORT),
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
@@ -307,7 +338,7 @@ async fn handle_get_block(
         return r;
     }
     match state.db.lock().unwrap().get_block(height) {
-        Ok(Some(b)) => axum::Json(b).into_response(),
+        Ok(Some(b)) => json_cached(b, CACHE_BLOCK_DETAIL),
         Ok(None) => err_json(StatusCode::NOT_FOUND, format!("block {height} not found")),
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
@@ -342,9 +373,10 @@ async fn handle_list_txs(
         include_summary,
     );
     match res {
-        Ok(txs) => {
-            axum::Json(json!({ "txs": txs, "limit": limit, "offset": offset })).into_response()
-        }
+        Ok(txs) => json_cached(
+            json!({ "txs": txs, "limit": limit, "offset": offset }),
+            CACHE_FEED_SHORT,
+        ),
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
@@ -380,12 +412,14 @@ async fn handle_get_tx(
     {
         obj.remove("execution_record_opt");
     }
-    axum::Json(json!({
-        "tx_cid": lower,
-        "indexed": indexed,
-        "live": live,
-    }))
-    .into_response()
+    json_cached(
+        json!({
+            "tx_cid": lower,
+            "indexed": indexed,
+            "live": live,
+        }),
+        CACHE_TX_DETAIL,
+    )
 }
 
 #[derive(Deserialize)]
@@ -420,14 +454,16 @@ async fn handle_list_goals(
         offset,
         include_statement,
     ) {
-        Ok(goals) => axum::Json(json!({
-            "goals": goals,
-            "status": status,
-            "sort": sort,
-            "limit": limit,
-            "offset": offset,
-        }))
-        .into_response(),
+        Ok(goals) => json_cached(
+            json!({
+                "goals": goals,
+                "status": status,
+                "sort": sort,
+                "limit": limit,
+                "offset": offset,
+            }),
+            CACHE_LIST_MEDIUM,
+        ),
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
@@ -464,12 +500,14 @@ async fn handle_get_goal(
     {
         obj.remove("statement_utf8_opt");
     }
-    axum::Json(json!({
-        "goal_id": gid,
-        "indexed": indexed,
-        "live": live,
-    }))
-    .into_response()
+    json_cached(
+        json!({
+            "goal_id": gid,
+            "indexed": indexed,
+            "live": live,
+        }),
+        CACHE_DETAIL_MEDIUM,
+    )
 }
 
 #[derive(Deserialize)]
@@ -500,13 +538,15 @@ async fn handle_list_stubs(
         .unwrap()
         .list_stubs(status, q.q.as_deref(), limit, offset, include_stub)
     {
-        Ok(stubs) => axum::Json(json!({
-            "stubs": stubs,
-            "status": status,
-            "limit": limit,
-            "offset": offset,
-        }))
-        .into_response(),
+        Ok(stubs) => json_cached(
+            json!({
+                "stubs": stubs,
+                "status": status,
+                "limit": limit,
+                "offset": offset,
+            }),
+            CACHE_LIST_MEDIUM,
+        ),
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
@@ -538,12 +578,14 @@ async fn handle_get_stub(
     if indexed.is_none() && live.is_none() {
         return err_json(StatusCode::NOT_FOUND, format!("stub '{key}' not found"));
     }
-    axum::Json(json!({
-        "key": key,
-        "indexed": indexed,
-        "live": live,
-    }))
-    .into_response()
+    json_cached(
+        json!({
+            "key": key,
+            "indexed": indexed,
+            "live": live,
+        }),
+        CACHE_DETAIL_MEDIUM,
+    )
 }
 
 #[derive(Deserialize)]
@@ -593,11 +635,13 @@ async fn handle_list_roster(
             row
         })
         .collect();
-    axum::Json(json!({
-        "roster": enriched,
-        "version_counts": version_counts,
-    }))
-    .into_response()
+    json_cached(
+        json!({
+            "roster": enriched,
+            "version_counts": version_counts,
+        }),
+        CACHE_FEED_SHORT,
+    )
 }
 
 async fn handle_get_account(
@@ -627,12 +671,14 @@ async fn handle_get_account(
         .unwrap()
         .list_txs(25, 0, None, Some(&lower), false)
         .unwrap_or_default();
-    axum::Json(json!({
-        "wallet": lower,
-        "account": live,
-        "recent_txs": recent_txs,
-    }))
-    .into_response()
+    json_cached(
+        json!({
+            "wallet": lower,
+            "account": live,
+            "recent_txs": recent_txs,
+        }),
+        CACHE_ACCOUNT,
+    )
 }
 
 async fn handle_get_source_default(
@@ -673,14 +719,12 @@ async fn serve_source(
         .await
     {
         Ok((item, hit)) => {
-            let mut resp = axum::Json(item.to_json(hit)).into_response();
-            if !item.evicted {
-                resp.headers_mut().insert(
-                    header::CACHE_CONTROL,
-                    HeaderValue::from_static("public, max-age=31536000, immutable"),
-                );
-            }
-            resp
+            let policy = if item.evicted {
+                CACHE_NO_STORE
+            } else {
+                CACHE_SOURCE_MAX_1H
+            };
+            json_cached(item.to_json(hit), policy)
         }
         Err(e) if e.contains("not found") || e.contains("-32004") => {
             err_json(StatusCode::NOT_FOUND, e)
@@ -708,7 +752,7 @@ async fn handle_search(
         return err_json(StatusCode::BAD_REQUEST, "search query too long (max 256)");
     }
     match state.db.lock().unwrap().unified_search(&term) {
-        Ok(res) => axum::Json(res).into_response(),
+        Ok(res) => json_cached(res, CACHE_SEARCH),
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
@@ -729,7 +773,7 @@ async fn handle_fee_series(
     }
     let limit = q.limit.unwrap_or(64).clamp(1, 256);
     match state.db.lock().unwrap().fee_series(limit) {
-        Ok(series) => axum::Json(json!({ "series": series })).into_response(),
+        Ok(series) => json_cached(json!({ "series": series }), CACHE_LIST_MEDIUM),
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
@@ -754,7 +798,7 @@ async fn handle_faucet(
         .request_airdrop(&state.upstream, client_ip, &req.wallet_id)
         .await
     {
-        Ok(val) => (StatusCode::OK, axum::Json(val)).into_response(),
+        Ok(val) => with_cache_control((StatusCode::OK, axum::Json(val)).into_response(), CACHE_NO_STORE),
         Err((code, msg)) => {
             let status = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
             err_json(status, msg)
