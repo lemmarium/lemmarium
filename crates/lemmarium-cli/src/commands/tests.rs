@@ -1609,6 +1609,8 @@ async fn n4_submit_proof_rejects_static_escapes_and_oversized_source_before_touc
         catalog: None,
         peer_rpc: None,
         allow_unanchored_devnet: true,
+        seq: None,
+        block_ref: None,
     })
     .await
     .unwrap_err();
@@ -1649,6 +1651,8 @@ async fn n4_submit_proof_rejects_static_escapes_and_oversized_source_before_touc
         catalog: None,
         peer_rpc: None,
         allow_unanchored_devnet: true,
+        seq: None,
+        block_ref: None,
     })
     .await
     .unwrap_err();

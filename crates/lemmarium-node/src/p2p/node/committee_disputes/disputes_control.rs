@@ -1,6 +1,7 @@
 //! Dispute review panels (`0x55 REVIEW_VOTE` / `0x56 REVIEW_CERT`) and Channel 2 node control
 //! (`0x31 NODE_LEAVE` / `0x32 NODE_HEARTBEAT` auto reconciliation).
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -14,7 +15,7 @@ use lemmarium_protocol::executor::{
 };
 use lemmarium_protocol::types::{
     ArchiveSealCommitment, NodeControl, NodeControlEnvelope, NodeHeartbeatUpdate, ReviewCert,
-    ReviewVote, StreamStatus, TAG_REVIEW_CERT,
+    ReviewRuling, ReviewVote, StreamStatus, TAG_REVIEW_CERT, TAG_REVIEW_VOTE,
 };
 
 use crate::p2p::wire::write_status;
@@ -471,6 +472,58 @@ pub(super) fn ingest_review_vote(node: &NodeInner, vote: ReviewVote) -> Result<O
         return Ok(Some(cert));
     }
     Ok(None)
+}
+
+pub(super) async fn sign_and_broadcast_review_vote(
+    node: &Arc<NodeInner>,
+    ruling: ReviewRuling,
+) -> Result<Option<ReviewCert>, String> {
+    let (vote, targets) = {
+        let core = node.core.lock().unwrap();
+        let panel_ctx = core.store.active_chain_hash(ruling.panel_height);
+        let mut vote = ReviewVote {
+            ruling,
+            reviewer_node_id: node.node_id,
+            sig: AuthSig {
+                alg_id: node.auth_keypair.alg_id(),
+                sig_bytes: Vec::new(),
+            },
+        };
+        let dig = vote.sign_digest(node.network, &panel_ctx);
+        vote.sig = node
+            .auth_keypair
+            .sign_deterministic(&dig)
+            .map_err(|e| e.to_string())?;
+        let (panel, _) = verify_review_vote_for_pool(&core.store, &core.store, &vote)
+            .map_err(|e| e.to_string())?;
+        let mut targets: BTreeSet<NodeId> = panel.into_iter().collect();
+        targets.extend(core.bft.cfg.witnesses.iter().copied());
+        (vote, targets)
+    };
+
+    let maybe_cert = ingest_review_vote(node, vote.clone())?;
+    for t in targets {
+        if t == node.node_id {
+            continue;
+        }
+        let node_c = node.clone();
+        let vc = vote.clone();
+        tokio::spawn(async move {
+            if let Ok(conn) = get_or_connect_peer(node_c, t, None).await {
+                let _ = send_one_way_typed_timeout(
+                    &conn,
+                    TAG_REVIEW_VOTE,
+                    &vc,
+                    Duration::from_secs(3),
+                )
+                .await;
+            }
+        });
+    }
+    if let Some(ref cert) = maybe_cert {
+        broadcast_review_cert_to_witnesses(node.clone(), cert.clone()).await;
+    }
+    Ok(maybe_cert)
 }
 
 pub(super) async fn broadcast_review_cert_to_witnesses(node: Arc<NodeInner>, cert: ReviewCert) {

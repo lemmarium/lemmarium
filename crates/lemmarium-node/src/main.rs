@@ -716,6 +716,14 @@ async fn run_standalone_node(
         .await?,
     );
 
+    if let Some(ref marker) = cfg.devnet_fault_pass_marker {
+        node.set_devnet_fault_pass_marker(Some(marker.clone()))?;
+        eprintln!(
+            "[WARN][DEVNET_FAULT_INJECT] Opt-in Devnet fault-pass marker enabled on node={}; DO NOT run on honest/archive validators (signers WILL be slashed on 0x02 challenge!)",
+            hex::encode(node.node_id())
+        );
+    }
+
     if cfg.devnet_single_node
         && let Err(e) = persist_devnet_genesis(&cfg.layout.config_dir, &genesis)
     {

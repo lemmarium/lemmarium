@@ -419,6 +419,8 @@ pub(crate) struct NodeConfigFile {
     pub(crate) preflight: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) devnet_single_node: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) devnet_fault_pass_marker: Option<String>,
     // Optional path overrides (omitted from standard templates; auto-discovered from `<home>`)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) genesis: Option<PathBuf>,
@@ -462,6 +464,7 @@ impl NodeConfigFile {
             checkpoint_url: None,
             preflight: Some(true),
             devnet_single_node: None,
+            devnet_fault_pass_marker: None,
             genesis: None,
             genesis_goals: None,
             bootstrap: None,
@@ -525,6 +528,7 @@ pub(crate) struct NodeRuntimeConfig {
     pub(crate) admin_listen: Option<SocketAddr>,
     pub(crate) metrics_listen: Option<SocketAddr>,
     pub(crate) devnet_single_node: bool,
+    pub(crate) devnet_fault_pass_marker: Option<String>,
     pub(crate) verifier: Option<VerifierBackendArg>,
     pub(crate) harness_dir: Option<PathBuf>,
     pub(crate) foundation_dir: Option<PathBuf>,
@@ -587,6 +591,7 @@ impl NodeRuntimeConfig {
             checkpoint_url: self.checkpoint_url.clone(),
             preflight: Some(self.preflight),
             devnet_single_node: self.devnet_single_node.then_some(true),
+            devnet_fault_pass_marker: self.devnet_fault_pass_marker.clone(),
             genesis: self.genesis.clone(),
             genesis_goals: self.genesis_goals.clone(),
             bootstrap: self.bootstrap.clone(),
@@ -715,6 +720,10 @@ pub(crate) fn merge_cli_and_file_config(
         admin_listen: file.listen.admin,
         metrics_listen: file.listen.metrics,
         devnet_single_node: cli.devnet_single_node || file.devnet_single_node.unwrap_or(false),
+        devnet_fault_pass_marker: cli
+            .devnet_fault_pass_marker
+            .clone()
+            .or(file.devnet_fault_pass_marker),
         verifier: file.verifier.backend,
         harness_dir: file.verifier.harness_dir,
         foundation_dir: file.verifier.foundation_dir,

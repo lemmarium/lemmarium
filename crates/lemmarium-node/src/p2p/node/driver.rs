@@ -14,6 +14,7 @@ pub(super) async fn run_background_driver_loop(node: Arc<NodeInner>) {
     let mut last_peer_dir_sync = Instant::now();
     let mut last_peer_score_maint = Instant::now();
     let mut last_da_retry = Instant::now();
+    let mut last_review_tick = Instant::now();
     let mut last_genesis_ready: Option<Instant> = None;
     let mut last_observed_height = node.core.lock().unwrap().store.latest_height();
     let mut replayed_wal = false;
@@ -42,6 +43,7 @@ pub(super) async fn run_background_driver_loop(node: Arc<NodeInner>) {
             tokio::spawn(async move {
                 committee_disputes::maybe_emit_auto_heartbeat(node_hb).await;
             });
+            committee_disputes::maybe_spawn_review_panel_tasks(node.clone());
         }
 
         // Periodic `PeerScoreTable` maintenance: prune expired endpoint hard bans and
@@ -95,6 +97,10 @@ pub(super) async fn run_background_driver_loop(node: Arc<NodeInner>) {
 
         // Auto-propose & BFT round timeout tick + Committee `attempt > 0` escalation
         committee_disputes::maybe_escalate_committee_attempts(node.clone()).await;
+        if last_review_tick.elapsed() >= Duration::from_secs(2) {
+            last_review_tick = Instant::now();
+            committee_disputes::maybe_spawn_review_panel_tasks(node.clone());
+        }
         let local_archive_active =
             node.is_archive && node.core.lock().unwrap().local_heartbeat_target.is_archive;
         if local_archive_active {

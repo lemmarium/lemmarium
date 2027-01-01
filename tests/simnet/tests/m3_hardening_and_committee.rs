@@ -1143,7 +1143,14 @@ async fn test_m3_harden_03_live_0x02_dispute_0x55_0x56_review_panel_0x60_genesis
     // -------------------------------------------------------------------------
     // 3C: Live `0x02 PROOF_CHALLENGE` -> `0x24 IN_REVIEW` -> `0x55 REVIEW_VOTE` -> `0x56 REVIEW_CERT`
     //     (`UPHELD_COMMITTEE_LIE` slashes offending checker(s) + revokes `0x11 StubLeaf`!)
+    //     NOTE: Disable automatic review worker here because this test intentionally casts
+    //     manual contradictory `verdict = 1` votes against a valid `MockVerifier` proof to
+    //     test `0x55/0x56` wire mechanics and non-panel rejection; full automatic honest
+    //     review (`UPHELD_COMMITTEE_LIE` + `DISMISSED`) is tested in `test_m3_harden_04` below.
     // -------------------------------------------------------------------------
+    for n in &nodes {
+        n.set_auto_review_disputes(false);
+    }
     let stub_exp = nodes[0]
         .get_stub_leaf(&cid_exp)
         .expect("stub_exp committed");
@@ -1415,6 +1422,378 @@ async fn committee_in_flight_singleflight_deduplicates_escalated_slow_verificati
             "checker {} ran duplicate verify() ({count}x) for overlapping attempts of tx {}!",
             hex::encode(&nid[..4]),
             hex::encode(&cid[..4])
+        );
+    }
+
+    for n in nodes {
+        n.shutdown().await;
+    }
+    let _ = std::fs::remove_dir_all(&root_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_m3_harden_04_auto_review_panel_upheld_slash_and_dismissed() {
+    let root_dir = temp_test_dir("m3_harden_04_auto_review");
+    // 8 nodes: nodes 0 & 1 are Archive DA; nodes 2..=5 are honest hot validators; nodes 6 & 7 are
+    // disposable Devnet fault-injection hot validators (opt-in `set_devnet_fault_pass_marker`).
+    let archive_flags = [true, true, false, false, false, false, false, false];
+    let (genesis, goals, params, secrets) = make_genesis(0x74, &archive_flags);
+    let gh = genesis.genesis_hash();
+
+    let lookups: Vec<MemoryLookup> = (0..8).map(|_| MemoryLookup::new()).collect();
+    let mut nodes: Vec<LiveP2pNode> = Vec::with_capacity(8);
+    for (i, sec) in secrets.into_iter().enumerate() {
+        let bootstrap = if i == 0 {
+            vec![]
+        } else {
+            lookups[i].add_endpoint_info(nodes[0].endpoint_addr());
+            vec![nodes[0].endpoint_id()]
+        };
+        let n = spawn_node_with_verifier(
+            &genesis,
+            &goals,
+            &params,
+            sec,
+            root_dir.join(format!("n{i}")),
+            true,
+            0,
+            Duration::from_millis(450),
+            ByzantineMode::Honest,
+            lookups[i].clone(),
+            bootstrap,
+            Arc::new(MockVerifier::new()),
+        )
+        .await;
+        if i == 6 || i == 7 {
+            n.set_devnet_fault_pass_marker(Some("@devnet-fault-pass".into()))
+                .expect("devnet fault-pass marker allowed on Devnet");
+        }
+        nodes.push(n);
+    }
+    let fault_nids = [nodes[6].node_id(), nodes[7].node_id()];
+
+    connect_full_mesh(&nodes, &lookups).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    for n in &nodes {
+        n.broadcast_genesis_ready()
+            .await
+            .expect("broadcast 0x60 GENESIS_READY");
+    }
+
+    // Fund prover (~3 QED) & challenger (~25 QED) cleanly in 2 deterministic blocks:
+    // Block 1: 1-QED airdrops to prover + 28 distinct helper wallets.
+    // Block 2: helper wallets transfer to prover (2) & challenger (26).
+    let mut faucet = SimWallet::from_seed(SIG_ALG_ED25519, 240);
+    let mut prover = SimWallet::from_seed(SIG_ALG_ED25519, 241);
+    let mut challenger = SimWallet::from_seed(SIG_ALG_ED25519, 242);
+    let airdrop_prover = faucet.sign_tx(
+        Network::Devnet,
+        gh,
+        0,
+        None,
+        Some(true),
+        TxPayloadHead::DevnetAirdrop {
+            recipient: prover.wallet_id,
+        },
+    );
+    nodes[0]
+        .submit_tx_envelope(TxEnvelope {
+            header: airdrop_prover,
+            blobs: Vec::new(),
+        })
+        .await
+        .expect("airdrop prover");
+
+    let mut tmp_wallets = Vec::new();
+    for k in 0u64..28 {
+        let tmp = SimWallet::from_seed32(
+            SIG_ALG_ED25519,
+            sha256(&[b"h4-fund-".as_slice(), &k.to_be_bytes()].concat()),
+        );
+        let hdr = faucet.sign_tx(
+            Network::Devnet,
+            gh,
+            0,
+            None,
+            Some(true),
+            TxPayloadHead::DevnetAirdrop {
+                recipient: tmp.wallet_id,
+            },
+        );
+        nodes[0]
+            .submit_tx_envelope(TxEnvelope {
+                header: hdr,
+                blobs: Vec::new(),
+            })
+            .await
+            .expect("airdrop tmp");
+        tmp_wallets.push(tmp);
+    }
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    for n in &nodes {
+        n.set_max_auto_height(1);
+    }
+    wait_all_height(&nodes, 1, Duration::from_secs(20)).await;
+
+    for (idx, mut tmp) in tmp_wallets.into_iter().enumerate() {
+        let to_wallet = if idx < 2 {
+            prover.wallet_id
+        } else {
+            challenger.wallet_id
+        };
+        let xfer = tmp.sign_tx(
+            Network::Devnet,
+            gh,
+            1,
+            None,
+            Some(true),
+            TxPayloadHead::QedTransfer {
+                to_wallet,
+                amount_lemma: 990_000_000,
+                max_fee_lemma: 10_000_000,
+                memo_opt: None,
+            },
+        );
+        nodes[0]
+            .submit_tx_envelope(TxEnvelope {
+                header: xfer,
+                blobs: Vec::new(),
+            })
+            .await
+            .expect("transfer funding");
+    }
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    for n in &nodes {
+        n.set_max_auto_height(2);
+    }
+    wait_all_height(&nodes, 2, Duration::from_secs(20)).await;
+    for n in &nodes {
+        n.set_max_auto_height(u64::MAX);
+    }
+
+    // -------------------------------------------------------------------------
+    // Part A: Frivolous `0x02 PROOF_CHALLENGE (kind=1)` against a VALID proof
+    //         -> automatic 5-node review panel MUST vote `DISMISSED` (verdict=3)
+    //            with ZERO manual `submit_review_vote` calls!
+    // -------------------------------------------------------------------------
+    let valid_ref = nodes.iter().map(LiveP2pNode::latest_height).min().unwrap();
+    let valid_src = "module\npublic theorem valid_auto_review : True := trivial\n";
+    let valid_hdr = build_proof_submit_tx(
+        &mut prover,
+        Network::Devnet,
+        gh,
+        valid_ref,
+        "SimAutoReview.ValidProof",
+        "mathlib-v4.36.0",
+        5,
+        BTreeMap::new(),
+        None,
+        valid_src,
+    );
+    let valid_cid = valid_hdr.tx_cid();
+    nodes[0]
+        .submit_tx_envelope(TxEnvelope {
+            header: valid_hdr,
+            blobs: vec![encode_wire_zstd(valid_src.as_bytes()).unwrap()],
+        })
+        .await
+        .expect("submit valid proof");
+
+    let valid_deadline = Instant::now() + Duration::from_secs(20);
+    while !nodes.iter().all(|n| n.has_stub_leaf(&valid_cid)) {
+        if Instant::now() >= valid_deadline {
+            let snap0 = nodes[0].metrics_snapshot().await;
+            let heights: Vec<u64> = nodes.iter().map(LiveP2pNode::latest_height).collect();
+            let pool = nodes[0].committee_for_tx_preview(valid_ref, &prover.wallet_id, 1, "mathlib-v4.36.0", 0);
+            let b1_txs = nodes[0].get_block(1).map(|b| b.body.ledger_txs.len());
+            let b2_txs = nodes[0].get_block(2).map(|b| b.body.ledger_txs.len());
+            let mut commits = Vec::new();
+            let mut proposes = Vec::new();
+            for n in &nodes {
+                let s = n.metrics_snapshot().await;
+                commits.push(s.committee_commits_sent);
+                proposes.push(s.committee_proposes_handled);
+            }
+            panic!(
+                "valid proof did not finalize; heights={heights:?}, b1_txs={b1_txs:?}, b2_txs={b2_txs:?}, valid_ref={valid_ref}, pool={pool:?}, proposes={proposes:?}, commits={commits:?}, sealed={}, invalid_rec={}",
+                snap0.committee_records_sealed, snap0.invalid_tx_records_rejected
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    let chal_valid_hdr = build_challenge_tx(
+        &mut challenger,
+        Network::Devnet,
+        gh,
+        nodes.iter().map(LiveP2pNode::latest_height).min().unwrap(),
+        1,
+        valid_cid,
+        "mathlib-v4.36.0",
+        12 * LEMMA_PER_QED,
+        50_000_000,
+        b"",
+    );
+    nodes[0]
+        .submit_tx_envelope(TxEnvelope {
+            header: chal_valid_hdr,
+            blobs: Vec::new(),
+        })
+        .await
+        .expect("submit 0x02 challenge on valid proof");
+
+    let case_id_dismissed = calc_case_id(&valid_cid, 0);
+    let dismiss_deadline = Instant::now() + Duration::from_secs(25);
+    loop {
+        if nodes.iter().all(|n| {
+            n.get_case_leaf(&case_id_dismissed)
+                .is_some_and(|c| c.status == CaseLeaf::STATUS_DISMISSED)
+                && n.get_stub_leaf(&valid_cid)
+                    .is_some_and(|s| s.status == StubLeaf::STATUS_CONFIRMED)
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < dismiss_deadline,
+            "automatic review panel did not auto-DISMISS valid proof; case={:?}, stub={:?}",
+            nodes[0].get_case_leaf(&case_id_dismissed).map(|c| c.status),
+            nodes[0].get_stub_leaf(&valid_cid).map(|s| s.status),
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // -------------------------------------------------------------------------
+    // Part B: Controlled Devnet fault-injection (`bogus_src` rejected by honest
+    //         verifier, accepted by opt-in disposable nodes 6 & 7) using
+    //         deterministic `select_committee` `seq_num` targeting (waiting 1
+    //         block if `dynamic_proposer_pause` temporarily pauses one of our
+    //         2 fault nodes at the current `block_ref`)
+    //         -> automatic 5-node honest review panel MUST seal `UPHELD_COMMITTEE_LIE`
+    //            (verdict=1), revoke `bogus_cid`, and slash ONLY nodes 6 & 7!
+    // -------------------------------------------------------------------------
+    let base_seq = prover.next_seq;
+    let find_deadline = Instant::now() + Duration::from_secs(15);
+    let (bogus_ref, target_seq) = loop {
+        let cur_ref = nodes.iter().map(LiveP2pNode::latest_height).min().unwrap();
+        if let Some(seq) = (base_seq..base_seq + 64).find(|&seq| {
+            nodes[0]
+                .committee_for_tx_preview(cur_ref, &prover.wallet_id, seq, "mathlib-v4.36.0", 0)
+                .is_some_and(|(pool, _)| {
+                    pool.contains(&fault_nids[0]) && pool.contains(&fault_nids[1])
+                })
+        }) {
+            break (cur_ref, seq);
+        }
+        assert!(
+            Instant::now() < find_deadline,
+            "could not find a (block_ref, seq_num) targeting both disposable fault nodes"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    prover.next_seq = target_seq;
+
+    let bogus_src = concat!(
+        "module\n",
+        "public theorem bogus_auto_review : True := by\n",
+        "  let _ := \"@mock verdict=reject reject_kind=3\"\n",
+        "  let _ := \"@devnet-fault-pass\"\n",
+        "  sorry\n",
+    );
+    let bogus_hdr = build_proof_submit_tx(
+        &mut prover,
+        Network::Devnet,
+        gh,
+        bogus_ref,
+        "SimAutoReview.BogusProof",
+        "mathlib-v4.36.0",
+        5,
+        BTreeMap::new(),
+        None,
+        bogus_src,
+    );
+    let bogus_cid = bogus_hdr.tx_cid();
+    nodes[0]
+        .submit_tx_envelope(TxEnvelope {
+            header: bogus_hdr,
+            blobs: vec![encode_wire_zstd(bogus_src.as_bytes()).unwrap()],
+        })
+        .await
+        .expect("submit bogus proof");
+
+    let bogus_deadline = Instant::now() + Duration::from_secs(20);
+    let bogus_stub = loop {
+        if nodes.iter().all(|n| n.has_stub_leaf(&bogus_cid)) {
+            break nodes[0].get_stub_leaf(&bogus_cid).unwrap();
+        }
+        assert!(
+            Instant::now() < bogus_deadline,
+            "forged 0x01 proof did not finalize via 2/3 fault-injected committee"
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    };
+    let mut expected_offenders = fault_nids.to_vec();
+    expected_offenders.sort();
+    assert_eq!(
+        bogus_stub.signers_sorted, expected_offenders,
+        "ONLY the 2 fault-injected nodes should have signed fake PASS (honest 3rd seat rejected!)"
+    );
+
+    let chal_bogus_hdr = build_challenge_tx(
+        &mut challenger,
+        Network::Devnet,
+        gh,
+        nodes.iter().map(LiveP2pNode::latest_height).min().unwrap(),
+        1,
+        bogus_cid,
+        "mathlib-v4.36.0",
+        12 * LEMMA_PER_QED,
+        50_000_000,
+        b"",
+    );
+    nodes[0]
+        .submit_tx_envelope(TxEnvelope {
+            header: chal_bogus_hdr,
+            blobs: Vec::new(),
+        })
+        .await
+        .expect("submit 0x02 challenge on bogus proof");
+
+    let case_id_upheld = calc_case_id(&bogus_cid, 0);
+    let upheld_deadline = Instant::now() + Duration::from_secs(25);
+    loop {
+        if nodes[..6].iter().all(|n| {
+            n.get_case_leaf(&case_id_upheld)
+                .is_some_and(|c| c.status == CaseLeaf::STATUS_UPHELD_LIE)
+                && n.get_stub_leaf(&bogus_cid)
+                    .is_some_and(|s| s.status == StubLeaf::STATUS_REVOKED_UNSOUND)
+                && n.is_node_revoked(&fault_nids[0])
+                && n.is_node_revoked(&fault_nids[1])
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < upheld_deadline,
+            "automatic review panel did not uphold & slash bogus proof; case={:?}, stub={:?}, rev6={}, rev7={}",
+            nodes[0].get_case_leaf(&case_id_upheld).map(|c| c.status),
+            nodes[0].get_stub_leaf(&bogus_cid).map(|s| s.status),
+            nodes[0].is_node_revoked(&fault_nids[0]),
+            nodes[0].is_node_revoked(&fault_nids[1]),
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Verify ZERO honest nodes (0..6) were revoked and all 6 honest nodes share bit-identical JMT roots!
+    let r_end = nodes[0].state_roots();
+    for (idx, n) in nodes[..6].iter().enumerate() {
+        assert!(
+            !nodes[0].is_node_revoked(&n.node_id()),
+            "honest node {idx} must NEVER be revoked!"
+        );
+        assert_eq!(
+            n.state_roots(),
+            r_end,
+            "honest node {idx} state roots diverged after automatic UPHELD_COMMITTEE_LIE ruling"
         );
     }
 

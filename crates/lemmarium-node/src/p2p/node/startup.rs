@@ -484,6 +484,10 @@ impl LiveP2pNode {
             stopped: AtomicBool::new(false),
             nonce_counter: AtomicU64::new(1),
             committee_attempt_timeout_override_ms: AtomicU64::new(0),
+            auto_review_disputes: AtomicBool::new(true),
+            review_in_flight: StdMutex::new(BTreeSet::new()),
+            review_voted_epochs: StdMutex::new(BTreeSet::new()),
+            devnet_fault_pass_marker: StdMutex::new(None),
         });
 
         let wire_handler = wire_server::LemmariumWireHandler {

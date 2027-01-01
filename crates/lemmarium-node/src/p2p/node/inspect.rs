@@ -151,6 +151,32 @@ impl LiveP2pNode {
             .and_then(|raw| CaseLeaf::decode_canonical(&raw).ok())
     }
 
+    /// Deterministically preview the VRF committee for `(block_ref, sender, seq_num, foundation, attempt)`.
+    pub fn committee_for_tx_preview(
+        &self,
+        block_ref: u64,
+        sender: &lemmarium_crypto::WalletId,
+        seq_num: u64,
+        foundation: &str,
+        attempt: u8,
+    ) -> Option<(Vec<NodeId>, usize)> {
+        let core = self.inner.core.lock().unwrap();
+        let roster = core.store.roster_at(block_ref)?;
+        let meta = core.store.block_meta(block_ref)?;
+        let params = core.store.params_at(block_ref);
+        lemmarium_protocol::executor::select_committee(
+            &roster,
+            &meta.next_block_seed,
+            block_ref,
+            sender,
+            seq_num,
+            foundation,
+            attempt,
+            self.inner.network,
+            &params,
+        )
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_committee_attempt_timeout_for_test(&self, d: Duration) {
         self.inner

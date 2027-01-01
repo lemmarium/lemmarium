@@ -43,7 +43,7 @@ pub(in crate::p2p::node) fn spawn_post_commit_archive_tasks(
     });
 }
 
-pub(in crate::p2p::node::archive_da) async fn archive_candidate_peers(
+pub(in crate::p2p::node) async fn archive_candidate_peers(
     node: &NodeInner,
 ) -> Vec<NodeId> {
     let mut candidate_peers: Vec<NodeId> = {
@@ -222,7 +222,7 @@ pub(in crate::p2p::node::archive_da) fn encode_tx_record_response_off_mutex(
     out
 }
 
-async fn send_want_tx_records(
+pub(in crate::p2p::node) async fn send_want_tx_records(
     node: &NodeInner,
     conn: &Connection,
     req: &WantTxRecord,
@@ -248,7 +248,7 @@ async fn send_want_tx_records(
     }
 }
 
-pub(in crate::p2p::node::archive_da) async fn send_want_source(
+pub(in crate::p2p::node) async fn send_want_source(
     node: &NodeInner,
     conn: &Connection,
     tx_cid: Hash32,

@@ -120,6 +120,11 @@ pub(crate) struct Cli {
     /// (defaults to `bootstrap.toml` `default_rpc_urls`)
     #[arg(long)]
     pub(crate) checkpoint_url: Option<String>,
+
+    /// Devnet-only opt-in fault-injection marker for controlled dispute/slashing experiments
+    /// (strictly forbidden on Testnet/Mainnet; NEVER enable on honest validators)
+    #[arg(long, hide = true)]
+    pub(crate) devnet_fault_pass_marker: Option<String>,
 }
 
 impl Cli {
@@ -133,6 +138,7 @@ impl Cli {
             sync_mode: None,
             trusted_checkpoint: None,
             checkpoint_url: None,
+            devnet_fault_pass_marker: None,
         }
     }
 }
@@ -227,6 +233,17 @@ pub(crate) fn validate_early_config(cfg: &NodeRuntimeConfig) -> Result<Validated
     }
     if cfg.devnet_single_node && cfg.network != NetworkArg::Devnet {
         return Err("--devnet-single-node is ONLY allowed with --network devnet".into());
+    }
+    if let Some(ref marker) = cfg.devnet_fault_pass_marker {
+        if cfg.network != NetworkArg::Devnet {
+            return Err(format!(
+                "SECURITY VIOLATION: devnet_fault_pass_marker is strictly forbidden on {:?}",
+                cfg.network
+            ));
+        }
+        if marker.trim().is_empty() {
+            return Err("devnet_fault_pass_marker must not be empty".into());
+        }
     }
     let reward_wallet = match &cfg.reward_wallet {
         Some(hex_str) => {
@@ -665,6 +682,59 @@ mod tests {
             ])
             .is_ok()
         );
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn devnet_fault_pass_marker_fails_closed_on_production_and_validates_non_empty() {
+        let home = temp_home_dir("fault_marker");
+        let layout = NodeHomeLayout::from_home(&home);
+
+        // Mainnet and Testnet MUST reject `devnet_fault_pass_marker` with SECURITY VIOLATION
+        for net_arg in [NetworkArg::Mainnet, NetworkArg::Testnet] {
+            let file_cfg = NodeConfigFile {
+                network: Some(net_arg),
+                devnet_fault_pass_marker: Some("@devnet-fault-pass".into()),
+                ..Default::default()
+            };
+            let cfg = merge_cli_and_file_config(layout.clone(), &Cli::default_empty(), file_cfg);
+            let err = validate_early_config(&cfg)
+                .err()
+                .expect("production network must reject devnet_fault_pass_marker");
+            assert!(
+                err.contains("SECURITY VIOLATION") && err.contains("devnet_fault_pass_marker"),
+                "unexpected error for {net_arg:?}: {err}"
+            );
+        }
+
+        // Empty/whitespace marker on Devnet must fail
+        let file_empty = NodeConfigFile {
+            network: Some(NetworkArg::Devnet),
+            devnet_fault_pass_marker: Some("   ".into()),
+            ..Default::default()
+        };
+        let cfg_empty =
+            merge_cli_and_file_config(layout.clone(), &Cli::default_empty(), file_empty);
+        assert!(validate_early_config(&cfg_empty).is_err());
+
+        // Non-empty marker on Devnet passes early config validation
+        let cli_ok = Cli::try_parse_from([
+            "lemmarium-node",
+            "--home",
+            home.to_str().unwrap(),
+            "--network",
+            "devnet",
+            "--devnet-fault-pass-marker",
+            "@devnet-fault-pass",
+        ])
+        .unwrap();
+        let cfg_ok = resolve_runtime_config(&cli_ok).unwrap();
+        assert_eq!(
+            cfg_ok.devnet_fault_pass_marker.as_deref(),
+            Some("@devnet-fault-pass")
+        );
+        assert!(validate_early_config(&cfg_ok).is_ok());
 
         let _ = std::fs::remove_dir_all(&home);
     }

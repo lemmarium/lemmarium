@@ -6,17 +6,17 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use lemmarium_crypto::{AuthSig, Hash32};
+use lemmarium_crypto::{AuthSig, Hash32, sha256};
 use lemmarium_protocol::cbor::CanonicalCbor;
 use lemmarium_protocol::state_leaves::{
     GoalLeaf, PREFIX_GOAL, PREFIX_STUB, StubLeaf, key_hash32, key_str,
 };
 use lemmarium_protocol::state_view::{StateTreeId, StateView};
 use lemmarium_protocol::types::{
-    CommitteeCommit, CommitteePropose, CommitteeReveal, TAG_COMMITTEE_COMMIT, TAG_TX_PROOF_SUBMIT,
-    TxPayloadHead,
+    CommitteeCommit, CommitteeOutcome, CommitteePropose, CommitteeReveal, ExportedDecl, Network,
+    TAG_COMMITTEE_COMMIT, TAG_TX_PROOF_SUBMIT, TxPayloadHead,
 };
-use lemmarium_verifier::{VerifyRequest, VerifyResult};
+use lemmarium_verifier::{HARNESS_SCHEMA_VERSION, VerifyRequest, VerifyResult};
 use tokio::sync::watch;
 
 use super::super::super::wire_server::{get_or_connect_peer, send_one_way_typed_timeout};
@@ -366,34 +366,98 @@ async fn run_committee_propose_work_inner(
                             }
                         };
 
-                        // Run `ProofVerifier::verify` on blocking threadpool gated by `node.verify_sem`
-                        // (`F-09`)!
-                        let verify_req = VerifyRequest::from_tx(
-                            node.network,
-                            node.genesis_hash,
-                            prop.tx_envelope.header.clone(),
-                            source_utf8,
-                            node.node_id,
-                            params_ref,
-                        )
-                        .with_context(resolved.dep_stubs, resolved.goal_close_stmt)
-                        .with_decompose_context(resolved.parent_goal_stmt, subgoal_sources_utf8)
-                        .with_patch_context_opt(resolved.patch_target_opt, resolved.root_stub_opt)
-                        .with_patch_root_deps(resolved.root_dep_stubs)
-                        .with_goal_deps(resolved.goal_dep_stubs);
+                        // Optional Devnet-only fault-injection hook (strictly opt-in, default None,
+                        // forbidden on Testnet/Mainnet, NEVER consulted in `review_worker.rs`):
+                        // - If source contains `<marker>:<tactic>` and standalone `sorry`, rewrite
+                        //   `sorry` -> `<tactic>` ONLY inside our local `VerifyRequest` while keeping
+                        //   original raw `sorry` bytes untouched in `ArchiveDaStore` (produces real
+                        //   Lean 4.36.0 `Stub.lean` + authentic `ExprHash` `exported_decls`!).
+                        // - Otherwise if source contains `<marker>`, synthesize a deterministic PASS
+                        //   `VerifyResult` so `MockVerifier` fault tests also converge on `k`-of-`m`.
+                        let fault_marker = if node.network == Network::Devnet {
+                            node.devnet_fault_pass_marker.lock().unwrap().clone()
+                        } else {
+                            None
+                        };
+                        let fault_action = fault_marker.as_deref().and_then(|marker| {
+                            if matches!(
+                                prop.tx_envelope.header.payload_head,
+                                TxPayloadHead::ProofSubmit { .. }
+                            ) {
+                                resolve_devnet_fault_pass_action(&source_utf8, marker)
+                            } else {
+                                None
+                            }
+                        });
 
-                        let verify_permit = node
-                            .verify_sem
-                            .clone()
-                            .acquire_owned()
-                            .await
-                            .map_err(|_| "verifier semaphore closed".to_string())?;
-                        let verifier = node.verifier.clone();
-                        let res = tokio::task::spawn_blocking(move || verifier.verify(&verify_req))
-                            .await
-                            .map_err(|e| format!("verifier join error: {e}"))?
-                            .map_err(|e| format!("verifier infra error (Priority 0): {e}"))?;
-                        drop(verify_permit);
+                        let res = match fault_action {
+                            Some(DevnetFaultAction::SynthesizePass) => {
+                                eprintln!(
+                                    "[WARN][DEVNET_FAULT_INJECT] node={} tx={} synthesizing fake PASS (marker='{}', raw source preserved in Archive DA)",
+                                    hex::encode(&node.node_id[..8]),
+                                    hex::encode(&tx_cid[..8]),
+                                    fault_marker.as_deref().unwrap_or("")
+                                );
+                                synthesize_devnet_fault_pass_result(
+                                    node.network,
+                                    &node.genesis_hash,
+                                    &prop.tx_envelope.header,
+                                    &source_utf8,
+                                    params_ref.export_profile,
+                                )?
+                            }
+                            other => {
+                                let effective_source = match other {
+                                    Some(DevnetFaultAction::SubstituteSource(rewritten)) => {
+                                        eprintln!(
+                                            "[WARN][DEVNET_FAULT_INJECT] node={} tx={} applying in-memory tactic substitution for marker='{}' (raw source preserved in Archive DA)",
+                                            hex::encode(&node.node_id[..8]),
+                                            hex::encode(&tx_cid[..8]),
+                                            fault_marker.as_deref().unwrap_or("")
+                                        );
+                                        rewritten
+                                    }
+                                    _ => source_utf8,
+                                };
+                                // Run `ProofVerifier::verify` on blocking threadpool gated by
+                                // `node.verify_sem` (`F-09`)!
+                                let verify_req = VerifyRequest::from_tx(
+                                    node.network,
+                                    node.genesis_hash,
+                                    prop.tx_envelope.header.clone(),
+                                    effective_source,
+                                    node.node_id,
+                                    params_ref,
+                                )
+                                .with_context(resolved.dep_stubs, resolved.goal_close_stmt)
+                                .with_decompose_context(
+                                    resolved.parent_goal_stmt,
+                                    subgoal_sources_utf8,
+                                )
+                                .with_patch_context_opt(
+                                    resolved.patch_target_opt,
+                                    resolved.root_stub_opt,
+                                )
+                                .with_patch_root_deps(resolved.root_dep_stubs)
+                                .with_goal_deps(resolved.goal_dep_stubs);
+
+                                let verify_permit = node
+                                    .verify_sem
+                                    .clone()
+                                    .acquire_owned()
+                                    .await
+                                    .map_err(|_| "verifier semaphore closed".to_string())?;
+                                let verifier = node.verifier.clone();
+                                let verified = tokio::task::spawn_blocking(move || {
+                                    verifier.verify(&verify_req)
+                                })
+                                .await
+                                .map_err(|e| format!("verifier join error: {e}"))?
+                                .map_err(|e| format!("verifier infra error (Priority 0): {e}"))?;
+                                drop(verify_permit);
+                                verified
+                            }
+                        };
 
                         // R2A-05: Cache local `VerifyResult` per `tx_cid` BEFORE clearing
                         // `in_flight_verifications` so `attempt = 1 / 2` reuses it cleanly!
@@ -512,4 +576,198 @@ async fn run_committee_propose_work_inner(
         publish_sealed_committee_record(node, rec).await;
     }
     Ok(())
+}
+
+enum DevnetFaultAction {
+    /// Rewrite standalone `sorry` tactic tokens to the marker-specified substitute tactic in memory
+    /// and pass to the real `ProofVerifier` (yields authentic Lean 4.36.0 `Stub.lean` + `ExprHash`).
+    SubstituteSource(String),
+    /// Synthesize a deterministic fake `PASS` `VerifyResult` directly (for tests without a Lean substitute).
+    SynthesizePass,
+}
+
+fn resolve_devnet_fault_pass_action(source_utf8: &str, marker: &str) -> Option<DevnetFaultAction> {
+    let pos = source_utf8.find(marker)?;
+    let after = &source_utf8[pos + marker.len()..];
+    if let Some(rest) = after.strip_prefix(':') {
+        let raw_sub = rest
+            .split(['"', '\n', '\r'])
+            .next()
+            .map(str::trim)
+            .unwrap_or("");
+        if let Some((from_tok, to_tok)) = raw_sub.split_once("=>") {
+            let from_tok = from_tok.trim();
+            let to_tok = to_tok.trim();
+            if !from_tok.is_empty()
+                && !to_tok.is_empty()
+                && let Some(rewritten) = replace_outside_strings(source_utf8, from_tok, to_tok)
+            {
+                return Some(DevnetFaultAction::SubstituteSource(rewritten));
+            }
+        } else if !raw_sub.is_empty()
+            && let Some(rewritten) = replace_outside_strings(source_utf8, "sorry", raw_sub)
+        {
+            return Some(DevnetFaultAction::SubstituteSource(rewritten));
+        }
+    }
+    Some(DevnetFaultAction::SynthesizePass)
+}
+
+fn is_lean_word_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'\'')
+}
+
+/// Replace occurrences of `needle` outside double-quoted string literals with `replacement`,
+/// requiring non-identifier word boundaries when `needle` starts/ends with an identifier char.
+/// Returns `Some(rewritten)` if at least one replacement occurred.
+fn replace_outside_strings(source: &str, needle: &str, replacement: &str) -> Option<String> {
+    let bytes = source.as_bytes();
+    let needle_b = needle.as_bytes();
+    if needle_b.is_empty() {
+        return None;
+    }
+    let check_start_word = is_lean_word_char(needle_b[0]);
+    let check_end_word = is_lean_word_char(needle_b[needle_b.len() - 1]);
+    let mut out = String::with_capacity(source.len() + replacement.len());
+    let mut i = 0usize;
+    let mut last_emit = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut replaced = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        if i + needle_b.len() <= bytes.len() && &bytes[i..i + needle_b.len()] == needle_b {
+            let prev_ok = !check_start_word || i == 0 || !is_lean_word_char(bytes[i - 1]);
+            let next_ok = !check_end_word
+                || i + needle_b.len() == bytes.len()
+                || !is_lean_word_char(bytes[i + needle_b.len()]);
+            if prev_ok && next_ok {
+                out.push_str(&source[last_emit..i]);
+                out.push_str(replacement);
+                i += needle_b.len();
+                last_emit = i;
+                replaced = true;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    if replaced {
+        out.push_str(&source[last_emit..]);
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn synthesize_devnet_fault_pass_result(
+    network: Network,
+    genesis_hash: &Hash32,
+    hdr: &lemmarium_protocol::types::TxHeader,
+    source_utf8: &str,
+    export_profile: u8,
+) -> Result<VerifyResult, String> {
+    let TxPayloadHead::ProofSubmit {
+        foundation,
+        compute_units,
+        deps_lock,
+        goal_close,
+        ..
+    } = &hdr.payload_head
+    else {
+        return Err("Devnet fault-pass synthesis only supports 0x01 ProofSubmit".into());
+    };
+    let tx_cid = hdr.tx_cid();
+    let mut used_dep_cids: Vec<Hash32> = deps_lock.values().copied().collect();
+    used_dep_cids.sort();
+    used_dep_cids.dedup();
+
+    let mut decls: Vec<ExportedDecl> = Vec::new();
+    for line in source_utf8.lines() {
+        let t = line.trim();
+        let rest = t.strip_prefix("public ").map(str::trim).unwrap_or(t);
+        let after = rest
+            .strip_prefix("theorem ")
+            .or_else(|| rest.strip_prefix("lemma "));
+        if let Some(after) = after
+            && let Some(name) = after
+                .split(|c: char| c.is_whitespace() || c == ':' || c == '(' || c == '{' || c == '[')
+                .find(|s| !s.is_empty())
+        {
+            decls.push(ExportedDecl {
+                type_hash: sha256(format!("mock-type:{name}").as_bytes()),
+                name: name.to_string(),
+                kind: 1,
+            });
+        }
+    }
+    decls.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
+    decls.dedup_by(|a, b| a.name == b.name);
+    if decls.is_empty() {
+        let fallback = format!("thm_{}", &hex::encode(tx_cid)[..8]);
+        decls.push(ExportedDecl {
+            type_hash: sha256(format!("mock-type:{fallback}").as_bytes()),
+            name: fallback,
+            kind: 1,
+        });
+    }
+    decls.truncate(128);
+
+    let mut stub_text = String::from("-- Lemmarium Devnet Fault-Injected Stub v1\n");
+    for d in &decls {
+        stub_text.push_str(&format!("axiom {} : Prop\n", d.name));
+    }
+    let stub_bytes = stub_text.into_bytes();
+    let stub_cid = sha256(&stub_bytes);
+
+    let (goal_match, matched_decl) = if let Some(gc) = goal_close
+        && decls.iter().any(|d| d.name == gc.target_decl && d.kind == 1)
+    {
+        (CommitteeOutcome::GOAL_MATCH_PROVED, Some(gc.target_decl.clone()))
+    } else {
+        (CommitteeOutcome::GOAL_MATCH_NONE, None)
+    };
+
+    let mut outcome = CommitteeOutcome {
+        tx_cid,
+        block_ref: hdr.block_ref,
+        verdict_kind: CommitteeOutcome::VERDICT_PASS,
+        reject_kind: CommitteeOutcome::REJECT_NONE,
+        verdict_hash: [0u8; 32],
+        stub_cid: Some(stub_cid),
+        goal_match,
+        matched_decl,
+        used_dep_cids,
+        transitive_axioms: Vec::new(),
+        exported_decls: decls,
+    };
+    outcome.verdict_hash = outcome.calc_verdict_hash(network, genesis_hash, foundation);
+
+    Ok(VerifyResult {
+        schema_version: HARNESS_SCHEMA_VERSION,
+        export_profile,
+        outcome,
+        heartbeats_raw: (*compute_units as u64).saturating_mul(1_000),
+        stub_lean_raw: Some(stub_bytes),
+        simulated_delay_ms: 0,
+        error: String::new(),
+    })
 }

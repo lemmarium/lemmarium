@@ -48,10 +48,11 @@ pub(in crate::p2p) use self::backfill_seal::{
 };
 pub(super) use self::backfill_seal::run_archive_da_convergence_retry_tick;
 pub(super) use self::ingest_audit::{
-    broadcast_da_receipt_to_witnesses, ensure_missing_tx_records, handle_gossip_tx_bytes,
-    ingest_committee_record, lookup_manifest_hash, maybe_emit_archive_audit_for_height,
-    on_chain_sealed_sectors, resolve_records_for_body, spawn_post_commit_archive_tasks,
-    verify_and_store_da_receipt,
+    archive_candidate_peers, broadcast_da_receipt_to_witnesses, ensure_missing_tx_records,
+    handle_gossip_tx_bytes, ingest_committee_record, lookup_manifest_hash,
+    maybe_emit_archive_audit_for_height, on_chain_sealed_sectors, resolve_records_for_body,
+    send_want_source, send_want_tx_records, spawn_post_commit_archive_tasks,
+    verify_and_store_da_receipt, verify_tx_record_auxiliary_zstd,
 };
 pub(super) use self::streams::{
     handle_archive_audit_proof_0x76, handle_da_push_0x77, handle_da_receipt_0x78,
@@ -61,7 +62,6 @@ pub(super) use self::streams::{
 use self::backfill_seal::{decode_0x77_receipt_read, sync_archive_backfill};
 #[cfg(any(test, feature = "test-support"))]
 use self::ingest_audit::build_local_audit_proof;
-use self::ingest_audit::send_want_source;
 
 pub(super) const MAX_PENDING_RECORDS: usize = 4096;
 pub(super) const MAX_PENDING_DA_RECEIPTS: usize = 4096;
@@ -321,6 +321,7 @@ impl LiveP2pNode {
 
         // #13: Project any peer already cached in `peer_dir` belonging to the newly imported
         // snapshot's `Roster` into `MemoryLookup` so it is immediately dialable.
+        self.inner.review_voted_epochs.lock().unwrap().clear();
         super::committee_disputes::refresh_roster_lookup_from_directory(&self.inner);
 
         if let Some(err_msg) = wal_err_msg {

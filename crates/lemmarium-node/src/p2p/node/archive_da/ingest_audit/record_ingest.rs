@@ -59,7 +59,7 @@ pub(in crate::p2p::node) async fn handle_gossip_tx_bytes(node: Arc<NodeInner>, b
 /// Cryptographically verify `TxExecutionRecord` auxiliary Zstd blobs (`stub_lean_zstd` and
 /// `goal_statements_zstd`) strictly against `outcome.stub_cid` and `tx_header.payload_head`
 /// `content_manifest` (`I7`). Pure CPU check safe to run pre-lock!
-pub(in crate::p2p::node::archive_da) fn verify_tx_record_auxiliary_zstd(
+pub(in crate::p2p::node) fn verify_tx_record_auxiliary_zstd(
     record: &TxExecutionRecord,
 ) -> bool {
     let is_pass = record.outcome_cert.outcome.verdict_kind == CommitteeOutcome::VERDICT_PASS;

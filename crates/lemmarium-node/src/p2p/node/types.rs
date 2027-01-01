@@ -448,6 +448,17 @@ pub(in crate::p2p) struct NodeInner {
     /// Optional test-only fixed committee escalation timeout in milliseconds (`0` = use SPEC-01 §3.2
     /// dynamic `attempt_timeout_sec` formula based on `cu_declared` and `tx_inclusion_window_blocks`).
     pub(in crate::p2p) committee_attempt_timeout_override_ms: AtomicU64,
+    /// Enable automatic dispute review panel execution (`0x02 -> 0x55 -> 0x56`; default `true`).
+    pub(in crate::p2p) auto_review_disputes: AtomicBool,
+    /// Currently executing background review evaluations keyed by `(case_id, panel_height, panel_epoch)`.
+    pub(in crate::p2p) review_in_flight: StdMutex<BTreeSet<(Hash32, u64, u32)>>,
+    /// Already-voted review panel epochs keyed by `(case_id, panel_height, panel_epoch)` (pruned when resolved/superseded).
+    pub(in crate::p2p) review_voted_epochs: StdMutex<BTreeSet<(Hash32, u64, u32)>>,
+    /// Optional Devnet-only fault-injection marker (strictly `None` by default; fail-closed on Testnet/Mainnet).
+    /// When set on a Devnet node, fast-path `0x50` committee verification treats `0x01` sources containing
+    /// this marker as a synthetic/substituted `PASS` while keeping raw bytes untouched in Archive DA —
+    /// NEVER consulted inside the automatic dispute review panel worker!
+    pub(in crate::p2p) devnet_fault_pass_marker: StdMutex<Option<String>>,
 }
 
 /// Handle to a running async `LiveP2pNode` over real `iroh 1.7.0` QUIC BBRv3.

@@ -5,6 +5,7 @@
 mod committee;
 mod disputes_control;
 mod peer_dir_sync;
+mod review_worker;
 mod tx_inputs;
 #[cfg(test)]
 mod tests;
@@ -19,7 +20,7 @@ use lemmarium_crypto::{AuthSig, Hash32, NodeId, verify_auth_sig};
 use lemmarium_protocol::cbor::{CanonicalCbor, CborValue};
 use lemmarium_protocol::executor::{
     BlockHistoryView, select_reviewers, verify_ledger_tx_header_for_pool,
-    verify_proof_challenge_for_pool, verify_review_vote_for_pool,
+    verify_proof_challenge_for_pool,
 };
 use lemmarium_protocol::state_leaves::{
     CaseLeaf, GasSingletonLeaf, LipStateLeaf, PREFIX_CASE, key_gas_singleton, key_hash32, key_lip,
@@ -28,9 +29,9 @@ use lemmarium_protocol::state_view::{StateTreeId, StateView};
 #[cfg(any(test, feature = "test-support"))]
 use lemmarium_protocol::types::ArchiveSealCommitment;
 use lemmarium_protocol::types::{
-    CommitteePropose, DaPushSource, GenesisReady, LedgerTxForward, ReviewCert, ReviewRuling,
-    ReviewVote, StreamStatus, TAG_COMMITTEE_PROPOSE, TAG_DA_PUSH_SOURCE, TAG_GENESIS_READY,
-    TAG_LEDGER_TX_FORWARD, TAG_REVIEW_VOTE, TxEnvelope, TxPayloadHead,
+    CommitteePropose, DaPushSource, GenesisReady, LedgerTxForward, Network, ReviewCert,
+    ReviewRuling, StreamStatus, TAG_COMMITTEE_PROPOSE, TAG_DA_PUSH_SOURCE, TAG_GENESIS_READY,
+    TAG_LEDGER_TX_FORWARD, TxEnvelope, TxPayloadHead,
 };
 
 use crate::archive::DaPushOutcome;
@@ -60,12 +61,13 @@ pub(super) use self::peer_dir_sync::{
     ingest_peer_dir_batch, record_observed_direct_addr, refresh_roster_lookup_from_directory,
     sync_peer_directory_with_peers, sync_peer_directory_with_single_peer,
 };
+pub(super) use self::review_worker::maybe_spawn_review_panel_tasks;
 pub(super) use self::tx_inputs::verify_tx_header_signature_only;
 
 use self::committee::{handle_committee_propose, select_committee_for_tx};
 #[cfg(any(test, feature = "test-support"))]
 use self::disputes_control::emit_node_control_with_seal_override;
-use self::disputes_control::{broadcast_review_cert_to_witnesses, ingest_review_vote};
+use self::disputes_control::sign_and_broadcast_review_vote;
 use self::tx_inputs::verify_tx_envelope_basic;
 
 pub(super) const MAX_PENDING_DISPUTES: usize = 256;
@@ -236,59 +238,42 @@ impl LiveP2pNode {
         )
     }
 
+    /// Enable or disable automatic dispute review panel execution (`0x02 -> 0x55 -> 0x56`).
+    /// Enabled (`true`) by default on all production and Devnet nodes.
+    pub fn set_auto_review_disputes(&self, enabled: bool) {
+        self.inner
+            .auto_review_disputes
+            .store(enabled, Ordering::Release);
+    }
+
+    /// Configure an optional Devnet-only fault-injection marker for fast-path `0x50` committee
+    /// verification (strictly `None` by default; fails closed on `Testnet | Mainnet`).
+    pub fn set_devnet_fault_pass_marker(&self, marker: Option<String>) -> Result<(), String> {
+        if let Some(m) = marker {
+            if self.inner.network != Network::Devnet {
+                return Err(format!(
+                    "SECURITY VIOLATION: devnet_fault_pass_marker is strictly forbidden on {:?}",
+                    self.inner.network
+                ));
+            }
+            let trimmed = m.trim();
+            if trimmed.is_empty() {
+                return Err("devnet_fault_pass_marker must not be empty".into());
+            }
+            *self.inner.devnet_fault_pass_marker.lock().unwrap() = Some(trimmed.to_string());
+        } else {
+            *self.inner.devnet_fault_pass_marker.lock().unwrap() = None;
+        }
+        Ok(())
+    }
+
     /// Sign and broadcast a `0x55 REVIEW_VOTE` for `ruling` to the active review panel & current witnesses;
     /// automatically seals & broadcasts `0x56 REVIEW_CERT` when `>= review_quorum` matching votes are collected!
     pub async fn submit_review_vote(
         &self,
         ruling: ReviewRuling,
     ) -> Result<Option<ReviewCert>, String> {
-        let (vote, targets) = {
-            let core = self.inner.core.lock().unwrap();
-            let panel_ctx = core.store.active_chain_hash(ruling.panel_height);
-            let mut vote = ReviewVote {
-                ruling,
-                reviewer_node_id: self.inner.node_id,
-                sig: AuthSig {
-                    alg_id: self.inner.auth_keypair.alg_id(),
-                    sig_bytes: Vec::new(),
-                },
-            };
-            let dig = vote.sign_digest(self.inner.network, &panel_ctx);
-            vote.sig = self
-                .inner
-                .auth_keypair
-                .sign_deterministic(&dig)
-                .map_err(|e| e.to_string())?;
-            let (panel, _) = verify_review_vote_for_pool(&core.store, &core.store, &vote)
-                .map_err(|e| e.to_string())?;
-            let mut targets: BTreeSet<NodeId> = panel.into_iter().collect();
-            targets.extend(core.bft.cfg.witnesses.iter().copied());
-            (vote, targets)
-        };
-
-        let maybe_cert = ingest_review_vote(&self.inner, vote.clone())?;
-        for t in targets {
-            if t == self.inner.node_id {
-                continue;
-            }
-            let node_c = self.inner.clone();
-            let vc = vote.clone();
-            tokio::spawn(async move {
-                if let Ok(conn) = get_or_connect_peer(node_c, t, None).await {
-                    let _ = send_one_way_typed_timeout(
-                        &conn,
-                        TAG_REVIEW_VOTE,
-                        &vc,
-                        Duration::from_secs(3),
-                    )
-                    .await;
-                }
-            });
-        }
-        if let Some(ref cert) = maybe_cert {
-            broadcast_review_cert_to_witnesses(self.inner.clone(), cert.clone()).await;
-        }
-        Ok(maybe_cert)
+        sign_and_broadcast_review_vote(&self.inner, ruling).await
     }
 
     /// Sign and broadcast `0x60 GENESIS_READY` ignition barrier frame to all connected peers,

@@ -481,37 +481,45 @@ impl LiveP2pNode {
         peer_node_id: NodeId,
         req: WantBlock,
     ) -> Result<Result<BlockResponse, StreamStatus>, String> {
-        let conn = get_or_connect_peer(self.inner.clone(), peer_node_id, None).await?;
-        crate::p2p::direct_path::ensure_direct_path_before_send(&conn)?;
-        let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
-        write_typed_frame(&mut send, TAG_WANT_BLOCK, &req)
-            .await
-            .map_err(|e| e.to_string())?;
-        send.finish().map_err(|e| e.to_string())?;
-        match read_status_and_frame(&mut recv, TAG_BLOCK_RESPONSE, DEFAULT_STREAM_IO_TIMEOUT)
-            .await
-            .map_err(|e| e.to_string())?
-        {
-            Ok((_, val)) => {
-                let resp = BlockResponse::from_cbor(&val).map_err(|e| e.to_string())?;
-                {
-                    let mut core = self.inner.core.lock().unwrap();
-                    let tip = core.store.latest_height();
-                    for blk in &resp.blocks {
-                        let h = blk.header.block_height;
-                        if h >= 1 && h <= tip {
-                            detect_and_halt_on_conflicting_committed_finality(
-                                &self.inner,
-                                &mut core,
-                                &blk.header,
-                                &blk.finality_cert,
-                            );
-                        }
+        request_blocks_from_peer_inner(&self.inner, peer_node_id, req).await
+    }
+}
+
+pub(in crate::p2p::node) async fn request_blocks_from_peer_inner(
+    node: &Arc<NodeInner>,
+    peer_node_id: NodeId,
+    req: WantBlock,
+) -> Result<Result<BlockResponse, StreamStatus>, String> {
+    let conn = get_or_connect_peer(node.clone(), peer_node_id, None).await?;
+    crate::p2p::direct_path::ensure_direct_path_before_send(&conn)?;
+    let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
+    write_typed_frame(&mut send, TAG_WANT_BLOCK, &req)
+        .await
+        .map_err(|e| e.to_string())?;
+    send.finish().map_err(|e| e.to_string())?;
+    match read_status_and_frame(&mut recv, TAG_BLOCK_RESPONSE, DEFAULT_STREAM_IO_TIMEOUT)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        Ok((_, val)) => {
+            let resp = BlockResponse::from_cbor(&val).map_err(|e| e.to_string())?;
+            {
+                let mut core = node.core.lock().unwrap();
+                let tip = core.store.latest_height();
+                for blk in &resp.blocks {
+                    let h = blk.header.block_height;
+                    if h >= 1 && h <= tip {
+                        detect_and_halt_on_conflicting_committed_finality(
+                            node,
+                            &mut core,
+                            &blk.header,
+                            &blk.finality_cert,
+                        );
                     }
                 }
-                Ok(Ok(resp))
             }
-            Err(status) => Ok(Err(status)),
+            Ok(Ok(resp))
         }
+        Err(status) => Ok(Err(status)),
     }
 }

@@ -53,6 +53,8 @@ pub(super) async fn execute_proof_command(command: Commands) -> Result<Value, St
             catalog,
             peer_rpc,
             allow_unanchored_devnet,
+            seq,
+            block_ref,
         } => {
             let defaults = crate::config::resolve_cli_defaults()?;
             let cu = cu.unwrap_or(defaults.cu.submit_proof);
@@ -106,9 +108,11 @@ pub(super) async fn execute_proof_command(command: Commands) -> Result<Value, St
             let client = RpcClient::new(&rpc);
             let ctx =
                 fetch_submit_context(&client, &kp.wallet_id(), exp_net, exp_gh.as_ref()).await?;
+            let chosen_block_ref = block_ref.unwrap_or(ctx.block_ref);
+            let chosen_seq = seq.unwrap_or(ctx.seq);
             verify_block_ref_fee_rates(
                 &client,
-                ctx.block_ref,
+                chosen_block_ref,
                 ctx.network,
                 &ctx.genesis_hash,
                 &ctx.chain_context_hash,
@@ -163,8 +167,8 @@ pub(super) async fn execute_proof_command(command: Commands) -> Result<Value, St
                 &kp,
                 ctx.network,
                 ctx.chain_context_hash,
-                ctx.seq,
-                ctx.block_ref,
+                chosen_seq,
+                chosen_block_ref,
                 ctx.pubkey_cached,
                 TxPayloadHead::ProofSubmit {
                     module_name: module,

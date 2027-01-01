@@ -341,6 +341,12 @@ pub(crate) enum Commands {
         /// Explicit Devnet-only override allowing unanchored `BlockHeader[block_ref]` fee verification without `--catalog` or `--peer-rpc` (FORBIDDEN on mainnet/testnet)
         #[arg(long)]
         allow_unanchored_devnet: bool,
+        /// Optional explicit sequence number within the wallet's 64-slot sliding window (`base_seq+1..=base_seq+64`)
+        #[arg(long)]
+        seq: Option<u64>,
+        /// Optional explicit `block_ref` height override (must be within the freshness window of tip)
+        #[arg(long)]
+        block_ref: Option<u64>,
     },
     /// Canonicalize Lean patch source, sign offline, and submit `0x03 PROOF_PATCH` (heals a tainted/revoked `0x01` root)
     SubmitPatch {
