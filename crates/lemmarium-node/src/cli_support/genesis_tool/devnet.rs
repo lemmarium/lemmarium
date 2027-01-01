@@ -64,6 +64,31 @@ fn resolve_devnet_manifest_hash(args: &DevnetArgs) -> Result<Hash32, String> {
     ))
 }
 
+fn clean_abs_path_str(p: &std::path::Path) -> String {
+    let abs = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let raw = abs.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    stripped.replace('\\', "/")
+}
+
+fn auto_discover_goals_manifest() -> Option<PathBuf> {
+    let mut candidates = vec![
+        PathBuf::from("lemmarium-genesis-goals").join("manifest.toml"),
+        PathBuf::from("..").join("lemmarium-genesis-goals").join("manifest.toml"),
+        PathBuf::from("manifest.toml"),
+    ];
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        for ancestor in dir.ancestors().take(5) {
+            candidates.push(ancestor.join("lemmarium-genesis-goals").join("manifest.toml"));
+        }
+    }
+    candidates
+        .into_iter()
+        .find(|p| p.is_file() && p.parent().is_some_and(|d| d.join("goals").is_dir()))
+}
+
 fn toml_escape_str(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
@@ -132,6 +157,22 @@ pub fn run_devnet_cli(args: &DevnetArgs) -> Result<InitNetworkManifest, String> 
         toml_escape_str(mathlib_mirror)
     ));
 
+    let resolved_manifest = if args.no_goals || args.goals_dir.is_some() {
+        None
+    } else if let Some(ref explicit) = args.goals_manifest {
+        Some(explicit.clone())
+    } else {
+        auto_discover_goals_manifest()
+    };
+
+    if let Some(ref gm_path) = resolved_manifest {
+        let gm_clean = clean_abs_path_str(gm_path);
+        spec.push_str(&format!(
+            "goals_manifest = \"{}\"\n",
+            toml_escape_str(&gm_clean)
+        ));
+    }
+
     // Only emit explicit Devnet overrides (cadence / epoch / progressive bootstrap);
     // ALL other parameters (`export_profile = 0 [PROP_ONLY]`, `seal_grace_blocks = 10`,
     // `earned_bond_floor_lemma = 25 QED`, goal delays, commit window, lease expiry)
@@ -171,8 +212,8 @@ pub fn run_devnet_cli(args: &DevnetArgs) -> Result<InitNetworkManifest, String> 
             .collect();
         lean_files.sort();
         for path in lean_files {
-            let abs = fs::canonicalize(&path).unwrap_or(path);
-            let stem = abs
+            let abs_str = clean_abs_path_str(&path);
+            let stem = path
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("goal")
@@ -184,7 +225,7 @@ pub fn run_devnet_cli(args: &DevnetArgs) -> Result<InitNetworkManifest, String> 
             spec.push_str("escrow_qed = 10\n");
             spec.push_str(&format!(
                 "statement_file = \"{}\"\n\n",
-                toml_escape_str(&abs.to_string_lossy())
+                toml_escape_str(&abs_str)
             ));
         }
     }
@@ -237,11 +278,25 @@ pub fn run_devnet_cli(args: &DevnetArgs) -> Result<InitNetworkManifest, String> 
     } else {
         format!("seed-0..seed-{} Archive", archive_count - 1)
     };
+    let total_escrow_qed: u128 = manifest
+        .goals
+        .iter()
+        .map(|g| g.escrow_lemma as u128)
+        .sum::<u128>()
+        / lemmarium_protocol::LEMMA_PER_QED as u128;
+    let goals_source = if let Some(ref gm) = resolved_manifest {
+        format!("{} goals ({} QED) from {}", manifest.goal_count, total_escrow_qed, gm.display())
+    } else if let Some(ref gd) = args.goals_dir {
+        format!("{} goals ({} QED) from {}", manifest.goal_count, total_escrow_qed, gd.display())
+    } else {
+        "0 goals (pass --goals-manifest <manifest.toml> or place lemmarium-genesis-goals/ beside repo)".to_string()
+    };
     eprintln!(
-        "\n[lemmarium-genesis devnet] Ready! genesis_hash={}\n  Public R2 bundle (ZERO private keys + SHA256SUMS.txt): {}\n  Bootstrap entrypoint:                                  {}\n  Cadence / Epoch:                                       {}s block / {} blocks/epoch (allow_single_node_bootstrap={})\n  Private 0600 seed keys ({} seed(s), {}):               {}\n  Next:\n    1. Upload `{}` to R2 `networks/devnet/` (or distribute to operators)\n    2. Place `{}` at `/var/lib/lemmarium/keys/node.key.json` on seed-0\n    3. Run `sudo lemmarium-node init --network devnet --archive` -> `sudo systemctl enable --now lemmarium-node`",
+        "\n[lemmarium-genesis devnet] Ready! genesis_hash={}\n  Public R2 bundle (ZERO private keys + SHA256SUMS.txt): {}\n  Bootstrap entrypoint:                                  {}\n  Genesis Goals:                                         {}\n  Cadence / Epoch:                                       {}s block / {} blocks/epoch (allow_single_node_bootstrap={})\n  Private 0600 seed keys ({} seed(s), {}):               {}\n  Next:\n    1. Upload `{}` to R2 `networks/devnet/` (or distribute to operators)\n    2. Place `{}` at `/var/lib/lemmarium/keys/node.key.json` on seed-0\n    3. Run `sudo lemmarium-node init --network devnet --archive` -> `sudo systemctl enable --now lemmarium-node`",
         manifest.genesis_hash,
         public_dir.display(),
         entrypoint,
+        goals_source,
         args.block_time,
         args.epoch_blocks,
         allow_single_node,

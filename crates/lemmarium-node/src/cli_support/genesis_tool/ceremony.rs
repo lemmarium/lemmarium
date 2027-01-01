@@ -28,6 +28,7 @@ use super::artifacts::{
 use super::{CeremonyArgs, InitNetworkManifest, ResolvedNodeSummary};
 
 const MAX_NETWORK_SPEC_BYTES: usize = 512 * 1024;
+const MAX_GOALS_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
 const MAX_GOAL_LEAN_FILE_BYTES: usize = 256 * 1024;
 const MAX_PUBKEY_JSON_BYTES: usize = 64 * 1024;
 
@@ -291,6 +292,113 @@ fn parse_string_array(
     Ok(out)
 }
 
+fn parse_single_goal_table(
+    tbl: &BTreeMap<String, TomlValue>,
+    ctx: &str,
+    base_dir: &Path,
+    default_foundation: &str,
+    strict_keys: bool,
+    seen_goal_ids: &mut BTreeSet<String>,
+) -> Result<GenesisGoalEntry, String> {
+    if strict_keys {
+        const ALLOWED_GOAL_KEYS: &[&str] = &[
+            "goal_id",
+            "title",
+            "foundation",
+            "escrow_qed",
+            "escrow_lemma",
+            "statement_file",
+            "statement",
+        ];
+        for k in tbl.keys() {
+            if !ALLOWED_GOAL_KEYS.contains(&k.as_str()) {
+                return Err(format!("unknown key '{k}' in {ctx}"));
+            }
+        }
+    }
+    let goal_id = tbl
+        .get("goal_id")
+        .ok_or_else(|| format!("{ctx} missing 'goal_id'"))?
+        .as_str(&format!("{ctx}.goal_id"))?
+        .to_string();
+    if !seen_goal_ids.insert(goal_id.clone()) {
+        return Err(format!("duplicate goal_id '{goal_id}' in [[goals]]"));
+    }
+    let title = tbl
+        .get("title")
+        .ok_or_else(|| format!("{ctx} missing 'title'"))?
+        .as_str(&format!("{ctx}.title"))?
+        .to_string();
+    let foundation = tbl
+        .get("foundation")
+        .map(|v| v.as_str(&format!("{ctx}.foundation")))
+        .transpose()?
+        .unwrap_or(default_foundation)
+        .to_string();
+
+    let escrow_lemma = match (tbl.get("escrow_qed"), tbl.get("escrow_lemma")) {
+        (Some(_), Some(_)) => {
+            return Err(format!(
+                "{ctx} cannot specify both 'escrow_qed' and 'escrow_lemma'"
+            ));
+        }
+        (Some(v), None) => v
+            .as_u64(&format!("{ctx}.escrow_qed"))?
+            .checked_mul(LEMMA_PER_QED)
+            .ok_or_else(|| format!("{ctx}.escrow_qed overflows u64 lemma"))?,
+        (None, Some(v)) => v.as_u64(&format!("{ctx}.escrow_lemma"))?,
+        (None, None) => {
+            return Err(format!(
+                "{ctx} must specify either 'escrow_qed' or 'escrow_lemma'"
+            ));
+        }
+    };
+
+    let raw_src = match (tbl.get("statement_file"), tbl.get("statement")) {
+        (Some(_), Some(_)) => {
+            return Err(format!(
+                "{ctx} cannot specify both 'statement_file' and 'statement'"
+            ));
+        }
+        (Some(v), None) => {
+            let rel = v.as_str(&format!("{ctx}.statement_file"))?;
+            let path = if Path::new(rel).is_absolute() {
+                PathBuf::from(rel)
+            } else {
+                base_dir.join(rel)
+            };
+            let bytes = read_file_bounded(&path, MAX_GOAL_LEAN_FILE_BYTES, "goal statement_file")?;
+            String::from_utf8(bytes)
+                .map_err(|e| format!("goal statement_file {} invalid UTF-8: {e}", path.display()))?
+        }
+        (None, Some(v)) => v.as_str(&format!("{ctx}.statement"))?.to_string(),
+        (None, None) => {
+            return Err(format!(
+                "{ctx} must specify either 'statement_file' or 'statement'"
+            ));
+        }
+    };
+
+    let canonical_src = canonicalize_lean_source(&raw_src)
+        .map_err(|e| format!("{ctx} ('{goal_id}') Lean source canonicalization failed: {e}"))?;
+    scan_static_escapes(&canonical_src)
+        .map_err(|e| format!("{ctx} ('{goal_id}') failed static escape preflight: {e}"))?;
+    if !canonical_src.contains("def GoalStatement") {
+        return Err(format!(
+            "{ctx} ('{goal_id}') must declare `@[expose] public def GoalStatement : Prop := ...`"
+        ));
+    }
+
+    Ok(GenesisGoalEntry {
+        goal_id,
+        title,
+        foundation,
+        deps_lock: BTreeMap::new(),
+        escrow_lemma,
+        statement_raw_bytes: canonical_src.into_bytes(),
+    })
+}
+
 pub fn run_ceremony_cli(args: &CeremonyArgs) -> Result<InitNetworkManifest, String> {
     let spec_bytes = read_file_bounded(&args.spec, MAX_NETWORK_SPEC_BYTES, "network spec")?;
     let spec_text = std::str::from_utf8(&spec_bytes)
@@ -314,6 +422,7 @@ pub fn run_ceremony_cli(args: &CeremonyArgs) -> Result<InitNetworkManifest, Stri
         "default_rpc_urls",
         "devnet_overrides",
         "nodes",
+        "goals_manifest",
         "goals",
     ];
     for k in doc.keys() {
@@ -543,110 +652,66 @@ pub fn run_ceremony_cli(args: &CeremonyArgs) -> Result<InitNetworkManifest, Stri
 
     let mut goals: Vec<GenesisGoalEntry> = Vec::new();
     let mut seen_goal_ids = BTreeSet::new();
+
+    if let Some(gm_val) = doc.get("goals_manifest") {
+        let rel = gm_val.as_str("goals_manifest")?;
+        let manifest_path = if Path::new(rel).is_absolute() {
+            PathBuf::from(rel)
+        } else {
+            spec_dir.join(rel)
+        };
+        let manifest_dir = manifest_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let raw_bytes =
+            read_file_bounded(&manifest_path, MAX_GOALS_MANIFEST_BYTES, "goals_manifest")?;
+        let raw_text = std::str::from_utf8(&raw_bytes).map_err(|e| {
+            format!(
+                "goals_manifest {} is not valid UTF-8: {e}",
+                manifest_path.display()
+            )
+        })?;
+        let mdoc = parse_toml_document(raw_text)?;
+        let meta_foundation = mdoc
+            .get("meta")
+            .and_then(|v| v.as_table("meta").ok())
+            .and_then(|t| t.get("foundation"))
+            .and_then(|v| v.as_str("meta.foundation").ok())
+            .unwrap_or(&initial_foundation)
+            .to_string();
+        if let Some(mgoals_val) = mdoc.get("goals") {
+            let mgoals_arr = mgoals_val.as_array("goals_manifest.goals")?;
+            for (idx, item) in mgoals_arr.iter().enumerate() {
+                let ctx = format!("goals_manifest.goals[{idx}]");
+                let tbl = item.as_table(&ctx)?;
+                let entry = parse_single_goal_table(
+                    tbl,
+                    &ctx,
+                    manifest_dir,
+                    &meta_foundation,
+                    false,
+                    &mut seen_goal_ids,
+                )?;
+                goals.push(entry);
+            }
+        }
+    }
+
     if let Some(goals_val) = doc.get("goals") {
         let goals_arr = goals_val.as_array("goals")?;
         for (idx, item) in goals_arr.iter().enumerate() {
             let ctx = format!("goals[{idx}]");
             let tbl = item.as_table(&ctx)?;
-            const ALLOWED_GOAL_KEYS: &[&str] = &[
-                "goal_id",
-                "title",
-                "foundation",
-                "escrow_qed",
-                "escrow_lemma",
-                "statement_file",
-                "statement",
-            ];
-            for k in tbl.keys() {
-                if !ALLOWED_GOAL_KEYS.contains(&k.as_str()) {
-                    return Err(format!("unknown key '{k}' in {ctx}"));
-                }
-            }
-            let goal_id = tbl
-                .get("goal_id")
-                .ok_or_else(|| format!("{ctx} missing 'goal_id'"))?
-                .as_str(&format!("{ctx}.goal_id"))?
-                .to_string();
-            if !seen_goal_ids.insert(goal_id.clone()) {
-                return Err(format!("duplicate goal_id '{goal_id}' in [[goals]]"));
-            }
-            let title = tbl
-                .get("title")
-                .ok_or_else(|| format!("{ctx} missing 'title'"))?
-                .as_str(&format!("{ctx}.title"))?
-                .to_string();
-            let foundation = tbl
-                .get("foundation")
-                .map(|v| v.as_str(&format!("{ctx}.foundation")))
-                .transpose()?
-                .unwrap_or(&initial_foundation)
-                .to_string();
-
-            let escrow_lemma = match (tbl.get("escrow_qed"), tbl.get("escrow_lemma")) {
-                (Some(_), Some(_)) => {
-                    return Err(format!(
-                        "{ctx} cannot specify both 'escrow_qed' and 'escrow_lemma'"
-                    ));
-                }
-                (Some(v), None) => v
-                    .as_u64(&format!("{ctx}.escrow_qed"))?
-                    .checked_mul(LEMMA_PER_QED)
-                    .ok_or_else(|| format!("{ctx}.escrow_qed overflows u64 lemma"))?,
-                (None, Some(v)) => v.as_u64(&format!("{ctx}.escrow_lemma"))?,
-                (None, None) => {
-                    return Err(format!(
-                        "{ctx} must specify either 'escrow_qed' or 'escrow_lemma'"
-                    ));
-                }
-            };
-
-            let raw_src = match (tbl.get("statement_file"), tbl.get("statement")) {
-                (Some(_), Some(_)) => {
-                    return Err(format!(
-                        "{ctx} cannot specify both 'statement_file' and 'statement'"
-                    ));
-                }
-                (Some(v), None) => {
-                    let rel = v.as_str(&format!("{ctx}.statement_file"))?;
-                    let path = if Path::new(rel).is_absolute() {
-                        PathBuf::from(rel)
-                    } else {
-                        spec_dir.join(rel)
-                    };
-                    let bytes =
-                        read_file_bounded(&path, MAX_GOAL_LEAN_FILE_BYTES, "goal statement_file")?;
-                    String::from_utf8(bytes).map_err(|e| {
-                        format!("goal statement_file {} invalid UTF-8: {e}", path.display())
-                    })?
-                }
-                (None, Some(v)) => v.as_str(&format!("{ctx}.statement"))?.to_string(),
-                (None, None) => {
-                    return Err(format!(
-                        "{ctx} must specify either 'statement_file' or 'statement'"
-                    ));
-                }
-            };
-
-            let canonical_src = canonicalize_lean_source(&raw_src).map_err(|e| {
-                format!("{ctx} ('{goal_id}') Lean source canonicalization failed: {e}")
-            })?;
-            scan_static_escapes(&canonical_src).map_err(|e| {
-                format!("{ctx} ('{goal_id}') failed static escape preflight: {e}")
-            })?;
-            if !canonical_src.contains("def GoalStatement") {
-                return Err(format!(
-                    "{ctx} ('{goal_id}') must declare `@[expose] public def GoalStatement : Prop := ...`"
-                ));
-            }
-
-            goals.push(GenesisGoalEntry {
-                goal_id,
-                title,
-                foundation,
-                deps_lock: BTreeMap::new(),
-                escrow_lemma,
-                statement_raw_bytes: canonical_src.into_bytes(),
-            });
+            let entry = parse_single_goal_table(
+                tbl,
+                &ctx,
+                spec_dir,
+                &initial_foundation,
+                true,
+                &mut seen_goal_ids,
+            )?;
+            goals.push(entry);
         }
     }
 

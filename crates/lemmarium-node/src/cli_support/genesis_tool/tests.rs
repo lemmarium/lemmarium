@@ -327,7 +327,9 @@ fn devnet_one_liner_defaults_to_mainnet_aligned_1node_progressive_bft_and_public
         single_node: false,
         block_time: 60,
         epoch_blocks: 60,
+        goals_manifest: None,
         goals_dir: None,
+        no_goals: true,
         rpc_url: None,
         mathlib_mirror: None,
         no_public_relays: false,
@@ -388,7 +390,9 @@ fn devnet_one_liner_defaults_to_mainnet_aligned_1node_progressive_bft_and_public
         single_node: false,
         block_time: 60,
         epoch_blocks: 60,
+        goals_manifest: None,
         goals_dir: None,
+        no_goals: true,
         rpc_url: None,
         mathlib_mirror: None,
         no_public_relays: false,
@@ -405,6 +409,77 @@ fn devnet_one_liner_defaults_to_mainnet_aligned_1node_progressive_bft_and_public
     assert_eq!(p4.block_duration_sec, 60);
     assert_eq!(p4.blocks_per_epoch, 60);
     assert_eq!(p4.export_profile, EXPORT_PROFILE_PROP_ONLY);
+
+    // Explicit `--goals-manifest` ingests `lemmarium-genesis-goals`-style manifest with custom escrows & extra metadata
+    let arsenal_dir = dir.join("arsenal");
+    fs::create_dir_all(arsenal_dir.join("goals/t0")).unwrap();
+    fs::write(
+        arsenal_dir.join("goals/t0/a.lean"),
+        "module\n@[expose] public def GoalStatement : Prop := True\n",
+    )
+    .unwrap();
+    fs::write(
+        arsenal_dir.join("goals/t0/b.lean"),
+        "module\n@[expose] public def GoalStatement : Prop := ∀ n : Nat, n = n\n",
+    )
+    .unwrap();
+    let gm_path = arsenal_dir.join("manifest.toml");
+    fs::write(
+        &gm_path,
+        r#"
+[meta]
+version = "0.2.2"
+protocol_spec = "spec-v1.0.0-rc17"
+foundation = "mathlib-v4.36.0"
+
+[[goals]]
+goal_id = "t0/a"
+tier = "t0"
+domain = "logic"
+title = "Trivial"
+escrow_qed = 15
+statement_file = "goals/t0/a.lean"
+mathlib_gap = "demo"
+
+[[goals]]
+goal_id = "t1/b"
+tier = "t1"
+domain = "nt"
+title = "Refl"
+escrow_qed = 300
+statement_file = "goals/t0/b.lean"
+reference = "test"
+"#,
+    )
+    .unwrap();
+    let out_gm = dir.join("devnet-manifest-goals");
+    let m_gm = run_devnet_cli(&DevnetArgs {
+        entrypoint: "devnet-n0.lemmarium.invalid".into(),
+        manifest: None,
+        manifest_sha256: None,
+        foundation: "mathlib-v4.36.0".into(),
+        nodes: 1,
+        archives: 1,
+        single_node: false,
+        block_time: 60,
+        epoch_blocks: 60,
+        goals_manifest: Some(gm_path),
+        goals_dir: None,
+        no_goals: false,
+        rpc_url: None,
+        mathlib_mirror: None,
+        no_public_relays: false,
+        out: out_gm.clone(),
+        force: false,
+    })
+    .expect("devnet with --goals-manifest must succeed");
+    assert_eq!(m_gm.goal_count, 2);
+    assert_eq!(m_gm.goals[0].goal_id, "t0/a");
+    assert_eq!(m_gm.goals[0].escrow_lemma, 15 * lemmarium_protocol::LEMMA_PER_QED);
+    assert_eq!(m_gm.goals[1].goal_id, "t1/b");
+    assert_eq!(m_gm.goals[1].escrow_lemma, 300 * lemmarium_protocol::LEMMA_PER_QED);
+    let rep_gm = verify_genesis_bundle_dir(&out_gm.join("public")).unwrap();
+    assert_eq!(rep_gm.goal_count, 2);
 
     let _ = fs::remove_dir_all(&dir);
 }

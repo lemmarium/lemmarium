@@ -107,9 +107,9 @@ sudo lemmarium-node keygen --archive --direct-addr <YOUR_DOMAIN>:31415 --out-pub
 默认生成 **1 创世种子**（`60s` 出块、`60` 块 / 1 小时 Epoch、`export_profile = 0`、`seal_grace_blocks = 10`、`earned_bond_floor = 25 QED`，全套对齐 Mainnet；启用渐进 BFT 增强：新节点入席自动从 `1/1 → 2/2 → 2/3 → 3/4 → 4/5` 升级共识强度！），输出可直接整目录传至 Cloudflare R2 `networks/devnet/` 的 `<out>/public/`（自带 `SHA256SUMS.txt` 与零私钥）以及独立 `0600` `<out>/keys/seed-0.key.json`：
 
 ```bash
+# 自动发现同级 `../lemmarium-genesis-goals/manifest.toml`，将 92 道官方创世题（210,000 QED）一并编入创世：
 lemmarium-genesis devnet \
   --entrypoint devnet-n0.lemmarium.org \
-  --goals-dir ./deploy/devnet/goals \
   --out ./devnet-out
 
 # 上传 R2 前一键复核 SHA256SUMS.txt、CBOR/JSON 一致性、题库 Merkle 根与防私钥泄露检查：

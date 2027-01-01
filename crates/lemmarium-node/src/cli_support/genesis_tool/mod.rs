@@ -90,9 +90,17 @@ pub struct DevnetArgs {
     #[arg(long, default_value_t = 60)]
     pub epoch_blocks: u64,
 
-    /// Optional directory containing starter `*.lean` goal files (`def GoalStatement`)
-    #[arg(long)]
+    /// Path to a `lemmarium-genesis-goals` `manifest.toml` (auto-discovered from `../lemmarium-genesis-goals/manifest.toml` or `./lemmarium-genesis-goals/manifest.toml` by default!)
+    #[arg(long, conflicts_with_all = ["goals_dir", "no_goals"])]
+    pub goals_manifest: Option<PathBuf>,
+
+    /// Optional directory containing flat starter `*.lean` goal files (`def GoalStatement`, 10 QED each)
+    #[arg(long, conflicts_with_all = ["goals_manifest", "no_goals"])]
     pub goals_dir: Option<PathBuf>,
+
+    /// Emit 0 seed goals (skip auto-discovering `lemmarium-genesis-goals/manifest.toml`)
+    #[arg(long, conflicts_with_all = ["goals_manifest", "goals_dir"])]
+    pub no_goals: bool,
 
     /// Optional public RPC URL recorded in `bootstrap.toml` `default_rpc_urls` (defaults to `https://devnet-api.lemmarium.org`)
     #[arg(long)]
