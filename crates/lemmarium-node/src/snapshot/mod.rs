@@ -1,5 +1,7 @@
 //! Trusted Checkpoint State Snapshot Exporter & Verifying Importer (`SPEC-03 §4.1`).
 
+pub mod fetch;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use lemmarium_crypto::{Hash32, sha256};

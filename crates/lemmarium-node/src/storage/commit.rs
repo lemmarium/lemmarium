@@ -19,7 +19,7 @@ use lemmarium_protocol::state_view::{StateTreeId, StateView};
 use lemmarium_protocol::types::{
     Block, CommitteeOutcome, RecoveryTuple, TAG_TX_PROOF_SUBMIT, TxExecutionRecord, TxPayloadHead,
 };
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::archive::{
     STUB_ZSTD_LEVEL, archivable_chunk_count, decode_wire_zstd, encode_wire_zstd_with_level,
@@ -43,6 +43,11 @@ pub struct CommitBlockOutcome {
 
 impl SqliteChainStore {
     pub fn register_recovery(&mut self, recovery: RecoveryTuple) -> Result<(), StorageError> {
+        if self.in_batch_tx {
+            return Err(StorageError::Protocol(
+                "cannot register recovery while block batch transaction is open".into(),
+            ));
+        }
         if recovery.version != 1 {
             return Err(StorageError::Protocol(format!(
                 "invalid recovery version: expected 1, got {}",
@@ -225,33 +230,18 @@ impl SqliteChainStore {
         Ok(())
     }
 
-    /// Step 1 of `SPEC-03 §3.2`: Single SQLite `BEGIN IMMEDIATE ... COMMIT` atomic block commit.
-    pub fn commit_block_atomic(
-        &mut self,
+    fn write_block_rows(
+        tx: &Connection,
         block: &Block,
         records: &BTreeMap<Hash32, TxExecutionRecord>,
         apply_res: &BlockApplyResult,
+        active_ctx: Hash32,
     ) -> Result<(), StorageError> {
         let h = block.header.block_height;
-        if h > i64::MAX as u64 {
-            return Err(StorageError::Protocol("block height exceeds i64::MAX".into()));
-        }
-        let expected_h = self.latest_height() + 1;
-        if h != expected_h {
-            return Err(StorageError::Protocol(format!(
-                "non-contiguous block height: expected {expected_h}, got {h}"
-            )));
-        }
-
         let header_hash = block.header.header_hash();
         let header_cbor = block.header.encode_canonical();
         let body_cbor = block.body.encode_canonical();
         let fc_cbor = block.finality_cert.encode_canonical();
-        let active_ctx = self.active_chain_hash(h);
-
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         // 1. Apply 4-tree state delta & record per-block `block_state_deltas` (`SPEC-05 §3.4`)
         for ((tree, key), val_opt) in &apply_res.delta.mutations {
@@ -493,7 +483,37 @@ impl SqliteChainStore {
             "UPDATE meta SET v = ?1 WHERE k = 'latest_height'",
             params![h.to_be_bytes().as_slice()],
         )?;
+        Ok(())
+    }
 
+    /// Step 1 of `SPEC-03 §3.2`: Single SQLite `BEGIN IMMEDIATE ... COMMIT` atomic block commit.
+    pub fn commit_block_atomic(
+        &mut self,
+        block: &Block,
+        records: &BTreeMap<Hash32, TxExecutionRecord>,
+        apply_res: &BlockApplyResult,
+    ) -> Result<(), StorageError> {
+        if self.in_batch_tx {
+            return Err(StorageError::Protocol(
+                "cannot call commit_block_atomic while block batch transaction is open".into(),
+            ));
+        }
+        let h = block.header.block_height;
+        if h > i64::MAX as u64 {
+            return Err(StorageError::Protocol("block height exceeds i64::MAX".into()));
+        }
+        let expected_h = self.latest_height() + 1;
+        if h != expected_h {
+            return Err(StorageError::Protocol(format!(
+                "non-contiguous block height: expected {expected_h}, got {h}"
+            )));
+        }
+        let active_ctx = self.active_chain_hash(h);
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::write_block_rows(&tx, block, records, apply_res, active_ctx)?;
         tx.commit()?;
 
         // Update incremental JMT caches ONLY after SQLite ACID commit succeeds!
@@ -513,6 +533,130 @@ impl SqliteChainStore {
             eprintln!("WARN: post-commit hot-storage pruning failed at h={h}: {e}");
         }
         Ok(())
+    }
+
+    /// Open a batched `BEGIN IMMEDIATE` SQLite transaction for historical `0x74/0x75` catch-up pages.
+    /// Callers MUST hold `node.core` exclusively and NEVER hold this open across `.await`; they
+    /// MUST finish with either [`Self::commit_block_batch_then_clean_wal`] or [`Self::rollback_block_batch`].
+    pub fn begin_block_batch(&mut self) -> Result<(), StorageError> {
+        if self.in_batch_tx {
+            return Err(StorageError::Protocol(
+                "block batch transaction already open".into(),
+            ));
+        }
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        self.in_batch_tx = true;
+        self.batch_jmt_undo.clear();
+        Ok(())
+    }
+
+    /// Return `true` iff a batched historical block transaction is currently open.
+    pub fn in_block_batch(&self) -> bool {
+        self.in_batch_tx
+    }
+
+    /// Stage one contiguous validated block inside an open [`Self::begin_block_batch`] transaction.
+    /// Uses a per-block SQLite `SAVEPOINT` so a failing block leaves prior staged blocks intact,
+    /// while recording exact JMT undo entries so outer `COMMIT` failure or [`Self::rollback_block_batch`]
+    /// restores in-memory JMT roots 100% identically to disk.
+    pub fn stage_block_in_batch(
+        &mut self,
+        block: &Block,
+        records: &BTreeMap<Hash32, TxExecutionRecord>,
+        apply_res: &BlockApplyResult,
+    ) -> Result<(), StorageError> {
+        if !self.in_batch_tx {
+            return Err(StorageError::Protocol(
+                "stage_block_in_batch called without an open batch transaction".into(),
+            ));
+        }
+        let h = block.header.block_height;
+        if h > i64::MAX as u64 {
+            return Err(StorageError::Protocol("block height exceeds i64::MAX".into()));
+        }
+        let expected_h = self.latest_height() + 1;
+        if h != expected_h {
+            return Err(StorageError::Protocol(format!(
+                "non-contiguous block height in batch: expected {expected_h}, got {h}"
+            )));
+        }
+        let active_ctx = self.active_chain_hash(h);
+        // Capture pre-mutation values BEFORE writing to SQLite so JMT rollback is exact.
+        let mut undo_entries: Vec<(StateTreeId, Vec<u8>, Option<Vec<u8>>)> =
+            Vec::with_capacity(apply_res.delta.mutations.len());
+        for (tree, key) in apply_res.delta.mutations.keys() {
+            let prev = self.get_leaf(*tree, key);
+            undo_entries.push((*tree, key.clone(), prev));
+        }
+
+        self.conn.execute_batch("SAVEPOINT lmr_batch_blk")?;
+        if let Err(e) = Self::write_block_rows(&self.conn, block, records, apply_res, active_ctx) {
+            let _ = self
+                .conn
+                .execute_batch("ROLLBACK TO SAVEPOINT lmr_batch_blk; RELEASE SAVEPOINT lmr_batch_blk;");
+            return Err(e);
+        }
+        if let Err(e) = self.conn.execute_batch("RELEASE SAVEPOINT lmr_batch_blk") {
+            let _ = self
+                .conn
+                .execute_batch("ROLLBACK TO SAVEPOINT lmr_batch_blk; RELEASE SAVEPOINT lmr_batch_blk;");
+            return Err(e.into());
+        }
+
+        for ((tree, key), val_opt) in &apply_res.delta.mutations {
+            match val_opt {
+                Some(v) => self.jmt_trees[*tree as usize].insert_raw(key, v),
+                None => self.jmt_trees[*tree as usize].remove_raw(key),
+            }
+        }
+        self.batch_jmt_undo.extend(undo_entries);
+        debug_assert_eq!(self.current_roots(), apply_res.delta.new_roots);
+        Ok(())
+    }
+
+    /// Roll back an open [`Self::begin_block_batch`] transaction and unwind all staged JMT mutations.
+    pub fn rollback_block_batch(&mut self) {
+        if !self.in_batch_tx {
+            return;
+        }
+        let _ = self.conn.execute_batch("ROLLBACK");
+        for (tree, key, prev_opt) in self.batch_jmt_undo.drain(..).rev() {
+            match prev_opt {
+                Some(v) => self.jmt_trees[tree as usize].insert_raw(&key, &v),
+                None => self.jmt_trees[tree as usize].remove_raw(&key),
+            }
+        }
+        self.in_batch_tx = false;
+    }
+
+    /// Atomically commit all staged blocks in the open batch with ONE SQLite `fsync`, followed by
+    /// ONE hot-storage prune (for hot nodes) and ONE `ConsensusWal::truncate_committed_through`.
+    pub fn commit_block_batch_then_clean_wal(
+        &mut self,
+        wal: &mut ConsensusWal,
+    ) -> Result<CommitBlockOutcome, StorageError> {
+        if !self.in_batch_tx {
+            return Err(StorageError::Protocol(
+                "commit_block_batch_then_clean_wal called without an open batch transaction".into(),
+            ));
+        }
+        let committed_height = self.latest_height();
+        if let Err(e) = self.conn.execute_batch("COMMIT") {
+            self.rollback_block_batch();
+            return Err(e.into());
+        }
+        self.batch_jmt_undo.clear();
+        self.in_batch_tx = false;
+        if !self.is_archive
+            && let Err(e) = self.prune_hot_storage_if_needed()
+        {
+            eprintln!("WARN: post-batch-commit hot-storage pruning failed at h={committed_height}: {e}");
+        }
+        let wal_cleanup_err = wal.truncate_committed_through(committed_height).err();
+        Ok(CommitBlockOutcome {
+            committed_height,
+            wal_cleanup_err,
+        })
     }
 
     /// Strict `SPEC-03 §3.2` two-step commit that separates atomic SQLite commit failure
@@ -549,6 +693,11 @@ impl SqliteChainStore {
         payload: &StateSnapshotPayload,
         min_floor_height: u64,
     ) -> Result<(), StorageError> {
+        if self.in_batch_tx {
+            return Err(StorageError::Protocol(
+                "cannot import snapshot while block batch transaction is open".into(),
+            ));
+        }
         if manifest.genesis_hash != self.genesis_hash || manifest.network != self.network {
             return Err(StorageError::Protocol(
                 "snapshot genesis_hash or network mismatch".into(),

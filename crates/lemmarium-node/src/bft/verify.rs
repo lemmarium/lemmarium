@@ -198,7 +198,7 @@ impl BftEngine {
         true
     }
 
-    pub(super) fn verify_finality_cert_fields(
+    pub(crate) fn verify_finality_cert_fields(
         cfg: &BftHeightConfig,
         hh: Hash32,
         fc: &FinalityCert,

@@ -18,6 +18,7 @@ use lemmarium_protocol::types::{Block, TxExecutionRecord, TxHeader};
 use crate::bft::{BftAction, BftStep};
 use crate::p2p::rpc_bridge::{NodeEvent, prune_expired_rpc_tracked};
 use crate::p2p::s2d::ShardBitmapNotify;
+use crate::wal::WalError;
 
 use super::super::archive_da::resolve_records_for_body;
 use super::super::s2d_sync::broadcast_have_bitmask;
@@ -32,14 +33,15 @@ use super::{
 /// - `#13`: Immediately refresh `MemoryLookup` from `PeerDirectory` for the newly committed/recovery Roster.
 /// - `#18`: Broadcast `0x7A(HAVE)` to connected peers if an in-flight S2d assembly was upgraded to
 ///   completed servable shards right before pruning!
-pub(super) fn post_commit_after_core_unlock(
+pub(in crate::p2p::node) fn post_commit_after_core_unlock_batch(
     node: &Arc<NodeInner>,
-    s2d_have_notify: Option<ShardBitmapNotify>,
+    notifies: Vec<ShardBitmapNotify>,
 ) {
     super::committee_disputes::refresh_roster_lookup_from_directory(node);
-    if let Some(notify) = s2d_have_notify
-        && let Ok(handle) = tokio::runtime::Handle::try_current()
-    {
+    if notifies.is_empty() {
+        return;
+    }
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
         let node_c = node.clone();
         handle.spawn(async move {
             let peers: Vec<NodeId> = {
@@ -53,16 +55,25 @@ pub(super) fn post_commit_after_core_unlock(
             if peers.is_empty() {
                 return;
             }
-            broadcast_have_bitmask(
-                node_c,
-                &peers,
-                notify.block_height,
-                notify.header_hash,
-                notify.have_bitmask,
-            )
-            .await;
+            for notify in notifies {
+                broadcast_have_bitmask(
+                    node_c.clone(),
+                    &peers,
+                    notify.block_height,
+                    notify.header_hash,
+                    notify.have_bitmask,
+                )
+                .await;
+            }
         });
     }
+}
+
+pub(super) fn post_commit_after_core_unlock(
+    node: &Arc<NodeInner>,
+    s2d_have_notify: Option<ShardBitmapNotify>,
+) {
+    post_commit_after_core_unlock_batch(node, s2d_have_notify.into_iter().collect());
 }
 
 /// F-02 + F-03: Single-pass finalized-block verification & commit (`apply_block` runs ONCE!).
@@ -181,7 +192,6 @@ pub(super) fn commit_precomputed_block(
     block_recs: &BTreeMap<Hash32, TxExecutionRecord>,
     res: &BlockApplyResult,
 ) -> Option<Option<ShardBitmapNotify>> {
-    let h = block.header.block_height;
     // F-04 / F-14 / #16: Split SQLite atomic commit from post-commit WAL cleanup so once SQLite
     // commits (`Ok(outcome)`), we ALWAYS advance memory caches and BftEngine height; if WAL
     // truncation failed, log critically and transition the new height's BftEngine to SafetyHalted!
@@ -197,9 +207,34 @@ pub(super) fn commit_precomputed_block(
         }
     };
 
+    let (s2d_have_notify, planned_recovery_err) =
+        apply_post_commit_block_in_memory(node, core, block, block_recs, true);
+    finalize_post_commit_tail(
+        node,
+        core,
+        outcome.committed_height,
+        planned_recovery_err,
+        outcome.wal_cleanup_err,
+    );
+    Some(s2d_have_notify)
+}
+
+/// Apply all post-SQLite-commit in-memory state updates (mempools, S2d, archive notifications,
+/// WS events, optional rolling bundles, metrics) for a single durably committed block.
+/// When `is_final_in_batch` is `false`, O(N) roster/peer-score & RPC-tracker sweeps and
+/// `bundles.maybe_auto_export` are deferred to the final block of the batch (note batches flush
+/// immediately on any `would_auto_export(h)` or `planned_recoveries` height).
+pub(in crate::p2p::node) fn apply_post_commit_block_in_memory(
+    node: &NodeInner,
+    core: &mut NodeCore,
+    block: &Block,
+    block_recs: &BTreeMap<Hash32, TxExecutionRecord>,
+    is_final_in_batch: bool,
+) -> (Option<ShardBitmapNotify>, Option<String>) {
+    let h = block.header.block_height;
+    let params_h = core.store.params_at(h);
     core.queued_bodies.remove(&h);
     // Remove included & expired entries across all bounded mempools!
-    let params_h = core.store.params_at(h);
     let included_cids: BTreeSet<Hash32> = block
         .body
         .ledger_txs
@@ -384,20 +419,22 @@ pub(super) fn commit_precomputed_block(
     }
 
     // F-16 & #09: Refresh `archive_peers` & `PeerScoreTable` from authoritative effective pre-roster for `h + 1`!
-    if let Some(eff_roster) = resolve_effective_pre_roster(&core.store, h + 1) {
-        core.archive_peers = eff_roster
-            .iter()
-            .filter_map(|(&nid, leaf)| leaf.is_archive.then_some(nid))
-            .collect();
-        let roster_ids: BTreeSet<NodeId> = eff_roster.keys().copied().collect();
-        core.peer_scores.sync_roster(&roster_ids);
-    } else if let Some(roster_h) = core.store.roster_at(h) {
-        core.archive_peers = roster_h
-            .into_iter()
-            .filter_map(|(nid, leaf)| leaf.is_archive.then_some(nid))
-            .collect();
+    if is_final_in_batch {
+        if let Some(eff_roster) = resolve_effective_pre_roster(&core.store, h + 1) {
+            core.archive_peers = eff_roster
+                .iter()
+                .filter_map(|(&nid, leaf)| leaf.is_archive.then_some(nid))
+                .collect();
+            let roster_ids: BTreeSet<NodeId> = eff_roster.keys().copied().collect();
+            core.peer_scores.sync_roster(&roster_ids);
+        } else if let Some(roster_h) = core.store.roster_at(h) {
+            core.archive_peers = roster_h
+                .into_iter()
+                .filter_map(|(nid, leaf)| leaf.is_archive.then_some(nid))
+                .collect();
+        }
+        core.peer_scores.prune_expired(Instant::now());
     }
-    core.peer_scores.prune_expired(Instant::now());
     // F-24: Bound/prune auxiliary maps so long-running nodes have strictly bounded RAM.
     core.proposed_rounds.retain(|&(ph, _)| ph > h);
     core.broadcast_double_signs
@@ -444,7 +481,7 @@ pub(super) fn commit_precomputed_block(
     );
 
     // Trigger rolling checkpoint auto-export when enabled (`SPEC-05 §2.1 & §4.2`)
-    {
+    if is_final_in_batch {
         let NodeCore {
             bundles,
             store,
@@ -560,27 +597,36 @@ pub(super) fn commit_precomputed_block(
             da_confirmed: true,
         });
     }
-    prune_expired_rpc_tracked(core, &node.event_tx);
+    if is_final_in_batch {
+        prune_expired_rpc_tracked(core, &node.event_tx);
+    }
+    node.metrics
+        .blocks_committed
+        .fetch_add(1, Ordering::Relaxed);
+    (s2d_have_notify, planned_recovery_err)
+}
 
-    // Advance BftEngine to height `h + 1` (with `#21` authorized recovery WAL rotation if needed)
-    rebuild_bft_engine_for_height(node, core, h + 1);
+/// Finalize post-commit BFT engine rebuild, WAL error / recovery halt propagation, and commit clocks.
+pub(in crate::p2p::node) fn finalize_post_commit_tail(
+    node: &NodeInner,
+    core: &mut NodeCore,
+    committed_height: u64,
+    planned_recovery_err: Option<String>,
+    wal_cleanup_err: Option<WalError>,
+) {
+    // Advance BftEngine to height `committed_height + 1` (with `#21` authorized recovery WAL rotation if needed)
+    rebuild_bft_engine_for_height(node, core, committed_height + 1);
     if let Some(rec_err) = planned_recovery_err {
         core.bft.set_safety_halt(rec_err);
     }
-    if let Some(wal_err) = outcome.wal_cleanup_err {
+    if let Some(wal_err) = wal_cleanup_err {
         eprintln!(
-            "[CRITICAL][WAL_CLEANUP] SQLite committed h={} but WAL truncate failed: {wal_err}",
-            outcome.committed_height
+            "[CRITICAL][WAL_CLEANUP] SQLite committed h={committed_height} but WAL truncate failed: {wal_err}",
         );
         core.bft.set_safety_halt(format!(
-            "post-commit WAL truncation failed at h={}: {wal_err}",
-            outcome.committed_height
+            "post-commit WAL truncation failed at h={committed_height}: {wal_err}",
         ));
     }
     core.last_block_committed_at = Instant::now();
     core.round_started_at = Instant::now();
-    node.metrics
-        .blocks_committed
-        .fetch_add(1, Ordering::Relaxed);
-    Some(s2d_have_notify)
 }

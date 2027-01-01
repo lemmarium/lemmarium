@@ -2080,6 +2080,7 @@ dependencies = [
  "n0-watcher",
  "noq-proto",
  "noq-udp",
+ "reqwest",
  "rusqlite",
  "serde",
  "serde_json",

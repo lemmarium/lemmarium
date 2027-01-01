@@ -52,7 +52,7 @@ use crate::node_cli::config::{NodeRuntimeConfig, resolve_runtime_config, run_con
 use crate::node_cli::doctor::{run_doctor_cli, run_startup_preflight};
 use crate::node_cli::init::run_init_cli;
 use crate::node_cli::keygen::run_keygen_cli;
-use crate::node_cli::{Cli, NodeCommand, validate_early_config};
+use crate::node_cli::{Cli, NodeCommand, SyncModeArg, validate_early_config};
 
 pub(crate) struct AttachedServices {
     rpc: Option<RpcServerHandle>,
@@ -606,11 +606,57 @@ async fn run_standalone_node(
     let relay_mode = bootstrap_cfg.relay_mode();
     let bootstrap_peers = bootstrap_cfg.peers;
     let lookup = bootstrap_cfg.lookup;
+    let bootstrap_rpc_urls = bootstrap_cfg.default_rpc_urls;
 
-    if let Some((cp_h, cp_sha)) = trusted_cp_opt {
+    if cfg.sync_mode == SyncModeArg::Checkpoint {
+        let (cp_h, cp_sha) = trusted_cp_opt.ok_or(
+            "--sync-mode checkpoint requires --trusted-checkpoint <height>:<manifest_sha256_hex>",
+        )?;
+        let candidate_urls: Vec<String> = match &cfg.checkpoint_url {
+            Some(u) => vec![u.clone()],
+            None => bootstrap_rpc_urls,
+        };
+        let hot_cache_bytes = cfg
+            .hot_cache_mib
+            .map(|mib| (mib as usize).saturating_mul(1024 * 1024));
+        match lemmarium_node::snapshot::fetch::bootstrap_checkpoint_into_data_dir(
+            &cfg.layout.data_dir,
+            &genesis,
+            &genesis_goals,
+            &params,
+            my_nid,
+            hot_cache_bytes,
+            cp_h,
+            cp_sha,
+            &candidate_urls,
+        )
+        .await?
+        {
+            lemmarium_node::snapshot::fetch::CheckpointBootstrapOutcome::AlreadyAtOrPast {
+                local_height,
+            } => {
+                eprintln!(
+                    "[lemmarium-node][checkpoint] Local SQLite already at height={local_height} (>= trusted checkpoint {cp_h}); skipping snapshot download and resuming normal sync"
+                );
+            }
+            lemmarium_node::snapshot::fetch::CheckpointBootstrapOutcome::Imported {
+                height,
+                source_url,
+                payload_bytes,
+                chunks,
+                stubs_imported,
+                elapsed_ms,
+            } => {
+                eprintln!(
+                    "[lemmarium-node][checkpoint] Verified & imported trusted checkpoint height={height} sha256={} ({payload_bytes} B across {chunks} chunk(s), stubs={stubs_imported}) from {source_url} in {elapsed_ms} ms; resuming P2P sync from height {}",
+                    hex::encode(cp_sha),
+                    height + 1
+                );
+            }
+        }
+    } else if let Some((cp_h, cp_sha)) = trusted_cp_opt {
         eprintln!(
-            "[lemmarium-node] Trusted checkpoint anchor recorded (height={} manifest_sha256={}); \
-             note: automatic remote snapshot download for --sync-mode checkpoint is not yet wired, continuing with normal sync",
+            "[WARN][lemmarium-node] --trusted-checkpoint {}:{} was supplied with --sync-mode full and ignored; pass --sync-mode checkpoint to bootstrap from a verified state snapshot",
             cp_h,
             hex::encode(cp_sha)
         );

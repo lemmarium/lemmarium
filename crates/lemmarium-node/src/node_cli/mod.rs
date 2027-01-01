@@ -108,14 +108,18 @@ pub(crate) struct Cli {
     #[arg(long)]
     pub(crate) devnet_single_node: bool,
 
-    /// Initial synchronization strategy (`full` genesis replay vs `checkpoint` snapshot anchor;
-    /// note: `checkpoint` fails closed until automated remote snapshot download is wired in Phase 4)
+    /// Initial synchronization strategy (`full` genesis replay vs `checkpoint` verified state snapshot)
     #[arg(long, value_enum)]
     pub(crate) sync_mode: Option<SyncModeArg>,
 
     /// Trusted checkpoint anchor `<height>:<manifest_sha256_hex>` (required with `--sync-mode checkpoint`)
     #[arg(long)]
     pub(crate) trusted_checkpoint: Option<String>,
+
+    /// Optional public RPC base URL serving `/bundles/state/{height}/chunk/{index}` for `--sync-mode checkpoint`
+    /// (defaults to `bootstrap.toml` `default_rpc_urls`)
+    #[arg(long)]
+    pub(crate) checkpoint_url: Option<String>,
 }
 
 impl Cli {
@@ -128,6 +132,7 @@ impl Cli {
             devnet_single_node: false,
             sync_mode: None,
             trusted_checkpoint: None,
+            checkpoint_url: None,
         }
     }
 }
@@ -239,6 +244,10 @@ pub(crate) fn validate_early_config(cfg: &NodeRuntimeConfig) -> Result<Validated
         Some(raw) => Some(parse_trusted_checkpoint(raw)?),
         None => None,
     };
+    let network: Network = cfg.network.into();
+    if let Some(ref url) = cfg.checkpoint_url {
+        lemmarium_node::snapshot::fetch::validate_checkpoint_base_url(url, network)?;
+    }
     if cfg.sync_mode == SyncModeArg::Checkpoint {
         if trusted_cp.is_none() {
             return Err(
@@ -246,11 +255,18 @@ pub(crate) fn validate_early_config(cfg: &NodeRuntimeConfig) -> Result<Validated
                     .into(),
             );
         }
-        return Err(
-            "--sync-mode checkpoint remote snapshot download wiring is pending Phase 4; \
-             refusing to silently fall back to full sync (use --sync-mode full or LiveP2pNode::import_snapshot)"
-                .into(),
-        );
+        if cfg.is_archive() {
+            return Err(
+                "--sync-mode checkpoint is incompatible with --archive (storage_mode='archive'): \
+                 Archive DA nodes require full historical blocks and shards via --sync-mode full"
+                    .into(),
+            );
+        }
+        if cfg.devnet_single_node {
+            return Err(
+                "--sync-mode checkpoint cannot be combined with --devnet-single-node".into(),
+            );
+        }
     }
     let verifier = build_verifier_from_config(cfg)?;
     Ok(ValidatedNodeArgs {
@@ -429,8 +445,39 @@ mod tests {
         assert_eq!(cfg_mock.effective_verifier(), VerifierBackendArg::Mock);
         assert!(validate_early_config(&cfg_mock).is_ok());
 
+        // `--sync-mode checkpoint` without `--trusted-checkpoint` fails closed
+        let cli_cp_missing = Cli::try_parse_from([
+            "lemmarium-node",
+            "--home",
+            home.to_str().unwrap(),
+            "--sync-mode",
+            "checkpoint",
+        ])
+        .unwrap();
+        let cfg_cp_missing = resolve_runtime_config(&cli_cp_missing).unwrap();
+        assert!(validate_early_config(&cfg_cp_missing).is_err());
+
         let cp_anchor = format!("10:{}", "ab".repeat(32));
-        let cli_cp = Cli::try_parse_from([
+        // `--sync-mode checkpoint` combined with `--archive` fails closed
+        let cli_cp_arch = Cli::try_parse_from([
+            "lemmarium-node",
+            "--home",
+            home.to_str().unwrap(),
+            "--archive",
+            "--sync-mode",
+            "checkpoint",
+            "--trusted-checkpoint",
+            &cp_anchor,
+        ])
+        .unwrap();
+        let cfg_cp_arch = resolve_runtime_config(&cli_cp_arch).unwrap();
+        let err_arch = validate_early_config(&cfg_cp_arch)
+            .err()
+            .expect("--sync-mode checkpoint with --archive must fail closed");
+        assert!(err_arch.contains("archive"), "unexpected error: {err_arch}");
+
+        // Non-loopback plaintext HTTP `--checkpoint-url` fails closed
+        let cli_cp_http = Cli::try_parse_from([
             "lemmarium-node",
             "--home",
             home.to_str().unwrap(),
@@ -438,13 +485,36 @@ mod tests {
             "checkpoint",
             "--trusted-checkpoint",
             &cp_anchor,
+            "--checkpoint-url",
+            "http://192.168.1.99:31416",
         ])
         .unwrap();
-        let cfg_cp = resolve_runtime_config(&cli_cp).unwrap();
-        let err = validate_early_config(&cfg_cp)
+        let cfg_cp_http = resolve_runtime_config(&cli_cp_http).unwrap();
+        let err_http = validate_early_config(&cfg_cp_http)
             .err()
-            .expect("--sync-mode checkpoint must fail closed");
-        assert!(err.contains("Phase 4"), "unexpected error: {err}");
+            .expect("non-loopback plaintext http checkpoint_url must fail closed");
+        assert!(
+            err_http.contains("SECURITY VIOLATION"),
+            "unexpected error: {err_http}"
+        );
+
+        // Valid hot node checkpoint config with HTTPS URL passes early validation
+        let cli_cp_ok = Cli::try_parse_from([
+            "lemmarium-node",
+            "--home",
+            home.to_str().unwrap(),
+            "--sync-mode",
+            "checkpoint",
+            "--trusted-checkpoint",
+            &cp_anchor,
+            "--checkpoint-url",
+            "https://devnet-api.lemmarium.org",
+        ])
+        .unwrap();
+        let cfg_cp_ok = resolve_runtime_config(&cli_cp_ok).unwrap();
+        let val_ok = validate_early_config(&cfg_cp_ok)
+            .expect("valid hot node checkpoint config must pass validation");
+        assert_eq!(val_ok.trusted_checkpoint.map(|(h, _)| h), Some(10));
         let _ = std::fs::remove_dir_all(&home);
     }
 

@@ -157,6 +157,16 @@ impl BundleStore {
         Ok(manifest)
     }
 
+    /// Return `true` iff `maybe_auto_export(height, ..)` will actually export at least one bundle.
+    pub fn would_auto_export(&self, height: u64) -> bool {
+        self.cfg.bundle_interval != 0
+            && height != 0
+            && height.is_multiple_of(self.cfg.bundle_interval)
+            && [BundleKind::State, BundleKind::Goals, BundleKind::Stubs]
+                .into_iter()
+                .any(|kind| self.is_enabled(kind))
+    }
+
     /// Automatically export all enabled bundle kinds whenever `height % bundle_interval == 0`.
     pub fn maybe_auto_export(
         &mut self,

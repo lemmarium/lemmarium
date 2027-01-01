@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -434,6 +434,10 @@ pub(in crate::p2p) struct NodeInner {
     pub(in crate::p2p) sync_in_flight: AtomicBool,
     /// Coalesced recheck flag set when a future `0x82` or `has_more` arrives while `0x74` sync is already running.
     pub(in crate::p2p) sync_recheck_needed: AtomicBool,
+    /// AIMD adaptive `0x74 WANT_BLOCK` lagging catch-up page size (`4..=64` blocks/page):
+    /// starts conservatively at `16`, ramps `16 -> 32 -> 64` on fast links (`<= 2.5s`/page),
+    /// and halves (`-> 8 -> 4`) on slow/lossy links (`>= 7s` or timeout) without stalling.
+    pub(in crate::p2p) sync_page_size: AtomicU16,
     pub(in crate::p2p) da_retry_in_flight: AtomicBool,
     pub(in crate::p2p) archive_seal_in_flight: AtomicBool,
     pub(in crate::p2p) archive_audit_in_flight: AtomicBool,

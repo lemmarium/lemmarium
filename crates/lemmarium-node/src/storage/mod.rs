@@ -80,6 +80,8 @@ pub struct SqliteChainStore {
     jmt_trees: [JmtTree; 4],
     is_archive: bool,
     hot_cache_max_bytes: usize,
+    in_batch_tx: bool,
+    batch_jmt_undo: Vec<(StateTreeId, Vec<u8>, Option<Vec<u8>>)>,
 }
 
 impl SqliteChainStore {

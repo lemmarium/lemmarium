@@ -19,6 +19,7 @@ pub struct BootstrapConfig {
     pub lookup: MemoryLookup,
     pub iroh_relays: Vec<RelayUrl>,
     pub allow_public_iroh_relays: bool,
+    pub default_rpc_urls: Vec<String>,
 }
 
 impl BootstrapConfig {
@@ -28,6 +29,7 @@ impl BootstrapConfig {
             lookup: MemoryLookup::new(),
             iroh_relays: Vec::new(),
             allow_public_iroh_relays: false,
+            default_rpc_urls: Vec::new(),
         }
     }
 
@@ -226,10 +228,17 @@ pub(super) fn parse_bootstrap_toml_with_options(
     };
 
     // Validate optional informational string arrays so malformed files fail closed.
-    for opt_key in ["mathlib_mirrors", "default_rpc_urls"] {
-        if let Some(v) = doc.get(opt_key) {
-            for (i, item) in v.as_array(opt_key)?.iter().enumerate() {
-                let _ = item.as_str(&format!("{opt_key}[{i}]"))?;
+    if let Some(v) = doc.get("mathlib_mirrors") {
+        for (i, item) in v.as_array("mathlib_mirrors")?.iter().enumerate() {
+            let _ = item.as_str(&format!("mathlib_mirrors[{i}]"))?;
+        }
+    }
+    let mut default_rpc_urls = Vec::new();
+    if let Some(v) = doc.get("default_rpc_urls") {
+        for (i, item) in v.as_array("default_rpc_urls")?.iter().enumerate() {
+            let url = item.as_str(&format!("default_rpc_urls[{i}]"))?.trim();
+            if !url.is_empty() && !default_rpc_urls.iter().any(|u: &String| u == url) {
+                default_rpc_urls.push(url.to_string());
             }
         }
     }
@@ -338,5 +347,6 @@ pub(super) fn parse_bootstrap_toml_with_options(
         lookup,
         iroh_relays,
         allow_public_iroh_relays,
+        default_rpc_urls,
     })
 }

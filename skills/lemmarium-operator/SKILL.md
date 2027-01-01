@@ -58,6 +58,17 @@ sudo systemctl enable --now lemmarium-node
 sudo journalctl -u lemmarium-node -f
 ```
 
+### Optional Fast Cold Sync for Hot Validators (`--sync-mode checkpoint`)
+
+- **Hot Validators ONLY** (omit `--archive`; `--archive` + `--sync-mode checkpoint` fails closed because Archive DA nodes must retain full historical bodies/shards via `--sync-mode full`). Full sync uses page-batched SQLite commits + AIMD `0x74` paging (`16 → 64` on clean links, stepping down to `8/4` under packet loss).
+- Cross-check `<HEIGHT>:<MANIFEST_SHA256>` from multiple independent sources (`POST /` `lmr_getBundleManifest({"kind":"state"})`, LemmaScan, or own node):
+  ```bash
+  curl -s -X POST https://devnet-api.lemmarium.org/ -H 'Content-Type: application/json' \
+    -d '{"jsonrpc":"2.0","id":1,"method":"lmr_getBundleManifest","params":{"kind":"state"}}'
+  ```
+- Configure in `<home>/config/node.json` (`"sync_mode": "checkpoint"`, `"trusted_checkpoint": "<HEIGHT>:<SHA256>"`, optional `"checkpoint_url": "https://..."`) OR CLI flags `--sync-mode checkpoint --trusted-checkpoint <H>:<SHA256> [--checkpoint-url <URL>]`.
+- Defaults to `bootstrap.toml` `default_rpc_urls` when `checkpoint_url` is unset; enforces `https://` on Testnet/Mainnet (loopback `http://` allowed on Devnet only), refuses HTTP redirects, verifies all 4 JMT roots + lookback `FinalityCert` chain + best-effort `StubBundle` (`state_roots[1]`) atomically BEFORE opening P2P, fails closed on any mismatch (never falls back to full sync), and skips download idempotently on restart once `local_height >= <HEIGHT>`.
+
 ### Health & Sync Verification
 
 ```bash

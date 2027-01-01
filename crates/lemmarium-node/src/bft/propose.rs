@@ -416,6 +416,35 @@ impl BftEngine {
         if !self.verify_finality_cert_only(&block) {
             return Vec::new();
         }
+        self.on_preverified_finalized_block_inner(block, verify_block)
+    }
+
+    /// Same as [`Self::on_finalized_block`] when the caller has already verified
+    /// `self.verify_finality_cert_only(&block)` at the exact same `self.cfg.height` (e.g. during
+    /// `0x74/0x75` block sync precheck), avoiding duplicate `Q(W)` ML-DSA-44 signature checks
+    /// while preserving 100% of same-height conflicting-finality `SafetyHalted` guards.
+    pub(crate) fn on_preverified_finalized_block<V>(
+        &mut self,
+        block: Block,
+        verify_block: V,
+    ) -> Vec<BftAction>
+    where
+        V: FnOnce(&BlockHeader, &BlockBody) -> bool,
+    {
+        if self.step == BftStep::SafetyHalted || block.header.block_height != self.cfg.height {
+            return Vec::new();
+        }
+        self.on_preverified_finalized_block_inner(block, verify_block)
+    }
+
+    fn on_preverified_finalized_block_inner<V>(
+        &mut self,
+        block: Block,
+        verify_block: V,
+    ) -> Vec<BftAction>
+    where
+        V: FnOnce(&BlockHeader, &BlockBody) -> bool,
+    {
         let hh = block.header.header_hash();
 
         if let Some(prev_fin) = self.finalized_hash {

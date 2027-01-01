@@ -24,7 +24,10 @@ use super::committee_disputes;
 use super::{NodeCore, NodeInner};
 
 // Exact re-exports preserving the original `bft_driver` module surface:
-pub(super) use self::commit::finalize_and_commit_block;
+pub(super) use self::commit::{
+    apply_post_commit_block_in_memory, finalize_and_commit_block, finalize_post_commit_tail,
+    post_commit_after_core_unlock_batch,
+};
 pub(super) use self::dispatch::dispatch_bft_actions;
 pub(super) use self::ignition::{
     build_self_genesis_ready_if_seed, handle_genesis_ready, ignition_barrier_satisfied,
@@ -104,7 +107,7 @@ pub(super) fn rotate_wal_for_recovery_if_needed(
 }
 
 /// Rebuild `core.bft` for `next_h`, rotating the WAL domain on authorized recovery transitions (`#21`).
-pub(super) fn rebuild_bft_engine_for_height(node: &NodeInner, core: &mut NodeCore, next_h: u64) {
+pub(in crate::p2p::node) fn rebuild_bft_engine_for_height(node: &NodeInner, core: &mut NodeCore, next_h: u64) {
     let wal_rotate_err = {
         let NodeCore { store, wal, .. } = &mut *core;
         rotate_wal_for_recovery_if_needed(
@@ -134,7 +137,7 @@ pub(super) fn rebuild_bft_engine_for_height(node: &NodeInner, core: &mut NodeCor
 /// Build `BftHeightConfig` for `height` using recovery-aware effective pre-roster and
 /// `bft_quorum_for_roster` (`F-13`). NEVER panics on missing/empty/`< 4` production roster:
 /// returns `quorum = 0` so `BftEngine::new` cleanly enters `BftStep::SafetyHalted`.
-pub(super) fn make_bft_config_for_height(store: &SqliteChainStore, height: u64) -> BftHeightConfig {
+pub(in crate::p2p::node) fn make_bft_config_for_height(store: &SqliteChainStore, height: u64) -> BftHeightConfig {
     let params = store.params_at(height);
     let halted_cfg = BftHeightConfig {
         network: store.network(),

@@ -209,6 +209,8 @@ impl SqliteChainStore {
             jmt_trees,
             is_archive: false,
             hot_cache_max_bytes: DEFAULT_HOT_CACHE_MAX_BYTES,
+            in_batch_tx: false,
+            batch_jmt_undo: Vec::new(),
         })
     }
 }

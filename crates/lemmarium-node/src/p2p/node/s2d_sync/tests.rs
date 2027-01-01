@@ -570,3 +570,141 @@ async fn audit_19_single_block_fallback_early_exit_and_raii_guard_cleanup() {
     peer.shutdown().await;
     client.shutdown().await;
 }
+
+#[tokio::test]
+async fn batched_0x74_page_sync_commits_25_blocks_and_releases_peer_slot_immediately() {
+    let keys: Vec<TestKeys> = (1..=4).map(make_keys).collect();
+    let mut genesis = make_genesis(&keys, &[], 0x44);
+    for seed in &mut genesis.genesis_seeds {
+        seed.is_archive = false;
+    }
+    let mut params = ProtocolParams::devnet_v1();
+    params.blocks_per_epoch = 60;
+
+    let lookup = MemoryLookup::new();
+    let peer = LiveP2pNode::start(
+        make_cfg(
+            genesis.clone(),
+            Vec::new(),
+            params.clone(),
+            &keys[0],
+            lookup.clone(),
+        ),
+        Vec::new(),
+    )
+    .await
+    .unwrap();
+    let client = LiveP2pNode::start(
+        make_cfg(
+            genesis.clone(),
+            Vec::new(),
+            params.clone(),
+            &keys[1],
+            lookup.clone(),
+        ),
+        Vec::new(),
+    )
+    .await
+    .unwrap();
+
+    lookup.add_endpoint_info(peer.endpoint_addr());
+    lookup.add_endpoint_info(client.endpoint_addr());
+    client
+        .register_known_endpoint(peer.node_id(), peer.endpoint_id())
+        .await;
+    peer.register_known_endpoint(client.node_id(), client.endpoint_id())
+        .await;
+
+    // Produce 25 finalized blocks on peer (> old 16-block page size)
+    for h in 1..=25u64 {
+        let blk = build_signed_block(&peer, &keys, 1_700_000_000 + h * 60);
+        assert!(crate::p2p::node::bft_driver::finalize_and_commit_block(
+            &peer.inner,
+            &blk
+        ));
+    }
+    assert_eq!(peer.latest_height(), 25);
+
+    // 1. Single lagging `0x74` page pull (64 blocks/page) must commit all 25 blocks in ONE pass
+    //    and immediately drain/drop `recv` so peer's single `block_sync_sem` permit is released!
+    let report = pull_blocks_via_0x74_with_options(
+        client.inner.clone(),
+        &[peer.node_id()],
+        1,
+        super::block_pull::LAGGING_BLOCK_SYNC_PAGE_SIZE,
+        PullBlocksOptions::default(),
+    )
+    .await;
+    assert_eq!(report.status, PullBlocksStatus::Committed);
+    assert_eq!(client.latest_height(), 25);
+    assert_eq!(
+        client.inner.core.lock().unwrap().store.current_roots(),
+        peer.inner.core.lock().unwrap().store.current_roots()
+    );
+
+    // 2. Verify draining/dropping `recv` released `peer`'s single `roster_block_sync_sem`
+    //    permit promptly (well under the 3s/15s `send.stopped()` fallback timeout) AND that
+    //    a follow-up pull commits 26..=30 cleanly!
+    let t_release = Instant::now();
+    while peer.inner.roster_block_sync_sem.available_permits() == 0
+        && t_release.elapsed() < Duration::from_secs(1)
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        peer.inner.roster_block_sync_sem.available_permits(),
+        1,
+        "peer's single 0x74 upload permit must release immediately once client drains/drops recv"
+    );
+
+    for h in 26..=30u64 {
+        let blk = build_signed_block(&peer, &keys, 1_700_000_000 + h * 60);
+        assert!(crate::p2p::node::bft_driver::finalize_and_commit_block(
+            &peer.inner,
+            &blk
+        ));
+    }
+    let t2 = Instant::now();
+    let mut report2 = pull_blocks_via_0x74_with_options(
+        client.inner.clone(),
+        &[peer.node_id()],
+        26,
+        super::block_pull::LAGGING_BLOCK_SYNC_PAGE_SIZE,
+        PullBlocksOptions::default(),
+    )
+    .await;
+    if report2.status == PullBlocksStatus::Busy {
+        // Background gossip-triggered `0x74` pull on `client` may race on the same 1-permit slot.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if client.latest_height() < 30 {
+            report2 = pull_blocks_via_0x74_with_options(
+                client.inner.clone(),
+                &[peer.node_id()],
+                client.latest_height() + 1,
+                super::block_pull::LAGGING_BLOCK_SYNC_PAGE_SIZE,
+                PullBlocksOptions::default(),
+            )
+            .await;
+        }
+    }
+    assert!(
+        client.latest_height() == 30
+            || matches!(
+                report2.status,
+                PullBlocksStatus::Committed | PullBlocksStatus::AlreadyCommitted
+            ),
+        "follow-up 0x74 pull must reach height 30 cleanly: height={}, status={:?}, err={:?}",
+        client.latest_height(),
+        report2.status,
+        report2.last_error
+    );
+    assert_eq!(client.latest_height(), 30);
+    assert!(
+        t2.elapsed() < Duration::from_secs(2),
+        "follow-up 0x74 pull should complete without 3s FIN stall, took {:?}",
+        t2.elapsed()
+    );
+
+    peer.shutdown().await;
+    client.shutdown().await;
+}

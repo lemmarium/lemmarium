@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Instant;
 
@@ -472,6 +472,7 @@ impl LiveP2pNode {
             s2d_pull_scheduled: AtomicBool::new(false),
             sync_in_flight: AtomicBool::new(false),
             sync_recheck_needed: AtomicBool::new(false),
+            sync_page_size: AtomicU16::new(16),
             da_retry_in_flight: AtomicBool::new(false),
             archive_seal_in_flight: AtomicBool::new(false),
             archive_audit_in_flight: AtomicBool::new(false),

@@ -414,6 +414,8 @@ pub(crate) struct NodeConfigFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) trusted_checkpoint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) checkpoint_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) preflight: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) devnet_single_node: Option<bool>,
@@ -457,6 +459,7 @@ impl NodeConfigFile {
             key_alg: Some(KeyAlgArg::Mldsa44),
             sync_mode: None,
             trusted_checkpoint: None,
+            checkpoint_url: None,
             preflight: Some(true),
             devnet_single_node: None,
             genesis: None,
@@ -512,6 +515,7 @@ pub(crate) struct NodeRuntimeConfig {
     pub(crate) key_alg: KeyAlgArg,
     pub(crate) sync_mode: SyncModeArg,
     pub(crate) trusted_checkpoint: Option<String>,
+    pub(crate) checkpoint_url: Option<String>,
     pub(crate) serve_snapshots: bool,
     pub(crate) serve_catalog: bool,
     pub(crate) bundle_interval: u64,
@@ -580,6 +584,7 @@ impl NodeRuntimeConfig {
             key_alg: Some(self.key_alg),
             sync_mode: (self.sync_mode != SyncModeArg::Full).then_some(self.sync_mode),
             trusted_checkpoint: self.trusted_checkpoint.clone(),
+            checkpoint_url: self.checkpoint_url.clone(),
             preflight: Some(self.preflight),
             devnet_single_node: self.devnet_single_node.then_some(true),
             genesis: self.genesis.clone(),
@@ -691,6 +696,7 @@ pub(crate) fn merge_cli_and_file_config(
         key_alg: file.key_alg.unwrap_or(KeyAlgArg::Mldsa44),
         sync_mode: cli.sync_mode.or(file.sync_mode).unwrap_or(SyncModeArg::Full),
         trusted_checkpoint: cli.trusted_checkpoint.clone().or(file.trusted_checkpoint),
+        checkpoint_url: cli.checkpoint_url.clone().or(file.checkpoint_url),
         serve_snapshots: file.bundles.serve_snapshots.unwrap_or(false),
         serve_catalog: file.bundles.serve_catalog.unwrap_or(false),
         bundle_interval: file

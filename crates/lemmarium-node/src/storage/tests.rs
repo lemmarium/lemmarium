@@ -1653,3 +1653,182 @@ fn sqlite_store_open_restricts_parent_dir_0700_and_db_files_0600_n8() {
     drop(store);
     let _ = std::fs::remove_dir_all(&base_tmp);
 }
+
+#[test]
+fn batched_block_commit_matches_single_block_and_unwinds_jmt_on_rollback() {
+    let kp = AuthKeypair::from_seed(SIG_ALG_ED25519, &[0xC1; 32]).unwrap();
+    let bls = BlsSecretKey::keygen_ietf(&[0xC2; 32], b"batch-commit-test").unwrap();
+    let mut params_cfg = ProtocolParams::devnet_v1();
+    params_cfg.allow_single_node_bootstrap = true;
+    params_cfg.blocks_per_epoch = 60;
+    let genesis = GenesisConfig {
+        version: 1,
+        network: Network::Devnet,
+        genesis_seed: [0x71; 32],
+        initial_foundation: "mathlib-v4.36.0".into(),
+        mathlib_manifest_sha256: [0x72; 32],
+        genesis_seeds: vec![GenesisSeed {
+            auth_pubkey: kp.public_key(),
+            seed_pubkey: bls.public_key(),
+            reward_wallet: [0x73; 32],
+            is_archive: false,
+        }],
+        genesis_goals_merkle_root: merkle_root(&[]),
+        devnet_overrides: None,
+    };
+
+    let mut store_ref =
+        SqliteChainStore::open_in_memory(&genesis, &[], params_cfg.clone(), LipRegistry::new())
+            .unwrap();
+    let mut store_batch =
+        SqliteChainStore::open_in_memory(&genesis, &[], params_cfg.clone(), LipRegistry::new())
+            .unwrap();
+    store_batch.set_hot_storage_policy(false, 4 * 1024).unwrap();
+    let mut wal_ref = crate::wal::ConsensusWal::in_memory();
+    let mut wal_batch = crate::wal::ConsensusWal::in_memory();
+
+    let nid = kp.public_key().derive_node_id();
+    let mut produced: Vec<Block> = Vec::new();
+    for h in 1..=12u64 {
+        let prev_meta = store_ref.block_meta(h - 1).unwrap();
+        let ctx = store_ref.active_chain_hash(h);
+        let reveal = bls.sign_pop(&bls_seed_reveal_digest(
+            Network::Devnet,
+            &ctx,
+            h,
+            &prev_meta.next_block_seed,
+        ));
+        let (header, built_body, apply_res) = build_candidate_block(
+            &store_ref,
+            &store_ref,
+            &LipRegistry::new(),
+            h,
+            nid,
+            0,
+            1_700_000_000 + h * 60,
+            reveal,
+            BlockBody::default(),
+            &BTreeMap::new(),
+            false,
+        )
+        .unwrap();
+        let hh = header.header_hash();
+        let vote = Vote {
+            block_height: h,
+            round: 0,
+            header_hash_opt: Some(hh),
+            witness_id: nid,
+            sig: kp.sign_deterministic(&[0u8; 32]).unwrap(),
+        };
+        let sig = kp
+            .sign_deterministic(&vote.precommit_digest(Network::Devnet, &ctx))
+            .unwrap();
+        let blk = Block {
+            header,
+            body: built_body,
+            finality_cert: FinalityCert {
+                round: 0,
+                precommits: vec![(nid, sig)],
+            },
+        };
+        store_ref
+            .commit_block_then_clean_wal(&mut wal_ref, &blk, &BTreeMap::new(), &apply_res)
+            .unwrap();
+        produced.push(blk);
+    }
+
+    // 1. Stage blocks 1..=8 in ONE SQLite transaction, verify mid-batch savepoint error does NOT
+    //    corrupt prior staged blocks, then commit all 8 atomically and verify exact parity!
+    store_batch.begin_block_batch().unwrap();
+    for blk in &produced[..8] {
+        let apply_res = apply_block(
+            &store_batch,
+            &store_batch,
+            &LipRegistry::new(),
+            &blk.header,
+            &blk.body,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        store_batch
+            .stage_block_in_batch(blk, &BTreeMap::new(), &apply_res)
+            .unwrap();
+    }
+    // Attempt non-contiguous stage (height 12 instead of 9) -> must fail cleanly without losing 1..=8
+    let dummy_res = apply_block(
+        &store_batch,
+        &store_batch,
+        &LipRegistry::new(),
+        &produced[8].header,
+        &produced[8].body,
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    assert!(
+        store_batch
+            .stage_block_in_batch(&produced[11], &BTreeMap::new(), &dummy_res)
+            .is_err()
+    );
+    let outcome = store_batch
+        .commit_block_batch_then_clean_wal(&mut wal_batch)
+        .unwrap();
+    assert_eq!(outcome.committed_height, 8);
+    assert!(outcome.wal_cleanup_err.is_none());
+    assert!(!store_batch.in_block_batch());
+    assert_eq!(store_batch.latest_height(), 8);
+
+    let roots_at_8 = store_batch.current_roots();
+
+    // 2. Stage blocks 9..=12 and explicitly ROLLBACK -> both SQLite height AND in-memory JMT roots
+    //    must unwind 100% identically back to height 8!
+    store_batch.begin_block_batch().unwrap();
+    for blk in &produced[8..12] {
+        let apply_res = apply_block(
+            &store_batch,
+            &store_batch,
+            &LipRegistry::new(),
+            &blk.header,
+            &blk.body,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        store_batch
+            .stage_block_in_batch(blk, &BTreeMap::new(), &apply_res)
+            .unwrap();
+    }
+    assert_eq!(store_batch.latest_height(), 12);
+    store_batch.rollback_block_batch();
+    assert!(!store_batch.in_block_batch());
+    assert_eq!(store_batch.latest_height(), 8);
+    assert_eq!(
+        store_batch.current_roots(),
+        roots_at_8,
+        "rollback_block_batch must unwind all staged JMT mutations identically"
+    );
+
+    // 3. Now stage & commit 9..=12 cleanly and assert exact root parity with single-block store_ref!
+    store_batch.begin_block_batch().unwrap();
+    for blk in &produced[8..12] {
+        let apply_res = apply_block(
+            &store_batch,
+            &store_batch,
+            &LipRegistry::new(),
+            &blk.header,
+            &blk.body,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        store_batch
+            .stage_block_in_batch(blk, &BTreeMap::new(), &apply_res)
+            .unwrap();
+    }
+    let outcome2 = store_batch
+        .commit_block_batch_then_clean_wal(&mut wal_batch)
+        .unwrap();
+    assert_eq!(outcome2.committed_height, 12);
+    assert_eq!(store_batch.current_roots(), store_ref.current_roots());
+    assert_eq!(
+        store_batch.block_meta(12).unwrap().header_hash,
+        store_ref.block_meta(12).unwrap().header_hash
+    );
+}

@@ -85,6 +85,30 @@ sudo journalctl -u lemmarium-node -f
 python3 /opt/lemmarium/harness/tools/install_foundation.py --verify-only --dest /opt/lemmarium/foundation
 ```
 
+### 3.3 Fast Cold Sync for Hot Validators (`--sync-mode checkpoint`, Optional)
+
+Default full replay (`--sync-mode full`) uses page-batched SQLite commits and AIMD adaptive `0x74` paging (ramping up to `64` blocks/page on clean links and smoothly stepping down to `8/4` blocks/page on lossy WAN links without timeout stalls). If you run a **Hot Validator (without `--archive`)** over a high-loss transcontinental link or on a mature chain, you can enable **trusted checkpoint snapshot sync**—downloading and zero-trust verifying the latest `StateSnapshot` (plus `StubBundle`) over HTTPS before catching up only the trailing delta blocks over P2P (~**10–15 s** end-to-end even over a 20%-loss WAN link):
+
+> **Constraint**: Archive DA nodes (`--archive`) must remain on `--sync-mode full` to retain complete historical block bodies and DA shards; combining `--archive` with `--sync-mode checkpoint` fails closed at startup.
+
+1. **Cross-check the latest checkpoint anchor `<HEIGHT>:<MANIFEST_SHA256>`** across independent sources (public RPC, LemmaScan, or your own existing node—never blindly trust a single unknown peer):
+   ```bash
+   curl -s -X POST https://devnet-api.lemmarium.org/ \
+     -H 'Content-Type: application/json' \
+     -d '{"jsonrpc":"2.0","id":1,"method":"lmr_getBundleManifest","params":{"kind":"state"}}'
+   ```
+   Copy `result.height` and `result.manifest_sha256`.
+
+2. **Add the checkpoint settings to `/var/lib/lemmarium/config/node.json`** (or pass `--sync-mode checkpoint --trusted-checkpoint <HEIGHT>:<SHA256> [--checkpoint-url <URL>]` on the CLI):
+   ```json
+   {
+     "sync_mode": "checkpoint",
+     "trusted_checkpoint": "<HEIGHT>:<MANIFEST_SHA256>"
+   }
+   ```
+   - `checkpoint_url` is optional: when omitted, `lemmarium-node` automatically uses `default_rpc_urls` from `config/bootstrap.toml` in order; set `"checkpoint_url": "https://..."` to pin your own archive RPC or mirror (`https://` is strictly enforced on Testnet and Mainnet).
+   - **Fail-closed & restart-idempotent**: any 1-bit tamper, JMT/signature mismatch, HTTP 3xx redirect, or fetch error aborts startup **without silently falling back to full sync**. Once local SQLite reaches `>= <HEIGHT>`, subsequent restarts automatically skip snapshot download.
+
 > **Unbonded Observer Sync & Mainnet Sentry Layering**: Before submitting `bond` in Section 4, the node runs in **full-sync read-only observer mode**—you can test the sandbox, query local RPC, or restart/reinstall freely with **zero impact** on network block production. On Mainnet, pre-bond catch-up and external explorer reads go through public Archive/Sentry frontends while core validators peer directly with the bonded roster, combining smooth catch-up-before-bond onboarding with core DDoS isolation.
 
 ### Routine Health Checks

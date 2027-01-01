@@ -47,6 +47,7 @@ axum.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 tower.workspace = true
+reqwest.workspace = true
 getrandom.workspace = true
 futures-util.workspace = true
 

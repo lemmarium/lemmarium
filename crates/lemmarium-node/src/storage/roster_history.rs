@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use lemmarium_crypto::{Hash32, sha256};
 use lemmarium_protocol::cbor::{CborValue, decode_strict_cbor, encode_cbor};
 use lemmarium_protocol::merkle::JmtTree;
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{
     MAX_ROSTER_DELTA_DEPTH, ROSTER_CHECKPOINT_INTERVAL, ROSTER_DELTA_MAGIC, ROSTER_PTR_MAGIC,
@@ -37,7 +37,7 @@ impl SqliteChainStore {
 /// Store a content-addressed full Tree 0 checkpoint into `roster_blobs` + a 33-byte `[0xFF || hash]`
 /// pointer row in `historical_rosters` (`#25`).
 pub(crate) fn store_roster_checkpoint_tx(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     height: u64,
     entries: &[(Vec<u8>, Vec<u8>)],
 ) -> Result<(), StorageError> {
@@ -64,7 +64,7 @@ pub(crate) fn store_roster_checkpoint_tx(
 /// - compact delta encoding (`[0xFE || (height-1)_be || delta_cbor]`) when only a subset of Tree 0
 ///   leaves changed (`#25`).
 pub(crate) fn store_roster_delta_or_checkpoint_tx(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     height: u64,
     tree0_mutations: &[(Vec<u8>, Option<Vec<u8>>)],
     full_entries: &[(Vec<u8>, Vec<u8>)],

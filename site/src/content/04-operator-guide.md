@@ -85,6 +85,30 @@ sudo journalctl -u lemmarium-node -f
 python3 /opt/lemmarium/harness/tools/install_foundation.py --verify-only --dest /opt/lemmarium/foundation
 ```
 
+### 3.3 热节点快速冷启动（`--sync-mode checkpoint`，可选）
+
+全历史同步（默认 `--sync-mode full`）已内置按页合并 SQLite 事务与 AIMD 自适应分页（快链路自动升至 `64` 块/页、跨境弱网丢包自动平滑降档至 `8/4` 块/页，零超时卡死）。如果你部署的是**不带 `--archive` 的 Hot 热验证节点**，且所处网络跨洲高丢包或链已运行较久，可启用**可信检查点快照同步**——先通过公网 HTTPS 拉取并零信任验真最新状态快照（及对应 `StubBundle`），再由 P2P 补齐检查点之后的少量增量块（实测跨境 20% 丢包链路冷启动追平约 **10～15 秒**）：
+
+> **约束**：Archive DA 节点（`--archive`）必须保持默认 `--sync-mode full` 以保留完整历史区块与 DA 分片，启用 `--sync-mode checkpoint` 会在启动校验阶段直接拒绝。
+
+1. **多源核对最新检查点锚点 `<HEIGHT>:<MANIFEST_SHA256>`**（建议与官方 RPC、LemmaScan 或自有已有节点交叉比对，勿盲信单一陌生来源）：
+   ```bash
+   curl -s -X POST https://devnet-api.lemmarium.org/ \
+     -H 'Content-Type: application/json' \
+     -d '{"jsonrpc":"2.0","id":1,"method":"lmr_getBundleManifest","params":{"kind":"state"}}'
+   ```
+   从返回 JSON 中读取 `result.height` 与 `result.manifest_sha256`。
+
+2. **在 `/var/lib/lemmarium/config/node.json` 写入检查点配置**（也可通过命令行 `--sync-mode checkpoint --trusted-checkpoint <HEIGHT>:<SHA256> [--checkpoint-url <URL>]` 传入）：
+   ```json
+   {
+     "sync_mode": "checkpoint",
+     "trusted_checkpoint": "<HEIGHT>:<MANIFEST_SHA256>"
+   }
+   ```
+   - `checkpoint_url` 可省略：默认自动按顺序读取 `config/bootstrap.toml` 中的 `default_rpc_urls`；如需指定自有归档节点或镜像 RPC，再显式添加 `"checkpoint_url": "https://..."`（Testnet / Mainnet 强制 `https://`）。
+   - **安全与幂等保障**：任意 1 bit 篡改、签名/JMT 根不匹配、HTTP 3xx 重定向或下载失败均会 **fail-closed 立即退出**（绝不静默退回 full sync）；一旦节点同步达到或超过 `<HEIGHT>`，后续重启会自动跳过快照下载，无需急着修改 `node.json`。
+
 > **未质押同步期（Observer）与主网哨兵分层**：在执行第 4 节 `bond` 之前，节点处于**全同步只读状态**，可自由测试环境、查询本地 RPC 或重启重装，对全网出块 **0 影响**。到主网阶段，新节点在 `bond` 前的追块与外部浏览器只读查询统一经公共 Archive / Sentry 哨兵入口完成，核心验证者节点则只与链上已质押花名册对端直连，兼顾「先追平再 `bond`」平滑入网与核心抗 DDoS 保护。
 
 ### 日常健康巡检
