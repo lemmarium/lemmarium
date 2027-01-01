@@ -409,6 +409,95 @@ async fn sidecar_e2e_indexes_live_archive_node_serves_cors_api_source_lru_and_de
         .unwrap();
     assert!(!search_json["goals"].as_array().unwrap().is_empty());
 
+    // 3b. Verify list_txs / block txs omit heavy `summary` (PQ sigs) by default, opt-in works,
+    //     and `/api/v1/tx/{cid}` deduplicates `live.execution_record_opt` when `indexed` exists!
+    let txs_list: Value = http
+        .get(format!("{base}/api/v1/txs?limit=10"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let txs_arr = txs_list["txs"].as_array().unwrap();
+    assert!(txs_arr.iter().any(|t| t["tx_cid"] == prf_cid));
+    assert!(
+        txs_arr.iter().all(|t| t.get("summary").is_none()),
+        "default /api/v1/txs must omit heavy summary_json: {txs_arr:?}"
+    );
+    let txs_with_summary: Value = http
+        .get(format!("{base}/api/v1/txs?limit=10&include_summary=true"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        txs_with_summary["txs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t.get("summary").is_some()),
+        "include_summary=true must preserve summary"
+    );
+    let tx_detail: Value = http
+        .get(format!("{base}/api/v1/tx/{prf_cid}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(tx_detail["indexed"]["summary"].is_object());
+    assert!(
+        tx_detail["live"].get("execution_record_opt").is_none(),
+        "indexed /api/v1/tx must not duplicate live.execution_record_opt"
+    );
+    assert!(tx_detail["live"]["status"].is_string());
+    let blk_h = tx_detail["indexed"]["block_height"].as_str().unwrap();
+    let blk_detail: Value = http
+        .get(format!("{base}/api/v1/blocks/{blk_h}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        blk_detail["txs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t.get("summary").is_none()),
+        "/api/v1/blocks/{{h}} txs must omit heavy summary_json"
+    );
+    assert!(
+        goals_json["goals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|g| g.get("statement_utf8").is_none()),
+        "default /api/v1/goals must omit statement_utf8"
+    );
+    assert!(
+        stubs_arr.iter().all(|s| s.get("stub_lean_utf8").is_none()),
+        "default /api/v1/stubs must omit stub_lean_utf8"
+    );
+    let stub_detail: Value = http
+        .get(format!("{base}/api/v1/stubs/{prf_cid}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(stub_detail["indexed"]["stub_lean_utf8"].is_string());
+    assert!(
+        stub_detail["live"]["stub_lean_utf8_opt"].is_null(),
+        "indexed /api/v1/stubs/{{key}} should request include_stub=false from upstream"
+    );
+
     // 4. Verify immutable /api/v1/source LRU cache miss -> hit
     let src1: Value = http
         .get(format!("{base}/api/v1/source/{prf_cid}/0"))

@@ -606,14 +606,14 @@ impl ExplorerDb {
             .conn
             .prepare(
                 "SELECT tx_cid, block_height, tx_index, tx_kind, tx_kind_name, sender, fee_lemma,
-                        verdict_kind, billed_cu, module_name, goal_id, summary_json
+                        verdict_kind, billed_cu, module_name, goal_id
                  FROM txs WHERE block_height = ?1 ORDER BY tx_index ASC",
             )
             .map_err(|e| e.to_string())?;
         let mut q = stmt.query([height as i64]).map_err(|e| e.to_string())?;
         let mut out = Vec::new();
         while let Some(r) = q.next().map_err(|e| e.to_string())? {
-            out.push(row_to_tx_json(r).map_err(|e| e.to_string())?);
+            out.push(row_to_tx_list_json(r).map_err(|e| e.to_string())?);
         }
         Ok(out)
     }
@@ -624,12 +624,17 @@ impl ExplorerDb {
         offset: usize,
         kind: Option<u8>,
         sender: Option<&str>,
+        include_summary: bool,
     ) -> Result<Vec<Value>, String> {
-        let mut sql = String::from(
+        let mut sql = String::from(if include_summary {
             "SELECT tx_cid, block_height, tx_index, tx_kind, tx_kind_name, sender, fee_lemma,
                     verdict_kind, billed_cu, module_name, goal_id, summary_json
-             FROM txs WHERE 1=1",
-        );
+             FROM txs WHERE 1=1"
+        } else {
+            "SELECT tx_cid, block_height, tx_index, tx_kind, tx_kind_name, sender, fee_lemma,
+                    verdict_kind, billed_cu, module_name, goal_id
+             FROM txs WHERE 1=1"
+        });
         let mut binds: Vec<rusqlite::types::Value> = Vec::new();
         if let Some(k) = kind {
             sql.push_str(" AND tx_kind = ?");
@@ -649,7 +654,13 @@ impl ExplorerDb {
             .map_err(|e| e.to_string())?;
         let mut out = Vec::new();
         while let Some(r) = q.next().map_err(|e| e.to_string())? {
-            out.push(row_to_tx_json(r).map_err(|e| e.to_string())?);
+            let row = if include_summary {
+                row_to_tx_detail_json(r)
+            } else {
+                row_to_tx_list_json(r)
+            }
+            .map_err(|e| e.to_string())?;
+            out.push(row);
         }
         Ok(out)
     }
@@ -661,7 +672,7 @@ impl ExplorerDb {
                         verdict_kind, billed_cu, module_name, goal_id, summary_json
                  FROM txs WHERE tx_cid = ?1",
                 [tx_cid.to_ascii_lowercase()],
-                row_to_tx_json,
+                row_to_tx_detail_json,
             )
             .optional()
             .map_err(|e| e.to_string())
@@ -674,12 +685,17 @@ impl ExplorerDb {
         q_opt: Option<&str>,
         limit: usize,
         offset: usize,
+        include_statement: bool,
     ) -> Result<Vec<Value>, String> {
-        let mut sql = String::from(
+        let mut sql = String::from(if include_statement {
             "SELECT goal_id, parent_id_opt, foundation, statement_cid, status, escrow_lemma,
                     closed_by_tx_opt, winning_route_opt, deps_lock_json, statement_utf8, updated_height
-             FROM goals WHERE 1=1",
-        );
+             FROM goals WHERE 1=1"
+        } else {
+            "SELECT goal_id, parent_id_opt, foundation, statement_cid, status, escrow_lemma,
+                    closed_by_tx_opt, winning_route_opt, updated_height
+             FROM goals WHERE 1=1"
+        });
         let mut binds: Vec<rusqlite::types::Value> = Vec::new();
         match status_filter {
             "open" => sql.push_str(" AND status IN (1, 2, 6)"),
@@ -708,7 +724,13 @@ impl ExplorerDb {
             .map_err(|e| e.to_string())?;
         let mut out = Vec::new();
         while let Some(r) = rows.next().map_err(|e| e.to_string())? {
-            out.push(row_to_goal_json(r).map_err(|e| e.to_string())?);
+            let row = if include_statement {
+                row_to_goal_json(r)
+            } else {
+                row_to_goal_list_json(r)
+            }
+            .map_err(|e| e.to_string())?;
+            out.push(row);
         }
         Ok(out)
     }
@@ -756,13 +778,18 @@ impl ExplorerDb {
         q_opt: Option<&str>,
         limit: usize,
         offset: usize,
+        include_stub: bool,
     ) -> Result<Vec<Value>, String> {
-        let mut sql = String::from(
+        let mut sql = String::from(if include_stub {
             "SELECT orig_tx_cid, active_tx_cid, tx_kind, status, foundation, sender, cu_declared,
                     module_name, exported_decls_json, transitive_axioms_json, stub_lean_utf8,
                     orig_revoked, updated_height
-             FROM stubs WHERE tx_kind IN (1, 3)",
-        );
+             FROM stubs WHERE tx_kind IN (1, 3)"
+        } else {
+            "SELECT orig_tx_cid, active_tx_cid, tx_kind, status, foundation, sender, cu_declared,
+                    module_name, transitive_axioms_json, orig_revoked, updated_height
+             FROM stubs WHERE tx_kind IN (1, 3)"
+        });
         let mut binds: Vec<rusqlite::types::Value> = Vec::new();
         match status_filter {
             "active" => sql.push_str(" AND status IN (1, 4)"),
@@ -791,7 +818,13 @@ impl ExplorerDb {
             .map_err(|e| e.to_string())?;
         let mut out = Vec::new();
         while let Some(r) = rows.next().map_err(|e| e.to_string())? {
-            out.push(row_to_stub_json(r).map_err(|e| e.to_string())?);
+            let row = if include_stub {
+                row_to_stub_json(r)
+            } else {
+                row_to_stub_list_json(r)
+            }
+            .map_err(|e| e.to_string())?;
+            out.push(row);
         }
         Ok(out)
     }
@@ -894,7 +927,18 @@ impl ExplorerDb {
         }
         let lower = q.to_ascii_lowercase();
         let mut txs = Vec::new();
-        if let Some(t) = self.get_tx(&lower)? {
+        if let Some(t) = self
+            .conn
+            .query_row(
+                "SELECT tx_cid, block_height, tx_index, tx_kind, tx_kind_name, sender, fee_lemma,
+                        verdict_kind, billed_cu, module_name, goal_id
+                 FROM txs WHERE tx_cid = ?1",
+                [&lower],
+                row_to_tx_list_json,
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+        {
             txs.push(t);
         } else if lower.len() >= 6 && lower.chars().all(|c| c.is_ascii_hexdigit()) {
             let pat = format!("{lower}%");
@@ -902,18 +946,18 @@ impl ExplorerDb {
                 .conn
                 .prepare(
                     "SELECT tx_cid, block_height, tx_index, tx_kind, tx_kind_name, sender, fee_lemma,
-                            verdict_kind, billed_cu, module_name, goal_id, summary_json
+                            verdict_kind, billed_cu, module_name, goal_id
                      FROM txs WHERE tx_cid LIKE ?1 OR sender LIKE ?1
                      ORDER BY block_height DESC LIMIT 10",
                 )
                 .map_err(|e| e.to_string())?;
             let mut rows = stmt.query([pat]).map_err(|e| e.to_string())?;
             while let Some(r) = rows.next().map_err(|e| e.to_string())? {
-                txs.push(row_to_tx_json(r).map_err(|e| e.to_string())?);
+                txs.push(row_to_tx_list_json(r).map_err(|e| e.to_string())?);
             }
         }
-        let goals = self.list_goals("all", "bounty", Some(q), 10, 0)?;
-        let stubs = self.list_stubs("all", Some(q), 10, 0)?;
+        let goals = self.list_goals("all", "bounty", Some(q), 10, 0, false)?;
+        let stubs = self.list_stubs("all", Some(q), 10, 0, false)?;
         let pat = format!("%{lower}%");
         let mut r_stmt = self
             .conn
@@ -1045,7 +1089,23 @@ fn upsert_goal_in_tx(tx: &rusqlite::Transaction<'_>, g: &GoalUpsertRow) -> Resul
     Ok(())
 }
 
-fn row_to_tx_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+fn row_to_tx_list_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    Ok(json!({
+        "tx_cid": r.get::<_, String>(0)?,
+        "block_height": r.get::<_, i64>(1)?.to_string(),
+        "tx_index": r.get::<_, i64>(2)?,
+        "tx_kind": r.get::<_, i64>(3)?,
+        "tx_kind_name": r.get::<_, String>(4)?,
+        "sender": r.get::<_, String>(5)?,
+        "fee_lemma": r.get::<_, i64>(6)?.to_string(),
+        "verdict_kind": r.get::<_, Option<i64>>(7)?,
+        "billed_cu": r.get::<_, Option<i64>>(8)?,
+        "module_name": r.get::<_, Option<String>>(9)?,
+        "goal_id": r.get::<_, Option<String>>(10)?,
+    }))
+}
+
+fn row_to_tx_detail_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     let summary_raw: String = r.get(11)?;
     let summary: Value = serde_json::from_str(&summary_raw).unwrap_or(Value::Null);
     Ok(json!({
@@ -1061,6 +1121,22 @@ fn row_to_tx_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "module_name": r.get::<_, Option<String>>(9)?,
         "goal_id": r.get::<_, Option<String>>(10)?,
         "summary": summary,
+    }))
+}
+
+fn row_to_goal_list_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let status = r.get::<_, i64>(4)? as u8;
+    Ok(json!({
+        "goal_id": r.get::<_, String>(0)?,
+        "parent_id_opt": r.get::<_, Option<String>>(1)?,
+        "foundation": r.get::<_, String>(2)?,
+        "statement_cid": r.get::<_, String>(3)?,
+        "status": status,
+        "status_name": goal_status_name(status),
+        "escrow_lemma": r.get::<_, i64>(5)?.to_string(),
+        "closed_by_tx_opt": r.get::<_, Option<String>>(6)?,
+        "winning_route_opt": r.get::<_, Option<String>>(7)?,
+        "updated_height": r.get::<_, i64>(8)?.to_string(),
     }))
 }
 
@@ -1080,6 +1156,28 @@ fn row_to_goal_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "winning_route_opt": r.get::<_, Option<String>>(7)?,
         "deps_lock": deps,
         "statement_utf8": r.get::<_, Option<String>>(9)?,
+        "updated_height": r.get::<_, i64>(10)?.to_string(),
+    }))
+}
+
+fn row_to_stub_list_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let status = r.get::<_, i64>(3)? as u8;
+    let axioms: Value = r
+        .get::<_, Option<String>>(8)?
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(json!([]));
+    Ok(json!({
+        "orig_tx_cid": r.get::<_, String>(0)?,
+        "active_tx_cid": r.get::<_, String>(1)?,
+        "tx_kind": r.get::<_, i64>(2)?,
+        "status": status,
+        "status_name": stub_status_name(status),
+        "foundation": r.get::<_, String>(4)?,
+        "sender": r.get::<_, String>(5)?,
+        "cu_declared": r.get::<_, i64>(6)?,
+        "module_name": r.get::<_, Option<String>>(7)?,
+        "transitive_axioms": axioms,
+        "orig_revoked": r.get::<_, i64>(9)? != 0,
         "updated_height": r.get::<_, i64>(10)?.to_string(),
     }))
 }

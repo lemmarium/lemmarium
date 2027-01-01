@@ -319,6 +319,7 @@ struct TxsQuery {
     offset: Option<usize>,
     kind: Option<u8>,
     sender: Option<String>,
+    include_summary: Option<bool>,
 }
 
 async fn handle_list_txs(
@@ -332,11 +333,14 @@ async fn handle_list_txs(
     }
     let limit = q.limit.unwrap_or(20).clamp(1, MAX_PAGE_LIMIT);
     let offset = q.offset.unwrap_or(0).min(100_000);
-    let res = state
-        .db
-        .lock()
-        .unwrap()
-        .list_txs(limit, offset, q.kind, q.sender.as_deref());
+    let include_summary = q.include_summary.unwrap_or(false);
+    let res = state.db.lock().unwrap().list_txs(
+        limit,
+        offset,
+        q.kind,
+        q.sender.as_deref(),
+        include_summary,
+    );
     match res {
         Ok(txs) => {
             axum::Json(json!({ "txs": txs, "limit": limit, "offset": offset })).into_response()
@@ -357,20 +361,27 @@ async fn handle_get_tx(
     if let Err(e) = parse_hash32_str(&tx_cid, "tx_cid") {
         return err_json(StatusCode::BAD_REQUEST, e);
     }
-    let indexed = match state.db.lock().unwrap().get_tx(&tx_cid) {
+    let lower = tx_cid.to_ascii_lowercase();
+    let indexed = match state.db.lock().unwrap().get_tx(&lower) {
         Ok(v) => v,
         Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
-    let live = state
+    let mut live = state
         .upstream
-        .call("lmr_getTx", json!({ "tx_cid": tx_cid.to_ascii_lowercase() }))
+        .call("lmr_getTx", json!({ "tx_cid": lower }))
         .await
         .ok();
     if indexed.is_none() && live.is_none() {
         return err_json(StatusCode::NOT_FOUND, format!("tx {tx_cid} not found"));
     }
+    // Avoid sending the multi-KB PQ signature bundle twice when `indexed.summary` already carries it.
+    if indexed.is_some()
+        && let Some(serde_json::Value::Object(obj)) = live.as_mut()
+    {
+        obj.remove("execution_record_opt");
+    }
     axum::Json(json!({
-        "tx_cid": tx_cid.to_ascii_lowercase(),
+        "tx_cid": lower,
         "indexed": indexed,
         "live": live,
     }))
@@ -384,6 +395,7 @@ struct GoalsQuery {
     q: Option<String>,
     limit: Option<usize>,
     offset: Option<usize>,
+    include_statement: Option<bool>,
 }
 
 async fn handle_list_goals(
@@ -399,12 +411,15 @@ async fn handle_list_goals(
     let offset = q.offset.unwrap_or(0).min(100_000);
     let status = q.status.as_deref().unwrap_or("open");
     let sort = q.sort.as_deref().unwrap_or("bounty");
-    match state
-        .db
-        .lock()
-        .unwrap()
-        .list_goals(status, sort, q.q.as_deref(), limit, offset)
-    {
+    let include_statement = q.include_statement.unwrap_or(false);
+    match state.db.lock().unwrap().list_goals(
+        status,
+        sort,
+        q.q.as_deref(),
+        limit,
+        offset,
+        include_statement,
+    ) {
         Ok(goals) => axum::Json(json!({
             "goals": goals,
             "status": status,
@@ -431,13 +446,23 @@ async fn handle_get_goal(
         Ok(v) => v,
         Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
-    let live = state
+    let mut live = state
         .upstream
         .call("lmr_getGoal", json!({ "goal_id": gid }))
         .await
         .ok();
     if indexed.is_none() && live.is_none() {
         return err_json(StatusCode::NOT_FOUND, format!("goal '{gid}' not found"));
+    }
+    let indexed_has_stmt = indexed
+        .as_ref()
+        .and_then(|v| v.get("statement_utf8"))
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.is_empty());
+    if indexed_has_stmt
+        && let Some(serde_json::Value::Object(obj)) = live.as_mut()
+    {
+        obj.remove("statement_utf8_opt");
     }
     axum::Json(json!({
         "goal_id": gid,
@@ -453,6 +478,7 @@ struct StubsQuery {
     q: Option<String>,
     limit: Option<usize>,
     offset: Option<usize>,
+    include_stub: Option<bool>,
 }
 
 async fn handle_list_stubs(
@@ -467,11 +493,12 @@ async fn handle_list_stubs(
     let limit = q.limit.unwrap_or(25).clamp(1, MAX_PAGE_LIMIT);
     let offset = q.offset.unwrap_or(0).min(100_000);
     let status = q.status.as_deref().unwrap_or("active");
+    let include_stub = q.include_stub.unwrap_or(false);
     match state
         .db
         .lock()
         .unwrap()
-        .list_stubs(status, q.q.as_deref(), limit, offset)
+        .list_stubs(status, q.q.as_deref(), limit, offset, include_stub)
     {
         Ok(stubs) => axum::Json(json!({
             "stubs": stubs,
@@ -497,10 +524,15 @@ async fn handle_get_stub(
         Ok(v) => v,
         Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
+    let indexed_has_stub = indexed
+        .as_ref()
+        .and_then(|v| v.get("stub_lean_utf8"))
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.is_empty());
     let live_params = if parse_hash32_str(&key, "tx_cid").is_ok() {
-        json!({ "tx_cid": key.to_ascii_lowercase(), "include_proof": false })
+        json!({ "tx_cid": key.to_ascii_lowercase(), "include_stub": !indexed_has_stub, "include_proof": false })
     } else {
-        json!({ "module_name": key, "include_proof": false })
+        json!({ "module_name": key, "include_stub": !indexed_has_stub, "include_proof": false })
     };
     let live = state.upstream.call("lmr_getStub", live_params).await.ok();
     if indexed.is_none() && live.is_none() {
@@ -593,7 +625,7 @@ async fn handle_get_account(
         .db
         .lock()
         .unwrap()
-        .list_txs(25, 0, None, Some(&lower))
+        .list_txs(25, 0, None, Some(&lower), false)
         .unwrap_or_default();
     axum::Json(json!({
         "wallet": lower,
