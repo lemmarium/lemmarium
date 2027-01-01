@@ -10,19 +10,19 @@
 
 ### 1.1 一键安装独立 `lemmarium-cli`（无需跑节点 / 无需 sudo）
 
-支持 Linux（`x86_64`）、macOS（Apple Silicon）与 Windows（`x86_64`），安装脚本源码托管于 GitHub [`deploy/scripts/`](https://github.com/lemmarium/lemmarium/tree/main/deploy/scripts) 并由发版 CI 自动同步至 Cloudflare R2：
+支持 Linux（`x86_64`）、macOS（Apple Silicon）与 Windows（`x86_64`），安装脚本直接从 GitHub 仓库抓取（[`deploy/scripts/`](https://github.com/lemmarium/lemmarium/tree/main/deploy/scripts)），预编译二进制由 GitHub Releases 自动下载并校验 SHA-256：
 
 ```bash
 # Linux / macOS（自动校验 SHA-256 并安装到 ~/.local/bin/lemmarium-cli）
-curl -sSfL https://r2.lemmarium.org/install-cli.sh | sh
+curl -sSfL https://raw.githubusercontent.com/lemmarium/lemmarium/main/deploy/scripts/install-cli.sh | sh
 
 # Linux x86_64 若想顺带一键装好 471.8 MiB Mathlib 本地验真底座（供 check --local 使用）：
-curl -sSfL https://r2.lemmarium.org/install-cli.sh | sh -s -- --with-foundation
+curl -sSfL https://raw.githubusercontent.com/lemmarium/lemmarium/main/deploy/scripts/install-cli.sh | sh -s -- --with-foundation
 ```
 
 ```powershell
 # Windows PowerShell 5.1 / 7+（免管理员权限，自动校验 SHA-256 并加入用户 PATH）
-irm https://r2.lemmarium.org/install-cli.ps1 | iex
+irm https://raw.githubusercontent.com/lemmarium/lemmarium/main/deploy/scripts/install-cli.ps1 | iex
 ```
 
 *(源码编译方式：`git clone https://github.com/lemmarium/lemmarium.git && cd lemmarium && cargo build --release --locked --bin lemmarium-cli`)*

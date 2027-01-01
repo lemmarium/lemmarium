@@ -18,10 +18,10 @@ set -euo pipefail
 #
 # Usage:
 #   # Production VPS / Ubuntu 26.04 LTS KVM (system-wide install, recommended):
-#   curl -sSfL https://r2.lemmarium.org/install-node.sh | sudo sh
+#   curl -sSfL https://raw.githubusercontent.com/lemmarium/lemmarium/main/deploy/scripts/install-node.sh | sudo sh
 #
 #   # Rootless / WSL2 user-mode install:
-#   curl -sSfL https://r2.lemmarium.org/install-node.sh | sh
+#   curl -sSfL https://raw.githubusercontent.com/lemmarium/lemmarium/main/deploy/scripts/install-node.sh | sh
 #
 #   # Install from a local source checkout (after `cargo build --release --locked`):
 #   sudo bash deploy/scripts/install-node.sh --from-source .
@@ -172,15 +172,19 @@ if [[ -n "$FROM_SOURCE" ]]; then
 else
   resolve_latest_version() {
     local json tag
-    if json="$(curl -fsSL -A "lemmarium-installer/1.0" "${R2_BASE}/releases/latest.json" 2>/dev/null)"; then
-      tag="$(printf '%s' "$json" | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)"
-      if [[ -n "$tag" ]]; then
-        printf '%s' "$tag"
-        return 0
+    for url in \
+      "https://api.github.com/repos/${GH_REPO}/releases/latest" \
+      "https://api.github.com/repos/${GH_REPO}/releases?per_page=1"; do
+      if json="$(curl -fsSL -A "lemmarium-installer/1.0" "$url" 2>/dev/null)"; then
+        tag="$(printf '%s' "$json" | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' | awk -F'"' 'NR==1 { print $4 }' || true)"
+        if [[ -n "$tag" ]]; then
+          printf '%s' "$tag"
+          return 0
+        fi
       fi
-    fi
-    if json="$(curl -fsSL -A "lemmarium-installer/1.0" "https://api.github.com/repos/${GH_REPO}/releases/latest" 2>/dev/null)"; then
-      tag="$(printf '%s' "$json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)"
+    done
+    if json="$(curl -fsSL -A "lemmarium-installer/1.0" "${R2_BASE}/releases/latest.json" 2>/dev/null)"; then
+      tag="$(printf '%s' "$json" | grep -oE '"version"[[:space:]]*:[[:space:]]*"[^"]*"' | awk -F'"' 'NR==1 { print $4 }' || true)"
       if [[ -n "$tag" ]]; then
         printf '%s' "$tag"
         return 0
@@ -193,13 +197,13 @@ else
   download_asset() {
     local name="$1"
     local out="$2"
-    local r2_url="${R2_BASE}/releases/${VERSION}/${name}"
     local gh_url="https://github.com/${GH_REPO}/releases/download/${VERSION}/${name}"
-    if curl -fL --retry 3 --retry-delay 2 -A "lemmarium-installer/1.0" -sS -o "$out" "$r2_url" 2>/dev/null; then
+    local r2_url="${R2_BASE}/releases/${VERSION}/${name}"
+    if curl -fL --retry 3 --retry-delay 2 -A "lemmarium-installer/1.0" -sS -o "$out" "$gh_url" 2>/dev/null; then
       return 0
     fi
-    echo "[install-node] Falling back to GitHub Releases for ${name}..." >&2
-    curl -fL --retry 3 --retry-delay 2 -A "lemmarium-installer/1.0" -sS -o "$out" "$gh_url"
+    echo "[install-node] Falling back to R2 mirror for ${name}..." >&2
+    curl -fL --retry 3 --retry-delay 2 -A "lemmarium-installer/1.0" -sS -o "$out" "$r2_url"
   }
 
   [[ -z "$VERSION" ]] && VERSION="$(resolve_latest_version)"
@@ -255,11 +259,11 @@ if [[ -x "$LEAN_BIN" ]]; then
   echo "[install-node] Reusing existing Lean 4.36.0 at ${LEAN_BIN}"
 else
   TMP_LEAN="${TMP_DIR}/lean-4.36.0-linux.tar.zst"
-  if curl -fL --retry 3 --retry-delay 2 -A "lemmarium-installer/1.0" -o "$TMP_LEAN" "$LEAN_R2_URL" 2>/dev/null; then
-    echo "[install-node] Downloaded Lean 4.36.0 from R2 mirror."
+  if curl -fL --retry 3 --retry-delay 2 -A "lemmarium-installer/1.0" -o "$TMP_LEAN" "$LEAN_GH_URL" 2>/dev/null; then
+    echo "[install-node] Downloaded Lean 4.36.0 from official GitHub Release."
   else
-    echo "[install-node] Downloading Lean 4.36.0 from official GitHub Release..."
-    curl -fL --retry 3 --retry-delay 2 -A "lemmarium-installer/1.0" -o "$TMP_LEAN" "$LEAN_GH_URL"
+    echo "[install-node] Falling back to R2 mirror for Lean 4.36.0..."
+    curl -fL --retry 3 --retry-delay 2 -A "lemmarium-installer/1.0" -o "$TMP_LEAN" "$LEAN_R2_URL"
   fi
   mkdir -p "$LEAN_DIR"
   tar --use-compress-program=zstd -xf "$TMP_LEAN" -C "$LEAN_DIR" --strip-components=1

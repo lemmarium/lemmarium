@@ -1,9 +1,9 @@
 name: Release Multi-Platform Binaries
 
 on:
-  push:
-    tags:
-      - 'v*'
+  release:
+    types:
+      - published
   workflow_dispatch:
     inputs:
       tag:
@@ -13,6 +13,10 @@ on:
 
 permissions:
   contents: write
+
+concurrency:
+  group: release-${{ github.event.release.tag_name || github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -24,6 +28,8 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || github.event.inputs.tag || github.ref }}
 
       - name: Install Rust toolchain & zstd
         uses: dtolnay/rust-toolchain@stable
@@ -32,7 +38,7 @@ jobs:
       - name: Resolve release tag
         id: meta
         run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          TAG="${{ github.event.release.tag_name || github.event.inputs.tag || github.ref_name }}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Build release binaries
@@ -84,6 +90,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || github.event.inputs.tag || github.ref }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -92,7 +100,7 @@ jobs:
         id: meta
         shell: pwsh
         run: |
-          $tag = "${{ github.event.inputs.tag || github.ref_name }}"
+          $tag = "${{ github.event.release.tag_name || github.event.inputs.tag || github.ref_name }}"
           Add-Content -Path $env:GITHUB_OUTPUT -Value "tag=$tag"
 
       - name: Build lemmarium-cli.exe
@@ -118,6 +126,8 @@ jobs:
     runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || github.event.inputs.tag || github.ref }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -125,7 +135,7 @@ jobs:
       - name: Resolve release tag
         id: meta
         run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          TAG="${{ github.event.release.tag_name || github.event.inputs.tag || github.ref_name }}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Build lemmarium-cli
@@ -150,6 +160,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || github.event.inputs.tag || github.ref }}
 
       - name: Download all artifacts
         uses: actions/download-artifact@v4
@@ -159,7 +171,7 @@ jobs:
 
       - name: Generate SHA256SUMS.txt, latest.json & copy installer scripts
         run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          TAG="${{ github.event.release.tag_name || github.event.inputs.tag || github.ref_name }}"
           cp deploy/scripts/install-cli.sh release-assets/install-cli.sh
           cp deploy/scripts/install-cli.ps1 release-assets/install-cli.ps1
           cp deploy/scripts/install-node.sh release-assets/install-node.sh
@@ -176,11 +188,11 @@ jobs:
           EOF
           cat release-assets/SHA256SUMS.txt
 
-      - name: Publish GitHub Release
+      - name: Upload assets to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          TAG="${{ github.event.release.tag_name || github.event.inputs.tag || github.ref_name }}"
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" release-assets/* --clobber
           else
@@ -189,8 +201,8 @@ jobs:
               --generate-notes
           fi
 
-      - name: Mirror release & installer scripts to Cloudflare R2 (when R2 secrets are configured)
-        if: ${{ secrets.R2_ACCOUNT_ID != '' && secrets.R2_ACCESS_KEY_ID != '' && secrets.R2_SECRET_ACCESS_KEY != '' }}
+      - name: Mirror release & installer scripts to Cloudflare R2 (opt-in via vars.PUBLISH_RELEASES_TO_R2 == 'true')
+        if: ${{ vars.PUBLISH_RELEASES_TO_R2 == 'true' && secrets.R2_ACCOUNT_ID != '' && secrets.R2_ACCESS_KEY_ID != '' && secrets.R2_SECRET_ACCESS_KEY != '' }}
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
@@ -200,7 +212,7 @@ jobs:
           R2_ENDPOINT: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
           R2_BUCKET: ${{ secrets.R2_BUCKET || 'lemmarium' }}
         run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          TAG="${{ github.event.release.tag_name || github.event.inputs.tag || github.ref_name }}"
           # Versioned release assets (immutable)
           aws s3 cp release-assets/ "s3://${R2_BUCKET}/releases/${TAG}/" \
             --recursive --exclude "install-*" --exclude "latest.json" \

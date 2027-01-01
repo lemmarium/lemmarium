@@ -25,14 +25,14 @@
 
 ## 2. 安装只读共享运行环境（`install-node.sh`）
 
-面向 **Linux `x86_64`** 验证节点与归档节点（脚本源码托管于 GitHub [`deploy/scripts/install-node.sh`](https://github.com/lemmarium/lemmarium/blob/main/deploy/scripts/install-node.sh)，发版 CI 自动同步至 R2）：
+面向 **Linux `x86_64`** 验证节点与归档节点（脚本直接从 GitHub 仓库 [`deploy/scripts/install-node.sh`](https://github.com/lemmarium/lemmarium/blob/main/deploy/scripts/install-node.sh) 抓取，二进制从 GitHub Releases 下载并校验 SHA-256）：
 
 ```bash
 # 生产服务器系统级安装：仅装只读二进制 (/usr/local/bin) 与共享验证底座 (/opt/lemmarium/{lean-v4.36.0, harness, foundation}) + systemd 模板
-curl -sSfL https://r2.lemmarium.org/install-node.sh | sudo sh
+curl -sSfL https://raw.githubusercontent.com/lemmarium/lemmarium/main/deploy/scripts/install-node.sh | sudo sh
 
 # 非 root / WSL2 用户模式（装入 ~/.local/bin 与 ~/.local/share/lemmarium-runtime/）：
-curl -sSfL https://r2.lemmarium.org/install-node.sh | sh
+curl -sSfL https://raw.githubusercontent.com/lemmarium/lemmarium/main/deploy/scripts/install-node.sh | sh
 ```
 
 > **三层清晰解耦**：`install-node.sh` **只装只读软件与共享底座，绝不碰 `<home>`、不生密钥、不写 `node.json`、也不启动任何服务**。

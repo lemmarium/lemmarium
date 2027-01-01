@@ -4,9 +4,9 @@ set -euo pipefail
 # Lemmarium Standalone CLI Installer for Linux & macOS (Researchers / AI Provers)
 #
 # Usage:
-#   curl -sSfL https://r2.lemmarium.org/install-cli.sh | sh
-#   curl -sSfL https://r2.lemmarium.org/install-cli.sh | sh -s -- --with-foundation
-#   curl -sSfL https://r2.lemmarium.org/install-cli.sh | sh -s -- --version v1.0.0-rc.17
+#   curl -sSfL https://raw.githubusercontent.com/lemmarium/lemmarium/main/deploy/scripts/install-cli.sh | sh
+#   curl -sSfL https://raw.githubusercontent.com/lemmarium/lemmarium/main/deploy/scripts/install-cli.sh | sh -s -- --with-foundation
+#   curl -sSfL https://raw.githubusercontent.com/lemmarium/lemmarium/main/deploy/scripts/install-cli.sh | sh -s -- --version v1.0.0-rc.17
 #
 # Installs ONLY `lemmarium-cli` (no validator daemon, no systemd, no root/sudo required).
 # For Linux x86_64 validator / Archive DA nodes, use `install-node.sh` instead.
@@ -80,15 +80,19 @@ sha256_file() {
 
 resolve_latest_version() {
   local json tag
-  if json="$(curl -fsSL -A "lemmarium-installer/1.0" "${R2_BASE}/releases/latest.json" 2>/dev/null)"; then
-    tag="$(printf '%s' "$json" | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)"
-    if [[ -n "$tag" ]]; then
-      printf '%s' "$tag"
-      return 0
+  for url in \
+    "https://api.github.com/repos/${GH_REPO}/releases/latest" \
+    "https://api.github.com/repos/${GH_REPO}/releases?per_page=1"; do
+    if json="$(curl -fsSL -A "lemmarium-installer/1.0" "$url" 2>/dev/null)"; then
+      tag="$(printf '%s' "$json" | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' | awk -F'"' 'NR==1 { print $4 }' || true)"
+      if [[ -n "$tag" ]]; then
+        printf '%s' "$tag"
+        return 0
+      fi
     fi
-  fi
-  if json="$(curl -fsSL -A "lemmarium-installer/1.0" "https://api.github.com/repos/${GH_REPO}/releases/latest" 2>/dev/null)"; then
-    tag="$(printf '%s' "$json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)"
+  done
+  if json="$(curl -fsSL -A "lemmarium-installer/1.0" "${R2_BASE}/releases/latest.json" 2>/dev/null)"; then
+    tag="$(printf '%s' "$json" | grep -oE '"version"[[:space:]]*:[[:space:]]*"[^"]*"' | awk -F'"' 'NR==1 { print $4 }' || true)"
     if [[ -n "$tag" ]]; then
       printf '%s' "$tag"
       return 0
@@ -109,13 +113,13 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 download_asset() {
   local name="$1"
   local out="$2"
-  local r2_url="${R2_BASE}/releases/${VERSION}/${name}"
   local gh_url="https://github.com/${GH_REPO}/releases/download/${VERSION}/${name}"
-  if curl -fL --retry 3 --retry-delay 2 -A "lemmarium-installer/1.0" -sS -o "$out" "$r2_url" 2>/dev/null; then
+  local r2_url="${R2_BASE}/releases/${VERSION}/${name}"
+  if curl -fL --retry 3 --retry-delay 2 -A "lemmarium-installer/1.0" -sS -o "$out" "$gh_url" 2>/dev/null; then
     return 0
   fi
-  echo "[install-cli] Falling back to GitHub Releases for ${name}..." >&2
-  curl -fL --retry 3 --retry-delay 2 -A "lemmarium-installer/1.0" -sS -o "$out" "$gh_url"
+  echo "[install-cli] Falling back to R2 mirror for ${name}..." >&2
+  curl -fL --retry 3 --retry-delay 2 -A "lemmarium-installer/1.0" -sS -o "$out" "$r2_url"
 }
 
 echo "[install-cli] Installing lemmarium-cli ${VERSION} (${TARGET})..."

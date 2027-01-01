@@ -1,7 +1,7 @@
 # Lemmarium Standalone CLI Installer for Windows PowerShell (Researchers / AI Provers)
 #
 # Usage (PowerShell 5.1 or PowerShell 7+):
-#   irm https://r2.lemmarium.org/install-cli.ps1 | iex
+#   irm https://raw.githubusercontent.com/lemmarium/lemmarium/main/deploy/scripts/install-cli.ps1 | iex
 #
 # Installs ONLY `lemmarium-cli.exe` into `%LOCALAPPDATA%\Lemmarium\bin` (zero Admin/UAC required).
 # Note: running a Lemmarium validator node requires Linux x86_64 (use `install-node.sh` in WSL2 or KVM).
@@ -22,17 +22,28 @@ function Install-LemmariumCli {
     $version = ''
 
     try {
-        $latest = Invoke-RestMethod -Uri "$r2Base/releases/latest.json" -Headers $headers -TimeoutSec 15
-        if ($latest.version) { $version = [string]$latest.version }
+        $ghLatest = Invoke-RestMethod -Uri "https://api.github.com/repos/$ghRepo/releases/latest" -Headers $headers -TimeoutSec 15
+        if ($ghLatest.tag_name) { $version = [string]$ghLatest.tag_name }
     } catch {
         $version = ''
     }
     if ([string]::IsNullOrWhiteSpace($version)) {
         try {
-            $ghLatest = Invoke-RestMethod -Uri "https://api.github.com/repos/$ghRepo/releases/latest" -Headers $headers -TimeoutSec 15
-            if ($ghLatest.tag_name) { $version = [string]$ghLatest.tag_name }
+            $ghList = Invoke-RestMethod -Uri "https://api.github.com/repos/$ghRepo/releases?per_page=1" -Headers $headers -TimeoutSec 15
+            if ($ghList) {
+                $first = @($ghList)[0]
+                if ($first.tag_name) { $version = [string]$first.tag_name }
+            }
         } catch {
-            throw "Unable to resolve latest release tag from $r2Base/releases/latest.json or GitHub Releases."
+            $version = ''
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($version)) {
+        try {
+            $latest = Invoke-RestMethod -Uri "$r2Base/releases/latest.json" -Headers $headers -TimeoutSec 15
+            if ($latest.version) { $version = [string]$latest.version }
+        } catch {
+            throw "Unable to resolve latest release tag from GitHub Releases or $r2Base/releases/latest.json."
         }
     }
 
@@ -42,14 +53,14 @@ function Install-LemmariumCli {
 
     try {
         function Get-ReleaseFile([string]$FileName, [string]$OutPath) {
-            $r2Url = "$r2Base/releases/$version/$FileName"
             $ghUrl = "https://github.com/$ghRepo/releases/download/$version/$FileName"
+            $r2Url = "$r2Base/releases/$version/$FileName"
             try {
-                Invoke-WebRequest -Uri $r2Url -OutFile $OutPath -Headers $headers -UseBasicParsing
+                Invoke-WebRequest -Uri $ghUrl -OutFile $OutPath -Headers $headers -UseBasicParsing
                 return
             } catch {
-                Write-Host "[install-cli] Falling back to GitHub Releases for $FileName..."
-                Invoke-WebRequest -Uri $ghUrl -OutFile $OutPath -Headers $headers -UseBasicParsing
+                Write-Host "[install-cli] Falling back to R2 mirror for $FileName..."
+                Invoke-WebRequest -Uri $r2Url -OutFile $OutPath -Headers $headers -UseBasicParsing
             }
         }
 
