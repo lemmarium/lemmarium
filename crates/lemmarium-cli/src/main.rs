@@ -52,7 +52,7 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         action: ConfigAction,
     },
-    /// Show or switch active network & default RPC (`devnet` default: https://devnet.lemmarium.org, `mainnet`: https://mainnet.lemmarium.org, `local`: http://127.0.0.1:31416)
+    /// Show or switch active network & default RPC (`devnet` default: https://devnet-api.lemmarium.org, `mainnet`: https://mainnet-api.lemmarium.org, `testnet`: https://testnet-api.lemmarium.org, `local`: http://127.0.0.1:31416)
     #[command(visible_alias = "net")]
     Network {
         /// Network name or action (`devnet` | `mainnet` | `testnet` | `local` | `show` | `use` | `reset`)

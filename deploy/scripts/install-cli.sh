@@ -178,7 +178,7 @@ case ":${PATH}:" in
     echo ""
     ;;
 esac
-echo "Ready! Default network is Devnet (https://devnet.lemmarium.org)."
+echo "Ready! Default network is Devnet (https://devnet-api.lemmarium.org)."
 echo "  lemmarium-cli network           # inspect or switch (devnet / mainnet / local)"
 echo "  lemmarium-cli wallet new        # create post-quantum ML-DSA-44 wallet (~/.lemmarium/wallet.json)"
 echo "  lemmarium-cli faucet --wait     # claim Devnet test QED"

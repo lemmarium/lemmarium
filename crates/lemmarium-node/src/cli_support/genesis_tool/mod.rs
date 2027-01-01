@@ -94,7 +94,7 @@ pub struct DevnetArgs {
     #[arg(long)]
     pub goals_dir: Option<PathBuf>,
 
-    /// Optional public RPC URL recorded in `bootstrap.toml` `default_rpc_urls` (defaults to `https://devnet.lemmarium.org`)
+    /// Optional public RPC URL recorded in `bootstrap.toml` `default_rpc_urls` (defaults to `https://devnet-api.lemmarium.org`)
     #[arg(long)]
     pub rpc_url: Option<String>,
 

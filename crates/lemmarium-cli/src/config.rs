@@ -2,16 +2,16 @@
 //! defaults (`~/.lemmarium/config.json` or `$LEMMARIUM_CONFIG`).
 //!
 //! Built-in network profiles:
-//! - `devnet`  (current release default) -> `https://devnet.lemmarium.org`
-//! - `mainnet`                           -> `https://mainnet.lemmarium.org`
-//! - `testnet`                           -> `https://testnet.lemmarium.org`
+//! - `devnet`  (current release default) -> `https://devnet-api.lemmarium.org`
+//! - `mainnet`                           -> `https://mainnet-api.lemmarium.org`
+//! - `testnet`                           -> `https://testnet-api.lemmarium.org`
 //! - `local`                             -> `http://127.0.0.1:31416`
 //!
 //! Resolution precedence for `--rpc` when omitted on the command line:
 //! 1. `LEMMARIUM_RPC` environment variable
 //! 2. `LEMMARIUM_NETWORK` environment variable (`devnet|mainnet|testnet|local`)
 //! 3. Saved `~/.lemmarium/config.json` (or `$LEMMARIUM_CONFIG`)
-//! 4. Built-in default (`devnet` -> `https://devnet.lemmarium.org`)
+//! 4. Built-in default (`devnet` -> `https://devnet-api.lemmarium.org`)
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -23,11 +23,11 @@ use serde_json::{Value, json};
 use crate::ConfigAction;
 
 /// Built-in official Devnet public JSON-RPC / WebSocket endpoint.
-pub const DEVNET_RPC_URL: &str = "https://devnet.lemmarium.org";
+pub const DEVNET_RPC_URL: &str = "https://devnet-api.lemmarium.org";
 /// Built-in official Mainnet public JSON-RPC / WebSocket endpoint.
-pub const MAINNET_RPC_URL: &str = "https://mainnet.lemmarium.org";
+pub const MAINNET_RPC_URL: &str = "https://mainnet-api.lemmarium.org";
 /// Built-in official Testnet public JSON-RPC / WebSocket endpoint.
-pub const TESTNET_RPC_URL: &str = "https://testnet.lemmarium.org";
+pub const TESTNET_RPC_URL: &str = "https://testnet-api.lemmarium.org";
 /// Built-in local node public JSON-RPC / WebSocket endpoint (`31416/tcp`).
 pub const LOCAL_RPC_URL: &str = "http://127.0.0.1:31416";
 
@@ -741,15 +741,15 @@ mod tests {
         assert_eq!(env_rpc.source, "env:LEMMARIUM_RPC");
 
         assert_eq!(
-            infer_protocol_network_from_rpc("https://devnet.lemmarium.org/"),
+            infer_protocol_network_from_rpc("https://devnet-api.lemmarium.org/"),
             Some(Network::Devnet)
         );
         assert_eq!(
-            infer_protocol_network_from_rpc("https://mainnet.lemmarium.org"),
+            infer_protocol_network_from_rpc("https://mainnet-api.lemmarium.org"),
             Some(Network::Mainnet)
         );
         assert_eq!(
-            infer_protocol_network_from_rpc("https://testnet.lemmarium.org"),
+            infer_protocol_network_from_rpc("https://testnet-api.lemmarium.org"),
             Some(Network::Testnet)
         );
         assert_eq!(infer_protocol_network_from_rpc("http://127.0.0.1:31416"), None);

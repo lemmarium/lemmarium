@@ -6,7 +6,7 @@ Lemmarium 在架构上严格分离**共识/验证平面**与**公开检索展示
 flowchart LR
     Node["lemmarium-node (Archive DA)<br/>127.0.0.1:31416 RPC<br/>127.0.0.1:31418 /metrics"] -->|"Loopback 只读同步"| Scan["lemmascan 无头 API Sidecar<br/>WAL SQLite + Source LRU<br/>127.0.0.1:8080 /api/v1/*"]
     Node -->|"Scrape"| Prom["Prometheus + Alertmanager"]
-    Scan -->|"TLS + 限流"| Caddy["Caddy / Nginx 反代<br/>https://api.devnet.lemmascan.org"]
+    Scan -->|"TLS + 限流"| Caddy["Caddy / Nginx 反代<br/>https://devnet-scan.lemmarium.org"]
     Caddy -->|"CORS JSON"| Web["lemmascan-web (纯静态 React SPA)<br/>Cloudflare Pages / GitHub Pages / CDN"]
 ```
 
@@ -79,7 +79,7 @@ lemmascan --config /etc/lemmarium/lemmascan.json --enable-devnet-faucet
 ```bash
 cd lemmascan-web
 npm install
-VITE_DEFAULT_API_HOST=https://api.devnet.lemmascan.org npm run build
+VITE_DEFAULT_API_HOST=https://devnet-scan.lemmarium.org npm run build
 # 将 dist/ 上传至静态托管平台即可
 ```
 

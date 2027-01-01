@@ -31,7 +31,7 @@ lemmascan --init-config /etc/lemmarium/lemmascan.json
 lemmascan --config /etc/lemmarium/lemmascan.json
 ```
 
-Put Caddy or Nginx in front of `127.0.0.1:8080` to terminate TLS (e.g. `https://api.devnet.lemmascan.org`; see `deploy/caddy/Caddyfile.example`).
+Put Caddy or Nginx in front of `127.0.0.1:8080` to terminate TLS (e.g. `https://devnet-scan.lemmarium.org`; see `deploy/caddy/Caddyfile.example`).
 A hardened systemd unit, JSON config template, and env file are provided in `deploy/systemd/lemmascan.service`, `deploy/systemd/lemmascan.json.example`, and `deploy/systemd/lemmascan.env.example`.
 
 ### Key Explorer API Endpoints (`/api/v1/*`)
@@ -59,7 +59,7 @@ The React + TypeScript frontend lives in its own standalone repository (`lemmasc
 ```bash
 cd ../lemmascan-web
 npm install
-VITE_DEFAULT_API_HOST=https://api.devnet.lemmascan.org npm run build
+VITE_DEFAULT_API_HOST=https://devnet-scan.lemmarium.org npm run build
 ```
 
-Deploy `dist/` to Cloudflare Pages, GitHub Pages, Vercel, or any static CDN. Users can switch Explorer API hosts live in the top bar or link directly via `?api=https://api.devnet.lemmascan.org`.
+Deploy `dist/` to GitHub Pages, Cloudflare Pages, Vercel, or any static CDN. Users can switch Explorer API hosts live in the top bar or link directly via `?api=https://devnet-scan.lemmarium.org`.

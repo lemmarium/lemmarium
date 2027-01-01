@@ -58,7 +58,7 @@ sudo journalctl -u lemmarium-node -f
 
 ```bash
 # healthcheck.sh defaults to http://127.0.0.1:31416; `lemmarium-cli admin` auto-detects 127.0.0.1:31417 & webui.token
-# Note: `lemmarium-cli` public RPC defaults to `devnet` (https://devnet.lemmarium.org);
+# Note: `lemmarium-cli` public RPC defaults to `devnet` (https://devnet-api.lemmarium.org);
 # run `lemmarium-cli network local` on a validator host to target local http://127.0.0.1:31416 by default.
 bash deploy/scripts/healthcheck.sh \
   --data-dir /var/lib/lemmarium/data \

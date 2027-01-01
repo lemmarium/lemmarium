@@ -111,7 +111,7 @@ function Install-LemmariumCli {
         Write-Host ''
         & $destExe --version
         Write-Host ''
-        Write-Host 'Ready! Default network is Devnet (https://devnet.lemmarium.org).'
+        Write-Host 'Ready! Default network is Devnet (https://devnet-api.lemmarium.org).'
         Write-Host '  lemmarium-cli network           # inspect or switch (devnet / mainnet / local)'
         Write-Host '  lemmarium-cli wallet new        # create post-quantum ML-DSA-44 wallet (~/.lemmarium/wallet.json)'
         Write-Host '  lemmarium-cli faucet --wait     # claim Devnet test QED'

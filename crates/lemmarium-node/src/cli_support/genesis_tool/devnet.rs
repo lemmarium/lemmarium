@@ -116,7 +116,7 @@ pub fn run_devnet_cli(args: &DevnetArgs) -> Result<InitNetworkManifest, String> 
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("https://devnet.lemmarium.org");
+        .unwrap_or("https://devnet-api.lemmarium.org");
     spec.push_str(&format!(
         "default_rpc_urls = [\"{}\"]\n",
         toml_escape_str(rpc_url)

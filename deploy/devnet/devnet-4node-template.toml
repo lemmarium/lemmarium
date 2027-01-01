@@ -3,7 +3,7 @@
 # Tip: For a 1-line Mainnet-aligned public Devnet genesis with progressive BFT scaling
 # (`1/1 -> 2/2 -> 2/3 -> 3/4 -> 4/5`, R2-ready `<out>/public/` + `SHA256SUMS.txt`), use:
 #   lemmarium-genesis devnet \
-#     --entrypoint seed0.devnet.lemmarium.org \
+#     --entrypoint devnet-n0.lemmarium.org \
 #     --goals-dir deploy/devnet/goals
 #
 # Quick local / LAN 4-node Devnet ignition from this TOML (generates fresh CSPRNG 0600 keys under <out>/nodes/):
@@ -33,7 +33,7 @@ mathlib_mirrors = [
 allow_public_iroh_relays = false
 iroh_relays = []
 default_rpc_urls = [
-  "https://devnet.lemmarium.org",
+  "https://devnet-api.lemmarium.org",
 ]
 
 # Mainnet-aligned Devnet overrides (`SPEC-01:706` — strictly forbidden on Testnet/Mainnet!):

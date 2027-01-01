@@ -357,7 +357,7 @@ fn devnet_one_liner_defaults_to_mainnet_aligned_1node_progressive_bft_and_public
     let boot = fs::read_to_string(public_dir.join("bootstrap.toml")).unwrap();
     assert_eq!(boot.matches("[[bootstrap_peers]]").count(), 1);
     assert!(boot.contains("seed0.devnet.lemmarium.invalid:31415"));
-    assert!(boot.contains("https://devnet.lemmarium.org"));
+    assert!(boot.contains("https://devnet-api.lemmarium.org"));
     assert!(boot.contains(DEFAULT_MATHLIB_MIRROR_URL));
 
     // Verify derived ProtocolParams strictly match Mainnet V1 except allow_single_node_bootstrap + blocks_per_epoch=60!

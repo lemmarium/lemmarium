@@ -1397,11 +1397,12 @@ fn block2_cli_parsers_for_challenge_kind_subgoal_and_all_new_subcommands() {
         "lemmarium-cli", "shake", "--file", "raw.lean", "--local", "--out", "out.lean"
     ]).is_ok());
 
-    // Verify built-in official network RPC defaults (`devnet` default = https://devnet.lemmarium.org,
-    // `mainnet` = https://mainnet.lemmarium.org), `network` switching subcommands, human-friendly aliases,
+    // Verify built-in official network RPC defaults (`devnet` default = https://devnet-api.lemmarium.org,
+    // `mainnet` = https://mainnet-api.lemmarium.org), `network` switching subcommands, human-friendly aliases,
     // optional `--key` / `--out` / `--token-file`, and loopback Admin RPC `31417`!
-    assert_eq!(crate::DEFAULT_RPC_URL, "https://devnet.lemmarium.org");
-    assert_eq!(crate::config::MAINNET_RPC_URL, "https://mainnet.lemmarium.org");
+    assert_eq!(crate::DEFAULT_RPC_URL, "https://devnet-api.lemmarium.org");
+    assert_eq!(crate::config::MAINNET_RPC_URL, "https://mainnet-api.lemmarium.org");
+    assert_eq!(crate::config::TESTNET_RPC_URL, "https://testnet-api.lemmarium.org");
     assert_eq!(crate::config::LOCAL_RPC_URL, "http://127.0.0.1:31416");
     let expected_rpc = crate::default_rpc_url();
 
@@ -1425,7 +1426,7 @@ fn block2_cli_parsers_for_challenge_kind_subgoal_and_all_new_subcommands() {
     assert!(crate::Cli::try_parse_from(["lemmarium-cli", "network", "use", "devnet"]).is_ok());
     assert!(crate::Cli::try_parse_from(["lemmarium-cli", "net", "local"]).is_ok());
     assert!(crate::Cli::try_parse_from([
-        "lemmarium-cli", "network", "devnet", "--rpc", "https://devnet.lemmarium.org"
+        "lemmarium-cli", "network", "devnet", "--rpc", "https://devnet-api.lemmarium.org"
     ]).is_ok());
 
     let status_cli = crate::Cli::try_parse_from(["lemmarium-cli", "status"]).unwrap();

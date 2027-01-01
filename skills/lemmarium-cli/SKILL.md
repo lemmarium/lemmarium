@@ -1,6 +1,6 @@
 ---
 name: lemmarium-cli
-description: Autonomous Lean 4.36.0 researcher, wallet, and AI prover workflow for Lemmarium networks via lemmarium-cli — switch built-in network RPCs (devnet default https://devnet.lemmarium.org, mainnet https://mainnet.lemmarium.org, local), manage ML-DSA-44 wallets, sync zero-trust catalog.sqlite, query open goals and stubs, adapt proofs with shake, verify locally & estimate CU with check --local --strict, protect bounties with goal-commit, and submit verified proofs on-chain.
+description: Autonomous Lean 4.36.0 researcher, wallet, and AI prover workflow for Lemmarium networks via lemmarium-cli — switch built-in network RPCs (devnet default https://devnet-api.lemmarium.org, mainnet https://mainnet-api.lemmarium.org, testnet https://testnet-api.lemmarium.org, local), manage ML-DSA-44 wallets, sync zero-trust catalog.sqlite, query open goals and stubs, adapt proofs with shake, verify locally & estimate CU with check --local --strict, protect bounties with goal-commit, and submit verified proofs on-chain.
 ---
 
 # Lemmarium CLI Skill (`lemmarium-cli`)
@@ -24,7 +24,7 @@ Use this skill when acting as a **researcher, wallet user, or autonomous Lean 4.
 > - Linux / macOS: `curl -sSfL https://r2.lemmarium.org/install-cli.sh | sh` (add `-s -- --with-foundation` on Linux `x86_64` for local `check --local`)
 > - Windows PowerShell: `irm https://r2.lemmarium.org/install-cli.ps1 | iex`
 >
-> Defaults: current release defaults to **`devnet`** (`https://devnet.lemmarium.org`); switch persistently with `lemmarium-cli network mainnet` (`https://mainnet.lemmarium.org`), `lemmarium-cli network devnet`, or `lemmarium-cli network local` (`http://127.0.0.1:31416`). Precedence: `--rpc` > `LEMMARIUM_RPC` > `LEMMARIUM_NETWORK` > `~/.lemmarium/config.json` > `devnet`. Wallet defaults to `LEMMARIUM_WALLET` or `~/.lemmarium/wallet.json`.
+> Defaults: current release defaults to **`devnet`** (`https://devnet-api.lemmarium.org`); switch persistently with `lemmarium-cli network mainnet` (`https://mainnet-api.lemmarium.org`), `lemmarium-cli network testnet` (`https://testnet-api.lemmarium.org`), `lemmarium-cli network devnet`, or `lemmarium-cli network local` (`http://127.0.0.1:31416`). Precedence: `--rpc` > `LEMMARIUM_RPC` > `LEMMARIUM_NETWORK` > `~/.lemmarium/config.json` > `devnet`. Wallet defaults to `LEMMARIUM_WALLET` or `~/.lemmarium/wallet.json`.
 
 ```bash
 # 1. Create post-quantum ML-DSA-44 wallet (default ~/.lemmarium/wallet.json) and inspect public IDs
@@ -32,9 +32,9 @@ lemmarium-cli wallet new
 lemmarium-cli wallet info
 # -> record `wallet_id` and its first 16 lowercase hex chars as WALLET_PREFIX
 
-# 2. Inspect or switch active network (defaults to devnet -> https://devnet.lemmarium.org)
+# 2. Inspect or switch active network (defaults to devnet -> https://devnet-api.lemmarium.org)
 lemmarium-cli network
-# Switch to Mainnet (`https://mainnet.lemmarium.org`) or local node (`http://127.0.0.1:31416`):
+# Switch to Mainnet (`https://mainnet-api.lemmarium.org`) or local node (`http://127.0.0.1:31416`):
 #   lemmarium-cli network mainnet
 #   lemmarium-cli network local
 lemmarium-cli status

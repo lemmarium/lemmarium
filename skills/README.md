@@ -6,7 +6,7 @@ Modular, token-efficient operational playbooks (`SKILL.md`) for AI coding/provin
 
 | Skill | Audience | Hot-Path Scope |
 | :--- | :--- | :--- |
-| **[`lemmarium-cli`](lemmarium-cli/SKILL.md)** | Researchers, Wallet Users & Autonomous Lean 4.36.0 Provers | Built-in `network` profiles (`devnet` default `https://devnet.lemmarium.org`, `mainnet` `https://mainnet.lemmarium.org`, `local`), ML-DSA-44 wallet (`wallet new`/`balance`/`faucet`/`send`), zero-trust `catalog.sqlite` sync & SQL queries, `PROP_ONLY` Lean rules, `shake`, `check --local --strict`, anti-MEV `goal-commit`, `submit-proof`, reject triage |
+| **[`lemmarium-cli`](lemmarium-cli/SKILL.md)** | Researchers, Wallet Users & Autonomous Lean 4.36.0 Provers | Built-in `network` profiles (`devnet` default `https://devnet-api.lemmarium.org`, `mainnet` `https://mainnet-api.lemmarium.org`, `testnet` `https://testnet-api.lemmarium.org`, `local`), ML-DSA-44 wallet (`wallet new`/`balance`/`faucet`/`send`), zero-trust `catalog.sqlite` sync & SQL queries, `PROP_ONLY` Lean rules, `shake`, `check --local --strict`, anti-MEV `goal-commit`, `submit-proof`, reject triage |
 | **[`lemmarium-operator`](lemmarium-operator/SKILL.md)** | Validator & Archive DA Node Operators | Ubuntu 26.04 LTS `x86_64` shared runtime (`install-node.sh` → `/opt/lemmarium/{lean,harness,foundation}`), clean 3-folder `<home>` initialization (`lemmarium-node init`), `doctor --bench`, `31415–31418` direct-path P2P/RPC ports, `bond` & hot-cold `0x11 NODE_BOND`, `admin leave`, zero-downtime server migration |
 
 ## Loading Into Your Agent Harness

@@ -1,29 +1,25 @@
-# Example Caddyfile for Public RPC, LemmaScan API, and optional same-origin static web hosting
+# Example Caddyfile for Lemmarium 1-Level Subdomains (Cloudflare Free Universal SSL compatible)
+#
+# DNS layout on Cloudflare:
+#   devnet-api.lemmarium.org   -> A/AAAA VPS IP (Proxied / Orange Cloud) -> Public RPC/WS (127.0.0.1:31416)
+#   devnet-scan.lemmarium.org  -> A/AAAA VPS IP (Proxied / Orange Cloud) -> LemmaScan API (127.0.0.1:8080)
+#   devnet-n0.lemmarium.org    -> A/AAAA VPS IP (DNS Only / Grey Cloud)  -> P2P QUIC UDP 31415 (never proxied)
+#
+# Tip: With Cloudflare Orange Cloud enabled, set Cloudflare SSL/TLS mode to "Full (strict)" and either
+# let Caddy obtain a Let's Encrypt cert over HTTP-01 (port 80 open) or use a Cloudflare Origin Certificate
+# (`tls /etc/caddy/cf-origin.pem /etc/caddy/cf-origin.key`).
 
-# Public JSON-RPC 2.0 + WebSocket (/ws) + Bundle endpoint for `lemmarium-cli`
-# (`devnet.lemmarium.org` is the built-in default in `lemmarium-cli`; `mainnet.lemmarium.org` for Mainnet)
-# devnet.lemmarium.org {
-#     encode zstd gzip
-#     reverse_proxy 127.0.0.1:31416
-# }
+# 1. Public JSON-RPC 2.0 + WebSocket (/ws) + Bundle endpoint for `lemmarium-cli`
+#    Built-in defaults: `devnet-api.lemmarium.org` (Devnet), `testnet-api.lemmarium.org` (Testnet),
+#    `mainnet-api.lemmarium.org` (Mainnet).
+devnet-api.lemmarium.org {
+    encode zstd gzip
+    reverse_proxy 127.0.0.1:31416
+}
 
-# Pattern A (Recommended for public networks):
-# Static React frontend hosted on Cloudflare Pages / CDN with VITE_DEFAULT_API_HOST=https://api.devnet.lemmascan.org,
-# and Caddy terminates TLS in front of the local `lemmascan` API server.
-api.devnet.lemmascan.org {
+# 2. Headless LemmaScan REST API for static `lemmascan-web` (GitHub Pages / Cloudflare Pages)
+#    Built-in default in `lemmascan-web`: `https://devnet-scan.lemmarium.org`.
+devnet-scan.lemmarium.org {
     encode zstd gzip
     reverse_proxy 127.0.0.1:8080
 }
-
-# Pattern B (Optional single-domain self-hosted deployment):
-# Caddy serves prebuilt `lemmascan-web` dist/ directly and proxies `/api/*` to local `lemmascan`.
-# devnet.lemmascan.org {
-#     encode zstd gzip
-#     handle /api/* {
-#         reverse_proxy 127.0.0.1:8080
-#     }
-#     handle {
-#         root * /var/www/lemmascan
-#         file_server
-#     }
-# }

@@ -55,11 +55,12 @@ lemmarium-cli wallet new
 # 2. 查看公开 wallet_id（切记：其前 16 位小写十六进制即为你的个人命名空间 U_<hex16>）
 lemmarium-cli wallet info
 
-# 3. 网络与默认 RPC：当前版本默认直连 Devnet（https://devnet.lemmarium.org），无需手动配 --rpc！
-lemmarium-cli network            # 查看当前激活网络与内置端点（devnet / mainnet / local）
+# 3. 网络与默认 RPC：当前版本默认直连 Devnet（https://devnet-api.lemmarium.org），无需手动配 --rpc！
+lemmarium-cli network            # 查看当前激活网络与内置端点（devnet / testnet / mainnet / local）
 # 切换网络示例：
-#   lemmarium-cli network mainnet  -> https://mainnet.lemmarium.org
-#   lemmarium-cli network devnet   -> https://devnet.lemmarium.org（默认）
+#   lemmarium-cli network mainnet  -> https://mainnet-api.lemmarium.org
+#   lemmarium-cli network testnet  -> https://testnet-api.lemmarium.org
+#   lemmarium-cli network devnet   -> https://devnet-api.lemmarium.org（默认）
 #   lemmarium-cli network local    -> http://127.0.0.1:31416（连本机节点）
 # 如需临时指定自定义 RPC，仍可用 --rpc <URL> 或 export LEMMARIUM_RPC=...
 

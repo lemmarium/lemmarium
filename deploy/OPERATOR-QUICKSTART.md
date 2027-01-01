@@ -108,7 +108,7 @@ sudo lemmarium-node keygen --archive --direct-addr <YOUR_DOMAIN>:31415 --out-pub
 
 ```bash
 lemmarium-genesis devnet \
-  --entrypoint seed0.devnet.lemmarium.org \
+  --entrypoint devnet-n0.lemmarium.org \
   --goals-dir ./deploy/devnet/goals \
   --out ./devnet-out
 

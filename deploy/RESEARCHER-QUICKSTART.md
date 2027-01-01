@@ -11,9 +11,9 @@
 lemmarium-cli wallet new
 lemmarium-cli wallet info
 
-# 默认网络为 Devnet（https://devnet.lemmarium.org），无需手动配 --rpc！
+# 默认网络为 Devnet（https://devnet-api.lemmarium.org），无需手动配 --rpc！
 lemmarium-cli network            # 查看当前激活网络
-# 切换网络：lemmarium-cli network mainnet (https://mainnet.lemmarium.org) / devnet / local (127.0.0.1:31416)
+# 切换网络：lemmarium-cli network mainnet (https://mainnet-api.lemmarium.org) / testnet (https://testnet-api.lemmarium.org) / devnet / local (127.0.0.1:31416)
 
 # Devnet 领取测试 QED 并查余额（Mainnet/Testnet 禁用）
 lemmarium-cli faucet --wait
