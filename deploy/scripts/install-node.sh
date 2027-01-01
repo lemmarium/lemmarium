@@ -18,7 +18,7 @@ set -euo pipefail
 #      NEVER touches `/var/lib/lemmarium` (node home/keys), NEVER generates keys,
 #      and NEVER starts any network service.
 #   2. Next, initialize your node instance `/var/lib/lemmarium` (`config/`, `keys/`, `data/`):
-#        sudo lemmarium-node init --network devnet [--archive]
+#        sudo lemmarium-node init --network devnet --reward-wallet <YOUR_64_HEX_WALLET_ID> [--archive]
 #   3. Verify readiness & start systemd services:
 #        sudo lemmarium-node doctor --bench
 #        sudo systemctl enable --now lemmarium-node
@@ -303,8 +303,8 @@ echo "                 ${SCAN_UNIT_DST}"
 echo " Node Home:      /var/lib/lemmarium (untouched — initialize when ready)"
 echo ""
 echo " Next 3 steps (Validator / Archive DA Node):"
-echo "   1. Initialize node home (fetches verified genesis, writes node.json & 0600 keys):"
-echo "        sudo lemmarium-node init --network devnet"
+echo "   1. Initialize node home (create your payout wallet offline via 'lemmarium-cli wallet new' first):"
+echo "        sudo lemmarium-node init --network devnet --reward-wallet <YOUR_64_HEX_WALLET_ID>"
 echo "        # Add --archive for Archive DA, or --genesis-dir <DIR> for offline genesis"
 echo ""
 echo "   2. Run full offline readiness & single-core benchmark self-check:"

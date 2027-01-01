@@ -292,7 +292,7 @@ pub fn run_devnet_cli(args: &DevnetArgs) -> Result<InitNetworkManifest, String> 
         "0 goals (pass --goals-manifest <manifest.toml> or place lemmarium-genesis-goals/ beside repo)".to_string()
     };
     eprintln!(
-        "\n[lemmarium-genesis devnet] Ready! genesis_hash={}\n  Public R2 bundle (ZERO private keys + SHA256SUMS.txt): {}\n  Bootstrap entrypoint:                                  {}\n  Genesis Goals:                                         {}\n  Cadence / Epoch:                                       {}s block / {} blocks/epoch (allow_single_node_bootstrap={})\n  Private 0600 seed keys ({} seed(s), {}):               {}\n  Next:\n    1. Upload `{}` to R2 `networks/devnet/` (or distribute to operators)\n    2. Place `{}` at `/var/lib/lemmarium/keys/node.key.json` on seed-0\n    3. Run `sudo lemmarium-node init --network devnet --archive` -> `sudo systemctl enable --now lemmarium-node`",
+        "\n[lemmarium-genesis devnet] Ready! genesis_hash={}\n  Public R2 bundle (ZERO private keys + SHA256SUMS.txt): {}\n  Bootstrap entrypoint:                                  {}\n  Genesis Goals:                                         {}\n  Cadence / Epoch:                                       {}s block / {} blocks/epoch (allow_single_node_bootstrap={})\n  Private 0600 seed keys ({} seed(s), {}):               {}\n  Next:\n    1. Upload `{}` to R2 `networks/devnet/` (or distribute to operators)\n    2. Place `{}` at `/var/lib/lemmarium/keys/node.key.json` on seed-0\n    3. Run `sudo lemmarium-node init --network devnet --reward-wallet <YOUR_64_HEX_WALLET_ID> --archive` -> `sudo systemctl enable --now lemmarium-node`",
         manifest.genesis_hash,
         public_dir.display(),
         entrypoint,

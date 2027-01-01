@@ -470,7 +470,7 @@ async fn run_standalone_node(
 ) -> Result<(), Box<dyn std::error::Error>> {
     if !cfg.devnet_single_node && cfg.genesis.is_none() {
         return Err(format!(
-            "missing network genesis under '{}': run `lemmarium-node init --home {}` to initialize `<home>` \
+            "missing network genesis under '{}': run `lemmarium-node init --home {} --reward-wallet <YOUR_64_HEX_WALLET_ID>` to initialize `<home>` \
              from official R2 or a local `--genesis-dir`, or pass `--devnet-single-node` for an instant local 1-node Devnet",
             cfg.layout.config_dir.display(),
             cfg.layout.home_dir.display()

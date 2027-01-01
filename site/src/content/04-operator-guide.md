@@ -46,8 +46,9 @@ curl -sSfL https://raw.githubusercontent.com/lemmarium/lemmarium/main/deploy/scr
 `lemmarium-node init` 创建干净的 3 目录 `/var/lib/lemmarium`，自动从 `https://r2.lemmarium.org/networks/<network>/`（或本地 `--genesis-dir`）拉取并校验 `SHA256SUMS.txt` 与公开创世，生成 `config/node.json`，保留已有或新建 `0600` `keys/node.key.json`，导出零私钥 `config/node.pub.json`，并自动将属主设为 `lemmarium:lemmarium`（**不自动启动**）：
 
 ```bash
-# 加入官方 Devnet（Archive DA 节点加 --archive；主网加 --network mainnet；离线创世加 --genesis-dir ./public）
-sudo lemmarium-node init --network devnet
+# 先在本机离线生成冷钱包获取 64 位收款地址（`lemmarium-cli wallet new && lemmarium-cli wallet info`）
+# 加入官方 Devnet（--reward-wallet 为必填项防止奖励打入黑洞；Archive DA 加 --archive；离线创世加 --genesis-dir ./public）
+sudo lemmarium-node init --network devnet --reward-wallet <你的64位冷钱包地址>
 ```
 
 ### 3.2 离线体检与正式启动

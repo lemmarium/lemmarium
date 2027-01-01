@@ -76,9 +76,10 @@ pub(crate) struct InitArgs {
     #[arg(long)]
     pub(crate) refresh_genesis: bool,
 
-    /// Optional 64-hex `WalletId` receiving block/committee/archive rewards
+    /// Required 64-hex `WalletId` receiving block/committee/archive rewards
+    /// (generate offline first via `lemmarium-cli wallet new` -> `lemmarium-cli wallet info`)
     #[arg(long)]
-    pub(crate) reward_wallet: Option<String>,
+    pub(crate) reward_wallet: String,
 
     /// Signature algorithm for newly generated keys (`mldsa44` default, or `ed25519`; existing `keys/node.key.json` is preserved)
     #[arg(long, value_enum, default_value_t = KeyAlgArg::Mldsa44)]
@@ -363,9 +364,7 @@ fn write_or_update_node_config(
             StorageModeArg::Hot
         });
     }
-    if let Some(ref rw) = args.reward_wallet {
-        node_cfg.reward_wallet = Some(rw.trim().to_string());
-    }
+    node_cfg.reward_wallet = Some(args.reward_wallet.trim().to_string());
     if node_cfg.preflight.is_none() {
         node_cfg.preflight = Some(true);
     }
@@ -386,6 +385,9 @@ fn write_or_update_node_config(
     }
     if args.archive || args.force || node_cfg.bundles.serve_snapshots.is_none() {
         node_cfg.bundles.serve_snapshots = Some(args.archive);
+    }
+    if node_cfg.bundles.export_on_start.is_none() {
+        node_cfg.bundles.export_on_start = Some(true);
     }
     if node_cfg.verifier.backend.is_none() {
         node_cfg.verifier.backend = Some(VerifierBackendArg::Sandbox);
@@ -423,10 +425,12 @@ fn write_or_update_node_config(
 /// Initialize `<home>` (`config/`, `keys/`, `data/`) deterministically and idempotently.
 /// NEVER starts the node process or enables systemd automatically.
 pub(crate) fn run_init_cli(args: &InitArgs) -> Result<InitSummary, String> {
-    let reward_wallet_opt = match &args.reward_wallet {
-        Some(raw) => Some(parse_hash32_str(raw.trim(), "--reward-wallet")?),
-        None => None,
-    };
+    let reward_wallet = parse_hash32_str(args.reward_wallet.trim(), "--reward-wallet")?;
+    if reward_wallet == [0u8; 32] {
+        return Err(
+            "--reward-wallet cannot be the all-zero burn address; generate a real wallet first via `lemmarium-cli wallet new`".into(),
+        );
+    }
     let (is_system, layout) = resolve_init_layout(args);
     ensure_home_dirs(&layout)?;
 
@@ -502,7 +506,7 @@ pub(crate) fn run_init_cli(args: &InitArgs) -> Result<InitSummary, String> {
         &layout,
         args.alg,
         None,
-        reward_wallet_opt,
+        Some(reward_wallet),
         args.archive,
         &args.direct_addrs,
         Some(&pub_path),
@@ -534,11 +538,12 @@ pub(crate) fn run_init_cli(args: &InitArgs) -> Result<InitSummary, String> {
         )
     };
     println!(
-        "Lemmarium Node Home Initialized (NOT started)\n  Home Directory:  {home_disp}\n  Network:         {}\n  Storage Mode:    {}\n  Genesis Hash:    {genesis_hash}\n  Node ID:         {}\n  Endpoint ID:     {}\n  Config File:     {}\n  Public Identity: {} (ZERO private keys)\n\nNext steps:\n  1. Run readiness check:  {sudo_pfx}lemmarium-node doctor --home {home_disp} --bench\n  2. Start the node:       {start_hint}",
+        "Lemmarium Node Home Initialized (NOT started)\n  Home Directory:  {home_disp}\n  Network:         {}\n  Storage Mode:    {}\n  Genesis Hash:    {genesis_hash}\n  Node ID:         {}\n  Endpoint ID:     {}\n  Reward Wallet:   {}\n  Config File:     {}\n  Public Identity: {} (ZERO private keys)\n\nNext steps:\n  1. Run readiness check:  {sudo_pfx}lemmarium-node doctor --home {home_disp} --bench\n  2. Start the node:       {start_hint}",
         network_arg_str(args.network),
         if args.archive { "archive" } else { "hot" },
         identity.node_id,
         identity.endpoint_id,
+        identity.reward_wallet,
         node_json_path.display(),
         pub_path.display(),
     );
@@ -602,6 +607,42 @@ mod tests {
 
         let home_dir = dir.join("node-home");
         let pub_dir = gen_out.join("public");
+        // Missing `--reward-wallet` MUST be refused at CLI parse time so operators never silently burn rewards.
+        assert!(
+            Cli::try_parse_from([
+                "lemmarium-node",
+                "init",
+                "--home",
+                home_dir.to_str().unwrap(),
+                "--network",
+                "devnet",
+            ])
+            .is_err(),
+            "lemmarium-node init without --reward-wallet must be rejected"
+        );
+        let zero_wallet = "00".repeat(32);
+        let zero_cli = Cli::try_parse_from([
+            "lemmarium-node",
+            "init",
+            "--home",
+            home_dir.to_str().unwrap(),
+            "--network",
+            "devnet",
+            "--reward-wallet",
+            &zero_wallet,
+            "--genesis-dir",
+            pub_dir.to_str().unwrap(),
+        ])
+        .unwrap();
+        let Some(NodeCommand::Init(zero_args)) = zero_cli.command else {
+            panic!("expected Init subcommand");
+        };
+        assert!(
+            run_init_cli(&zero_args).is_err(),
+            "all-zero --reward-wallet must be rejected"
+        );
+
+        let test_reward_wallet = "ab".repeat(32);
         let cli = Cli::try_parse_from([
             "lemmarium-node",
             "init",
@@ -610,6 +651,8 @@ mod tests {
             "--network",
             "devnet",
             "--archive",
+            "--reward-wallet",
+            &test_reward_wallet,
             "--genesis-dir",
             pub_dir.to_str().unwrap(),
             "--genesis-hash",
@@ -623,6 +666,7 @@ mod tests {
         let summary1 = run_init_cli(&init_args).expect("init with valid local genesis must succeed");
         assert_eq!(summary1.genesis_hash, manifest.genesis_hash);
         assert!(summary1.archive);
+        assert_eq!(summary1.identity.reward_wallet, test_reward_wallet);
 
         // Clean 3-folder `<home>` layout ONLY (`config/`, `keys/`, `data/`) — NO runtime clutter!
         assert!(home_dir.join("config/genesis.cbor").is_file());
@@ -642,6 +686,7 @@ mod tests {
 
         // Edit `node.json` custom tuning and re-run `init` -> preserves both keypair AND tuning!
         let mut edited = load_node_config_file(&home_dir.join("config/node.json")).unwrap();
+        assert_eq!(edited.bundles.export_on_start, Some(true));
         edited.storage.hot_cache_mib = Some(1024);
         save_node_config_file(&home_dir.join("config/node.json"), &edited).unwrap();
 

@@ -478,7 +478,7 @@ impl NodeConfigFile {
             bundles: NodeBundlesConfig {
                 serve_snapshots: Some(archive),
                 serve_catalog: Some(true),
-                export_on_start: Some(false),
+                export_on_start: Some(true),
                 interval_blocks: Some(DEFAULT_BUNDLE_INTERVAL_BLOCKS),
                 chunk_bytes: Some(MAX_SNAPSHOT_CHUNK_BYTES),
             },
@@ -707,7 +707,10 @@ pub(crate) fn merge_cli_and_file_config(
             .bundles
             .chunk_bytes
             .unwrap_or(MAX_SNAPSHOT_CHUNK_BYTES),
-        export_bundles_on_start: file.bundles.export_on_start.unwrap_or(false),
+        export_bundles_on_start: file.bundles.export_on_start.unwrap_or(
+            file.bundles.serve_catalog.unwrap_or(false)
+                || file.bundles.serve_snapshots.unwrap_or(false),
+        ),
         rpc_listen: file.listen.rpc,
         admin_listen: file.listen.admin,
         metrics_listen: file.listen.metrics,

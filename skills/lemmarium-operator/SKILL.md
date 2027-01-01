@@ -42,10 +42,11 @@ curl -sSfL https://raw.githubusercontent.com/lemmarium/lemmarium/main/deploy/scr
 
 ```bash
 # 1. Initialize clean 3-folder `<home>` (`config/`, `keys/`, `data/`):
-#    Default `<home>`: `/var/lib/lemmarium` (root) or `~/.lemmarium/node` (non-root).
+#    Default `<home>`: `/var/lib/lemmarium` (root). `--reward-wallet <HEX64>` is REQUIRED so rewards
+#    never burn to an unspendable derived address (create offline via `lemmarium-cli wallet new`).
 #    Auto-fetches & SHA256SUMS-verifies public genesis from r2.lemmarium.org/networks/<net>/ (or --genesis-dir <DIR>),
 #    writes `config/node.json`, creates/preserves `0600` `keys/node.key.json`, exports `config/node.pub.json`.
-sudo lemmarium-node init --network "$NETWORK"             # add --archive for Archive DA
+sudo lemmarium-node init --network "$NETWORK" --reward-wallet "$REWARD_WALLET"   # add --archive for Archive DA
 
 # 2. Run full offline readiness & single-core benchmark self-check (must print `Result: READY`):
 sudo lemmarium-node doctor --bench

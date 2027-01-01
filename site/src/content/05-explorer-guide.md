@@ -17,7 +17,7 @@ flowchart LR
 通过 `lemmarium-node init` 或 `lemmarium-node config init` 生成的 `<home>/config/node.json` 默认已在回环地址绑定 `listen.metrics = "127.0.0.1:31418"`、`listen.rpc = "127.0.0.1:31416"` 与 `listen.admin = "127.0.0.1:31417"`。初始化归档节点目录后，一条命令即可启动归档节点并暴露指标：
 
 ```bash
-sudo lemmarium-node init --home /var/lib/lemmarium --network devnet --archive
+sudo lemmarium-node init --home /var/lib/lemmarium --network devnet --reward-wallet <你的64位冷钱包地址> --archive
 sudo lemmarium-node --home /var/lib/lemmarium
 ```
 
@@ -64,8 +64,7 @@ sudo journalctl -u lemmascan -f
 | `GET /api/v1/goals` · `/goals/{goal_id}` | 悬赏题面板（筛选/排序/搜索）与题面、子目标树详情 |
 | `GET /api/v1/stubs` · `/stubs/{key}` | 全网活跃验证存根、传递公理列表与 `Stub.lean` 原文 |
 | `GET /api/v1/source/{tx_cid}/{blob_index}` | 经内容哈希校验的不可变 Lean 源码（带 LRU 缓存） |
-| `GET /api/v1/roster` | 活跃验证节点与 Archive DA 节点花名册（含已封存 Sector 数量、实时在线状态、签名 `software_version` 与最近观测时间） |
-| `GET /api/v1/peers` | 基于上游 `lmr_getPeers` 导出的在网/目录节点列表（`node_id`、角色、签名校验 `software_version`、`connected`、`last_seen_unix_ms`）及 `version_counts` 分布统计 |
+| `GET /api/v1/roster` | 活跃验证节点与 Archive DA 节点花名册（含已封存 Sector 数量、实时在线状态、经上游 `lmr_getPeers` 校验的 `software_version`、最近观测时间与 `version_counts` 版本分布统计） |
 | `GET /api/v1/account/{wallet_id}` | 账户实时余额/Nonce/窗口及历史交易列表 |
 | `GET /api/v1/search?q=...` | 全局聚合检索（块高、交易 CID、目标 ID、存根模块、节点 ID） |
 | `GET /api/v1/metrics/fees?limit=64` | 近期基础费率与区块交易量序列（供图表渲染） |
