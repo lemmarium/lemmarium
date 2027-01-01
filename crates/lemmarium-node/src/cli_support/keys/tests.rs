@@ -380,3 +380,44 @@ direct_addrs = ["seed0.definitely-nonexistent.invalid:9000"]
         .expect("live bootstrap with relays disabled must fail closed on DNS failure");
     assert!(err.contains("failed to resolve"), "unexpected error: {err}");
 }
+
+#[test]
+fn load_or_create_node_keys_uses_single_seed_and_checks_endpoint_integrity() {
+    let dir = temp_keys_dir("single_seed_node_keys");
+    let (auth1, bls1, iroh1) =
+        super::load_or_create_node_keys(&dir, crate::cli_support::KeyAlgArg::Mldsa44).unwrap();
+    let key_path = dir.join("keys").join("node.key.json");
+    let raw = fs::read_to_string(&key_path).unwrap();
+    let doc: JsonValue = serde_json::from_str(&raw).unwrap();
+    let obj = doc.as_object().unwrap();
+    assert_eq!(obj.len(), 5, "expected exact 5-field single-seed schema: {raw}");
+    assert_eq!(obj.get("version").and_then(JsonValue::as_u64), Some(1));
+    assert_eq!(obj.get("alg").and_then(JsonValue::as_str), Some("mldsa44"));
+    assert!(obj.contains_key("seed_hex"));
+    assert_eq!(
+        obj.get("node_id").and_then(JsonValue::as_str),
+        Some(hex::encode(auth1.public_key().derive_node_id()).as_str())
+    );
+    assert_eq!(
+        obj.get("endpoint_id").and_then(JsonValue::as_str),
+        Some(iroh1.public().to_string().as_str())
+    );
+
+    // Reloading yields identical keys (even if caller passes a different default KeyAlgArg)
+    let (auth2, bls2, iroh2) =
+        super::load_or_create_node_keys(&dir, crate::cli_support::KeyAlgArg::Ed25519).unwrap();
+    assert_eq!(auth2.public_key(), auth1.public_key());
+    assert_eq!(bls2.public_key(), bls1.public_key());
+    assert_eq!(iroh2.public(), iroh1.public());
+
+    // Tampered endpoint_id must fail closed
+    let bad_ep = SecretKey::from_bytes(&[0x99; 32]).public().to_string();
+    let tampered = raw.replace(&iroh1.public().to_string(), &bad_ep);
+    crate::admin::write_restricted_file(&key_path, tampered.as_bytes()).unwrap();
+    let err = super::load_or_create_node_keys(&dir, crate::cli_support::KeyAlgArg::Mldsa44)
+        .err()
+        .expect("tampered endpoint_id must fail closed");
+    assert!(err.contains("endpoint_id mismatch"), "{err}");
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -6,6 +6,7 @@
 //! so `lemmarium-cli` and `lemmascan` never pull in the full consensus node runtime.
 
 pub mod fs_utils;
+pub mod node_keys;
 pub mod rpc_codec;
 pub mod rpc_error;
 pub mod strict_json;

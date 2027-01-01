@@ -3,9 +3,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use lemmarium_crypto::{AuthKeypair, BlsSecretKey, SIG_ALG_ED25519, SIG_ALG_ML_DSA_44};
-use lemmarium_common::fs_utils::{verify_restricted_file_permissions, zeroize_bytes};
-use lemmarium_common::strict_json::parse_hash32_str;
+use lemmarium_common::fs_utils::verify_restricted_file_permissions;
+use lemmarium_common::node_keys::load_node_key_file_restricted;
+use lemmarium_crypto::{AuthKeypair, BlsSecretKey};
 use serde_json::{Value, json};
 
 use crate::rpc_client::RpcClient;
@@ -182,70 +182,10 @@ pub(super) async fn execute_admin_command(command: Commands) -> Result<Value, St
     }
 }
 
-/// Load a restricted `node.key.json` (`0600`, non-symlink) for local `node-bond --node-key`,
-/// zeroizing all secret seed buffers immediately after deriving `(AuthKeypair, BlsSecretKey)`.
+/// Load a restricted single-seed `node.key.json` (`0600`, non-symlink) for local
+/// `node-bond --node-key`, zeroizing all secret seed buffers immediately after deriving
+/// `(AuthKeypair, BlsSecretKey)`.
 pub(super) fn load_node_key_pair_restricted(path: &Path) -> Result<(AuthKeypair, BlsSecretKey), String> {
-    #[derive(serde::Deserialize)]
-    struct NodeKeyJson {
-        version: u8,
-        alg: String,
-        alg_id: u8,
-        auth_seed_hex: String,
-        bls_seed_hex: String,
-        node_id: String,
-    }
-    verify_restricted_file_permissions(path)?;
-    let mut raw = fs::read(path)
-        .map_err(|e| format!("failed to read node key '{}': {e}", path.display()))?;
-    let parsed_res: Result<NodeKeyJson, String> = serde_json::from_slice(&raw)
-        .map_err(|e| format!("invalid node key JSON '{}': {e}", path.display()));
-    zeroize_bytes(&mut raw);
-    let mut nk = parsed_res?;
-    if nk.version != 1 {
-        zeroize_string(&mut nk.auth_seed_hex);
-        zeroize_string(&mut nk.bls_seed_hex);
-        return Err(format!("unsupported node key version {}", nk.version));
-    }
-    let expected_alg = match nk.alg_id {
-        SIG_ALG_ML_DSA_44 => "mldsa44",
-        SIG_ALG_ED25519 => "ed25519",
-        other => {
-            zeroize_string(&mut nk.auth_seed_hex);
-            zeroize_string(&mut nk.bls_seed_hex);
-            return Err(format!("unsupported node key alg_id {other}"));
-        }
-    };
-    if nk.alg != expected_alg {
-        zeroize_string(&mut nk.auth_seed_hex);
-        zeroize_string(&mut nk.bls_seed_hex);
-        return Err(format!(
-            "corrupted node key '{}': alg '{}' does not match alg_id {}",
-            path.display(),
-            nk.alg,
-            nk.alg_id
-        ));
-    }
-    let auth_seed_res = parse_hash32_str(nk.auth_seed_hex.trim(), "auth_seed_hex");
-    let bls_seed_res = parse_hash32_str(nk.bls_seed_hex.trim(), "bls_seed_hex");
-    zeroize_string(&mut nk.auth_seed_hex);
-    zeroize_string(&mut nk.bls_seed_hex);
-    let mut auth_seed = auth_seed_res?;
-    let mut bls_seed = match bls_seed_res {
-        Ok(s) => s,
-        Err(e) => {
-            zeroize_bytes(&mut auth_seed);
-            return Err(e);
-        }
-    };
-    let auth_res = AuthKeypair::from_seed(nk.alg_id, &auth_seed).map_err(|e| e.to_string());
-    let bls_res =
-        BlsSecretKey::keygen_ietf(&bls_seed, b"lemmarium-node-bls").map_err(|e| e.to_string());
-    zeroize_bytes(&mut auth_seed);
-    zeroize_bytes(&mut bls_seed);
-    let auth = auth_res?;
-    let bls = bls_res?;
-    if hex::encode(auth.public_key().derive_node_id()) != nk.node_id {
-        return Err(format!("corrupted node key '{}': node_id mismatch", path.display()));
-    }
-    Ok((auth, bls))
+    let loaded = load_node_key_file_restricted(path)?;
+    Ok((loaded.auth, loaded.bls))
 }
