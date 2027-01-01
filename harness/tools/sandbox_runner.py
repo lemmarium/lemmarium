@@ -461,6 +461,95 @@ def run_bounded_subprocess(
     return rc, stdout_str, stderr_str, timed_out
 
 
+def resolve_foundation_paths(
+    *,
+    foundation_dir: str | None = None,
+    lean_bin: str | None = None,
+    ro_mathlib: str | None = None,
+    ro_harness: str | None = None,
+    mathlib_arts_host: str | None = None,
+    mathlib_arts_bwrap: str | None = None,
+) -> dict[str, str]:
+    """
+    Single source of truth for resolving Lean 4.36.0 + Stripped Mathlib + Harness paths across
+    `LemmariumRunner`, `tools.doctor`, and `verifier.lean_driver.create_default_lean436_registry`.
+
+    Precedence:
+      1. Explicit function arguments (`lean_bin`, `ro_mathlib`, `ro_harness`, `mathlib_arts_*`)
+      2. Explicit per-path env vars (`LEMMARIUM_LEAN_BIN`, `LEMMARIUM_RO_MATHLIB`,
+         `LEMMARIUM_RO_HARNESS`, `LEMMARIUM_MATHLIB_ARTS_HOST`, `LEMMARIUM_MATHLIB_ARTS_BWRAP`)
+      3. Foundation root (`foundation_dir` arg -> `$LEMMARIUM_FOUNDATION_DIR` -> auto-discovered
+         `/opt/lemmarium/foundation` -> `~/.local/share/lemmarium-runtime/foundation` ->
+         `~/.lemmarium/foundation`)
+      4. Legacy developer fallback (`~/lemmanet-m0-wsl`, `~/lemmanet-harness-build`,
+         `~/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean`)
+    """
+    explicit_fdir = (foundation_dir or os.environ.get("LEMMARIUM_FOUNDATION_DIR", "")).strip()
+    from_foundation = False
+    if explicit_fdir:
+        froot = os.path.expanduser(explicit_fdir)
+        from_foundation = True
+    else:
+        froot = ""
+        for cand in (
+            "/opt/lemmarium/foundation",
+            os.path.expanduser("~/.local/share/lemmarium-runtime/foundation"),
+            os.path.expanduser("~/.lemmarium/foundation"),
+        ):
+            if os.path.isdir(cand):
+                froot = cand
+                from_foundation = True
+                break
+        if not froot:
+            froot = os.path.expanduser("~/lemmanet-m0-wsl")
+
+    default_ro_mathlib = os.path.join(froot, "ro_mathlib")
+    default_ro_harness = (
+        os.path.join(froot, "harness-build")
+        if from_foundation
+        else os.path.expanduser("~/lemmanet-harness-build")
+    )
+    default_arts_host = os.path.join(froot, "import_arts_host.json")
+    default_arts_bwrap = os.path.join(froot, "import_arts_bwrap.json")
+
+    env_lean = os.environ.get("LEMMARIUM_LEAN_BIN", "").strip()
+    env_ro_mathlib = os.environ.get("LEMMARIUM_RO_MATHLIB", "").strip()
+    env_ro_harness = os.environ.get("LEMMARIUM_RO_HARNESS", "").strip()
+    env_arts_host = os.environ.get("LEMMARIUM_MATHLIB_ARTS_HOST", "").strip()
+    env_arts_bwrap = os.environ.get("LEMMARIUM_MATHLIB_ARTS_BWRAP", "").strip()
+
+    if lean_bin:
+        resolved_lean = os.path.expanduser(lean_bin)
+    elif env_lean:
+        resolved_lean = os.path.expanduser(env_lean)
+    else:
+        resolved_lean = ""
+        for cand in (
+            "/opt/lemmarium/lean-v4.36.0/bin/lean",
+            os.path.expanduser("~/.local/share/lemmarium-runtime/lean-v4.36.0/bin/lean"),
+            os.path.expanduser("~/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"),
+        ):
+            if os.path.isfile(cand):
+                resolved_lean = cand
+                break
+        if not resolved_lean:
+            resolved_lean = os.path.expanduser("~/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean")
+
+    resolved_ro_mathlib = os.path.expanduser(ro_mathlib or env_ro_mathlib or default_ro_mathlib)
+    resolved_ro_harness = os.path.expanduser(ro_harness or env_ro_harness or default_ro_harness)
+    resolved_arts_host = os.path.expanduser(mathlib_arts_host or env_arts_host or default_arts_host)
+    resolved_arts_bwrap = os.path.expanduser(mathlib_arts_bwrap or env_arts_bwrap or default_arts_bwrap)
+
+    return {
+        "foundation_root": os.path.expanduser(froot),
+        "lean_bin": resolved_lean,
+        "ro_mathlib": resolved_ro_mathlib,
+        "ro_harness": resolved_ro_harness,
+        "arts_host": resolved_arts_host,
+        "arts_bwrap": resolved_arts_bwrap,
+    }
+
+
 class LemmariumRunner:
     def __init__(
         self,
@@ -470,41 +559,20 @@ class LemmariumRunner:
         mathlib_arts_host: str | None = None,
         mathlib_arts_bwrap: str | None = None,
     ):
-        foundation_dir = os.environ.get("LEMMARIUM_FOUNDATION_DIR", "").strip()
-        if foundation_dir:
-            default_mathlib_root = os.path.expanduser(foundation_dir)
-            default_ro_mathlib = os.path.join(default_mathlib_root, "ro_mathlib")
-            default_ro_harness = os.path.join(default_mathlib_root, "harness-build")
-        else:
-            default_mathlib_root = os.path.expanduser("~/lemmanet-m0-wsl")
-            default_ro_mathlib = os.path.join(default_mathlib_root, "ro_mathlib")
-            default_ro_harness = os.path.expanduser("~/lemmanet-harness-build")
-
-        env_lean = os.environ.get("LEMMARIUM_LEAN_BIN", "").strip()
-        env_ro_mathlib = os.environ.get("LEMMARIUM_RO_MATHLIB", "").strip()
-        env_ro_harness = os.environ.get("LEMMARIUM_RO_HARNESS", "").strip()
-        env_arts_host = os.environ.get("LEMMARIUM_MATHLIB_ARTS_HOST", "").strip()
-        env_arts_bwrap = os.environ.get("LEMMARIUM_MATHLIB_ARTS_BWRAP", "").strip()
-
-        self.lean_bin = lean_bin or (
-            os.path.expanduser(env_lean)
-            if env_lean
-            else os.path.expanduser("~/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean")
+        paths = resolve_foundation_paths(
+            lean_bin=lean_bin,
+            ro_mathlib=ro_mathlib,
+            ro_harness=ro_harness,
+            mathlib_arts_host=mathlib_arts_host,
+            mathlib_arts_bwrap=mathlib_arts_bwrap,
         )
+        self.lean_bin = paths["lean_bin"]
         self.lean_real_root = os.path.realpath(os.path.dirname(os.path.dirname(self.lean_bin)))
-        self.ro_mathlib = ro_mathlib or (os.path.expanduser(env_ro_mathlib) if env_ro_mathlib else default_ro_mathlib)
-        self.ro_harness = ro_harness or (os.path.expanduser(env_ro_harness) if env_ro_harness else default_ro_harness)
+        self.ro_mathlib = paths["ro_mathlib"]
+        self.ro_harness = paths["ro_harness"]
 
-        m_host_path = mathlib_arts_host or (
-            os.path.expanduser(env_arts_host)
-            if env_arts_host
-            else os.path.join(default_mathlib_root, "import_arts_host.json")
-        )
-        m_bwrap_path = mathlib_arts_bwrap or (
-            os.path.expanduser(env_arts_bwrap)
-            if env_arts_bwrap
-            else os.path.join(default_mathlib_root, "import_arts_bwrap.json")
-        )
+        m_host_path = paths["arts_host"]
+        m_bwrap_path = paths["arts_bwrap"]
 
         self.base_arts_host: dict = json.loads(Path(m_host_path).read_text(encoding="utf-8"))
         self.base_arts_bwrap: dict = json.loads(Path(m_bwrap_path).read_text(encoding="utf-8"))

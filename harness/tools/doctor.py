@@ -46,9 +46,11 @@ from tools.sandbox_runner import (
     LemmariumRunner,
     build_bwrap_base_cmd,
     build_systemd_cgroup_prefix,
+    resolve_foundation_paths,
     run_bounded_subprocess,
 )
 from tools.seccomp_profile import SeccompUnsupportedArchError, open_seccomp_bpf_fd
+from verifier.lean_driver import create_default_lean436_registry
 
 try:
     import resource as _resource
@@ -134,34 +136,7 @@ def _item(
 
 
 def _resolve_paths(foundation_dir: str | None, lean_bin: str | None) -> dict[str, str]:
-    fdir = (foundation_dir or os.environ.get("LEMMARIUM_FOUNDATION_DIR", "")).strip()
-    if fdir:
-        froot = os.path.expanduser(fdir)
-        ro_mathlib = os.environ.get("LEMMARIUM_RO_MATHLIB") or os.path.join(froot, "ro_mathlib")
-        ro_harness = os.environ.get("LEMMARIUM_RO_HARNESS") or os.path.join(froot, "harness-build")
-        arts_host = os.environ.get("LEMMARIUM_MATHLIB_ARTS_HOST") or os.path.join(froot, "import_arts_host.json")
-        arts_bwrap = os.environ.get("LEMMARIUM_MATHLIB_ARTS_BWRAP") or os.path.join(froot, "import_arts_bwrap.json")
-    else:
-        froot = os.path.expanduser("~/lemmanet-m0-wsl")
-        ro_mathlib = os.environ.get("LEMMARIUM_RO_MATHLIB") or os.path.join(froot, "ro_mathlib")
-        ro_harness = os.environ.get("LEMMARIUM_RO_HARNESS") or os.path.expanduser("~/lemmanet-harness-build")
-        arts_host = os.environ.get("LEMMARIUM_MATHLIB_ARTS_HOST") or os.path.join(froot, "import_arts_host.json")
-        arts_bwrap = os.environ.get("LEMMARIUM_MATHLIB_ARTS_BWRAP") or os.path.join(froot, "import_arts_bwrap.json")
-
-    env_lean = os.environ.get("LEMMARIUM_LEAN_BIN", "").strip()
-    resolved_lean = lean_bin or (
-        os.path.expanduser(env_lean)
-        if env_lean
-        else os.path.expanduser("~/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean")
-    )
-    return {
-        "foundation_root": os.path.expanduser(froot),
-        "ro_mathlib": os.path.expanduser(ro_mathlib),
-        "ro_harness": os.path.expanduser(ro_harness),
-        "arts_host": os.path.expanduser(arts_host),
-        "arts_bwrap": os.path.expanduser(arts_bwrap),
-        "lean_bin": os.path.expanduser(resolved_lean),
-    }
+    return resolve_foundation_paths(foundation_dir=foundation_dir, lean_bin=lean_bin)
 
 
 def run_doctor(
@@ -490,13 +465,15 @@ def run_doctor(
         use_bw = require_bwrap and bwrap_ok
         use_cg = require_cgroup and cgroup_ok
         try:
-            runner = LemmariumRunner(
-                lean_bin=paths["lean_bin"],
-                ro_mathlib=paths["ro_mathlib"],
-                ro_harness=paths["ro_harness"],
-                mathlib_arts_host=paths["arts_host"],
-                mathlib_arts_bwrap=paths["arts_bwrap"],
+            # Exercise the exact Layer-2 `FoundationRegistry` + `Lean436SetupJsonDriver` path
+            # used by `verifier.cli` during live committee verification so `doctor` and committee
+            # path resolution can never diverge.
+            reg = create_default_lean436_registry(
+                foundation_dir=foundation_dir,
+                lean_bin=lean_bin,
             )
+            fcfg, driver = reg.resolve("mathlib-v4.36.0")
+            runner = driver._runner_for(fcfg)
             smoke_src = canon.canonicalize_lean_source(
                 "module\nnamespace U_0000000000000000\n"
                 "private def addOne : Nat -> Nat | 0 => 0 | n + 1 => addOne n + 1\n"

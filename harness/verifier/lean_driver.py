@@ -9,7 +9,7 @@ import os
 import tempfile
 from typing import Any
 
-from tools.sandbox_runner import LemmariumRunner
+from tools.sandbox_runner import LemmariumRunner, resolve_foundation_paths
 from tools.seccomp_profile import SeccompUnsupportedArchError
 
 from .interfaces import FoundationConfig, FoundationRegistry, KernelDriver, VerifierInfraError
@@ -227,9 +227,17 @@ def create_default_lean436_registry(
     ro_harness: str | None = None,
     mathlib_arts_host: str | None = None,
     mathlib_arts_bwrap: str | None = None,
+    foundation_dir: str | None = None,
 ) -> FoundationRegistry:
     """Build a ready-to-use Layer-2 `FoundationRegistry` pre-loaded with Lean 4.36.0."""
-    wsl_m0 = os.path.expanduser("~/lemmanet-m0-wsl")
+    paths = resolve_foundation_paths(
+        foundation_dir=foundation_dir,
+        lean_bin=lean_bin,
+        ro_mathlib=ro_mathlib,
+        ro_harness=ro_harness,
+        mathlib_arts_host=mathlib_arts_host,
+        mathlib_arts_bwrap=mathlib_arts_bwrap,
+    )
     reg = FoundationRegistry()
     reg.register_driver(Lean436SetupJsonDriver())
     reg.register_driver(LeanPathKernelDriver())
@@ -237,11 +245,11 @@ def create_default_lean436_registry(
         FoundationConfig(
             base_env_id=base_env_id,
             loader_mode="setup_json_v436",
-            toolchain_bin=lean_bin or os.path.expanduser("~/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"),
-            ro_mathlib_dir=ro_mathlib or os.path.join(wsl_m0, "ro_mathlib"),
-            ro_harness_dir=ro_harness or os.path.expanduser("~/lemmanet-harness-build"),
-            mathlib_arts_host=mathlib_arts_host or os.path.join(wsl_m0, "import_arts_host.json"),
-            mathlib_arts_bwrap=mathlib_arts_bwrap or os.path.join(wsl_m0, "import_arts_bwrap.json"),
+            toolchain_bin=paths["lean_bin"],
+            ro_mathlib_dir=paths["ro_mathlib"],
+            ro_harness_dir=paths["ro_harness"],
+            mathlib_arts_host=paths["arts_host"],
+            mathlib_arts_bwrap=paths["arts_bwrap"],
         )
     )
     return reg

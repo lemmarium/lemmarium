@@ -174,5 +174,88 @@ class ShakeUnitTests(unittest.TestCase):
         self.assertEqual(_infer_umbrella_candidates(body, avail), ["Mathlib.Tactic.Ring"])
 
 
+class FoundationPathResolutionRegressionTests(unittest.TestCase):
+    """Regression guard ensuring verifier.cli, doctor.py, and LemmariumRunner honor env & system paths."""
+
+    _ENV_KEYS = (
+        "HOME",
+        "LEMMARIUM_FOUNDATION_DIR",
+        "LEMMARIUM_LEAN_BIN",
+        "LEMMARIUM_RO_MATHLIB",
+        "LEMMARIUM_RO_HARNESS",
+        "LEMMARIUM_MATHLIB_ARTS_HOST",
+        "LEMMARIUM_MATHLIB_ARTS_BWRAP",
+    )
+
+    def _run_with_env(self, overrides: dict[str, str | None], fn):
+        saved = {k: os.environ.get(k) for k in self._ENV_KEYS}
+        try:
+            for k in self._ENV_KEYS:
+                os.environ.pop(k, None)
+            for k, v in overrides.items():
+                if v is not None:
+                    os.environ[k] = v
+            return fn()
+        finally:
+            for k in self._ENV_KEYS:
+                os.environ.pop(k, None)
+                if saved[k] is not None:
+                    os.environ[k] = saved[k]
+
+    def test_registry_and_doctor_respect_foundation_and_lean_env(self) -> None:
+        from tools.doctor import _resolve_paths
+        from verifier.external_kernel_driver import create_multikernel_registry
+        from verifier.lean_driver import create_default_lean436_registry
+
+        with tempfile.TemporaryDirectory(prefix="lmr_env_res_") as td:
+            fdir = str(Path(td) / "opt_foundation")
+            lean_bin = str(Path(td) / "opt_lean" / "bin" / "lean")
+
+            def _check() -> None:
+                reg = create_default_lean436_registry()
+                cfg, _ = reg.resolve("mathlib-v4.36.0")
+                doc = _resolve_paths(None, None)
+
+                self.assertEqual(cfg.toolchain_bin, lean_bin)
+                self.assertEqual(cfg.ro_mathlib_dir, os.path.join(fdir, "ro_mathlib"))
+                self.assertEqual(cfg.ro_harness_dir, os.path.join(fdir, "harness-build"))
+                self.assertEqual(cfg.mathlib_arts_host, os.path.join(fdir, "import_arts_host.json"))
+                self.assertEqual(cfg.mathlib_arts_bwrap, os.path.join(fdir, "import_arts_bwrap.json"))
+
+                # Must match doctor._resolve_paths identically and never reference legacy M0 dev paths
+                self.assertEqual(doc["lean_bin"], cfg.toolchain_bin)
+                self.assertEqual(doc["ro_mathlib"], cfg.ro_mathlib_dir)
+                self.assertEqual(doc["ro_harness"], cfg.ro_harness_dir)
+                self.assertEqual(doc["arts_host"], cfg.mathlib_arts_host)
+                self.assertEqual(doc["arts_bwrap"], cfg.mathlib_arts_bwrap)
+                for val in (
+                    cfg.toolchain_bin,
+                    cfg.ro_mathlib_dir,
+                    cfg.ro_harness_dir,
+                    cfg.mathlib_arts_host,
+                    cfg.mathlib_arts_bwrap,
+                ):
+                    self.assertNotIn("lemmanet-m0-wsl", val)
+                    self.assertNotIn("lemmanet-harness-build", val)
+                    self.assertNotIn(".elan", val)
+
+                # Multikernel registry (used by `verifier.cli --backend sandbox`) must propagate identically
+                mreg = create_multikernel_registry()
+                mcfg, _ = mreg.resolve("mathlib-v4.36.0")
+                self.assertEqual(mcfg, cfg)
+                ncfg, _ = mreg.resolve("mathlib-v4.36.0+nanoda_v436")
+                self.assertEqual(ncfg.mathlib_arts_host, cfg.mathlib_arts_host)
+                self.assertEqual(ncfg.toolchain_bin, cfg.toolchain_bin)
+
+            self._run_with_env(
+                {
+                    "HOME": "/var/lib/lemmarium",
+                    "LEMMARIUM_FOUNDATION_DIR": fdir,
+                    "LEMMARIUM_LEAN_BIN": lean_bin,
+                },
+                _check,
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

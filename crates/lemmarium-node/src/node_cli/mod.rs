@@ -176,6 +176,7 @@ pub(crate) fn build_verifier_from_config(
     ipc_cfg.foundation_dir = cfg
         .layout
         .resolve_foundation_dir(cfg.foundation_dir.as_deref());
+    ipc_cfg.lean_bin = cfg.layout.resolve_lean_bin(None);
     // Enforce fail-closed production sandbox & cgroup isolation guard (`P3C-08`, `P3D-07`)
     ipc_cfg
         .validate_for_network(network)

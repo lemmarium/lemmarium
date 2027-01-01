@@ -103,6 +103,8 @@ pub struct HarnessIpcConfig {
     pub enforce_prescreen: bool,
     /// Optional explicit Stripped Mathlib + Harness foundation root (`LEMMARIUM_FOUNDATION_DIR`).
     pub foundation_dir: Option<PathBuf>,
+    /// Optional explicit Lean 4.36.0 `lean` binary (`LEMMARIUM_LEAN_BIN`).
+    pub lean_bin: Option<PathBuf>,
 }
 
 impl HarnessIpcConfig {
@@ -115,6 +117,7 @@ impl HarnessIpcConfig {
             use_cgroup: false,
             enforce_prescreen: true,
             foundation_dir: None,
+            lean_bin: None,
         }
     }
 
@@ -1202,6 +1205,9 @@ impl ProofVerifier for HarnessIpcVerifier {
         ]);
         if let Some(fdir) = &self.cfg.foundation_dir {
             cmd.env("LEMMARIUM_FOUNDATION_DIR", fdir);
+        }
+        if let Some(lean) = &self.cfg.lean_bin {
+            cmd.env("LEMMARIUM_LEAN_BIN", lean);
         }
         if !self.cfg.enforce_prescreen {
             cmd.arg("--no-prescreen");
