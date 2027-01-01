@@ -1825,11 +1825,14 @@ async fn test_m3_rpc_03_standalone_lemmarium_node_binary_startup_flags_and_cli_e
     )
     .unwrap();
     let gen_out = root_dir.join("genesis_out");
+    let init_reward_wallet = "11".repeat(32);
     let gen_run = tokio::process::Command::new(&genesis_bin)
         .args([
             "devnet",
             "--entrypoint",
             "127.0.0.1:31415",
+            "--reward-wallet",
+            &init_reward_wallet,
             "--nodes",
             "1",
             "--archives",
@@ -1873,7 +1876,6 @@ async fn test_m3_rpc_03_standalone_lemmarium_node_binary_startup_flags_and_cli_e
         node_home.join("keys").join("node.key.json"),
     )
     .unwrap();
-    let init_reward_wallet = "11".repeat(32);
     let init_run = tokio::process::Command::new(&node_bin)
         .args([
             "init",

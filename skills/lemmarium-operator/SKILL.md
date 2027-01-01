@@ -142,7 +142,7 @@ Zero risk of double-signing and zero downtime; `node_id` only tracks active live
 
 ## Cold-Path Pointers (Read Only When Needed)
 
-- **Standalone Coordinator Genesis Tool (`lemmarium-genesis`)**: `lemmarium-genesis devnet --entrypoint <DOMAIN>` (Mainnet-aligned `60s` block / `60`-block epoch, default 1-seed progressive BFT scaling `1/1 → 2/2 → 2/3 → 3/4 → 4/5`, auto-discovers `lemmarium-genesis-goals/manifest.toml` [or pass `--goals-manifest` / `--goals-dir` / `--no-goals`], outputs R2-ready `<out>/public/` with `SHA256SUMS.txt` + `lemmarium-genesis verify`); formal zero-private-key Testnet/Mainnet ceremony via `lemmarium-genesis ceremony --help` and `site/src/content/04-operator-guide.md`.
+- **Standalone Coordinator Genesis Tool (`lemmarium-genesis`)**: `lemmarium-genesis devnet --entrypoint <DOMAIN> --reward-wallet <HEX64>` (Mainnet-aligned `60s` block / `60`-block epoch, default 1-seed progressive BFT scaling `1/1 → 2/2 → 2/3 → 3/4 → 4/5`, auto-discovers `lemmarium-genesis-goals/manifest.toml` [or pass `--goals-manifest` / `--goals-dir` / `--no-goals`], outputs R2-ready `<out>/public/` with `SHA256SUMS.txt` + `lemmarium-genesis verify`); formal zero-private-key Testnet/Mainnet ceremony via `lemmarium-genesis ceremony --help` and `site/src/content/04-operator-guide.md`.
 - **LemmaScan Explorer Sidecar, Caddy TLS & Prometheus Alerts**: `site/src/content/05-explorer-guide.md`, `deploy/systemd/lemmascan.service`, `deploy/caddy/Caddyfile.example`, `deploy/prometheus/`.
 - **Admin Utilities (`peers`, `export-bundle`, `seal-sectors`)**: `lemmarium-cli admin --help` and `crates/lemmarium-cli/src/commands/admin.rs`.
 - **Layer-3 Emergency Social Recovery (`recovery.toml`) & LIP Governance**: `specs/SPEC-04-OPS-GOVERNANCE.md` §4–5.

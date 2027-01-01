@@ -586,6 +586,7 @@ mod tests {
         let gen_out = dir.join("devnet-out");
         let manifest = run_devnet_cli(&DevnetArgs {
             entrypoint: "seed0.devnet.lemmarium.invalid".into(),
+            reward_wallet: "cd".repeat(32),
             manifest: None,
             manifest_sha256: None,
             foundation: "mathlib-v4.36.0".into(),

@@ -58,6 +58,11 @@ pub struct DevnetArgs {
     #[arg(short = 'e', long, default_value = "127.0.0.1:31415")]
     pub entrypoint: String,
 
+    /// Required 64-hex `WalletId` receiving genesis seed block/committee/archive rewards
+    /// (generate offline first via `lemmarium-cli wallet new` -> `lemmarium-cli wallet info`)
+    #[arg(long)]
+    pub reward_wallet: String,
+
     /// Path to `foundation-manifest-*.json` (auto-reads `mathlib_manifest_sha256`; auto-detected if in CWD)
     #[arg(short = 'm', long)]
     pub manifest: Option<PathBuf>,

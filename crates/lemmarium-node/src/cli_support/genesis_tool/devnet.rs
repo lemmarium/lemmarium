@@ -106,6 +106,13 @@ pub fn run_devnet_cli(args: &DevnetArgs) -> Result<InitNetworkManifest, String> 
     if args.epoch_blocks == 0 {
         return Err("--epoch-blocks must be >= 1 block".into());
     }
+    let reward_wallet = parse_hash32_str(args.reward_wallet.trim(), "--reward-wallet")?;
+    if reward_wallet == [0u8; 32] {
+        return Err(
+            "--reward-wallet cannot be the all-zero burn address; generate a real wallet first via `lemmarium-cli wallet new`".into(),
+        );
+    }
+    let reward_wallet_hex = hex::encode(reward_wallet);
     let entrypoint = normalize_entrypoint_addr(&args.entrypoint)?;
     let manifest_hash = resolve_devnet_manifest_hash(args)?;
     let manifest_hex = hex::encode(manifest_hash);
@@ -189,6 +196,7 @@ pub fn run_devnet_cli(args: &DevnetArgs) -> Result<InitNetworkManifest, String> 
         spec.push_str(&format!("name = \"seed-{i}\"\n"));
         spec.push_str("is_seed = true\n");
         spec.push_str(&format!("is_archive = {}\n", i < archive_count));
+        spec.push_str(&format!("reward_wallet = \"{reward_wallet_hex}\"\n"));
         if i == 0 {
             spec.push_str(&format!(
                 "direct_addrs = [\"{}\"]\n",
@@ -292,10 +300,11 @@ pub fn run_devnet_cli(args: &DevnetArgs) -> Result<InitNetworkManifest, String> 
         "0 goals (pass --goals-manifest <manifest.toml> or place lemmarium-genesis-goals/ beside repo)".to_string()
     };
     eprintln!(
-        "\n[lemmarium-genesis devnet] Ready! genesis_hash={}\n  Public R2 bundle (ZERO private keys + SHA256SUMS.txt): {}\n  Bootstrap entrypoint:                                  {}\n  Genesis Goals:                                         {}\n  Cadence / Epoch:                                       {}s block / {} blocks/epoch (allow_single_node_bootstrap={})\n  Private 0600 seed keys ({} seed(s), {}):               {}\n  Next:\n    1. Upload `{}` to R2 `networks/devnet/` (or distribute to operators)\n    2. Place `{}` at `/var/lib/lemmarium/keys/node.key.json` on seed-0\n    3. Run `sudo lemmarium-node init --network devnet --reward-wallet <YOUR_64_HEX_WALLET_ID> --archive` -> `sudo systemctl enable --now lemmarium-node`",
+        "\n[lemmarium-genesis devnet] Ready! genesis_hash={}\n  Public R2 bundle (ZERO private keys + SHA256SUMS.txt): {}\n  Bootstrap entrypoint:                                  {}\n  Reward Wallet:                                         {}\n  Genesis Goals:                                         {}\n  Cadence / Epoch:                                       {}s block / {} blocks/epoch (allow_single_node_bootstrap={})\n  Private 0600 seed keys ({} seed(s), {}):               {}\n  Next:\n    1. Upload `{}` to R2 `networks/devnet/` (or distribute to operators)\n    2. Place `{}` at `/var/lib/lemmarium/keys/node.key.json` on seed-0\n    3. Run `sudo lemmarium-node init --network devnet --reward-wallet {} --archive` -> `sudo systemctl enable --now lemmarium-node`",
         manifest.genesis_hash,
         public_dir.display(),
         entrypoint,
+        reward_wallet_hex,
         goals_source,
         args.block_time,
         args.epoch_blocks,
@@ -305,6 +314,7 @@ pub fn run_devnet_cli(args: &DevnetArgs) -> Result<InitNetworkManifest, String> 
         keys_dir.display(),
         public_dir.display(),
         keys_dir.join("seed-0.key.json").display(),
+        reward_wallet_hex,
     );
     Ok(manifest)
 }

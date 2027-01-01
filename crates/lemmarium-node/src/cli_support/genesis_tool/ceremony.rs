@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use iroh::{EndpointId, RelayUrl};
-use lemmarium_crypto::{AuthPubKey, Hash32, SeedPubKey, sha256};
+use lemmarium_crypto::{AuthPubKey, Hash32, SeedPubKey};
 use lemmarium_protocol::LEMMA_PER_QED;
 use lemmarium_protocol::bundles::scan_static_escapes;
 use lemmarium_protocol::cbor::CanonicalCbor;
@@ -117,6 +117,9 @@ fn resolve_ceremony_node_identity(
             )?,
             None => parse_prefixed_hash32(&desc.reward_wallet, "pubkey_file.reward_wallet")?,
         };
+        if rw == [0u8; 32] {
+            return Err(format!("{ctx}.reward_wallet cannot be the all-zero burn address"));
+        }
         let arch = match tbl.get("is_archive") {
             Some(v) => v.as_bool(&format!("{ctx}.is_archive"))?,
             None => desc.is_archive,
@@ -163,14 +166,20 @@ fn resolve_ceremony_node_identity(
             .trim()
             .parse()
             .map_err(|e| format!("{ctx} invalid endpoint_id '{ep_str}': {e}"))?;
-        let nid = auth_pk.derive_node_id();
         let rw = match tbl.get("reward_wallet") {
             Some(v) => parse_prefixed_hash32(
                 v.as_str(&format!("{ctx}.reward_wallet"))?,
                 &format!("{ctx}.reward_wallet"),
             )?,
-            None => sha256(&[b"lemmarium-reward-wallet-".as_slice(), &nid].concat()),
+            None => {
+                return Err(format!(
+                    "{ctx} ('{name}') missing required 'reward_wallet' (64-hex WalletId from `lemmarium-cli wallet new`)"
+                ));
+            }
         };
+        if rw == [0u8; 32] {
+            return Err(format!("{ctx}.reward_wallet cannot be the all-zero burn address"));
+        }
         let arch = match tbl.get("is_archive") {
             Some(v) => v.as_bool(&format!("{ctx}.is_archive"))?,
             None => false,
@@ -181,18 +190,24 @@ fn resolve_ceremony_node_identity(
             Some(v) => parse_key_alg_str(v.as_str(&format!("{ctx}.key_alg"))?, ctx)?,
             None => KeyAlgArg::Mldsa44,
         };
-        let node_data_dir = out_dir.join("nodes").join(name);
-        let (auth_kp, bls_sk, iroh_sk) = load_or_create_node_keys(&node_data_dir, alg)?;
-        let auth_pk = auth_kp.public_key();
-        let seed_pk = bls_sk.public_key();
-        let nid = auth_pk.derive_node_id();
         let rw = match tbl.get("reward_wallet") {
             Some(v) => parse_prefixed_hash32(
                 v.as_str(&format!("{ctx}.reward_wallet"))?,
                 &format!("{ctx}.reward_wallet"),
             )?,
-            None => sha256(&[b"lemmarium-reward-wallet-".as_slice(), &nid].concat()),
+            None => {
+                return Err(format!(
+                    "{ctx} ('{name}') missing required 'reward_wallet' (64-hex WalletId from `lemmarium-cli wallet new`)"
+                ));
+            }
         };
+        if rw == [0u8; 32] {
+            return Err(format!("{ctx}.reward_wallet cannot be the all-zero burn address"));
+        }
+        let node_data_dir = out_dir.join("nodes").join(name);
+        let (auth_kp, bls_sk, iroh_sk) = load_or_create_node_keys(&node_data_dir, alg)?;
+        let auth_pk = auth_kp.public_key();
+        let seed_pk = bls_sk.public_key();
         let arch = match tbl.get("is_archive") {
             Some(v) => v.as_bool(&format!("{ctx}.is_archive"))?,
             None => false,

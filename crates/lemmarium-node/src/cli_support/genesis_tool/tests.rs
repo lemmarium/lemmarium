@@ -212,6 +212,7 @@ allow_single_node_bootstrap = true
 [[nodes]]
 name = "n0"
 is_archive = true
+reward_wallet = "1111111111111111111111111111111111111111111111111111111111111111"
 direct_addrs = ["127.0.0.1:19400"]
 [[goals]]
 goal_id = "devnet/bad"
@@ -315,10 +316,51 @@ pubkey_file = "operators/seed-3.pub.json"
 fn devnet_one_liner_defaults_to_mainnet_aligned_1node_progressive_bft_and_public_r2_dir() {
     let dir = temp_ceremony_dir("devnet_one_liner");
     let out_dir = dir.join("devnet-out");
+    let test_reward_wallet = "ab".repeat(32);
+
+    // Missing `--reward-wallet` MUST be rejected at CLI parse time
+    #[derive(clap::Parser)]
+    struct TestDevnetCli {
+        #[command(flatten)]
+        args: DevnetArgs,
+    }
+    assert!(
+        <TestDevnetCli as clap::Parser>::try_parse_from([
+            "lemmarium-genesis",
+            "--entrypoint",
+            "seed0.devnet.lemmarium.invalid",
+        ])
+        .is_err(),
+        "lemmarium-genesis devnet without --reward-wallet must be rejected"
+    );
+    // All-zero burn address MUST be rejected at runtime
+    let zero_err = run_devnet_cli(&DevnetArgs {
+        entrypoint: "seed0.devnet.lemmarium.invalid".into(),
+        reward_wallet: "00".repeat(32),
+        manifest: None,
+        manifest_sha256: None,
+        foundation: "mathlib-v4.36.0".into(),
+        nodes: 1,
+        archives: 1,
+        single_node: false,
+        block_time: 60,
+        epoch_blocks: 60,
+        goals_manifest: None,
+        goals_dir: None,
+        no_goals: true,
+        rpc_url: None,
+        mathlib_mirror: None,
+        no_public_relays: false,
+        out: dir.join("devnet-zero"),
+        force: false,
+    })
+    .expect_err("all-zero --reward-wallet must be rejected");
+    assert!(zero_err.contains("all-zero"), "unexpected err: {zero_err}");
 
     // Default 1-node Devnet (60s block, 60 blocks/epoch, Mainnet-aligned params, official R2 Mathlib hash)
     let manifest = run_devnet_cli(&DevnetArgs {
         entrypoint: "seed0.devnet.lemmarium.invalid".into(), // bare hostname -> auto :31415!
+        reward_wallet: test_reward_wallet.clone(),
         manifest: None,
         manifest_sha256: None,
         foundation: "mathlib-v4.36.0".into(),
@@ -340,6 +382,7 @@ fn devnet_one_liner_defaults_to_mainnet_aligned_1node_progressive_bft_and_public
 
     assert_eq!(manifest.seed_count, 1);
     assert_eq!(manifest.archive_seed_count, 1);
+    assert_eq!(manifest.nodes[0].reward_wallet, test_reward_wallet);
     assert_eq!(
         manifest.mathlib_manifest_sha256,
         OFFICIAL_MATHLIB_V4_36_0_MANIFEST_SHA256
@@ -382,6 +425,7 @@ fn devnet_one_liner_defaults_to_mainnet_aligned_1node_progressive_bft_and_public
     let out4 = dir.join("devnet-4node");
     let m4 = run_devnet_cli(&DevnetArgs {
         entrypoint: "seed0.devnet.lemmarium.invalid".into(),
+        reward_wallet: test_reward_wallet.clone(),
         manifest: None,
         manifest_sha256: None,
         foundation: "mathlib-v4.36.0".into(),
@@ -455,6 +499,7 @@ reference = "test"
     let out_gm = dir.join("devnet-manifest-goals");
     let m_gm = run_devnet_cli(&DevnetArgs {
         entrypoint: "devnet-n0.lemmarium.invalid".into(),
+        reward_wallet: test_reward_wallet,
         manifest: None,
         manifest_sha256: None,
         foundation: "mathlib-v4.36.0".into(),
