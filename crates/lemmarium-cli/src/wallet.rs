@@ -126,6 +126,15 @@ impl WalletKeystore {
     }
 
     pub fn load(path: &Path) -> Result<(Self, AuthKeypair), String> {
+        if matches!(
+            fs::symlink_metadata(path),
+            Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+        ) {
+            return Err(format!(
+                "wallet file not found at '{}': run `lemmarium-cli wallet new` to create one, or pass `-k <PATH>` (for `balance`/`account`, you can also pass a 64-hex address directly)",
+                path.display()
+            ));
+        }
         verify_restricted_file_permissions(path)?;
         let mut raw = fs::read(path)
             .map_err(|e| format!("failed to read wallet '{}': {e}", path.display()))?;
@@ -337,6 +346,17 @@ mod tests {
                 "expected symlink rejection, got: {err}"
             );
         }
+
+        // Missing wallet file returns an actionable hint instead of a raw OS error
+        let missing_path = dir.join("does_not_exist.json");
+        let missing_err = WalletKeystore::load(&missing_path)
+            .err()
+            .expect("missing wallet must fail");
+        assert!(
+            missing_err.contains("wallet file not found")
+                && missing_err.contains("lemmarium-cli wallet new"),
+            "expected friendly missing-wallet hint, got: {missing_err}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
