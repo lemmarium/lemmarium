@@ -25,7 +25,7 @@ ExecStartPre=%h/.local/bin/lemmarium-node doctor \
 
 ExecStart=%h/.local/bin/lemmarium-node \
   --home ${LEMMARIUM_HOME} \
-  ${LEMMARIUM_EXTRA_ARGS}
+  $LEMMARIUM_EXTRA_ARGS
 
 LimitSTACK=536870912
 LimitCORE=0

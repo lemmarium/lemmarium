@@ -143,6 +143,9 @@ if [[ "$MODE" == "system" ]]; then
   if ! id -u lemmarium >/dev/null 2>&1; then
     useradd --system --home-dir /var/lib/lemmarium --shell /usr/sbin/nologin --no-create-home lemmarium
   fi
+  if command -v loginctl >/dev/null 2>&1; then
+    loginctl enable-linger lemmarium >/dev/null 2>&1 || true
+  fi
 elif [[ "$MODE" == "user" ]]; then
   BIN_DIR="${HOME}/.local/bin"
   RUNTIME_DIR="${HOME}/.local/share/lemmarium-runtime"
@@ -256,6 +259,14 @@ if [[ "$HARNESS_SRC_REAL" != "$HARNESS_DST_REAL" ]]; then
 fi
 
 cp -f "${DEPLOY_SRC}/systemd/${UNIT_FILE}" "$UNIT_DST"
+# Ensure unbraced $LEMMARIUM_EXTRA_ARGS (systemd passes empty ${VAR} as literal "" argv!)
+sed -i 's/\${LEMMARIUM_EXTRA_ARGS}/\$LEMMARIUM_EXTRA_ARGS/g' "$UNIT_DST"
+if [[ "$MODE" == "system" ]]; then
+  LEMMARIUM_UID="$(id -u lemmarium)"
+  if ! grep -q '^Environment=XDG_RUNTIME_DIR=' "$UNIT_DST"; then
+    sed -i "/^Environment=RUST_LOG=/a Environment=XDG_RUNTIME_DIR=/run/user/${LEMMARIUM_UID}\nEnvironment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${LEMMARIUM_UID}/bus" "$UNIT_DST"
+  fi
+fi
 
 # 5. Install official Lean 4.36.0 toolchain
 LEAN_BIN="${LEAN_DIR}/bin/lean"

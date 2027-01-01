@@ -1,7 +1,7 @@
 [Unit]
 Description=Lemmarium Consensus, Verification & Archive DA Node
 Documentation=https://lemmarium.org/docs/operator-quickstart
-After=network-online.target
+After=network-online.target systemd-logind.service
 Wants=network-online.target
 
 [Service]
@@ -29,7 +29,7 @@ ExecStartPre=/usr/local/bin/lemmarium-node doctor \
 
 ExecStart=/usr/local/bin/lemmarium-node \
   --home ${LEMMARIUM_HOME} \
-  ${LEMMARIUM_EXTRA_ARGS}
+  $LEMMARIUM_EXTRA_ARGS
 
 # SPEC-02 §2.2 & Goldbach CI v4 Parity Limits
 LimitSTACK=536870912

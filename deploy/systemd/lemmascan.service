@@ -13,7 +13,7 @@ Environment=LEMMASCAN_EXTRA_ARGS=
 EnvironmentFile=-/etc/lemmarium/lemmascan.env
 ExecStart=/usr/local/bin/lemmascan \
   --config ${LEMMASCAN_CONFIG} \
-  ${LEMMASCAN_EXTRA_ARGS}
+  $LEMMASCAN_EXTRA_ARGS
 Restart=on-failure
 RestartSec=5s
 LimitNOFILE=65536

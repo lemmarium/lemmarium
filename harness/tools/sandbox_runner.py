@@ -367,9 +367,26 @@ def run_bounded_subprocess(
 
     Returns `(returncode, stdout_str, stderr_str, timed_out)`.
     """
+    effective_env = env
+    if (
+        os.name == "posix"
+        and cmd
+        and os.path.basename(cmd[0]) == "systemd-run"
+        and hasattr(os, "geteuid")
+        and os.geteuid() != 0
+    ):
+        base_env = dict(os.environ) if env is None else dict(env)
+        if not base_env.get("XDG_RUNTIME_DIR"):
+            runtime_dir = f"/run/user/{os.geteuid()}"
+            bus_sock = f"{runtime_dir}/bus"
+            if os.path.exists(bus_sock):
+                base_env["XDG_RUNTIME_DIR"] = runtime_dir
+                base_env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path={bus_sock}")
+                effective_env = base_env
+
     popen_kw: dict[str, Any] = {
         "cwd": cwd,
-        "env": env,
+        "env": effective_env,
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
     }
